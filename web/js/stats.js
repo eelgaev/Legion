@@ -12,10 +12,11 @@ const round = (x, dp) => (Number.isFinite(x) ? Number(x.toFixed(dp)) : null);
  * `usage` is the last chunk's `usage` object (null if it never arrived);
  * `startMs` when the request was sent, `firstTokenMs` the first reasoning or content
  * delta (null if none), `endMs` when the usage chunk arrived, `timings` optional
- * server-provided timings from the usage chunk.
+ * server-provided timings from the usage chunk, `vectorStrength` the control vector strength
+ * the reply was written with (0: off, left out of the stats).
  * Returns null without a usage chunk; unmeasurable numbers become null.
  */
-export function computeStats(usage, startMs, firstTokenMs, endMs, timings) {
+export function computeStats(usage, startMs, firstTokenMs, endMs, timings, vectorStrength = 0) {
   if (!usage) return null;
   const completion = usage.completion_tokens ?? 0;
   const ttftMs = firstTokenMs === null || firstTokenMs === undefined ? null : Math.round(firstTokenMs - startMs);
@@ -33,10 +34,12 @@ export function computeStats(usage, startMs, firstTokenMs, endMs, timings) {
     tokensPerSec,
     prefillPerSec,
     decodePerSec,
+    ...(vectorStrength ? { vectorStrength } : {}),
   };
 }
 
-/** One line: "12 prompt · 8 completion · 0.2 s to first token · prefill 1,450 tok/s · decode 31.5 tok/s". */
+/** One line: "12 prompt · 8 completion · 0.2 s to first token · prefill 1,450 tok/s · decode 31.5 tok/s",
+ *  plus "vector 0.65" for a reply written with a control vector. */
 export function formatStats(stats) {
   const ttft = stats.ttftMs === null ? "—" : `${twoDp.format(stats.ttftMs / 1000)} s`;
   const prefill = `${stats.prefillPerSec === null ? "—" : whole.format(stats.prefillPerSec)} tok/s`;
@@ -46,7 +49,13 @@ export function formatStats(stats) {
     `${whole.format(stats.completionTokens)} completion`,
     `${ttft} to first token`,
     `prefill ${prefill} · decode ${decode}`,
+    ...(stats.vectorStrength ? [`vector ${formatStrength(stats.vectorStrength)}`] : []),
   ].join(" · ");
+}
+
+/** A control vector strength: "1.0", "0.65". */
+export function formatStrength(x) {
+  return x.toFixed(2).replace(/0$/, "");
 }
 
 /** The collapsed thinking block's label: "Thought for 3.2 s". */

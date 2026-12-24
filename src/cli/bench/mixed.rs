@@ -23,7 +23,7 @@ use super::workload::{SaveSpec, SplitMix64, WorkloadArgs, synthetic_prompt, writ
 
 /// The `--workload mixed` flags (the seed is the shared `--seed`).
 #[derive(clap::Args, Debug, Clone)]
-#[command(next_help_heading = "Workload mixed")]
+#[command(next_help_heading = "Only for --workload mixed")]
 pub struct MixedArgs {
     /// Chat clients, each sending back-to-back streaming requests (0: long prompts only).
     #[arg(long, default_value_t = 4)]

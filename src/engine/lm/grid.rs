@@ -18,7 +18,10 @@
 //! 4,066; one step fewer). A part that big takes the big-step kernels on its own too (the
 //! small-step paths stop below it: the joined GEMMs at `--joined-prompt-min-tokens`, the BF16
 //! hc down projection at 2,048 tokens, the grouped expert mv kernel at 32 pairs per expert),
-//! so its tokens get the same bits beside the cells as alone. Without that kernel the router
+//! so its tokens get the same bits beside the cells as alone. Where the model knows its prompt
+//! kernels' switches ([`crate::model::core::Model::exact_fold_min`], #1375) the floor is the
+//! largest of them instead (Qwen4-35B-A3B NVFP4: 1,056 tokens, its routed experts' mv -> GEMM
+//! switch), the same bits from there up. Without that kernel the router
 //! logits of prompt steps come from cuBLAS, whose algorithm follows the step's token count; on
 //! a grid those matmuls run once per cell and once for the last part
 //! ([`crate::model::core::router_cells`], #1375), each as a step of only its tokens runs it, so
@@ -27,7 +30,8 @@
 
 /// The fewest tokens of a prompt's last part past the whole grid cells that the fold runs in
 /// their step: the shortest step that takes every big-step prompt kernel (the BF16 hc down
-/// projection starts at 2,048 tokens, the joined GEMMs at 1,024).
+/// projection starts at 2,048 tokens, the joined GEMMs at 1,024). The floor where the model's
+/// own ([`crate::model::core::Model::exact_fold_min`]) is not known.
 pub const FOLD_MIN_TOKENS: usize = 2048;
 
 /// The prompt step [`big_steps_default`] takes (`--max-batch-tokens` and `--prefill-chunk`), on
@@ -41,8 +45,8 @@ pub const BIG_STEP: usize = 16384;
 /// (`remote`). A prompt alone in its steps then gets the 4,096-token steps' bits (the grid,
 /// [`crate::model::core::router_cells`] for the routers' cuBLAS matmuls), and each step reads
 /// every routed expert once for up to four times the tokens. A prompt's first chunk takes one
-/// cell ([`first_take`]). Qwen4-35B-A3B NVFP4 on one GB10: prefill +2-3% at 32K / 123K for
-/// ~9 GiB more step buffers.
+/// cell ([`first_take`]) unless its n-gram rows are resident ([`first_cell_kept`]).
+/// Qwen4-35B-A3B NVFP4 on one GB10: prefill +2-3% at 32K / 123K for ~9 GiB more step buffers.
 pub(crate) fn big_steps_default(
     arch: Option<&str>,
     n_expert: i64,
@@ -66,6 +70,20 @@ pub(crate) fn first_take(take: usize, first_cell: usize, stepped: bool) -> usize
     } else {
         take
     }
+}
+
+/// The first-cell cap ([`first_take`]) a loaded model keeps: `first_cell`, or 0 (none) where
+/// its per-layer n-gram rows are resident (`rows_resident`: no such table, or the whole table
+/// in RAM, `--ngram-ram all`). The cap is there for rows read from the SSD, which the first
+/// step's fill waits for; resident rows are gathered while the step before computes, so a
+/// prompt's first chunk takes a whole step: an 8,253-token prompt runs as 8,192 + 61 instead
+/// of 4,096 + 4,096 + 61 (#1375). The cuts stay on the grid, so the bits are the same. Only
+/// the first-cell cap: steps shared with decoding rows or other prompts keep their one-cell
+/// limit ([`shared_step_cap`] with the grid cell itself, [`LmConfig::prompt_shared_cell`]).
+///
+/// [`LmConfig::prompt_shared_cell`]: crate::engine::lm::LmConfig::prompt_shared_cell
+pub(crate) fn first_cell_kept(first_cell: usize, rows_resident: bool) -> usize {
+    if rows_resident { 0 } else { first_cell }
 }
 
 /// A step's token budget (or prompt chunk) `tokens` under [`big_steps_default`]: a step shared
@@ -159,6 +177,21 @@ pub(crate) fn grid_take_folded(len: usize, grid: usize, fold: usize, at_end: boo
         len
     } else {
         take
+    }
+}
+
+/// Where a chunk [`grid_take_folded`] made folded its last part into the whole cells' step:
+/// the offset in the chunk where that part starts (the cells' tokens), for the model's
+/// kernels that run such a part apart ([`crate::model::core::Executor::set_prompt_fold`],
+/// #1375). 0: not folded (no grid, no fold, a chunk of whole cells or of at most one, or one
+/// that does not end the prompt). Only the fold sets it: a chunk of the same size cut
+/// otherwise (`--prefill-even`) is no fold.
+pub(crate) fn fold_at(len: usize, grid: usize, fold: usize, at_end: bool) -> usize {
+    let take = grid_take(len, grid);
+    if take < len && grid_take_folded(len, grid, fold, at_end) == len {
+        take
+    } else {
+        0
     }
 }
 

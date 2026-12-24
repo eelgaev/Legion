@@ -378,3 +378,17 @@ proptest! {
         prop_assert_eq!(got, want);
     }
 }
+
+/// #1454: a reply that starts in the reasoning and is closed at once with Qwen's
+/// `\n</think>\n\n` holds no reasoning; without the switch the newline stays, as before.
+#[test]
+fn a_first_newline_is_dropped_on_request() {
+    for pieces in [
+        &["\n</think>\n\nanswer"][..],
+        &["\n", "</think>", "\n\n", "answer"],
+    ] {
+        let mut p = think(true).with_first_newline_dropped();
+        assert_eq!(collect(&mut p, pieces), s("", "\nanswer"));
+        assert_eq!(collect(&mut think(true), pieces), s("\n", "\nanswer"));
+    }
+}

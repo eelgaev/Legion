@@ -23,14 +23,24 @@ fn the_load_drops_its_page_cache_on_integrated_gpus_only() {
 
 #[test]
 fn qwen4exp_drafts_up_to_eight_on_integrated_gpus() {
-    assert_eq!(default_spec_k("qwen4exp", Some(2), true, true), 8);
-    assert_eq!(default_spec_k("qwen4exp", Some(2), false, true), 2);
-    assert_eq!(default_spec_k("gemma4", Some(8), true, true), 8);
-    assert_eq!(default_spec_k("qwen35", None, true, false), 4);
-    assert_eq!(default_spec_k("qwen35", None, false, true), 4);
+    assert_eq!(default_spec_k("qwen4exp", Some(2), true, true, false), 8);
+    assert_eq!(default_spec_k("qwen4exp", Some(2), false, true, false), 2);
+    assert_eq!(default_spec_k("gemma4", Some(8), true, true, false), 8);
+    assert_eq!(default_spec_k("qwen35", None, true, false, false), 4);
+    assert_eq!(default_spec_k("qwen35", None, false, true, false), 4);
     // qwen35's own MTP head on an integrated GPU.
-    assert_eq!(default_spec_k("qwen35", None, true, true), 8);
-    assert_eq!(default_spec_k("qwen35moe", None, true, true), 8);
+    assert_eq!(default_spec_k("qwen35", None, true, true, false), 8);
+    assert_eq!(default_spec_k("qwen35moe", None, true, true, false), 8);
+}
+
+/// #1467: only the MTP head, only qwen4exp, and only a pair that sums through host memory.
+#[test]
+fn qwen4exps_head_drafts_four_on_a_pair_without_peer_access() {
+    let k = |arch, own, mtp, far| default_spec_k(arch, own, false, mtp, far);
+    assert_eq!(k("qwen4exp", Some(2), true, true), 4);
+    assert_eq!(k("qwen4exp", Some(2), true, false), 2);
+    assert_eq!(k("qwen4exp", Some(2), false, true), 2);
+    assert_eq!(k("gemma4", Some(8), true, true), 8);
 }
 
 #[test]
@@ -65,6 +75,62 @@ fn block_drafters_draft_ungated_on_one_integrated_gpu() {
     // Other targets' DFlash commands keep the gate (#1373 is qwen4exp's).
     assert!(!default_block_ungated("gemma4", true, false, true, true));
     assert!(!default_block_ungated("qwen35", true, false, true, true));
+}
+
+#[test]
+fn ds41_dspark_drafts_only_for_one_decoding_sequence() {
+    let ds41 = crate::model::deepseek41::ARCH;
+    assert_eq!(default_dspark_max_batch(ds41, true), Some(2));
+    // Another drafter, another target: the general gate.
+    assert_eq!(default_dspark_max_batch(ds41, false), None);
+    assert_eq!(default_dspark_max_batch("qwen4exp", true), None);
+    // Muse's default is not this one's.
+    assert_eq!(default_max_batch(ds41, true, true, false, true), None);
+}
+
+/// #1408: a DeepSeek-V4.1-Flash target's DSpark drafter drafts a fixed 3 below its gate; not
+/// at a fixed depth already, nor for other drafters or targets.
+#[test]
+fn ds41_dspark_drafts_a_fixed_depth_below_the_gate() {
+    let ds41 = crate::model::deepseek41::ARCH;
+    assert_eq!(
+        default_dspark_fixed_k(ds41, true, false),
+        Some(DS41_DSPARK_K)
+    );
+    assert_eq!(default_dspark_fixed_k(ds41, true, true), None);
+    assert_eq!(default_dspark_fixed_k(ds41, false, false), None);
+    for arch in [
+        "qwen4exp",
+        "qwen35moe",
+        "gemma4",
+        "glm-dsa",
+        crate::model::muse::ARCH,
+    ] {
+        assert_eq!(default_dspark_fixed_k(arch, true, false), None);
+    }
+}
+
+/// #1414: a NemoChonk target's MTP head drafts its ceiling below the gate, from 2 sequences on
+/// nothing; not at a fixed depth already, nor for other drafters or targets.
+#[test]
+fn nemochonk_mtp_drafts_a_fixed_depth_below_the_gate() {
+    let nc = crate::model::nemochonk::ARCH;
+    assert!(nemochonk_mtp_fixed_below_gate(nc, true, false));
+    assert!(!nemochonk_mtp_fixed_below_gate(nc, true, true));
+    assert!(!nemochonk_mtp_fixed_below_gate(nc, false, false));
+    assert_eq!(default_nemochonk_mtp_max_batch(nc, true), Some(2));
+    assert_eq!(default_nemochonk_mtp_max_batch(nc, false), None);
+    assert!(nemochonk_mtp_gated_everywhere(nc));
+    for arch in [
+        "qwen4exp",
+        "qwen35moe",
+        "gemma4",
+        crate::model::deepseek41::ARCH,
+    ] {
+        assert!(!nemochonk_mtp_fixed_below_gate(arch, true, false));
+        assert_eq!(default_nemochonk_mtp_max_batch(arch, true), None);
+        assert!(!nemochonk_mtp_gated_everywhere(arch));
+    }
 }
 
 #[test]
@@ -152,6 +218,25 @@ fn mtp_lm_head_auto_is_q4_for_a_wide_qwen4exp_head_on_integrated_gpus() {
     assert_eq!(mtp_lm_head(Q4, "qwen35", false, false), Q4);
 }
 
+/// `--tp 2 --spec mtp` on two GPUs without peer access drafts with the small copies by itself (#1467).
+#[test]
+fn flash_next_drafts_on_copies_on_a_pair_without_peer_access() {
+    use crate::model::core::DraftHeadType as T;
+    use crate::spec::DraftLmHead::{Auto, Model, Q4};
+    let far = drafts_on_copies("qwen4exp", false, true);
+    assert!(far && drafts_on_copies("qwen4exp", true, false));
+    assert_eq!(mtp_lm_head(Auto, "qwen4exp", far, true), Q4);
+    assert!(draft_head_q8(T::Auto, "qwen4exp", far, true));
+    // An explicit choice wins, and a quantized head stays as stored.
+    assert_eq!(mtp_lm_head(Model, "qwen4exp", far, true), Model);
+    assert!(!draft_head_q8(T::Model, "qwen4exp", far, true));
+    assert_eq!(mtp_lm_head(Auto, "qwen4exp", far, false), Model);
+    assert!(!draft_head_q8(T::Auto, "qwen4exp", far, false));
+    // Other discrete GPUs and other models: as before.
+    assert!(!drafts_on_copies("qwen4exp", false, false));
+    assert!(!drafts_on_copies("qwen35", false, true));
+}
+
 #[test]
 fn gemma4_drafts_up_to_eight_tokens_by_default() {
     // The depth policy (`crate::spec::depth`) picks fewer where verify rows cost.
@@ -202,6 +287,105 @@ fn long_prompts_pick_their_micro_chunk() {
         ..long
     };
     assert_eq!(small.micro_for(10291, 2), 1024);
+}
+
+/// Gateless experts on one GPU (NemoChonk): lent steps stay at the cap even when
+/// `--max-batch-tokens` is bigger than the long steps (the plan takes the bigger of the two).
+#[test]
+fn lent_steps_keep_their_cap_past_max_batch_tokens() {
+    let max_batch_tokens = 16384;
+    let open = LongPrompts::default();
+    assert_eq!(open.lent_step_cap, usize::MAX);
+    let planned = |lp: &LongPrompts| lp.alone_tokens.max(lp.batch_tokens).max(max_batch_tokens);
+    assert_eq!(open.lent_budget(planned(&open)), 262144);
+    let mut capped = open;
+    capped.cap_lent_steps(4096);
+    assert_eq!((capped.batch_tokens, capped.alone_tokens), (4096, 4096));
+    // The long steps alone would plan 4096, but --max-batch-tokens 16384 raises it: capped.
+    assert_eq!(planned(&capped), 16384);
+    assert_eq!(capped.lent_budget(planned(&capped)), 4096);
+    // A host tier pass is capped too; smaller budgets pass through.
+    assert_eq!(capped.lent_budget(9000), 4096);
+    assert_eq!(capped.lent_budget(1024), 1024);
+    // A second cap only lowers it.
+    capped.cap_lent_steps(8192);
+    assert_eq!(capped.lent_step_cap, 4096);
+}
+
+/// #1430: ggml's `mul_mat_id` keeps 4 bytes a token in shared memory: 24,576 tokens on the
+/// 99 KiB of an RTX 4090 or a GB10 and the 96 KiB of a V100, in whole 1,024-token steps.
+#[test]
+fn mmid_token_cap_fits_shared_memory() {
+    assert_eq!(mmid_token_cap(101_376), 24576);
+    assert_eq!(mmid_token_cap(98_304), 24576);
+    assert_eq!(mmid_token_cap(49_152), 12288);
+    assert_eq!(mmid_token_cap(3_000), 0);
+    for smem in [49_152, 98_304, 101_376, 232_448] {
+        assert!(mmid_token_cap(smem) * MMID_BYTES_PER_TOKEN <= smem);
+    }
+}
+
+/// #1430: on one stage a lone long prompt's step (262,144 tokens by default) and the batches
+/// beside decoding are capped, plain steps under the cap keep their sizes; over several
+/// stages only micro-chunks over the cap change.
+#[test]
+fn mmid_cap_bounds_one_stage_steps_and_micro_chunks() {
+    let base = LmConfig::new("m.gguf", DeviceChoice::Cuda);
+    let mut one = base.clone();
+    assert!(cap_mmid_steps(&mut one, 1, 24576));
+    assert_eq!(one.long_prompts.alone_tokens, 24576);
+    assert_eq!(one.long_prompts.batch_tokens, 24576);
+    assert_eq!(one.long_prompts.lent_step_cap, 24576);
+    assert_eq!(one.max_batch_tokens, base.max_batch_tokens.min(24576));
+    assert_eq!(one.prefill_chunk, base.prefill_chunk.min(24576));
+    assert_eq!(one.long_prompts.micro, base.long_prompts.micro);
+    // Capped already: nothing changes.
+    assert!(!cap_mmid_steps(&mut one, 1, 24576));
+
+    let mut big = base.clone();
+    big.max_batch_tokens = 32768;
+    big.prefill_chunk = 32768;
+    cap_mmid_steps(&mut big, 1, 24576);
+    assert_eq!((big.max_batch_tokens, big.prefill_chunk), (24576, 24576));
+
+    // Several stages: the steps keep their sizes (their graphs hold micro-chunks).
+    let mut two = base.clone();
+    assert!(!cap_mmid_steps(&mut two, 2, 24576));
+    assert_eq!(two.long_prompts, base.long_prompts);
+    two.long_prompts.micro = 32768;
+    two.pipeline_micro = 32768;
+    assert!(cap_mmid_steps(&mut two, 2, 24576));
+    assert_eq!((two.long_prompts.micro, two.pipeline_micro), (24576, 24576));
+    assert_eq!(
+        two.long_prompts.alone_tokens,
+        base.long_prompts.alone_tokens
+    );
+    // A step of several prompts is one graph (micro-chunks split a lone prompt only): the
+    // batch is capped, a lone prompt's chunks and lent steps keep their sizes.
+    let mut multi = base.clone();
+    multi.max_batch_tokens = 65536;
+    multi.prefill_chunk = 32768;
+    assert!(cap_mmid_steps(&mut multi, 2, 24576));
+    assert_eq!(multi.max_batch_tokens, 24576);
+    assert_eq!(multi.prefill_chunk, 32768);
+    assert_eq!(multi.long_prompts, base.long_prompts);
+
+    // Several stages with --pipeline-micro 0: plain steps are whole graphs, capped as on one
+    // stage, lent steps too.
+    let mut nomicro = base.clone();
+    nomicro.pipeline_micro = 0;
+    nomicro.max_batch_tokens = 32768;
+    nomicro.prefill_chunk = 32768;
+    assert!(cap_mmid_steps(&mut nomicro, 2, 24576));
+    assert_eq!(nomicro.pipeline_micro, 0);
+    assert_eq!(
+        (nomicro.max_batch_tokens, nomicro.prefill_chunk),
+        (24576, 24576)
+    );
+    assert_eq!(nomicro.long_prompts.alone_tokens, 24576);
+    assert_eq!(nomicro.long_prompts.batch_tokens, 24576);
+    assert_eq!(nomicro.long_prompts.lent_step_cap, 24576);
+    assert!(!cap_mmid_steps(&mut nomicro, 2, 24576));
 }
 /// `--short-prompt-tokens` (#579): short prompts borrow the cache for staging, by default for
 /// GLM-5.3-Flash over several stages and one GPU with routing-gated prompt steps (#37), and only
@@ -389,7 +573,7 @@ fn rings_hold_the_largest_image() {
     assert!(!positions(512, 0).holds(1024, 1120));
 }
 
-/// `--tp` plans dense Gemma 4 only, and sizes the cache itself: other architectures, Gemma 4
+/// `--tp` plans dense Gemma 4 here, and sizes the cache itself: other architectures, Gemma 4
 /// with experts, drafter models and `--kv-cache-tokens` are load errors (before any GPU is
 /// looked for).
 #[test]
@@ -407,10 +591,10 @@ fn tensor_parallelism_rejects_what_it_does_not_support() {
     let mut tp = LmConfig::new("unused", DeviceChoice::Cuda);
     tp.tp = 2;
     let e = plan(&qwen, tp.clone());
-    assert!(e.contains("dense Gemma 4 models only, not qwen35"), "{e}");
+    assert!(e.contains("not this setup of qwen35"), "{e}");
     // The tiny Gemma 4 has routed experts (as the 26B-A4B).
     let e = plan(&gemma, tp.clone());
-    assert!(e.contains("not gemma4 with experts"), "{e}");
+    assert!(e.contains("gemma4 with experts"), "{e}");
     let mut drafter = tp.clone();
     drafter.spec.kind = crate::spec::SpecKind::Dflash;
     let e = plan(&gemma, drafter);
@@ -1024,6 +1208,116 @@ fn glm_skips_its_mtp_layer_when_not_drafting() {
     assert!(unused_mtp_tensors(names, "glm5-next", 45, true).is_empty());
     assert!(unused_mtp_tensors(names, "qwen35moe", 45, false).is_empty());
     assert!(unused_mtp_tensors(names, "qwen4exp", 45, false).is_empty());
+}
+
+/// A qwen4exp GGUF's own MTP layer stays unread when `--spec-draft` names the head (#1394).
+#[test]
+fn qwen4_skips_its_own_mtp_layer_for_a_named_head() {
+    let names = [
+        "token_embd.weight",
+        "blk.39.ffn_down_exps.weight",
+        "blk.40.nextn.eh_proj.weight",
+        "blk.40.ffn_down_exps.weight",
+        "output.weight",
+    ];
+    assert_eq!(
+        replaced_mtp_tensors(names, "qwen4exp", 40, true),
+        ["blk.40.nextn.eh_proj.weight", "blk.40.ffn_down_exps.weight"]
+    );
+    // No named head, or another architecture: nothing skipped.
+    assert!(replaced_mtp_tensors(names, "qwen4exp", 40, false).is_empty());
+    assert!(replaced_mtp_tensors(names, "glm5-next", 40, true).is_empty());
+}
+
+/// Placement budgets the head `--spec-draft` names, not the model's own (#1394): the model's
+/// MTP layer leaves the planned tensors; the named head's tensors (all of them, as
+/// `load_mtp` loads them) count on the stage its load puts them on.
+#[test]
+fn placement_budgets_the_named_mtp_head() {
+    let t = |name: &str, size: u64| crate::gguf::TensorInfo {
+        name: name.into(),
+        ggml_type: crate::ggml::types::F32,
+        shape: vec![size / 4],
+        file_index: 0,
+        offset: 0,
+        size,
+    };
+    let model = vec![
+        t("token_embd.weight", 100),
+        t("blk.39.ffn_down_exps.weight", 10),
+        t("blk.40.nextn.eh_proj.weight", 20),
+        t("blk.40.ffn_down_exps.weight", 30),
+        t("output.weight", 100),
+    ];
+    let names =
+        |v: &[crate::gguf::TensorInfo]| v.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+    assert_eq!(
+        names(&without_replaced_head(model.clone(), "qwen4exp", 40, true)),
+        [
+            "token_embd.weight",
+            "blk.39.ffn_down_exps.weight",
+            "output.weight"
+        ]
+    );
+    // No named head, or another architecture: the model's tensors as they are.
+    assert_eq!(
+        without_replaced_head(model.clone(), "qwen4exp", 40, false),
+        model
+    );
+    assert_eq!(
+        without_replaced_head(model.clone(), "glm5-next", 40, true),
+        model
+    );
+
+    // A head GGUF with its own embeddings and an extra lower block: everything lands on the
+    // last stage (1 of 2), as `Layout::mtp_device_stage` puts it, the embeddings included.
+    let head = vec![
+        t("token_embd.weight", 100),
+        t("blk.3.attn_norm.weight", 7),
+        t("blk.40.nextn.eh_proj.weight", 200),
+        t("output.weight", 100),
+    ];
+    let last = |_: &str| Some(1);
+    assert_eq!(layout::mtp_stage_bytes(&head, last, 1), 407);
+    assert_eq!(layout::mtp_stage_bytes(&head, last, 0), 0);
+    // A tensor the load keeps in host memory counts on no stage.
+    let host_embd = |n: &str| (n != "token_embd.weight").then_some(1);
+    assert_eq!(layout::mtp_stage_bytes(&head, host_embd, 1), 307);
+}
+
+/// A qwen4exp `--spec-draft` head may carry only its MTP block and the shared tensors (#1394):
+/// the forms of Basalt packs, safetensors heads and head GGUFs pass, anything else is refused
+/// by name.
+#[test]
+fn a_named_head_carries_only_its_mtp_block() {
+    // A Basalt pack's / a safetensors head's synthetic head: the block alone.
+    assert_eq!(
+        named_head_problem(
+            ["blk.40.nextn.eh_proj.weight", "blk.40.ffn_down_exps.weight"],
+            40
+        ),
+        None
+    );
+    // A head GGUF with its own embeddings and output head (Flash-Next's unshared head).
+    assert_eq!(
+        named_head_problem(
+            [
+                "token_embd.weight",
+                "blk.48.nextn.eh_proj.weight",
+                "output.weight"
+            ],
+            48
+        ),
+        None
+    );
+    // A lower or a later block, an unknown tensor, no block at all: refused, naming it.
+    let lower = named_head_problem(["blk.40.nextn.eh_proj.weight", "blk.0.attn_q.weight"], 40);
+    assert!(lower.unwrap().contains("`blk.0.attn_q.weight`"));
+    let later = named_head_problem(["blk.40.nextn.eh_proj.weight", "blk.41.attn_q.weight"], 40);
+    assert!(later.unwrap().contains("`blk.41.attn_q.weight`"));
+    let other = named_head_problem(["blk.40.nextn.eh_proj.weight", "rope_freqs.weight"], 40);
+    assert!(other.unwrap().contains("`rope_freqs.weight`"));
+    assert!(named_head_problem(["output.weight"], 40).is_some());
 }
 
 /// `--spec mtp` without `--spec-k` drafts with the MTP head: `k` is still 0 when the load
@@ -1822,34 +2116,18 @@ fn dense_fp8_runs_over_machines_not_one_machines_tp() {
         ..base()
     };
     assert!(check_dense_fp8(&net).is_ok());
-    // `--head-fp8` (#1375): one machine only.
-    assert!(
-        check_dense_fp8(&LmConfig {
-            head_fp8: true,
-            ..base()
-        })
-        .is_ok()
-    );
-    let e = check_dense_fp8(&LmConfig {
-        head_fp8: true,
-        ..net.clone()
-    })
-    .unwrap_err();
-    assert!(e.contains("--head-fp8"), "{e}");
-    // `--hc-fp8` (#1375): one machine only too.
-    assert!(
-        check_dense_fp8(&LmConfig {
-            hc_fp8: true,
-            ..base()
-        })
-        .is_ok()
-    );
-    let e = check_dense_fp8(&LmConfig {
-        hc_fp8: true,
-        ..net
-    })
-    .unwrap_err();
-    assert!(e.contains("--hc-fp8"), "{e}");
+    // `--head-fp8` and `--hc-fp8` (#1375): on one machine and, every rank with the whole head
+    // and mixers, on several (#1418).
+    for cfg in [base(), net] {
+        assert!(
+            check_dense_fp8(&LmConfig {
+                head_fp8: true,
+                hc_fp8: true,
+                ..cfg
+            })
+            .is_ok()
+        );
+    }
     let e = check_dense_fp8(&LmConfig { tp: 2, ..base() }).unwrap_err();
     assert!(e.contains("--tp"), "{e}");
     // Without the flag nothing is checked.
@@ -1966,4 +2244,74 @@ fn gated_depth_rows_only_without_the_depth_policy() {
     );
     let fixed = SpecConfig { fixed: true, ..cfg };
     assert_eq!(gated_depth_rows(&fixed, &Drafting::Rank0(None), 16, 15), 0);
+}
+
+#[test]
+fn context_long_step_bytes_are_charged_per_kept_buffer_on_shared_memory_only() {
+    use crate::ggml::DeviceKind;
+    let mib = 1usize << 20;
+    // #1410: DeepSeek-V4.1's 656 MiB per buffer at a 204,800-token context, three kept graphs.
+    assert_eq!(
+        ctx_step_reserve(DeviceKind::IntegratedGpu, 3, 656 * mib),
+        3 * 656 * mib
+    );
+    // Clamped as the per-1K charge is: at least one buffer, at most PROMPT_GRAPHS.
+    assert_eq!(ctx_step_reserve(DeviceKind::IntegratedGpu, 0, mib), mib);
+    assert_eq!(
+        ctx_step_reserve(DeviceKind::IntegratedGpu, PROMPT_GRAPHS + 2, mib),
+        PROMPT_GRAPHS * mib
+    );
+    // Discrete GPUs and the CPU keep their own headroom.
+    assert_eq!(ctx_step_reserve(DeviceKind::Gpu, 3, 656 * mib), 0);
+    assert_eq!(ctx_step_reserve(DeviceKind::Cpu, 3, 656 * mib), 0);
+    // Architectures without context-long step buffers charge nothing.
+    assert_eq!(ctx_step_reserve(DeviceKind::IntegratedGpu, 3, 0), 0);
+}
+
+#[test]
+fn the_largest_fitting_context_counts_its_own_step_buffers() {
+    // A linear model of the fit (#1410): `room` bytes beside the fixed reserve, `kv` bytes a
+    // KV block, `step` bytes per block of context in each of `kept` buffers.
+    let mib = 1usize << 20;
+    let (room, kv, kept) = (10_600 * mib, 13 * mib / 4, 3usize);
+    let step = 656 * mib / (204_800 / KV_BLOCK);
+    let fits = |blocks: usize| blocks * kv + kept * step * blocks <= room;
+    let Ok(most) = largest_fitting(262_144, KV_BLOCK, |t| {
+        Ok::<_, std::convert::Infallible>(fits(t / KV_BLOCK))
+    });
+    let most = most / KV_BLOCK;
+    assert!(fits(most) && !fits(most + 1));
+    assert_eq!(most, room / (kv + kept * step));
+    // Without the step buffers the same room holds more: the old "room for" number.
+    assert!(room / kv > most);
+}
+
+/// #1437: a `--tp` rank on V100s keeps a block drafter's verify steps below the head's F16 copy,
+/// only where the sequences' blocks reach it and no `--spec-max-rows` or fixed depth was given.
+#[test]
+fn a_v100_ranks_verify_steps_stay_below_the_heads_f16_copy() {
+    let spec = |k: usize| crate::spec::SpecConfig {
+        k,
+        ..Default::default()
+    };
+    // Muse Glimmer's DFlash 2: 4 sequences of 16 rows.
+    assert_eq!(rank_max_rows(true, Some(15), &spec(15), 4), Some(63));
+    assert_eq!(rank_max_rows(true, Some(15), &spec(15), 3), None);
+    assert_eq!(rank_max_rows(true, Some(15), &spec(7), 4), None);
+    assert_eq!(rank_max_rows(false, Some(15), &spec(15), 4), None);
+    assert_eq!(rank_max_rows(true, None, &spec(15), 16), None);
+    // Given, also as 0 (no cap).
+    for max_rows in [0, 100] {
+        let given = crate::spec::SpecConfig {
+            max_rows,
+            max_rows_given: true,
+            ..spec(15)
+        };
+        assert_eq!(rank_max_rows(true, Some(15), &given, 4), None);
+    }
+    let fixed = crate::spec::SpecConfig {
+        fixed: true,
+        ..spec(15)
+    };
+    assert_eq!(rank_max_rows(true, Some(15), &fixed, 4), None);
 }

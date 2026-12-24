@@ -44,6 +44,10 @@ pub struct CompletionRequest {
     /// Not in the OpenAI spec (vLLM extension): lower is served first under
     /// `--scheduling-policy priority`; default 0.
     pub priority: Option<i32>,
+    /// Not in the OpenAI spec: steers the reply with the server's control vector
+    /// (`--control-vector`): true, false or a factor. Default: off
+    /// (`--control-vector-default`).
+    pub control_vector: Option<crate::api::ControlVector>,
     /// The end user, for `--fair-share user`.
     pub user: Option<String>,
 }

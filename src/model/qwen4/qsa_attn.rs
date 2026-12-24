@@ -135,8 +135,10 @@ static ATTN_CODES: ExternalOp = ExternalOp {
 const KEEP: u16 = 0x0000;
 const DROP: u16 = 0xfc00;
 
-/// Most pools a token may select on CUDA (the select kernel sorts them in shared memory).
-pub const CUDA_MAX_TOP: usize = 1024;
+/// Most pools a token may select on CUDA (the select kernel sorts them in shared memory; up
+/// to 1024 in the kernel qwen4exp's selections always took, up to 2048 in one with twice the
+/// keys, for NemoChonk's DSA picks).
+pub const CUDA_MAX_TOP: usize = 2048;
 
 /// The pool mask for the lightning indexer: F16 `[n_pool, tokens]`, 0 where `first <= j <
 /// end` and -inf elsewhere, from `vis` (I32 `[2, tokens]`: each token's `first, end`).
@@ -1491,11 +1493,8 @@ fn pass_scratch(stream: *mut c_void, bytes: usize) -> Result<*mut f32, String> {
             return Ok(p as *mut f32);
         }
         let n = bytes.next_power_of_two().max(1 << 20);
-        let mut p = std::ptr::null_mut();
-        if cuda::cudaMalloc(&mut p, n) != 0 {
-            cuda::cudaGetLastError();
-            return Err(format!("qsa_attn: cudaMalloc of {n} bytes"));
-        }
+        // VRAM, or host memory when VRAM is short (#1194).
+        let p = crate::model::core::scratch_mem::alloc(n, "qsa_attn")?;
         map.insert((dev, stream as usize), (p as usize, n));
         Ok(p as *mut f32)
     }
@@ -2421,7 +2420,6 @@ mod cuda {
         pub fn legion_qsa_select_launch(p: *const Select, stream: *mut c_void) -> i32;
         pub fn legion_qsa_attn_launch(p: *const Attn, stream: *mut c_void) -> i32;
         pub fn cudaMemsetAsync(p: *mut c_void, v: i32, n: usize, stream: *mut c_void) -> i32;
-        pub fn cudaMalloc(p: *mut *mut c_void, n: usize) -> i32;
         pub fn cudaGetDevice(dev: *mut i32) -> i32;
         pub fn cudaGetLastError() -> i32;
     }

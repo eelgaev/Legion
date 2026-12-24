@@ -135,3 +135,26 @@ test("raw <svg> lines in a reply become an svg code block", () => {
   const [p] = parse("an <svg> mid-line stays text");
   assert.equal(p.type, "paragraph");
 });
+
+test("a self-closing <svg/>, even over several lines, keeps the rest of the reply out", () => {
+  for (const src of ['<svg width="4"/>\nAfter.', '<svg\n  width="4"\n/>\nAfter.']) {
+    const blocks = parse(src);
+    assert.deepEqual(blocks.map((b) => [b.type, b.open ?? false]), [["code", false], ["paragraph", false]], src);
+  }
+});
+
+test('a "/>" inside a quoted value does not close the drawing', () => {
+  const blocks = parse('<svg aria-label="a/>b">\n<rect/>\n</svg>\nAfter.');
+  assert.deepEqual(blocks.map((b) => b.type), ["code", "paragraph"]);
+  assert.equal(blocks[0].text, '<svg aria-label="a/>b">\n<rect/>\n</svg>');
+});
+
+test("comments and text with quotes or > don't throw the depth off", () => {
+  const blocks = parse("<svg>\n<!-- don't </svg> -->\n<text>a > b's</text>\n</svg>\nAfter.");
+  assert.deepEqual(blocks.map((b) => b.type), ["code", "paragraph"]);
+});
+
+test("CDATA with an apostrophe or a fake </svg> stays inside the drawing", () => {
+  const blocks = parse("<svg>\n<style><![CDATA[\n.a::after { content: 'it's </svg>'; }\n]]></style>\n</svg>\nAfter.");
+  assert.deepEqual(blocks.map((b) => [b.type, b.open ?? false]), [["code", false], ["paragraph", false]]);
+});

@@ -361,3 +361,40 @@ fn captures_span_pipeline_stages() {
         );
     }
 }
+
+/// An NVFP4 table's rows times its per-tensor scale (Meta's NVFP4 package, `hf::muse`), on the
+/// CPU: ggml's dequantized rows times the scale.
+#[test]
+fn nvfp4_embedding_rows_take_the_tensor_scale() {
+    use crate::ggml::{ComputeAllocator, types};
+    let (k, m) = (128usize, 5usize);
+    let w: Vec<u8> = (0..m * k / 2).map(|i| (i * 29 % 256) as u8).collect();
+    let s: Vec<u8> = (0..m * k / 16).map(|i| (i * 7 % 120) as u8).collect();
+    let q = crate::hf::nvfp4::repack_nvfp4(&w, &s, m, k);
+    let mut backend = Backend::cpu().unwrap();
+    let ctx = Context::new(16, 16);
+    let table = ctx
+        .new_tensor(types::NVFP4, &[k as i64, m as i64])
+        .as_input();
+    let scale = ctx.new_tensor(types::F32, &[1]).as_input();
+    let tokens = ctx.new_tensor(types::I32, &[3]).as_input();
+    let out = embed_rows(&ctx, table, Some(scale), tokens).as_output();
+    let mut graph = ctx.new_graph(16);
+    graph.expand(out);
+    ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+    table.set_bytes(&q);
+    scale.set_f32(&[0.25]);
+    tokens.set_i32(&[4, 0, 4]);
+    backend.compute(&graph).unwrap();
+    assert_eq!(out.ne(), [k as i64, 3, 1, 1]);
+    let full = crate::ggml::dequantize(types::NVFP4, &q, k * m);
+    let row = |r: usize| {
+        full[r * k..][..k]
+            .iter()
+            .map(|v| v * 0.25)
+            .collect::<Vec<_>>()
+    };
+    let want: Vec<f32> = [4, 0, 4].iter().flat_map(|&r| row(r)).collect();
+    assert_eq!(out.to_f32(), want);
+}

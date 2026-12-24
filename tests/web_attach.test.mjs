@@ -33,9 +33,11 @@ test("validateImage names the file, falling back for pasted images", () => {
   assert.match(validateImage({ type: "text/plain", size: 1 }, 0), /^pasted image/);
 });
 
-test("isVisionModel reads the capabilities array of a /v1/models entry", () => {
-  assert.equal(isVisionModel({ id: "mock", capabilities: ["vision"] }), true);
-  assert.equal(isVisionModel({ id: "mock", capabilities: [] }), false);
+test("isVisionModel reads capabilities.image_input of a /v1/models entry", () => {
+  const caps = (supported) => ({ image_input: { supported } });
+  assert.equal(isVisionModel({ id: "mock", capabilities: caps(true) }), true);
+  assert.equal(isVisionModel({ id: "mock", capabilities: caps(false) }), false);
+  assert.equal(isVisionModel({ id: "mock", capabilities: ["vision"] }), false);
   assert.equal(isVisionModel({ id: "mock" }), false);
   assert.equal(isVisionModel(undefined), false);
 });

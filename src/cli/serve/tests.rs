@@ -258,6 +258,20 @@ fn expert_cache_reserve_flag() {
 }
 
 #[test]
+fn expert_cache_refit_follows_the_servers_warmup() {
+    // No flag: `legion serve` refits (unless LEGION_DEBUG_REFIT=0, which tests do not set),
+    // the model flags alone (`legion run`, no startup warmup) and the default do not.
+    let argv = ["legion", "serve"];
+    match crate::cli::try_parse(argv).unwrap().command {
+        Command::Serve(args) => assert!(args.engine.residency().refit),
+        _ => unreachable!("the parser returned a command other than serve"),
+    }
+    assert!(!residency(&[]).refit);
+    assert!(!ResidencyConfig::default().refit);
+    assert!(crate::cli::try_parse(["legion", "serve", "--expert-cache-refit"]).is_err());
+}
+
+#[test]
 fn spec_flags() {
     assert!(!spec(&[]).unwrap().enabled());
     let c = spec(&["--spec", "ngram", "--spec-k", "6"]).unwrap();
@@ -430,6 +444,22 @@ fn spec_draft_weights_flag() {
         assert!(e.contains("--spec-draft-weights needs"), "{e}");
     }
     assert!(crate::cli::try_parse(["legion", "serve", "--spec-draft-weights", "q4_k"]).is_err());
+}
+
+#[test]
+fn spec_draft_taps_flag() {
+    use legion::spec::DraftTaps;
+    let base = ["--spec", "dflash", "--spec-draft", "d"];
+    assert_eq!(spec(&base).unwrap().draft_taps, DraftTaps::Auto);
+    for (v, want) in [
+        ("next-block", DraftTaps::NextBlock),
+        ("stream-mean", DraftTaps::StreamMean),
+    ] {
+        let argv = [&base[..], &["--spec-draft-taps", v]].concat();
+        assert_eq!(spec(&argv).unwrap().draft_taps, want);
+    }
+    let e = spec(&["--spec", "mtp", "--spec-draft-taps", "stream-mean"]).unwrap_err();
+    assert!(e.to_string().contains("--spec-draft-taps"), "{e}");
 }
 
 #[test]
@@ -722,6 +752,42 @@ fn deterministic_flag() {
     assert!(check(&["--deterministic", "--expert-mv-vram", "0"]).is_ok());
     let ok = serve_args(&["--deterministic", "--spec", "mtp", "--spec-fixed"]);
     assert!(ok.engine.spec().unwrap().fixed);
+}
+
+#[test]
+fn deterministic_takes_the_conv_tier_without_prefill_even() {
+    let check = |argv: &[&str]| {
+        let a = serve_args(argv);
+        let switches = a.engine.model.switches.switches();
+        a.engine.check_deterministic(&switches)
+    };
+    // The pair runs: revives stay exact (docs/conv-tier.md).
+    assert!(check(&["--deterministic", "--conv-disk", "d"]).is_ok());
+    // --prefill-even's equal steps leave no exact revive point: refused, naming the flag...
+    let e = check(&["--deterministic", "--conv-disk", "d", "--prefill-even"]).unwrap_err();
+    assert!(e.to_string().contains("--prefill-even"), "{e}");
+    // ...but not for a dump-only tier, nor without --deterministic.
+    let dump_only = [
+        "--deterministic",
+        "--conv-disk",
+        "d",
+        "--conv-disk-no-restore",
+    ];
+    assert!(check(&[&dump_only[..], &["--prefill-even"]].concat()).is_ok());
+    assert!(check(&["--conv-disk", "d", "--prefill-even"]).is_ok());
+}
+
+#[test]
+fn deterministic_drafts_the_whole_fixed_depth() {
+    // #1261: the MTP head's confidence floor is 0 under --deterministic, so the verify steps'
+    // drafts do not follow the draft head; 0.5 without it; a given --spec-p-min wins.
+    let p_min = |argv: &[&str]| serve_args(argv).engine.spec().unwrap().p_min;
+    assert_eq!(p_min(&["--spec", "mtp"]), 0.5);
+    assert_eq!(p_min(&["--spec", "mtp", "--spec-fixed"]), 0.5);
+    assert_eq!(p_min(&["--spec", "mtp", "--deterministic"]), 0.0);
+    let given = ["--spec", "mtp", "--deterministic", "--spec-p-min", "0.3"];
+    assert_eq!(p_min(&given), 0.3);
+    assert_eq!(p_min(&["--spec", "mtp", "--spec-p-min", "0.6"]), 0.6);
 }
 
 #[test]
@@ -1171,4 +1237,74 @@ fn paged_quant_prefill_flag() {
         !legion::engine::lm::LmConfig::new("m", legion::engine::lm::DeviceChoice::Cpu)
             .paged_quant_prefill
     );
+}
+
+#[test]
+fn auto_recover_memory_flag() {
+    use std::time::Duration;
+    let parse = |argv: &[&str]| {
+        let argv = ["legion", "serve"].into_iter().chain(argv.iter().copied());
+        crate::cli::try_parse(argv).map(|c| match c.command {
+            Command::Serve(args) => args.engine.auto_recover_memory,
+            _ => unreachable!("the parser returned a command other than serve"),
+        })
+    };
+    // Off by default.
+    assert_eq!(parse(&[]).unwrap(), None);
+    for (s, want) in [
+        ("30s", Duration::from_secs(30)),
+        ("2m", Duration::from_secs(120)),
+        ("500ms", Duration::from_millis(500)),
+        ("1.5m", Duration::from_secs(90)),
+        ("45", Duration::from_secs(45)),
+        ("1h", Duration::from_secs(3600)),
+        (" 10 S ", Duration::from_secs(10)),
+    ] {
+        assert_eq!(
+            parse(&["--auto-recover-memory", s]).unwrap(),
+            Some(want),
+            "{s}"
+        );
+    }
+    for bad in [
+        "", "0", "0s", "-1s", "abc", "1x", "1.2.3s", "nan", "2d", "25h",
+    ] {
+        let e = parse(&["--auto-recover-memory", bad]);
+        assert!(e.is_err(), "{bad:?}");
+        assert!(
+            e.unwrap_err().to_string().contains("--auto-recover-memory"),
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn admin_keys_are_repeatable_and_empty_ones_dropped() {
+    // #1406: --admin-key is its own list, apart from --api-key.
+    let c = serve_args(&["--admin-key", "a1", "--admin-key", "a2", "--api-key", "k"])
+        .server
+        .config()
+        .unwrap();
+    assert_eq!(c.admin_keys, ["a1", "a2"]);
+    assert_eq!(c.api_keys, ["k"]);
+    // An empty key (an empty LEGION_ADMIN_KEY) sets none.
+    let c = serve_args(&["--admin-key", ""]).server.config().unwrap();
+    assert!(c.admin_keys.is_empty());
+}
+
+/// `--fp8-all` is the six FP8 flags in one (#1467), and not to be mixed with the ones it rules out.
+#[test]
+fn fp8_all_is_the_whole_set() {
+    let all = serve_args(&["--fp8-all"]);
+    let m = &all.engine.model;
+    assert_eq!(m.fp8_copies(), [true; 4]);
+    let s = m.flag_switches();
+    assert_eq!((s.fp8_sliced_k, s.hc_fp8_mma), (Some(true), Some(3)));
+    let one = serve_args(&["--dense-fp8", "--hc-fp8"]);
+    let m = &one.engine.model;
+    assert_eq!(m.fp8_copies(), [true, false, false, true]);
+    let s = m.flag_switches();
+    assert_eq!((s.fp8_sliced_k, s.hc_fp8_mma), (None, None));
+    let own = serve_args(&["--fp8-all", "--hc-fp8-mma=5"]);
+    assert_eq!(own.engine.model.flag_switches().hc_fp8_mma, Some(5));
 }

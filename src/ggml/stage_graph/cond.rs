@@ -423,6 +423,7 @@ mod cuda {
                     return false;
                 }
                 let body = *np.cond.graphs_out;
+                super::super::capture_edge(stream);
                 if cudaStreamBeginCaptureToGraph(
                     stream,
                     body,
@@ -435,6 +436,7 @@ mod cuda {
                     return false;
                 }
                 let recorded = record();
+                super::super::capture_edge(stream);
                 let mut out = std::ptr::null_mut();
                 let end = cudaStreamEndCapture(stream, &mut out);
                 if recorded.is_err() || end != 0 || out != body {

@@ -256,3 +256,16 @@ fn a_companion_can_drop_the_graph_made_ready_which_is_initialized_again() {
     assert!(s.valid(VERIFY));
     assert!(s.valid(DECODE));
 }
+
+#[test]
+fn on_by_default_on_a_meta_device_only() {
+    // #1361: `--tp` on one machine (a meta device) turns it on when no flag is given; a load
+    // without one sets nothing (it stays off from the start, or on from a meta load).
+    assert_eq!(default_set(None, true), Some(true));
+    assert_eq!(default_set(None, false), None);
+    // `--no-meta-co-init` opts out under `--tp`; `--meta-co-init` is taken as given.
+    assert_eq!(default_set(Some(false), true), Some(false));
+    assert_eq!(default_set(Some(false), false), Some(false));
+    assert_eq!(default_set(Some(true), true), Some(true));
+    assert_eq!(default_set(Some(true), false), Some(true));
+}

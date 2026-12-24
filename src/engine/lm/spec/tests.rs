@@ -32,7 +32,15 @@ fn kinds_pick_their_drafters() {
         ..Default::default()
     };
     assert!(matches!(
-        Drafting::new(&cfg(SpecKind::None), &info, Default::default(), None, false),
+        Drafting::new(
+            &cfg(SpecKind::None),
+            &info,
+            Default::default(),
+            None,
+            false,
+            false,
+            false
+        ),
         Ok(Drafting::Off)
     ));
     assert!(matches!(
@@ -41,12 +49,22 @@ fn kinds_pick_their_drafters() {
             &info,
             Default::default(),
             None,
+            false,
+            false,
             false
         ),
         Ok(Drafting::Tokens(_))
     ));
     assert!(matches!(
-        Drafting::new(&cfg(SpecKind::Mtp), &info, Default::default(), None, false),
+        Drafting::new(
+            &cfg(SpecKind::Mtp),
+            &info,
+            Default::default(),
+            None,
+            false,
+            false,
+            false
+        ),
         Ok(Drafting::Mtp(_))
     ));
 }

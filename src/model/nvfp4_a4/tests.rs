@@ -1,4 +1,5 @@
 use super::*;
+use crate::ggml::{Backend, ComputeAllocator};
 
 #[test]
 fn e4m3_round_trips_every_finite_code() {
@@ -253,4 +254,137 @@ fn combine_chunks_keep_every_launch_inside_grid_y() {
         }
         assert_eq!(next, n);
     }
+}
+
+/// #1456: ids of -1 (`nvfp4_mm::skips`, `--tp-moe-ep`'s other ranks' experts) with BF16 rows on
+/// `backend`, from the W4A4 pair of ops, from the SwiGLU that leaves its rows quantized, and from
+/// the W4A16 ops, for experts of `k` x `m` and `n_used` of `n_expert` a token: a skipped pair's
+/// down row is zeros, every other pair's has the bits of the same routing with those experts
+/// here.
+fn check_bf16_skips(
+    backend: &mut Backend,
+    (k, m, n_expert): (usize, usize, usize),
+    (n_used, n_tok): (usize, usize),
+) {
+    use crate::model::nvfp4_mm::{self, skips};
+    let weights = Context::new(4, 0);
+    let w = [(k, m, 0), (k, m, 5), (m, k, 11)].map(|(k, m, seed)| {
+        let w = weights.new_tensor(types::NVFP4, &[k as i64, m as i64, n_expert as i64]);
+        (w, seed)
+    });
+    weights.alloc_tensors(backend.buffer_type()).unwrap();
+    let [wg, wu, wd] = w.map(|(w, seed)| {
+        let bytes: Vec<u8> = (0..w.nbytes() / 36)
+            .flat_map(|i| {
+                let mut b = [0u8; 36];
+                b[..4].copy_from_slice(&[0x30, 0x38, 0x28, 0x34]);
+                for (j, v) in b[4..].iter_mut().enumerate() {
+                    *v = (((i + seed) * 7 + j * 13) % 251) as u8;
+                }
+                b
+            })
+            .collect();
+        w.set_bytes(&bytes);
+        w
+    });
+    let ctx = Context::new(96, 128);
+    let x = ctx
+        .new_tensor(types::F32, &[k as i64, 1, n_tok as i64])
+        .as_input();
+    let [ids, skipped] = [0, 1].map(|_| {
+        ctx.new_tensor(types::I32, &[n_used as i64, n_tok as i64])
+            .as_input()
+    });
+    let f32_of = |t| ctx.cast(ctx.cont(t), types::F32).as_output();
+    let pair = |path: usize| {
+        let down = |ids, mark: bool| {
+            let mark = |t| if mark { skips(t) } else { t };
+            f32_of(mark(match path {
+                0 => {
+                    let act = mark(swiglu_id_out(&ctx, wg, wu, x, ids, None, None, true));
+                    mul_mat_id_act(&ctx, wd, act, ids, None, Act::Bf16)
+                }
+                1 => {
+                    let act = mark(swiglu_id_quantized(&ctx, wg, wu, x, ids, None, None));
+                    mul_mat_id_quantized(&ctx, wd, act, ids, None, Act::Bf16)
+                }
+                _ => {
+                    let act = mark(nvfp4_mm::swiglu_id(&ctx, wg, wu, x, ids, None, None));
+                    nvfp4_mm::mul_mat_id_act(&ctx, wd, act, ids, None, Act::Bf16)
+                }
+            }))
+        };
+        [down(ids, false), down(skipped, true)]
+    };
+    let outs = [0, 1, 2].map(pair);
+    let mut graph = ctx.new_graph(96);
+    for t in outs.iter().flatten() {
+        graph.expand(*t);
+    }
+    ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+    let xs: Vec<f32> = (0..k * n_tok)
+        .map(|i| ((i * 37) % 17) as f32 / 8.0 - 1.0)
+        .collect();
+    x.set_f32(&xs);
+    // Distinct experts a token, spread over all of them.
+    let routing: Vec<i32> = (0..n_tok * n_used)
+        .map(|i| ((i / n_used * 3 + i % n_used * 5 + 1) % n_expert) as i32)
+        .collect();
+    // A rank holding the first half of the experts: the others' ids -1.
+    let half = (n_expert / 2) as i32;
+    let slots: Vec<i32> = routing
+        .iter()
+        .map(|&e| if e < half { e } else { -1 })
+        .collect();
+    assert!(slots.contains(&-1) && slots.iter().any(|&e| e >= 0));
+    ids.set_i32(&routing);
+    skipped.set_i32(&slots);
+    backend.compute(&graph).unwrap();
+    for (path, [all, own]) in outs.into_iter().enumerate() {
+        let (all, own) = (all.to_f32(), own.to_f32());
+        let (mut wrong, mut unzeroed) = (0, 0);
+        for (q, &e) in slots.iter().enumerate() {
+            let (all, own) = (&all[q * k..][..k], &own[q * k..][..k]);
+            if e < 0 {
+                unzeroed += usize::from(own.iter().any(|&v| v != 0.0));
+            } else {
+                assert!(all.iter().any(|&v| v != 0.0), "path {path}, pair {q}");
+                let same = all.iter().zip(own).all(|(a, b)| a.to_bits() == b.to_bits());
+                wrong += usize::from(!same);
+            }
+        }
+        assert_eq!(
+            (wrong, unzeroed),
+            (0, 0),
+            "path {path}: rows (wrong, not zero)"
+        );
+    }
+}
+
+/// [`check_bf16_skips`] on the CPU, the reference.
+#[test]
+fn skipped_ids_with_bf16_rows_give_zero_rows_and_keep_the_others() {
+    check_bf16_skips(&mut Backend::cpu().unwrap(), (128, 64, 8), (2, 4));
+}
+
+/// [`check_bf16_skips`] on the GPU at Qwen3.8-Flash-Next's expert shape, with 256 pairs an
+/// expert: the default token tiles, then both activation-stationary ones.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU of compute capability 12.x"]
+fn cuda_skipped_ids_with_bf16_rows_give_zero_rows_and_keep_the_others() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let mut gpu = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    for on in [false, true] {
+        set_expert_stationary(on);
+        set_gateup_stationary(on);
+        check_bf16_skips(&mut gpu, (2560, 640, 8), (2, 1024));
+    }
+    set_expert_stationary(false);
+    set_gateup_stationary(false);
 }

@@ -1,0 +1,15 @@
+[
+ {
+  "name": "NVIDIA GeForce GTX 1660 Ti",
+  "used": true,
+  "vram_mib": 6144,
+  "power_w": 120,
+  "pcie": {
+   "gen": 1,
+   "lanes": 8,
+   "gen_max": 3,
+   "lanes_max": 8
+  },
+  "addressing": "none"
+ }
+]

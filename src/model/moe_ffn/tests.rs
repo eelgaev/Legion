@@ -55,6 +55,7 @@ fn random_blocks(ty: ffi::ggml_type, n: usize, seed: u64) -> Option<Vec<u8>> {
         types::IQ2_S => (256, 82),
         types::IQ2_XS => (256, 74),
         types::IQ1_M => (256, 56),
+        types::IQ1_S => (256, 50),
         types::Q2_0 => (64, 18),
         // Project Maya's GLM-5.3-Flash formats (#559).
         types::IQ3_XXS => (256, 98),
@@ -184,6 +185,7 @@ fn run(
         gate,
         down,
         table: Some(tab),
+        scale: None,
     };
     let op = glm_kernels(moe_ffn(&ctx, xt, idt, wt, refs, c.pair), c.glm);
     let op = glm_q8(op, c.q8).as_output();
@@ -356,6 +358,20 @@ fn cases() -> Vec<Case> {
             n_tok: 5,
             ..base
         },
+        // The unsloth DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS's IQ1_S gate/up (#1408).
+        Case {
+            gu: types::IQ1_S,
+            down: types::IQ2_S,
+            n_ff: 256,
+            ..base
+        },
+        Case {
+            gu: types::IQ1_S,
+            down: types::IQ3_XXS,
+            n_ff: 256,
+            n_tok: 5,
+            ..base
+        },
     ]
 }
 
@@ -371,9 +387,14 @@ fn cpu_matches_oracle_and_graph_path() {
         let r = rel(&op, &want);
         assert!(r < 1e-5, "{label}: op vs oracle {r:e}");
         // ggml's CPU path quantizes the activations (Q8_K / Q8_0): a wiring check only.
-        // Random Q2_K blocks' mins cancel much of each sum: a looser bound there.
+        // Random Q2_K blocks' mins cancel much of each sum, and random IQ1_S blocks' 1.5-bit
+        // codes (Q8_K activations round as much as they): a looser bound there.
         let g = rel(&graph, &want);
-        let tol = if c.gu == types::Q2_K { 5e-2 } else { 2e-2 };
+        let tol = if matches!(c.gu, types::Q2_K | types::IQ1_S) {
+            5e-2
+        } else {
+            2e-2
+        };
         assert!(g < tol, "{label}: graph path vs oracle {g:e}");
     }
 }
@@ -498,6 +519,7 @@ fn glm_kernels_marks_the_node() {
         gate: ctx.new_tensor(types::IQ2_XXS, &[e, f, s]),
         down: ctx.new_tensor(types::IQ2_S, &[f, e, s]),
         table: None,
+        scale: None,
     };
     let op = || {
         let x = ctx.new_tensor(types::F32, &[e, n]);
@@ -772,6 +794,7 @@ fn cuda_moe_speed() {
                 gate,
                 down,
                 table: None,
+                scale: None,
             };
             let op = moe_ffn(&ctx, xt, idt, wt, refs, PairOut::F32).as_output();
             // ggml's mul_mat_id (MMQ) on the same weights and routing, gate/up and down apart:
@@ -919,6 +942,7 @@ fn skips_experts_out_of_range(backend: &mut Backend) {
             gate,
             down,
             table: Some(tab),
+            scale: None,
         };
         let op = moe_ffn(&ctx, xt, idt, wt, refs, PairOut::F32).as_output();
         let mut graph = ctx.new_graph(16);
@@ -998,6 +1022,7 @@ fn shexp_case(backend: &mut Backend, n_tok: usize, table: bool, path: ShexpPath)
         gate,
         down,
         table: table.then_some(tab),
+        scale: None,
     };
     let shexp = Shexp { sh: sht, g };
     assert!(shexp_fits(&shexp, e, nt));
@@ -1071,6 +1096,7 @@ fn defer_sum_marks_the_node_and_the_cpu_still_sums() {
         gate: ctx.new_tensor(types::Q8_0, &[e, f, s]),
         down: ctx.new_tensor(types::Q8_0, &[f, e, s]),
         table: None,
+        scale: None,
     };
     let op = |pair| {
         let x = ctx.new_tensor(types::F32, &[e, n]);
@@ -1112,6 +1138,7 @@ fn defer_sum_marks_the_node_and_the_cpu_still_sums() {
     );
     let tabled = ExpertRefs {
         table: Some(table),
+        scale: None,
         ..refs()
     };
     let out = moe_ffn_shexp(&ctx, x, ids, w, tabled, PairOut::F32, Some(Shexp { sh, g }));
@@ -1231,6 +1258,7 @@ fn maya_types_are_glm_only() {
             gate,
             down,
             table: None,
+            scale: None,
         };
         (supported(&e), supported_glm(&e))
     };
@@ -1243,11 +1271,344 @@ fn maya_types_are_glm_only() {
         // Not a Maya quant: DeepSeek-V4.1-Flash's (#584), also through supported_glm only.
         (types::IQ2_XS, types::IQ2_XXS),
         (types::IQ1_M, types::IQ2_XS),
+        (types::IQ1_S, types::IQ2_S),
     ] {
         assert_eq!(check(gu, down), (false, true), "{gu}/{down}");
     }
     // Still not a format the kernels read.
     assert_eq!(check(types::IQ4_NL, types::IQ2_S), (false, false));
+}
+
+/// #1430: the layers whose prompt steps run on ggml's `mul_mat_id` are the stacks the fused op
+/// refuses (Qwen4-35B-A3B's shapes: the IQ4_XS layers of a UD-Q4_K_M GGUF, the IQ2_XS / IQ3_S
+/// ones of a GSQ-RCO GGUF), every stack with `--moe-kernel graph`, and never an NVFP4 stack
+/// (Legion's NVFP4 kernels).
+#[test]
+fn ggml_layers_are_the_refused_stacks() {
+    let stacks = |gu, down| {
+        [
+            (gu, vec![2048, 512, 256]),
+            (gu, vec![2048, 512, 256]),
+            (down, vec![512, 2048, 256]),
+        ]
+    };
+    let on = |gu, down, glm, graph| on_ggml(stacks(gu, down), glm, graph);
+    for (gu, down) in [
+        (types::Q4_K, types::Q5_K),
+        (types::Q5_K, types::Q6_K),
+        (types::IQ2_S, types::Q4_K),
+    ] {
+        assert!(!on(gu, down, false, false), "{gu}/{down}");
+        assert!(on(gu, down, false, true), "{gu}/{down} --moe-kernel graph");
+    }
+    for (gu, down) in [
+        (types::IQ4_XS, types::IQ4_XS),
+        (types::IQ4_XS, types::Q5_K),
+        (types::Q4_K, types::IQ4_XS),
+        (types::IQ2_XS, types::IQ3_S),
+        (types::IQ4_NL, types::Q8_0),
+        (types::Q4_0, types::Q4_0),
+        (types::BF16, types::BF16),
+    ] {
+        assert!(on(gu, down, false, false), "{gu}/{down}");
+    }
+    // NVFP4 never counts.
+    assert!(!on(types::NVFP4, types::NVFP4, false, false));
+    assert!(!on(types::NVFP4, types::NVFP4, false, true));
+}
+
+/// #1430: GLM-5.3-Flash, GLM-5, DeepSeek-V4.1 and Kimi K3 dispatch their experts themselves,
+/// with no ggml `mul_mat_id` path: `--moe-kernel graph` keeps them on the fused op, and the
+/// BF16 MTP experts of GLM-5.3-Flash's NVFP4 release take Legion's BF16 expert matmul.
+#[test]
+fn own_expert_dispatch_never_counts() {
+    for arch in ["glm5-next", "glm-dsa", "deepseek41", "kimi-k3"] {
+        assert!(own_expert_dispatch(arch), "{arch}");
+    }
+    for arch in [
+        "qwen35moe",
+        "qwen4exp",
+        "gemma4",
+        "nemotron_h_moe",
+        "nemochonk",
+    ] {
+        assert!(!own_expert_dispatch(arch), "{arch}");
+    }
+    let stacks = |gu, down| {
+        [
+            (gu, vec![6144, 2048, 256]),
+            (gu, vec![6144, 2048, 256]),
+            (down, vec![2048, 6144, 256]),
+        ]
+    };
+    // GLM's and DeepSeek's Maya quants under --moe-kernel graph: still the fused op.
+    assert!(!on_ggml(stacks(types::IQ4_XS, types::IQ3_S), true, true));
+    assert!(!on_ggml(stacks(types::IQ2_XXS, types::Q4_K), true, true));
+    assert!(on_ggml(stacks(types::IQ4_XS, types::IQ3_S), false, true));
+    // GLM-5.3-Flash NVFP4's BF16 MTP experts: Legion's BF16 expert matmul, not ggml's.
+    assert!(!on_ggml(stacks(types::BF16, types::BF16), true, false));
+    assert!(on_ggml(stacks(types::BF16, types::BF16), false, false));
+    // A stack none of GLM's kernels takes fails the graph build, it never reaches ggml.
+    assert!(!on_ggml(stacks(types::IQ4_NL, types::IQ3_S), true, false));
+}
+
+/// NVFP4 experts reach the op only as a whole stack with its fused scalar pool, and only in CUDA
+/// builds: without the pool (`--nvfp4-fused` off) or without CUDA they stay on the scaled
+/// `mul_mat_id` products, since the CPU op never applies the per-expert `.scale` tensors. A
+/// mixed stack, a pool on a self-describing quant, a table beside the pool and a pool of the
+/// wrong shape are refused too.
+#[test]
+fn nvfp4_needs_cuda_and_its_pool() {
+    let ctx = Context::new(64, 0);
+    let (ne, nf, ns) = (512, 256, 4);
+    let pool = ctx.new_tensor(types::F32, &[ns + 4, 3]);
+    let short = ctx.new_tensor(types::F32, &[ns - 1, 3]);
+    let two = ctx.new_tensor(types::F32, &[ns, 2]);
+    let table = ctx.new_tensor(types::I32, &[ns]);
+    let check = |gu, down, scale, table| {
+        let refs = ExpertRefs {
+            up: ctx.new_tensor(gu, &[ne, nf, ns]),
+            gate: ctx.new_tensor(gu, &[ne, nf, ns]),
+            down: ctx.new_tensor(down, &[nf, ne, ns]),
+            table,
+            scale,
+        };
+        (supported(&refs), supported_glm(&refs))
+    };
+    let cuda = cfg!(feature = "cuda");
+    // The whole stack with its pool: CUDA builds only.
+    assert_eq!(
+        check(types::NVFP4, types::NVFP4, Some(pool), None),
+        (cuda, cuda)
+    );
+    // No pool: refused in every build (the products keep their scalars).
+    assert_eq!(
+        check(types::NVFP4, types::NVFP4, None, None),
+        (false, false)
+    );
+    for (gu, down) in [(types::NVFP4, types::Q8_0), (types::Q8_0, types::NVFP4)] {
+        assert_eq!(check(gu, down, None, None), (false, false), "{gu}/{down}");
+        assert_eq!(
+            check(gu, down, Some(pool), None),
+            (false, false),
+            "{gu}/{down}"
+        );
+    }
+    assert_eq!(
+        check(types::NVFP4, types::NVFP4, Some(pool), Some(table)),
+        (false, false)
+    );
+    assert_eq!(
+        check(types::NVFP4, types::NVFP4, Some(short), None),
+        (false, false)
+    );
+    assert_eq!(
+        check(types::NVFP4, types::NVFP4, Some(two), None),
+        (false, false)
+    );
+    // A pool beside an unscaled stack is not a stack the op knows.
+    assert_eq!(
+        check(types::Q4_K, types::Q6_K, Some(pool), None),
+        (false, false)
+    );
+    assert_eq!(check(types::Q4_K, types::Q6_K, None, None), (true, true));
+}
+
+/// The fused NVFP4 arm (`--nvfp4-fused`) against separate scaled products: ggml's `mul_mat_id`
+/// for up, gate and down, each times its kind's per-expert scalar (what the default path does
+/// with the checkpoint's `.scale` tensors), and an f64 oracle of the same. Every kind and slot
+/// has its own non-unit scalar, so a swapped kind or a wrong slot index moves the output well
+/// past the bound; the router ids are already remapped into a reversed slot order between spare
+/// slots whose weights are 0xFF and whose scalars are NaN, so a read of any slot the ids do not
+/// name shows up as well. Decode, verify and prompt step sizes.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_nvfp4_pool_matches_scaled_products() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let mut backend = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    for (n_embd, n_ff, n_tok) in [
+        (256, 128, 1),
+        (256, 128, 5),
+        (256, 128, 70),
+        (512, 256, 300),
+    ] {
+        let (op, graph, want) = nvfp4_scaled_case(&mut backend, n_embd, n_ff, n_tok);
+        let label = format!("{n_embd}x{n_ff}, {n_tok} tokens");
+        assert!(
+            op.iter().all(|v| v.is_finite()),
+            "{label}: non-finite output"
+        );
+        let r = rel(&op, &want);
+        let g = rel(&graph, &want);
+        let og = rel(&op, &graph.iter().map(|&v| v as f64).collect::<Vec<_>>());
+        eprintln!("{label}: op vs oracle {r:e}, products vs oracle {g:e}, op vs products {og:e}");
+        // As `cuda_matches_oracle`; the products quantize the activations (Q8_1), so they are
+        // the wiring reference at the graph path's bound.
+        assert!(r < 2e-3, "{label}: op vs oracle {r:e}");
+        assert!(g < 2e-2, "{label}: scaled products vs oracle {g:e}");
+        assert!(og < 2e-2, "{label}: op vs scaled products {og:e}");
+    }
+}
+
+/// [`cuda_nvfp4_pool_matches_scaled_products`]'s case: (op, scaled products, oracle).
+#[cfg(feature = "cuda")]
+fn nvfp4_scaled_case(
+    backend: &mut Backend,
+    n_embd: usize,
+    n_ff: usize,
+    n_tok: usize,
+) -> (Vec<f32>, Vec<f32>, Vec<f64>) {
+    let (n_expert, n_used, spare) = (8usize, 3usize, 4usize);
+    let n_slots = n_expert + spare;
+    let lo = spare / 2;
+    let ty = types::NVFP4;
+    let poison = |(mut q, d): (Vec<u8>, Vec<f32>), slot_bytes: usize| {
+        q[..lo * slot_bytes].fill(0xFF);
+        q[(lo + n_expert) * slot_bytes..].fill(0xFF);
+        (q, d)
+    };
+    let gu_slot = crate::ggml::row_size(ty, n_embd) * n_ff;
+    let d_slot = crate::ggml::row_size(ty, n_ff) * n_embd;
+    let (uq, ud) = poison(weights(ty, n_embd, n_ff, n_slots, 11), gu_slot);
+    let (gq, gd) = poison(weights(ty, n_embd, n_ff, n_slots, 12), gu_slot);
+    let (dq, dd) = poison(weights(ty, n_ff, n_embd, n_slots, 13), d_slot);
+    // Expert e lives in slot slot_of[e]: reversed, between the spare slots.
+    let slot_of = |e: usize| lo + n_expert - 1 - e;
+    // Per-kind, per-slot scalars (kind order up, gate, down), none of them 1; NaN in the spare
+    // slots, which no id names.
+    let named = |s: usize| (lo..lo + n_expert).contains(&s);
+    let scalar = |k: usize, s: usize| -> f32 {
+        if !named(s) {
+            return f32::NAN;
+        }
+        let s = s as f32;
+        [0.5 + 0.03 * s, 1.3 + 0.04 * s, 2.1 - 0.05 * s][k]
+    };
+    let mut pool = Vec::with_capacity(3 * n_slots);
+    for k in 0..3 {
+        pool.extend((0..n_slots).map(|s| scalar(k, s)));
+    }
+
+    let wctx = Context::new(8, 0);
+    let (e, f, s) = (n_embd as i64, n_ff as i64, n_slots as i64);
+    let up = wctx.new_tensor(ty, &[e, f, s]);
+    let gate = wctx.new_tensor(ty, &[e, f, s]);
+    let down = wctx.new_tensor(ty, &[f, e, s]);
+    let scale = wctx.new_tensor(types::F32, &[s, 3]);
+    wctx.alloc_tensors(backend.buffer_type()).unwrap();
+    up.set_bytes(&uq);
+    gate.set_bytes(&gq);
+    down.set_bytes(&dq);
+    scale.set_f32(&pool);
+
+    let x: Vec<f32> = noise(n_embd * n_tok, 14);
+    // Distinct experts per token, as slot ids (the tiered arm remaps before the op).
+    let mut ids = Vec::new();
+    for t in 0..n_tok {
+        let mut picked = Vec::new();
+        let mut h = t as u64 * 11 + 5;
+        while picked.len() < n_used {
+            h = h
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let ex = (h >> 33) as usize % n_expert;
+            let slot = slot_of(ex) as i32;
+            if !picked.contains(&slot) {
+                picked.push(slot);
+            }
+        }
+        ids.extend(picked);
+    }
+    let w: Vec<f32> = noise(n_used * n_tok, 15)
+        .iter()
+        .map(|v| v.abs() + 0.1)
+        .collect();
+    // Each pair's scalar per kind, for the separate products.
+    let pair_scale =
+        |k: usize| -> Vec<f32> { ids.iter().map(|&s| scalar(k, s as usize)).collect() };
+
+    let ctx = Context::new(64, 64);
+    let (nt, nu) = (n_tok as i64, n_used as i64);
+    let xt = ctx.new_tensor(types::F32, &[e, nt]).as_input();
+    let idt = ctx.new_tensor(types::I32, &[nu, nt]).as_input();
+    let wt = ctx.new_tensor(types::F32, &[nu, nt]).as_input();
+    let sk: Vec<_> = (0..3)
+        .map(|_| ctx.new_tensor(types::F32, &[1, nu, nt]).as_input())
+        .collect();
+    let refs = ExpertRefs {
+        up,
+        gate,
+        down,
+        table: None,
+        scale: Some(scale),
+    };
+    assert!(supported(&refs), "the fused arm refused the scaled stack");
+    let op = moe_ffn(&ctx, xt, idt, wt, refs, PairOut::F32).as_output();
+    let x3 = ctx.reshape_3d(xt, e, 1, nt);
+    // Q8 activations: by default CUDA's NVFP4 MMQ on Blackwell quantizes them to FP4 (W4A4)
+    // at prompt step sizes, which puts the reference itself ~15% off the oracle.
+    let mm = |w, a| {
+        let t = ctx.mul_mat_id(w, a, idt);
+        ctx.prec_set_src(t, ffi::ggml_prec_GGML_PREC_Q8, 1);
+        t
+    };
+    let products = {
+        let u = ctx.mul(mm(up, x3), sk[0]);
+        let g = ctx.mul(mm(gate, x3), sk[1]);
+        let act = ctx.mul(ctx.silu(g), u);
+        let ex = ctx.mul(ctx.mul(mm(down, act), sk[2]), ctx.reshape_3d(wt, 1, nu, nt));
+        let nb = ex.nb();
+        let mut out = ctx.view_2d(ex, [e, nt], nb[2], 0);
+        for j in 1..n_used {
+            out = ctx.add(out, ctx.view_2d(ex, [e, nt], nb[2], j * nb[1]));
+        }
+        ctx.cont(out).as_output()
+    };
+    let mut graph = ctx.new_graph(64);
+    graph.expand(op);
+    graph.expand(products);
+    ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+    xt.set_f32(&x);
+    idt.set_i32(&ids);
+    wt.set_f32(&w);
+    for (k, t) in sk.iter().enumerate() {
+        t.set_f32(&pair_scale(k));
+    }
+    backend.compute(&graph).unwrap();
+
+    // f64 oracle on the dequantized weights, each product times its kind's scalar.
+    let mut want = vec![0f64; n_embd * n_tok];
+    let (ue, de) = (n_embd * n_ff, n_ff * n_embd);
+    for t in 0..n_tok {
+        let xr = &x[t * n_embd..(t + 1) * n_embd];
+        for j in 0..n_used {
+            let slot = ids[t * n_used + j] as usize;
+            let [su, sg, sd] = [0, 1, 2].map(|k| scalar(k, slot) as f64);
+            let wgt = w[t * n_used + j] as f64;
+            let h: Vec<f64> = (0..n_ff)
+                .map(|r| {
+                    let row = |d: &[f32]| -> f64 {
+                        let base = slot * ue + r * n_embd;
+                        (0..n_embd).map(|i| d[base + i] as f64 * xr[i] as f64).sum()
+                    };
+                    let (g, u) = (sg * row(&gd), su * row(&ud));
+                    g / (1.0 + (-g).exp()) * u
+                })
+                .collect();
+            for r in 0..n_embd {
+                let base = slot * de + r * n_ff;
+                let y: f64 = (0..n_ff).map(|i| dd[base + i] as f64 * h[i]).sum();
+                want[t * n_embd + r] += wgt * sd * y;
+            }
+        }
+    }
+    (op.to_f32(), products.to_f32(), want)
 }
 
 /// The fragment GEMMs' block-row cap: decode and verify steps of Qwen3.8-Flash-Next's 512
@@ -1313,6 +1674,7 @@ fn big_steps_sum_in_a_node_of_their_own() {
             gate: ctx.new_tensor(types::Q8_0, &[e, f, s]),
             down: ctx.new_tensor(types::Q8_0, &[f, e, s]),
             table: Some(table),
+            scale: None,
         };
         // (--moe-down-sum, which another test turns on for a while, keeps the view)
         let summing = down_sum();

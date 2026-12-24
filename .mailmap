@@ -1,0 +1,5 @@
+# Canonical author names for `git shortlog`, `git log --use-mailmap` and GitHub's blame.
+Steven <ccckblaze@sina.com> ccckblaze <ccckblaze@sina.com>
+Steven <ccckblaze@sina.com> steven <steven@local>
+Steven <ccckblaze@sina.com> ac922-ops <ops@ac922.local>
+Steven <ccckblaze@sina.com> AC922 lab <lab@ac922.local>

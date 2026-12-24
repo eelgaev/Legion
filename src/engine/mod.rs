@@ -14,6 +14,7 @@ pub mod ring_checkpoints;
 pub mod sampling;
 pub mod sampling_defaults;
 pub mod saved_states;
+pub mod slot_board;
 pub mod stop;
 pub mod switches;
 pub mod tool_parser;
@@ -151,7 +152,7 @@ pub struct PromptLogprobs {
     pub top: u32,
 }
 
-/// Largest [`PromptLogprobs::last`]: every scored position is a full logits row on the device.
+/// Largest [`PromptLogprobs::last`]: the host scores a whole vocabulary of logits per position.
 pub const MAX_PROMPT_LOGPROBS_LAST: u32 = 1024;
 /// Largest [`PromptLogprobs::top`].
 pub const MAX_PROMPT_LOGPROBS_TOP: u32 = 256;
@@ -205,6 +206,21 @@ pub const EFFORT_KWARG: &str = "legion.reasoning_effort";
 /// reasoning reaches that many tokens it closes the reasoning the way the chat format does.
 /// Without it nothing changes.
 pub const BUDGET_KWARG: &str = "legion.thinking_budget";
+
+/// `true` when the request says no thinking: `reasoning_effort` `none` or `off`,
+/// `enable_thinking: false`, Anthropic's `thinking: {"type": "disabled"}`. Carried like
+/// [`BUDGET_KWARG`] and taken out before rendering. Not the same as [`GenerateRequest::thinking`]
+/// `Some(false)`, which `minimal` and JSON output set too. The template's own off does it; for a
+/// template without one the engine closes the reasoning as soon as it opens (a budget of 0).
+pub const OFF_KWARG: &str = "legion.thinking_off";
+
+/// The request's `tool_choice` when it is `"none"`, carried like [`BUDGET_KWARG`] and taken out
+/// before rendering: `--tool-grammar` then leaves the calls unconstrained.
+pub const TOOL_CHOICE_KWARG: &str = "legion.tool_choice";
+
+/// The request's `control_vector` (`true`, `false` or a factor), carried like [`BUDGET_KWARG`]
+/// and taken out before rendering: how strongly the server's control vector steers it.
+pub const CONTROL_VECTOR_KWARG: &str = "legion.control_vector";
 
 #[derive(Debug, Clone)]
 pub struct GenerateRequest {
@@ -348,6 +364,9 @@ pub struct EngineStats {
     pub decoding: u32,
     /// Sequences admitted but still queued.
     pub waiting: u32,
+    /// How long the queued entry that has waited longest has been waiting. `None` when
+    /// nothing is queued: the gauge must not read 0 for "drained" and for "fresh arrival".
+    pub waiting_oldest_ms: Option<f64>,
     /// Of `waiting`, by request priority (#625).
     pub waiting_classes: queue::WaitingClasses,
     /// Fair-share keys with waiting requests (requests without a key count as one key).
@@ -375,6 +394,10 @@ pub struct EngineStats {
     pub spec: crate::spec::SpecCounters,
     /// Mean policy-selected depth over decoding sequences in the last drafting step.
     pub spec_mean_k: f64,
+    /// The conversation cold tier's row (`--conv-disk`): its counters and quota gauges, read
+    /// when the stats sample refreshes; `None` where there is no tier. The dashboard draws it
+    /// the same way `/health` does.
+    pub conv_tier: Option<crate::engine::lm::conv_tier::ConvTierSnap>,
     /// The weight bytes the steps had to read since start, and their time, by kind of step
     /// ("model bytes": required traffic, not measured; #391).
     pub model_bytes: crate::ggml::model_bytes::Totals,
@@ -392,8 +415,33 @@ impl EngineStats {
     }
 }
 
+/// What [`Engine::verify_warmup`] asks for: a prompt of each of these lengths, one after the other,
+/// each answered with `tokens` greedy tokens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyWarmup {
+    pub prompts: Vec<usize>,
+    pub tokens: u32,
+}
+
 pub trait Engine: Send + Sync + 'static {
     fn models(&self) -> Vec<ModelInfo>;
+
+    /// The conversation cold tier's counters; `None` where there is no tier.
+    fn conv_stats(&self) -> Option<crate::engine::lm::conv_tier::ConvTierSnap> {
+        None
+    }
+
+    /// The disk behind `--conv-disk`, for the panel to name (`nvme0n1 Dell PM1725b ssd`).
+    fn conv_disk_desc(&self) -> Option<String> {
+        None
+    }
+
+    /// Why the engine can serve nothing any more until the process starts again (`--tp 2`: one of
+    /// the two GPUs failed); `None` while it can. The server then ends
+    /// ([`crate::server::serve`]).
+    fn stopped(&self) -> Option<String> {
+        None
+    }
 
     /// Validate/compile a format before generation, so HTTP errors retain their field name.
     fn check_response_format(
@@ -428,8 +476,34 @@ pub trait Engine: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// The dashboard's slots view ([`slot_board`]): one group per engine (per replica under
+    /// `--tp-replicas`), each its `--max-seqs` slots. Empty for engines without one.
+    fn slot_groups(&self) -> Vec<Vec<slot_board::SlotView>> {
+        Vec::new()
+    }
+
     /// The server's startup warmup prompts begin (`true`) or are over (`false`). An engine
     /// that learns from what its requests route to may leave the warmup's synthetic prompts
     /// out; the others ignore it.
     fn set_warming(&self, _on: bool) {}
+
+    /// Whether the engine builds its expert cache again at the VRAM measured after the server's
+    /// full startup warmup (#1194): the warmup then also runs a long prompt and a batch of
+    /// users ([`Self::refit_after_warmup`]).
+    fn refits_cache(&self) -> bool {
+        false
+    }
+
+    /// The requests that build one sequence's verify graphs before the server takes any
+    /// (`--verify-warmup`, #1467); `None`: the engine does not want them.
+    fn verify_warmup(&self) -> Option<VerifyWarmup> {
+        None
+    }
+
+    /// Those requests begin (`true`): the engine drafts at every depth in turn; or are over.
+    fn set_verify_warmup(&self, _on: bool) {}
+
+    /// That full warmup ran: the engine builds its expert cache again once the warmup is over
+    /// ([`Self::set_warming`] off). Without this call the cache stays as loaded.
+    fn refit_after_warmup(&self) {}
 }

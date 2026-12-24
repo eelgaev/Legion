@@ -428,6 +428,57 @@ fn tiny_engram_tables_from_their_own_gguf_match_one_file() {
     assert_eq!(inline, separate);
 }
 
+/// The Engram in llama.cpp's PLE layout (one shared table, the hash parameters as metadata,
+/// `engram_kv` / `engram_gate`) parses as the older layout and gives its logits: the same up to
+/// the rounding of `engram_q · engram_k` taken ahead.
+#[test]
+fn tiny_engram_in_the_ple_layout_matches_the_older_one() {
+    let mut b = backend();
+    let p: Vec<u32> = prompt()[..24].to_vec();
+    let mut run = |tables| {
+        let dir = tempfile::tempdir().unwrap();
+        let g = tiny_gguf(&dir, tables);
+        let hp = parse(&g).unwrap();
+        let e = params(&hp).unwrap().engram.clone().unwrap();
+        let m = Model::load(&g, |_| b.buffer_type()).unwrap();
+        (e, m.prompt_logits_all(&mut b, &p).unwrap())
+    };
+    let (old, want) = run(tiny::Tables::Inline);
+    let (ple, got) = run(tiny::Tables::Ple);
+    assert_eq!(old, ple);
+    let scale = want.iter().fold(0f32, |a, v| a.max(v.abs()));
+    let d = max_diff(&want, &got);
+    assert!(d <= 1e-5 * scale, "{d} (scale {scale})");
+}
+
+/// The PLE layout's tensors open under the older names, at the shared table's bytes.
+#[test]
+fn ple_layout_opens_as_per_layer_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let g = tiny_gguf(&dir, tiny::Tables::Ple);
+    assert!(g.tensor(crate::gguf::PLE_TABLE).is_none());
+    let row = 4 * tiny::ENGRAM_DIM as u64;
+    let rows = |li: usize| tiny::PRIMES[li].iter().sum::<i64>() as u64;
+    let a = g.tensor("blk.1.engram_embd.weight").unwrap();
+    let b = g.tensor("blk.3.engram_embd.weight").unwrap();
+    assert_eq!(a.shape, [tiny::ENGRAM_DIM as u64, rows(0)]);
+    assert_eq!(b.shape, [tiny::ENGRAM_DIM as u64, rows(1)]);
+    assert_eq!(b.offset, a.offset + rows(0) * row);
+    for name in [
+        "blk.1.engram_wkv.weight",
+        "blk.1.engram_q.weight",
+        "blk.1.engram_k.weight",
+        "engram_token_map.weight",
+        "engram_offsets.weight",
+    ] {
+        assert!(g.tensor(name).is_some(), "{name}");
+    }
+    assert!(g.tensor("blk.1.engram_kv.weight").is_none());
+    let hp = Hparams::from_gguf(&g).unwrap();
+    let (parts, _) = engram::lookup_table(&g, &hp).expect("one lookup table");
+    assert_eq!(parts[1].offset, b.offset);
+}
+
 /// The layers that are not kv sources read their window only, so their caches are rings: the
 /// tiny model's layers 0, 2, 4 and 5 are, the sources 1 and 3 are not.
 #[test]
@@ -665,4 +716,278 @@ fn cuda_tiny_matches_the_cpu() {
         d <= tol,
         "token by token on the GPU, {until} queries: {d} > {tol}"
     );
+}
+
+/// One step's groups of a sequence in slot 0 of `exec` (blocks 0..16), `logits` rows.
+fn one_seq_step(
+    exec: &mut crate::model::core::Executor,
+    tokens: &[u32],
+    n_past: usize,
+    logits: crate::model::core::Logits,
+    verify: bool,
+) -> crate::model::core::StepOutput {
+    use crate::model::core::{Group, SeqInput};
+    let blocks: Vec<u32> = (0..16).collect();
+    exec.step(&[Group {
+        slot: 0,
+        verify,
+        seqs: vec![SeqInput {
+            tokens,
+            n_past,
+            blocks: &blocks,
+            ring: 0,
+            logits,
+            media: None,
+        }],
+    }])
+    .unwrap()
+}
+
+/// The tiny model in an executor of 16 blocks and 2 slots, the paged ops.
+fn tiny_exec(g: &GgufFile) -> crate::model::core::Executor {
+    use crate::model::core::{Attention, Executor};
+    let b = backend();
+    let m = Model::load(g, |_| b.buffer_type()).unwrap();
+    let n_layer = m.hp.n_layer;
+    let mut exec =
+        Executor::new_staged_ring(m, vec![(b, 0..n_layer)], 16, 2, 0, None, Default::default())
+            .unwrap();
+    exec.set_attention(Attention::Paged);
+    exec
+}
+
+/// A DFlash / DSpark drafter's taps (#1408): a captured layer's rows are the mean of that
+/// layer's output streams (`l_out`), not normed, every row of a prompt chunk and of a decode
+/// step; the logits are those of a step without captures.
+#[test]
+fn tiny_captures_are_the_layer_outputs_stream_means() {
+    use crate::model::core::Logits;
+    let dir = tempfile::tempdir().unwrap();
+    let g = tiny_gguf(&dir, tiny::Tables::Inline);
+    let p = prompt();
+    let layers = [1usize, 3, 4];
+    let mut b = backend();
+    let (_, trace) = Model::load(&g, |_| b.buffer_type())
+        .unwrap()
+        .prompt_trace(&mut b, &p)
+        .unwrap();
+    let (e, hc, n) = (tiny::E as usize, tiny::HC as usize, p.len());
+    let mean = |il: usize| -> Vec<f32> {
+        let t = trace
+            .iter()
+            .find(|t| t.name == format!("l_out-{il}"))
+            .expect("an l_out tap");
+        assert_eq!(t.ne[..3], [e as i64, hc as i64, n as i64]);
+        (0..n * e)
+            .map(|i| {
+                let (tok, c) = (i / e, i % e);
+                (0..hc).map(|s| t.data[(tok * hc + s) * e + c]).sum::<f32>() / hc as f32
+            })
+            .collect()
+    };
+
+    let mut plain = tiny_exec(&g);
+    let base = one_seq_step(&mut plain, &p, 0, Logits::All, false);
+    let mut exec = tiny_exec(&g);
+    exec.capture_hidden(layers.to_vec());
+    let out = one_seq_step(&mut exec, &p, 0, Logits::All, false);
+    assert_eq!(out.hidden.len(), layers.len());
+    for (h, &il) in out.hidden.iter().zip(&layers) {
+        let want = mean(il);
+        let scale = want.iter().fold(0f32, |a, v| a.max(v.abs()));
+        assert!(scale > 0.1, "layer {il}: a real output ({scale})");
+        let d = max_diff(h, &want);
+        assert!(d <= 1e-5 * scale, "layer {il}: {d} of {scale}");
+    }
+    assert_eq!(out.rows, base.rows, "captures change the logits");
+
+    // A decode step's rows: one each, the stream mean of a step without captures' trace.
+    let next = out.argmax[n - 1];
+    let step = one_seq_step(&mut exec, &[next], n, Logits::Greedy, false);
+    assert!(step.hidden.iter().all(|h| h.len() == e));
+    let mut longer = p.clone();
+    longer.push(next);
+    let (_, trace) = Model::load(&g, |_| b.buffer_type())
+        .unwrap()
+        .prompt_trace(&mut b, &longer)
+        .unwrap();
+    for (h, &il) in step.hidden.iter().zip(&layers) {
+        let t = trace
+            .iter()
+            .find(|t| t.name == format!("l_out-{il}"))
+            .unwrap();
+        let last: Vec<f32> = (0..e)
+            .map(|c| (0..hc).map(|s| t.data[(n * hc + s) * e + c]).sum::<f32>() / hc as f32)
+            .collect();
+        let scale = last.iter().fold(0f32, |a, v| a.max(v.abs()));
+        let d = max_diff(h, &last);
+        assert!(d <= 2e-4 * scale, "decode step, layer {il}: {d} of {scale}");
+    }
+}
+
+/// Verify steps roll back (#1408): a sequence decoded through verify steps whose drafts are
+/// partly rejected gives the logits and tokens of plain one-token decoding. The window,
+/// compressed and index caches are per position (rejected cells are written again before any
+/// query reads them), and the Engram token history only takes in the accepted tokens
+/// ([`Executor::commit`]).
+#[test]
+fn tiny_verify_steps_roll_back_rejected_drafts() {
+    use crate::model::core::Logits;
+    let dir = tempfile::tempdir().unwrap();
+    let g = tiny_gguf(&dir, tiny::Tables::Inline);
+    let p = prompt();
+    let n_new = 24;
+    let nv = tiny::n_vocab() as usize;
+
+    // Plain decoding: the reference tokens and each one's logits row.
+    let mut plain = tiny_exec(&g);
+    let out = one_seq_step(&mut plain, &p, 0, Logits::Last, false);
+    let mut toks = p.clone();
+    let mut rows: Vec<Vec<f32>> = Vec::new();
+    let mut next = out.argmax[0];
+    for _ in 0..n_new {
+        toks.push(next);
+        let o = one_seq_step(&mut plain, &[next], toks.len() - 1, Logits::All, false);
+        rows.push(o.rows[0].clone());
+        next = o.argmax[0];
+    }
+    toks.push(next);
+    let scale = rows.iter().flatten().fold(0f32, |a, v| a.max(v.abs()));
+
+    // Verify steps of [last, 3 drafts]: drafts right up to a point, then wrong tokens, so
+    // every step rejects some (and one accepts all).
+    let mut exec = tiny_exec(&g);
+    exec.enable_spec(4).unwrap();
+    let out = one_seq_step(&mut exec, &p, 0, Logits::Last, false);
+    assert_eq!(out.argmax[0], toks[p.len()]);
+    let mut at = p.len();
+    let mut round = 0usize;
+    while at < p.len() + n_new - 4 {
+        let right = round % 4;
+        let mut feed = vec![toks[at]];
+        for j in 0..3 {
+            let t = toks[at + 1 + j];
+            feed.push(if j < right {
+                t
+            } else {
+                (t + 1 + j as u32) % nv as u32
+            });
+        }
+        let o = one_seq_step(&mut exec, &feed, at, Logits::All, true);
+        // Row j of the step is the logits after feed[..=j]; accepted while the drafts match.
+        let mut keep = 1;
+        while keep < feed.len() && feed[keep] == o.argmax[keep - 1] {
+            keep += 1;
+        }
+        assert_eq!(keep, 1 + right.min(3), "round {round}: accepted drafts");
+        for j in 0..keep {
+            let d = max_diff(&o.rows[j], &rows[at - p.len() + j]);
+            assert!(d <= 2e-4 * scale, "round {round}, row {j}: {d} of {scale}");
+            assert_eq!(o.argmax[j], toks[at + 1 + j], "round {round}, row {j}");
+        }
+        exec.commit(&[(0, keep)]).unwrap();
+        exec.wait_commit();
+        at += keep;
+        round += 1;
+    }
+    assert!(round >= 6, "{round} rounds");
+}
+
+#[test]
+fn score_chunks_bound_the_scores_and_cover_every_query_once() {
+    // Short contexts: one chunk, the whole group, as before #1410.
+    assert_eq!(
+        ops::score_chunks(1, 4096, 16_384),
+        [ops::ScoreChunk {
+            t0: 0,
+            len: 4096,
+            s0: 0,
+            ns: 1,
+            n_tok: 4096
+        }]
+    );
+    // 204,800 positions: 320 queries a chunk (a multiple of 32 within 256 MiB).
+    assert_eq!(ops::score_chunk_queries(204_800), 320);
+    const { assert!(204_800 * 320 * 4 <= ops::SCORE_CHUNK_BYTES) };
+    // At least one query tile however long the context.
+    assert_eq!(ops::score_chunk_queries(1 << 30), 32);
+    for (n_seqs, n_tok, nc) in [
+        (1, 4096, 204_800),
+        (3, 1000, 204_800),
+        (16, 1, 1 << 30),
+        (5, 200, 262_144),
+        (2, 4096, 1_048_576),
+        (4, 300, 512),
+    ] {
+        let chunks = ops::score_chunks(n_seqs, n_tok, nc);
+        let mut next = 0;
+        for c in &chunks {
+            assert_eq!(c.t0, next, "{n_seqs}x{n_tok} at {nc}");
+            next += c.len;
+            assert!(c.len * nc * 4 <= ops::SCORE_CHUNK_BYTES.max(32 * nc * 4));
+            // Whole sequences, or part of one with its own tokens per sequence.
+            if c.ns > 1 || c.n_tok == n_tok {
+                assert_eq!(c.len, c.ns * n_tok);
+                assert_eq!(c.t0, c.s0 * n_tok);
+            } else {
+                assert_eq!((c.ns, c.n_tok), (1, c.len));
+                assert_eq!(c.t0 / n_tok, c.s0);
+                assert!(c.t0 % n_tok + c.len <= n_tok);
+            }
+        }
+        assert_eq!(next, n_seqs * n_tok);
+    }
+}
+
+#[test]
+fn step_context_bytes_are_the_block_mask_and_one_score_chunk() {
+    let mib = 1usize << 20;
+    // #1410's step: 4,096 tokens at 204,800 positions, blocks of 8: a 400 MiB mask (was 3,200
+    // MiB per position) and a score chunk bounded by 256 MiB (was a 3,200 MiB group).
+    assert_eq!(
+        step_context_bytes(204_800, 4096, Some(8)),
+        400 * mib + 256 * mib
+    );
+    // Short contexts: the whole group's scores.
+    assert_eq!(step_context_bytes(4096, 4096, Some(8)), 8 * mib + 64 * mib);
+    // No candidates: the chunk only; nothing to score: nothing.
+    assert_eq!(step_context_bytes(204_800, 4096, None), 256 * mib);
+    assert_eq!(step_context_bytes(0, 4096, Some(8)), 0);
+    assert_eq!(step_context_bytes(204_800, 0, Some(8)), 0);
+    // Steps shorter than a chunk: their own scores.
+    assert_eq!(
+        step_context_bytes(204_800, 1, Some(8)),
+        204_800 / 8 * 4 + 204_800 * 4
+    );
+}
+
+#[test]
+fn the_score_charge_never_falls_as_the_context_grows() {
+    // #1410 review: the chunk itself drops where its queries step down by a tile (209,664 ->
+    // 209,920 positions: 320 -> 288 queries, ~25 MiB less a buffer, ~75 MiB over three kept
+    // graphs); the charge must not, and it must
+    // cover the chunk the graph builds.
+    let chunk = |nc: usize, t: usize| nc * ops::score_chunk_queries(nc).min(t) * 4;
+    assert!(chunk(209_920, 4096) < chunk(209_664, 4096));
+    assert!(chunk(209_664, 4096) - chunk(209_920, 4096) > 25 << 20);
+    for t in [1, 512, 4096, 16_384] {
+        let mut last = 0;
+        // Every 256-position step (`SCORE_PAD`) to past the fewest-query cap (2M positions).
+        for nc in (256..=2_400_000).step_by(256) {
+            let b = score_chunk_bound(nc, t);
+            assert!(b >= last, "{t} tokens: {nc} charges {b} < {last}");
+            assert!(b >= chunk(nc, t), "{t} tokens: {nc} below its chunk");
+            last = b;
+            let c = step_context_bytes(nc, t, Some(8));
+            assert!(c >= b);
+        }
+    }
+    for t in [1, 4096] {
+        let mut last = 0;
+        for nc in (256..=2_400_000).step_by(256) {
+            let c = step_context_bytes(nc, t, Some(8));
+            assert!(c >= last, "{t} tokens: {nc}");
+            last = c;
+        }
+    }
 }

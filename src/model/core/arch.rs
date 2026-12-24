@@ -141,9 +141,43 @@ pub trait Arch: Debug + Send + Sync + Any {
         Recurrent::DeltaNet
     }
 
+    /// Per token, the widths of the five rows a verify step of a [`Recurrent::Kda`] layer
+    /// stores for its commit ([`super::SpecPool::kda_views`], what [`Self::spec_replay`] reads
+    /// as [`super::Replay`]'s `x`, `g` and `beta`): by default the q, k and v conv inputs and a
+    /// decay per channel (`ssm_d_inner` each) and a beta per head (`ssm_dt_rank`), GLM's KDA.
+    fn kda_replay_widths(&self, hp: &Hparams) -> [i64; 5] {
+        let c = hp.ssm_d_inner;
+        [c, c, c, c, hp.ssm_dt_rank]
+    }
+
     /// Whether the DeltaNet output is gated with `sigmoid(z)` rather than `silu(z)`.
     fn sigmoid_gate(&self) -> bool {
         false
+    }
+
+    /// Whether the routed experts have a gate (`ffn_gate_exps`). `false`: up and down only, and
+    /// the graphs read them through the expert cache's tiered tensors
+    /// ([`crate::residency::ResidencyConfig::gateless`]).
+    fn routed_gate(&self) -> bool {
+        true
+    }
+
+    /// Whether the layers hand each sub-layer's output to [`Pass::sublayer_out`] before writing
+    /// it to the residual stream, summed over the ranks under tensor parallelism: control vectors
+    /// ([`super::cvec`]) work, and with `--tp` on one executor per rank nothing else is needed.
+    fn control_vectors(&self) -> bool {
+        false
+    }
+
+    /// The matrices (`<name>` of `blk.<il>.<name>.weight`) whose products sum to what layer
+    /// `il`'s sub-layers write, with nothing but the sum after them: what
+    /// `--control-vector-override` changes ([`super::cvec::weights`]). Or why it cannot.
+    fn residual_writers(
+        &self,
+        _hp: &Hparams,
+        _il: usize,
+    ) -> Result<Vec<&'static str>, &'static str> {
+        Err("its matrices that write to the residual stream are not listed yet")
     }
 
     // Inputs and state.
@@ -488,6 +522,13 @@ pub trait Arch: Debug + Send + Sync + Any {
         )))
     }
 
+    /// Tensors an MTP head's own GGUF may carry that the head reads from the target instead
+    /// (the target's copy wins the lookup, [`Model::w`]): [`Model::load_mtp`] leaves them out
+    /// where the target has them.
+    fn mtp_head_skips(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// Whether `m`'s weights include an MTP head this architecture runs (in the model's GGUF,
     /// or added by [`Model::load_mtp`]). By default: block `n_layer` has `nextn.eh_proj`.
     fn has_mtp(&self, m: &Model) -> bool {
@@ -552,6 +593,15 @@ pub trait Arch: Debug + Send + Sync + Any {
         false
     }
 
+    /// The bytes a prompt step of `tokens` tokens at the end of a `ctx`-token context holds in
+    /// its compute buffer that grow with the context, beyond what the KV fit's per-1K step
+    /// charges cover (#1410: DeepSeek-V4.1's candidate mask and score chunk, `[ctx, tokens]`
+    /// shaped). The fit on a GPU sharing the host's memory charges each kept prompt graph's
+    /// buffer this much more. 0 by default.
+    fn step_context_bytes(&self, _hp: &Hparams, _ctx: usize, _tokens: usize) -> usize {
+        0
+    }
+
     /// The commit of a verify step's kept tokens into recurrent layer `il` of an architecture
     /// whose recurrent layers run its own ops ([`Recurrent::Kda`]): the nodes that advance the
     /// layer's states by them (see [`super::Replay`]).
@@ -566,6 +616,12 @@ pub trait Arch: Debug + Send + Sync + Any {
             "speculative commits of {}'s recurrent layers",
             self.name()
         )))
+    }
+
+    /// The most tensors [`Self::spec_replay`] makes for one layer and one run (its commit
+    /// graph's context is sized by it).
+    fn spec_replay_tensors(&self) -> usize {
+        24
     }
 
     /// Builds one MTP pass over `shape` (see [`Model::build_mtp`]).

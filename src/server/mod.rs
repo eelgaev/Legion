@@ -11,7 +11,9 @@ mod middleware;
 pub mod registry;
 mod response_format;
 mod routes;
+pub mod setup;
 pub mod stats;
+mod stop;
 mod tls;
 
 use std::net::SocketAddr;
@@ -36,6 +38,8 @@ pub struct AppState {
     metrics: Arc<metrics::Metrics>,
     /// The live dashboard's data (`/v1/stats`, `serve --tui`; #1198).
     pub stats: Arc<stats::StatsHub>,
+    /// What `/v1/setup` tells a benchmark (#1470), set once the model is loaded.
+    pub setup: Arc<std::sync::OnceLock<setup::Facts>>,
 }
 
 impl AppState {
@@ -59,6 +63,7 @@ impl AppState {
             in_flight: Default::default(),
             metrics,
             stats,
+            setup: Default::default(),
         }
     }
 
@@ -126,7 +131,17 @@ pub fn router(state: AppState) -> Router {
     middleware::apply(routes::router(&state).with_state(state.clone()), &state)
 }
 
+/// Serves until a signal, or until the engine stopped for good ([`Engine::stopped`]): an error
+/// then, so that the process ends with a status that has its supervisor start it again.
 pub async fn serve(addr: SocketAddr, state: AppState) -> anyhow::Result<()> {
+    let engine = state.engine.clone();
+    tokio::select! {
+        served = listen(addr, state) => served,
+        why = stop::stopped(engine) => Err(anyhow::anyhow!("the engine stopped: {why}")),
+    }
+}
+
+async fn listen(addr: SocketAddr, state: AppState) -> anyhow::Result<()> {
     if let Some(config) = state.config.tls.clone() {
         return tls::serve(addr, state, config).await;
     }
@@ -138,7 +153,9 @@ pub async fn serve(addr: SocketAddr, state: AppState) -> anyhow::Result<()> {
     let in_flight = state.in_flight.clone();
     let closing = state.in_flight.clone();
     let (signalled_tx, signalled_rx) = tokio::sync::oneshot::channel();
-    let server = axum::serve(listener, router(state)).with_graceful_shutdown(async move {
+    // The peer's address, for the admin routes' loopback rule (`middleware/auth.rs`).
+    let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
+    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
         shutdown_signal().await;
         tracing::info!("shutting down, {} requests in flight", in_flight.count());
         let _ = signalled_tx.send(());

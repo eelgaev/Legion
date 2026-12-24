@@ -12,7 +12,7 @@ use ratatui::style::{Color, Modifier};
 use ratatui::widgets::Widget;
 use tracing::Level;
 
-use super::client::{base_url, next_backoff, push_utf8, take_events};
+use super::client::{base_url, next_backoff, push_utf8, refusal, take_events};
 use super::gauge::{
     self, Bar, BarColors, BarRow, ColorDepth, Dir, GHOST, LEVELS, LinkGauge, Plan, TICK,
     VALUE_LEVELS, cube, empty_color, gradient, kind_color, load_color, on_fill_color, value_label,
@@ -455,8 +455,8 @@ fn link_titles_get_shorter_level_by_level() {
     assert_eq!(
         text,
         [
-            "GPU0 NVLink CPU  / 75.0 GB/s  Legion 12.1  3 links NVLink 2",
-            "GPU0 NVLink CPU  / 75.0 GB/s  Legion 12.1",
+            "GPU0 NVLink CPU  / 75.0 GB/s  model 12.1  3 links NVLink 2",
+            "GPU0 NVLink CPU  / 75.0 GB/s  model 12.1",
             "G0 CPU / 75.0 GB/s L 12.1",
             "G0 CPU /75.0 L 12.1",
             "G0 CPU L 12.1",
@@ -472,7 +472,7 @@ fn link_titles_get_shorter_level_by_level() {
     let legion = t
         .spans
         .iter()
-        .find(|s| s.content.starts_with("Legion"))
+        .find(|s| s.content.starts_with("model"))
         .unwrap();
     assert_eq!(legion.style.fg, Some(gauge::LEGION));
     // Peer links have no Legion bytes; no full scale says so.
@@ -608,8 +608,8 @@ fn block_gauges_fill_by_direction_with_the_value_readable_inside() {
             .collect::<Vec<_>>()
             .join("\n");
         assert_eq!(
-            row_text(&buf, 0, 0, 59),
-            "GPU0 NVLink CPU  / 75.0 GB/s  Legion 12.1  3 links NVLink 2",
+            row_text(&buf, 0, 0, 58),
+            "GPU0 NVLink CPU  / 75.0 GB/s  model 12.1  3 links NVLink 2",
             "{all}"
         );
         assert!(row_text(&buf, 1, 0, 3).starts_with("RX"), "{all}");
@@ -891,16 +891,15 @@ fn stacked_links_keep_their_bars_aligned_in_columns() {
         row_text(&buf, 9, 59, 118).starts_with("GPU3 NVLink peer"),
         "{all}"
     );
-    // Both columns take the forms that fit the narrower one (58 cells): no link detail.
+    // Both columns take the forms that fit the narrower one (58 cells): just the link's detail.
     assert_eq!(
-        row_text(&buf, 0, 0, 58).trim_end(),
-        "GPU0 NVLink CPU  / 75.0 GB/s  Legion 5.00"
+        row_text(&buf, 0, 0, 58),
+        "GPU0 NVLink CPU  / 75.0 GB/s  model 5.00  3 links NVLink 2"
     );
     assert_eq!(
         row_text(&buf, 0, 59, 118).trim_end(),
-        "GPU2 NVLink CPU  / 75.0 GB/s  Legion 5.00"
+        "GPU2 NVLink CPU  / 75.0 GB/s  model 5.00  3 links NVLink 2"
     );
-    assert!(!all.contains("3 links"), "{all}");
     assert!(rows[1].contains("8.00 GB/s  11%  pk 8.00"), "{all}");
     // Every bar row starts with its tag and its bar in the column's same cell.
     for y in [1u16, 2, 4, 5, 7, 8, 10, 11] {
@@ -978,6 +977,9 @@ fn header(model: &str, gpus: u32) -> Header {
         kv_host_tokens: 0,
         expert_mode: Some("resident".into()),
         version: "0.0.0-test".into(),
+        conv_disk_desc: None,
+        vram_parts: vec![],
+        host_ledger: vec![],
     }
 }
 
@@ -987,6 +989,7 @@ fn engine(t: f64) -> EngineSnap {
         running: 3,
         prefilling: 1,
         decoding: 2,
+        waiting_oldest_ms: None,
         waiting: 1,
         prompt_tokens: 4000 * n,
         generated_tokens: 50 * n,
@@ -1081,14 +1084,23 @@ fn ac922(t: f64) -> Snapshot {
         index,
         rank: 0,
         name: "Tesla V100-SXM2-16GB".into(),
+        numa_node: Some(0),
         sm_busy_pct: Some(87.0),
         mem_busy_pct: Some(55.0),
         vram_used: Some(14 << 30),
         vram_total: Some(16 << 30),
+        vram_parts: Some(VramParts {
+            weights: 4 << 30,
+            kv: 3 << 30,
+            states: 1 << 30,
+            experts: 2 << 30,
+            compute: 1 << 30,
+        }),
         power_w: Some(240.0),
         sm_clock_mhz: Some(1530),
         mem_clock_mhz: Some(877),
         unified: false,
+        idle: false,
         links: vec![
             link(
                 LinkKind::NvlinkCpu,
@@ -1112,6 +1124,7 @@ fn ac922(t: f64) -> Snapshot {
             legion_bytes: (500e9 * t) as u64,
             legion_seconds: t,
         },
+        sampled_s: None,
     };
     Snapshot {
         version: VERSION,
@@ -1126,8 +1139,11 @@ fn ac922(t: f64) -> Snapshot {
             reason: None,
         },
         gpus: vec![gpu(0), gpu(1)],
+        host_gpus: Vec::new(),
+        ram: Vec::new(),
         network: None,
         ranks: Vec::new(),
+        slots: Vec::new(),
     }
 }
 
@@ -1153,14 +1169,17 @@ fn gb10(t: f64) -> Snapshot {
         index: 0,
         rank: 0,
         name: "NVIDIA GB10".into(),
+        numa_node: None,
         sm_busy_pct: Some(93.0),
         mem_busy_pct: Some(70.0),
         vram_used: None,
         vram_total: None,
+        vram_parts: None,
         power_w: Some(60.0),
         sm_clock_mhz: Some(2400),
         mem_clock_mhz: None,
         unified: true,
+        idle: false,
         links: vec![link(LinkKind::C2c, None, None, None, 1e9 * t)],
         memory: MemorySnap {
             peak_gb_s: Some(273.0),
@@ -1169,6 +1188,7 @@ fn gb10(t: f64) -> Snapshot {
             legion_bytes: (150e9 * t) as u64,
             legion_seconds: t,
         },
+        sampled_s: None,
     }];
     s.network = Some(LinkSnap {
         kind: LinkKind::Network,
@@ -1753,8 +1773,21 @@ fn link_gauges_and_memory_dials_per_machine() {
     assert!(links[1].legion.is_none());
     assert_eq!(links[0].why, None);
     assert_eq!(links[0].detail.as_deref(), Some("3 links NVLink 2"));
-    // V100: no GPM and not unified: no memory dial.
-    assert!(app.memory_dials().is_empty());
+    // V100: no GPM and not unified: a dial of Legion's bytes (an estimate), NVML's busy share
+    // as its note.
+    let memory = app.memory_dials();
+    let titles: Vec<&str> = memory.iter().map(|d| d.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        [
+            "GPU0 memory (est. model bytes)",
+            "GPU1 memory (est. model bytes)"
+        ]
+    );
+    assert_eq!(memory[0].measured, None);
+    assert!(close(memory[0].legion, 500.0));
+    assert_eq!(memory[0].full_scale, Some(898.0));
+    assert_eq!(memory[0].note.as_deref(), Some("busy 55% of time"));
     assert_eq!(app_with(ac922_4, 2).links().len(), 8);
 
     let app = app_with(gb10, 2);
@@ -1792,7 +1825,7 @@ fn link_gauges_and_memory_dials_per_machine() {
     assert!(close(links[0].rx.unwrap(), 3.0));
     assert!(close(links[0].legion.unwrap(), 2.0));
     assert_eq!(links[0].full_scale, Some(31.504));
-    assert!(app.memory_dials().is_empty());
+    assert_eq!(app.memory_dials().len(), 1);
 }
 
 #[test]
@@ -1800,8 +1833,9 @@ fn the_link_row_follows_the_link_count() {
     // The links' plan + borders; a memory dial keeps its 12 rows. At 200 x 60 and 120 x 46
     // the row may take 28 and 14 rows.
     let h = |app: &App, w, max| ui::bandwidth_height(app, w, max);
-    assert_eq!(h(&app_with(pcie, 2), 200, 28), 5);
-    assert_eq!(h(&app_with(ac922, 2), 200, 28), 8);
+    // Without GPM a GPU still gets its (estimated) dial: the row takes the dial's rows.
+    assert_eq!(h(&app_with(pcie, 2), 200, 28), ui::DIAL_H);
+    assert_eq!(h(&app_with(ac922, 2), 200, 28), ui::DIAL_H);
     assert_eq!(h(&app_with(ac922_4, 2), 200, 28), 14);
     assert_eq!(h(&app_with(ac922_4, 2), 120, 14), 14);
     assert_eq!(h(&app_with(gb10, 2), 200, 28), ui::DIAL_H);
@@ -2015,7 +2049,7 @@ fn the_full_layout_at_200_by_60() {
         "per request",
         "Latency (5 min)",
         "Links",
-        "GPU0 NVLink CPU  / 75.0 GB/s  Legion 5.00  3 links NVLink 2",
+        "GPU0 NVLink CPU  / 75.0 GB/s  model 5.00  3 links NVLink 2",
         "GPU1 NVLink peer  / 75.0 GB/s  3 links NVLink 2",
         "8.00 GB/s  11%  pk 8.00  max 8.00",
         "2.00 GB/s  3%  pk 2.00  max 2.00",
@@ -2055,7 +2089,9 @@ fn the_full_layout_at_200_by_60() {
     let (x, y) = find(&s, "GPU0 NVLink CPU").unwrap();
     assert_eq!(find(&s, "GPU0 NVLink peer"), Some((x, y + 3)), "{s}");
     let (x1, y1) = find(&s, "GPU1 NVLink CPU").unwrap();
-    assert!(y1 == y && x1 > x + 90, "{s}");
+    assert!(y1 == y && x1 > x + 60, "{s}");
+    // The two estimated memory dials on the right.
+    assert_eq!(s.matches("memory (est. model bytes)").count(), 2, "{s}");
     assert_eq!(cell_at(&t, x, y).fg, kind_color(LinkKind::NvlinkCpu));
     assert_eq!(cell_at(&t, x, y + 1).fg, gauge::RX);
     assert_eq!(cell_at(&t, x, y + 2).fg, gauge::TX);
@@ -2074,7 +2110,7 @@ fn the_full_layout_at_120_by_46_holds_four_gpus() {
     assert_eq!(s.lines().count(), 46);
     for g in 0..4 {
         for want in [
-            format!("GPU{g} NVLink CPU  / 75.0 GB/s  Legion 5.00"),
+            format!("GPU{g} NVLink CPU  / 75.0 GB/s  model 5.00"),
             format!("GPU{g} NVLink peer  / 75.0 GB/s"),
         ] {
             assert!(s.contains(&want), "missing {want:?} in\n{s}");
@@ -2084,7 +2120,7 @@ fn the_full_layout_at_120_by_46_holds_four_gpus() {
     let (x0, y0) = find(&s, "GPU0 NVLink CPU").unwrap();
     assert_eq!(find(&s, "GPU1 NVLink peer"), Some((x0, y0 + 9)), "{s}");
     let (x2, y2) = find(&s, "GPU2 NVLink CPU").unwrap();
-    assert!(y2 == y0 && x2 > x0 + 50, "{s}");
+    assert!(y2 == y0 && x2 > x0 + 40, "{s}");
     assert!(!s.contains("3 links"), "{s}");
     assert_eq!(s.matches("8.00 GB/s  11%  pk 8.00").count(), 4, "{s}");
     assert_eq!(s.matches("1.00 GB/s  1%  pk 1.00").count(), 8, "{s}");
@@ -2183,12 +2219,85 @@ fn every_link_gauge_fits_at_every_size() {
     app.focus = Panel::Links;
     let s = render(&app, 80, 24);
     // No full scale for the C2C fixture.
-    assert!(s.contains("GPU0 C2C  full scale n/a  Legion 1.00"), "{s}");
+    assert!(s.contains("GPU0 C2C  full scale n/a  model 1.00"), "{s}");
     assert!(s.contains("TP net  / 25.0 GB/s  Legion 2.00"), "{s}");
     assert!(s.contains("1.00 GB/s  pk 1.00"), "{s}");
     assert_eq!(s.matches("1.00 GB/s  4%  pk 1.00").count(), 2, "{s}");
     assert!(s.contains("RX/TX n/a (no C2C counter)"), "{s}");
     assert!(!s.contains("NIC counter"), "{s}");
+}
+
+fn conv_tier_fixture(t: f64) -> Snapshot {
+    let mut s = gb10(t);
+    let n = t as u64;
+    s.engine.conv_tier = Some(ConvTierSnap {
+        walks: n,
+        chains_present: n.max(1) * 3 / 4,
+        tokens_hydrated: 12_000 * n,
+        bytes_hydrated: 800_000_000 * n,
+        state_cache_hit: 9 * n,
+        state_cache_miss: n,
+        state_cache_bytes: 6u64 << 30,
+        pending_bytes: 32 << 20,
+        held_bytes: 100u64 << 30,
+        cap_bytes: 128u64 << 30,
+        ..ConvTierSnap::default()
+    });
+    s
+}
+
+#[test]
+fn the_conv_panel_shows_the_tier_and_turns_red_at_the_cap() {
+    // Under the cap (100 of 128 GiB = 78%): the held line reads plain, nothing is red.
+    let app = app_with(conv_tier_fixture, 2);
+    let mut t = Terminal::new(TestBackend::new(120, 46)).unwrap();
+    t.draw(|f| ui::draw_panel(f, f.area(), &app, Panel::Conv, Mode::of(f.area())))
+        .unwrap();
+    let s = screen(t.backend());
+    assert!(s.contains("Conv tier"), "{s}");
+    assert!(s.contains("100.0 / 128.0 GiB (78%)"), "{s}");
+    assert!(s.contains("revives 2"), "{s}");
+    assert!(
+        !has_red_cell(t.backend()),
+        "78% of the cap must not read red:\n{s}"
+    );
+    // Over the cap (200 of 128 GiB): the held figure turns red where the trim is due.
+    let mut over = conv_tier_fixture(2.0);
+    if let Some(c) = &mut over.engine.conv_tier {
+        c.held_bytes = 200u64 << 30;
+    }
+    let mut app2 = App::new("http://192.0.2.1:8080", Conn::Connected);
+    app2.push_snapshot(over);
+    let mut t2 = Terminal::new(TestBackend::new(120, 46)).unwrap();
+    t2.draw(|f| ui::draw_panel(f, f.area(), &app2, Panel::Conv, Mode::of(f.area())))
+        .unwrap();
+    let s2 = screen(t2.backend());
+    assert!(s2.contains("200.0 / 128.0 GiB (156%)"), "{s2}");
+    assert!(
+        has_red_cell(t2.backend()),
+        "over the cap must read red:\n{s2}"
+    );
+}
+
+/// Whether any cell's foreground is red. The panel's only red is the held figure over its cap,
+/// so this is the assertion without depending on where the bordered cell lands.
+fn has_red_cell(b: &TestBackend) -> bool {
+    let buf = b.buffer();
+    (0..buf.area.height)
+        .any(|y| (0..buf.area.width).any(|x| buf.cell((x, y)).is_some_and(|c| c.fg == Color::Red)))
+}
+
+#[test]
+fn the_conv_panel_notes_an_off_tier() {
+    let app = app_with(gb10, 2);
+    let mut t = Terminal::new(TestBackend::new(120, 46)).unwrap();
+    t.draw(|f| ui::draw_panel(f, f.area(), &app, Panel::Conv, Mode::of(f.area())))
+        .unwrap();
+    assert!(
+        screen(t.backend()).contains("tier off"),
+        "{}",
+        screen(t.backend())
+    );
 }
 
 #[test]
@@ -2248,7 +2357,7 @@ fn a_gb10_at_200_by_60_shows_c2c_memory_and_the_network() {
         "Qwen3.8-Flash-Next-NVFP4",
         "NVFP4",
         "TP2",
-        "GPU0 C2C  full scale n/a  Legion 1.00",
+        "GPU0 C2C  full scale n/a  model 1.00",
         "TP net  / 25.0 GB/s  Legion 2.00  rocep1s0f0 200 Gb/sec (4X HDR)",
         "RX/TX n/a (no C2C counter)",
         "1.00 GB/s  pk 1.00",
@@ -2288,7 +2397,7 @@ fn a_pcie_card_at_every_size() {
     for (w, h) in [(200, 60), (120, 46)] {
         let s = render(&app, w, h);
         for want in [
-            "GPU0 PCIe  / 31.5 GB/s  Legion 2.00  PCIe 4.0 x16",
+            "GPU0 PCIe  / 31.5 GB/s  model 2.00  PCIe 4.0 x16",
             "3.00 GB/s  10%  pk 3.00",
             "1.00 GB/s  3%  pk 1.00",
             "off (no --spec)",
@@ -2302,7 +2411,7 @@ fn a_pcie_card_at_every_size() {
     let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
     t.draw(|f| ui::draw(f, &app)).unwrap();
     let s = screen(t.backend());
-    assert!(s.contains("GPU0 PCIe  / 31.5 GB/s  Legion 2.00"), "{s}");
+    assert!(s.contains("GPU0 PCIe  / 31.5 GB/s  model 2.00"), "{s}");
     assert!(!s.contains("PCIe 4.0 x16"), "{s}");
     assert!(s.contains("3.00 GB/s  10%  pk 3.00"), "{s}");
     let (x, y) = find(&s, "GPU0 PCIe").unwrap();
@@ -2567,4 +2676,495 @@ fn a_snapshot_without_ranks_still_parses() {
     let two = two_sparks(2.0);
     let again: Snapshot = serde_json::from_str(&serde_json::to_string(&two).unwrap()).unwrap();
     assert_eq!(again, two);
+}
+
+#[test]
+fn refused_streams_name_the_admin_key() {
+    // #1406: 401 asks for the admin key, 403 adds the server's own message.
+    let s = refusal(401, None);
+    assert!(s.starts_with("HTTP 401"), "{s}");
+    assert!(
+        s.contains("--admin-key") && s.contains("LEGION_ADMIN_KEY"),
+        "{s}"
+    );
+    let s = refusal(403, Some("start it with --admin-key"));
+    assert!(s.starts_with("HTTP 403"), "{s}");
+    assert!(s.ends_with("(start it with --admin-key)"), "{s}");
+    assert_eq!(refusal(403, Some("  ")), refusal(403, None));
+}
+
+#[test]
+fn help_names_the_admin_key() {
+    assert!(ui::HELP.iter().any(|l| l.contains("--admin-key")));
+}
+
+// ---- slots view (#1406) ----
+
+fn slot(group: u32, slot: u32, state: &str) -> SlotSnap {
+    SlotSnap {
+        group,
+        slot,
+        state: state.into(),
+        ..SlotSnap::default()
+    }
+}
+
+/// The mock's four slots: one decoding, one warm, two free; nothing queued.
+fn slotted(t: f64) -> Snapshot {
+    let mut s = ac922(t);
+    s.header.ctx_size = 8192;
+    s.engine.waiting = 0;
+    s.engine.warm = Some(1);
+    s.requests.retain(|r| r.state != "queued");
+    s.slots = vec![
+        SlotSnap {
+            request: Some(12),
+            context_tokens: 6052,
+            prompt_tokens: Some(5840),
+            generated: Some(212),
+            tok_s: Some(164.2),
+            ttft_ms: Some(210),
+            age_ms: Some(4100),
+            kv_slot: Some(0),
+            ..slot(0, 0, "decode")
+        },
+        SlotSnap {
+            request: Some(9),
+            context_tokens: 2300,
+            prompt_tokens: Some(2000),
+            generated: Some(300),
+            age_ms: Some(62_000),
+            kv_slot: Some(1),
+            ..slot(0, 1, "warm")
+        },
+        slot(0, 2, "free"),
+        slot(0, 3, "free"),
+    ];
+    s
+}
+
+#[test]
+fn slot_cells_format_like_the_mock() {
+    assert_eq!(ui::short_tokens(6052), "6.1K");
+    assert_eq!(ui::short_tokens(850), "850");
+    assert_eq!(ui::short_tokens(131_072), "131K");
+    assert_eq!(ui::thousands(5840), "5,840");
+    assert_eq!(ui::thousands(1_234_567), "1,234,567");
+    assert_eq!(ui::thousands(12), "12");
+    assert_eq!(ui::context_bar(6052, 8192, 10), "███████░░░");
+    assert_eq!(ui::context_bar(0, 8192, 4), "░░░░");
+    // A few tokens still show.
+    assert_eq!(ui::context_bar(3, 131_072, 4), "█░░░");
+    assert_eq!(ui::context_bar(9000, 8192, 4), "████");
+    assert_eq!(ui::context_bar(5, 0, 3), "░░░");
+}
+
+#[test]
+fn the_slots_panel_has_a_row_per_slot() {
+    let app = app_with(slotted, 2);
+    let s = render(&app, 200, 60);
+    for want in [
+        "Slots (4: 1 busy, 1 warm, 2 free)",
+        "slot",
+        "context",
+        "#12",
+        "6.1K",
+        "5,840",
+        "164.2",
+        "210 ms",
+        "#9",
+        "(cached)",
+        "1m02s",
+        "queued: 0",
+        "warm 1",
+    ] {
+        assert!(s.contains(want), "missing {want:?} in\n{s}");
+    }
+    let decode = s.lines().find(|l| l.contains("#12")).unwrap();
+    assert!(
+        decode.contains("decode") && decode.contains("███████░░░"),
+        "{decode}"
+    );
+    let free = s.lines().filter(|l| l.contains(" free")).count();
+    assert!(free >= 2, "{s}");
+    // The compact layout too.
+    let small = render(&app, 80, 24);
+    assert!(
+        small.contains("Slots (4: 1 busy, 1 warm, 2 free)"),
+        "{small}"
+    );
+    assert!(small.contains("#12"), "{small}");
+    // Narrow: the bar, TTFT, prompt and rate go; the context count, gen and age stay.
+    let row = small.lines().find(|l| l.contains("#12")).unwrap();
+    assert!(
+        row.contains("6.1K") && row.contains("212") && row.contains("4s"),
+        "{row}"
+    );
+    assert!(small.contains("queued: 0"), "{small}");
+}
+
+#[test]
+fn replicas_number_their_slots_and_queued_requests_show() {
+    let app = app_with(
+        |t| {
+            let mut s = slotted(t);
+            s.slots[2] = SlotSnap {
+                request: Some(13),
+                context_tokens: 900,
+                prompt_tokens: Some(900),
+                generated: Some(0),
+                age_ms: Some(300),
+                ..slot(1, 0, "prefill")
+            };
+            s.slots[3] = slot(1, 1, "free");
+            s.engine.waiting = 2;
+            s
+        },
+        1,
+    );
+    let s = render(&app, 200, 60);
+    for want in [
+        "Slots (4 in 2 replicas: 2 busy, 1 warm, 1 free)",
+        "r0:0",
+        "r1:0",
+        "prefill",
+        "#13",
+        "queued: 2",
+    ] {
+        assert!(s.contains(want), "missing {want:?} in\n{s}");
+    }
+}
+
+#[test]
+fn an_older_server_without_slots_keeps_the_request_rows() {
+    // ac922's snapshot has no slots: the request table, and warm n/a.
+    let s = render(&app_with(ac922, 2), 200, 60);
+    assert!(s.contains("Slots"), "{s}");
+    assert!(s.contains("queued"), "{s}");
+    assert!(s.contains("warm n/a"), "{s}");
+}
+
+#[test]
+fn a_gpu_without_gpm_gets_an_estimated_memory_dial() {
+    // An RTX 4090: no GPM, not unified. The dial shows Legion's bytes over the peak, NVML's
+    // busy share only as a note.
+    let app = app_with(pcie, 2);
+    let dials = app.memory_dials();
+    assert_eq!(dials.len(), 1);
+    assert_eq!(dials[0].title, "GPU0 memory (est. model bytes)");
+    assert_eq!(dials[0].measured, None);
+    assert!(dials[0].full_scale.is_some());
+    assert!(dials[0].note.as_deref().unwrap().ends_with("% of time"));
+    let s = render(&app, 200, 60);
+    assert!(s.contains("GPU0 memory (est. model bytes)"), "{s}");
+    assert!(!s.contains("no gauge"), "{s}");
+}
+
+// ---- measured intervals (#1390) and mixed load on one Spark (#1391) ----
+
+/// One V100 whose CPU link moves a steady 50 GB/s of its 75. The sampler takes 410 ms a round (250 ms
+/// apart, plus NVML's own time for four GPUs), the snapshots come every 250 ms.
+fn slow_sampler(t: f64, clock: bool) -> Snapshot {
+    let mut s = ac922(t);
+    s.gpus.truncate(1);
+    let read = (t / 0.41).floor() * 0.41;
+    s.gpus[0].sampled_s = clock.then_some(read);
+    s.gpus[0].links[0].rx_bytes = Some(50e9 * read);
+    s
+}
+
+#[test]
+fn a_link_rate_goes_over_the_samplers_own_time() {
+    let run = |clock: bool| {
+        let mut app = App::new("x", Conn::Local);
+        let mut seen = Vec::new();
+        for i in 0..=80 {
+            app.push_snapshot(slow_sampler(f64::from(i) * 0.25, clock));
+            if i > 2 {
+                seen.push(app.links()[0].rx.unwrap());
+            }
+        }
+        (seen, app.links()[0].rx_max.unwrap())
+    };
+    let (seen, max) = run(true);
+    assert!(seen.iter().all(|&v| close(v, 50.0)), "{seen:?}");
+    assert!(close(max, 50.0), "{max}");
+    // Over the snapshots' interval (an older server, without the sampler's clock) the same
+    // traffic reads 0 or 82 GB/s, above the link's 75.
+    let (seen, max) = run(false);
+    assert!(seen.contains(&0.0) && max > 75.0, "{max}");
+}
+
+#[test]
+fn a_restarted_sampler_and_a_new_gpu_read_zero_not_a_spike() {
+    let mut app = App::new("x", Conn::Local);
+    let at = |t: f64, clock: f64, rx: f64| {
+        let mut s = slow_sampler(t, true);
+        s.gpus[0].sampled_s = Some(clock);
+        s.gpus[0].links[0].rx_bytes = Some(rx);
+        s
+    };
+    app.push_snapshot(at(100.0, 60.0, 900e9));
+    app.push_snapshot(at(100.25, 60.25, 910e9));
+    assert!(close(app.links()[0].rx.unwrap(), 40.0));
+    // It stopped with no client left and started again from 0.
+    app.push_snapshot(at(200.0, 0.0, 0.0));
+    assert_eq!(app.links()[0].rx, Some(0.0));
+    app.push_snapshot(at(200.25, 0.5, 10e9));
+    assert!(close(app.links()[0].rx.unwrap(), 20.0));
+    assert!(close(app.links()[0].rx_max.unwrap(), 40.0));
+}
+
+/// The recorded DGX Spark (2026-12-12, Flash-Next NVFP4, 16 slots): 12 sequences decode next to
+/// a 39K prompt, so every step takes 1.85 s and everything it did is counted when it ends.
+const STEP_S: f64 = 1.85;
+
+fn spark_mixed(t: f64) -> Snapshot {
+    let steps = (t / STEP_S).floor();
+    let n = steps as u64;
+    let mut s = gb10(t);
+    s.header.tp = 0;
+    s.header.devices = vec!["CUDA0 NVIDIA GB10".into()];
+    s.header.ctx_size = 262_144;
+    s.header.max_seqs = 16;
+    s.header.spec_k = 0;
+    s.header.version = "0.1.0 (33da1d06f, ggml a05c9922, cuda on)".into();
+    s.network = None;
+    s.engine = EngineSnap {
+        running: 13,
+        prefilling: 1,
+        decoding: 12,
+        prompt_tokens: 2048 * n,
+        generated_tokens: 27 * n,
+        steps: n,
+        spec: SpecSnap {
+            drafted: 36 * n,
+            accepted: 15 * n,
+            steps: 12 * n,
+            mean_k: 8.0,
+            by_position: Vec::new(),
+        },
+        prefill: PhaseBytes {
+            device: 670_000_000_000 * n,
+            seconds: STEP_S * steps,
+            steps: n,
+            ..PhaseBytes::default()
+        },
+        step_phases: [
+            ("exec", 1_805_624u64),
+            ("sample", 1388),
+            ("device", 42_429),
+            ("loop", 2209),
+        ]
+        .map(|(name, us)| PhaseTime {
+            name: name.into(),
+            us: us * n,
+        })
+        .to_vec(),
+        ..EngineSnap::default()
+    };
+    let g = &mut s.gpus[0];
+    g.sampled_s = Some(t);
+    g.links[0].full_scale_gb_s = Some(344.8);
+    g.links[0].legion_rx_bytes = 0.0;
+    g.memory.gpm_dram_pct = None;
+    g.memory.legion_bytes = 670_000_000_000 * n;
+    g.memory.legion_seconds = STEP_S * steps;
+    s.slots = (0..16)
+        .map(|i| match i {
+            0..=11 => SlotSnap {
+                request: Some(u64::from(i) + 1),
+                prompt_tokens: Some(80),
+                generated: Some(2000),
+                context_tokens: 2080,
+                ..slot(0, i, "decode")
+            },
+            12 => SlotSnap {
+                request: Some(18),
+                prompt_tokens: Some(39_551),
+                generated: Some(0),
+                context_tokens: 20_480,
+                ..slot(0, i, "prefill")
+            },
+            _ => slot(0, i, "free"),
+        })
+        .collect();
+    s
+}
+
+#[test]
+fn decode_next_to_a_long_prompt_keeps_its_rate_between_steps() {
+    let mut app = App::new("x", Conn::Local);
+    let mut seen = Vec::new();
+    // Attached 1 s into a step.
+    for i in 0..=80 {
+        app.push_snapshot(spark_mixed(1.0 + f64::from(i) * 0.25));
+        seen.push(app.decode.tok_s);
+    }
+    // 27 tokens a step of 1.85 s: 14.6 tok/s. The first landing (at 2.0 s) only starts the
+    // clock; from the second (3.75 s) on every frame is within a snapshot's interval of it.
+    assert!(seen[..11].iter().all(|&v| v == 0.0), "{seen:?}");
+    let want = 27.0 / STEP_S;
+    for v in &seen[11..] {
+        assert!((v / want - 1.0).abs() < 0.15, "{v} of {want}: {seen:?}");
+    }
+    assert!(app.max(PeakOf::Decode).unwrap() < want * 1.15);
+}
+
+#[test]
+fn a_decode_stall_pulls_the_rate_down_and_idle_reads_zero() {
+    let mut app = App::new("x", Conn::Local);
+    let at = |t: f64, generated: u64, decoding: u32| {
+        let mut s = ac922(t);
+        s.engine.generated_tokens = generated;
+        s.engine.decoding = decoding;
+        s
+    };
+    for i in 0..=8u32 {
+        app.push_snapshot(at(f64::from(i) * 0.25, 25 * u64::from(i), 2));
+    }
+    assert!(close(app.decode.tok_s, 100.0));
+    // 100 tokens over the last second; nothing for a second more: the same. Then it falls.
+    app.push_snapshot(at(3.0, 200, 2));
+    assert!(close(app.decode.tok_s, 100.0));
+    app.push_snapshot(at(6.0, 200, 2));
+    assert!(close(app.decode.tok_s, 25.0));
+    app.push_snapshot(at(6.25, 200, 0));
+    assert_eq!(app.decode.tok_s, 0.0);
+    // The next request's first tokens count from the last idle snapshot, not from the stall.
+    app.push_snapshot(at(6.5, 225, 1));
+    assert!(close(app.decode.tok_s, 100.0));
+}
+
+#[test]
+fn step_times_and_model_bytes_hold_while_a_long_step_runs() {
+    let mut app = App::new("x", Conn::Connected);
+    app.push_snapshot(spark_mixed(20.0));
+    app.push_snapshot(spark_mixed(20.25));
+    let s = render(&app, 160, 50);
+    // Inside the first step seen: steps were timed, none since we looked.
+    assert!(s.contains("waiting for the next step to end"), "{s}");
+    for i in 2..=16 {
+        app.push_snapshot(spark_mixed(20.0 + f64::from(i) * 0.25));
+    }
+    for i in 17..=40 {
+        app.push_snapshot(spark_mixed(20.0 + f64::from(i) * 0.25));
+        let s = render(&app, 160, 50);
+        assert!(s.contains("step 1805624  draft+verify 42429"), "{i}:\n{s}");
+        // 670 GB of model bytes over the step's 1.85 s, not over the 250 ms it landed in.
+        assert!(s.contains("model 362 pk 362 max 362"), "{i}:\n{s}");
+        assert!(s.contains("GPU0 memory (model bytes)"), "{i}:\n{s}");
+        // What the steps drafted, not the policy's cap.
+        assert!(s.contains("(mean 3.0)"), "{i}:\n{s}");
+    }
+    // Nothing runs any more: no model bytes move. The last step's times stay.
+    let mut idle = spark_mixed(30.0);
+    idle.uptime_s = 30.25;
+    idle.engine.running = 0;
+    app.push_snapshot(spark_mixed(30.0));
+    app.push_snapshot(idle);
+    assert_eq!(app.memory_dials()[0].legion, 0.0);
+    assert!(render(&app, 160, 50).contains("step 1805624"));
+}
+
+#[test]
+fn a_server_that_timed_no_step_says_so() {
+    let mut app = App::new("x", Conn::Connected);
+    for t in [0.0, 0.25] {
+        app.push_snapshot(spark_mixed(t));
+    }
+    assert!(render(&app, 160, 50).contains("no steps timed yet"));
+}
+
+#[test]
+fn silent_links_give_their_rows_to_the_requests() {
+    let app = app_with(spark_mixed, 5);
+    assert!(ui::links_silent(&app));
+    let s = render(&app, 160, 50);
+    // All 16 slots, the long prompt's included, and still the links' reason and the dial.
+    for i in (1..=12).chain([18]) {
+        assert!(s.contains(&format!("#{i} ")), "#{i} in\n{s}");
+    }
+    assert_eq!(s.lines().filter(|l| l.contains(" free ")).count(), 3, "{s}");
+    for want in ["39,551", "no C2C counter", "GPU0 memory (model bytes)"] {
+        assert!(s.contains(want), "missing {want:?} in\n{s}");
+    }
+    assert!(!s.contains("not shown"), "{s}");
+    // Too narrow for both: the dial. Tab to the links brings their full row back.
+    let s = render(&app, 120, 46);
+    assert!(s.contains("GPU0 memory (model bytes)"), "{s}");
+    assert!(!s.contains("no C2C counter"), "{s}");
+    let mut app = app;
+    app.focus = Panel::Links;
+    assert!(render(&app, 120, 46).contains("no C2C counter"));
+    // A counter, Legion's bytes on the link or a second Spark: the usual rows.
+    assert!(!ui::links_silent(&app_with(gb10, 2)));
+    assert!(!ui::links_silent(&app_with(pcie, 2)));
+    let host_tier = |t: f64| {
+        let mut s = spark_mixed(t);
+        s.gpus[0].links[0].legion_rx_bytes = 1e9;
+        s
+    };
+    assert!(!ui::links_silent(&app_with(host_tier, 2)));
+    assert!(!ui::links_silent(&App::new("x", Conn::Local)));
+}
+
+#[test]
+fn slots_that_do_not_fit_leave_the_long_prompt_on_top() {
+    let s = spark_mixed(20.0);
+    let order = |rows: usize| -> Vec<u32> {
+        ui::slots_by_need(&s.slots, rows)
+            .iter()
+            .map(|x| x.slot)
+            .collect()
+    };
+    assert_eq!(order(16), (0..16).collect::<Vec<u32>>());
+    let short = order(10);
+    assert_eq!(short[..3], [12, 0, 1]);
+    assert_eq!(short[13..], [13, 14, 15]);
+    // The compact layout: the prompt on the first row, and what is missing under the table.
+    let app = app_with(spark_mixed, 5);
+    let small = render(&app, 100, 30);
+    let (_, first) = find(&small, "slot state").unwrap();
+    let row = small.lines().nth(usize::from(first) + 1).unwrap();
+    assert!(row.contains("#18"), "{small}");
+    assert!(small.contains(" not shown ("), "{small}");
+}
+
+#[test]
+fn the_header_keeps_the_version_on_a_narrow_terminal() {
+    assert_eq!(
+        ui::short_version("0.1.0 (33da1d06f, ggml a05c9922, cuda on)"),
+        "0.1.0 (33da1d06f)"
+    );
+    assert_eq!(ui::short_version("0.0.0-test"), "0.0.0-test");
+    let app = app_with(spark_mixed, 3);
+    let line = |w: u16, h: u16| render(&app, w, h).lines().nth(1).unwrap().to_string();
+    assert!(line(160, 50).contains("[CUDA0 NVIDIA GB10]"));
+    assert!(line(160, 50).contains("0.1.0 (33da1d06f, ggml a05c9922, cuda on)"));
+    let at100 = line(100, 30);
+    assert!(at100.contains("[CUDA0 NVIDIA GB10]") && at100.contains("0.1.0 (33da1d06f)"));
+    let at80 = line(80, 24);
+    assert!(at80.contains("0.1.0 (33da1d06f)") && !at80.contains("GB10"));
+}
+
+#[test]
+fn token_gaps_share_a_step_out_over_its_tokens() {
+    use super::latency::TokenGaps;
+    let mut g = TokenGaps::default();
+    // The first output's own burst belongs to the TTFT.
+    assert_eq!(g.push(0.000_02), None);
+    // A step of 290 ms brings three tokens, the next 200 ms one.
+    assert_eq!(g.push(0.29), None);
+    assert_eq!(g.push(0.000_05), None);
+    assert_eq!(g.push(0.000_05), None);
+    let (s, n) = g.push(0.2).unwrap();
+    assert!((s - 0.2901 / 3.0).abs() < 1e-9 && n == 3, "{s} {n}");
+    let (s, n) = g.take().unwrap();
+    assert!((s - 0.2).abs() < 1e-9 && n == 1);
+    assert_eq!(g.take(), None);
+    // An engine that really makes a token every 0.5 ms still reports.
+    let mut g = TokenGaps::default();
+    let got: Vec<_> = (0..200).filter_map(|_| g.push(0.0005)).collect();
+    assert!(!got.is_empty() && got.iter().all(|&(s, _)| (s - 0.0005).abs() < 1e-9));
 }

@@ -5,8 +5,9 @@ pub(super) struct AdaptiveSettings {
     /// Use fixed speculative depth, disabling acceptance adaptation and the batch gate.
     #[arg(long)]
     pub spec_fixed: bool,
-    /// Disable speculative drafts at this many decoding sequences or more. Not given: 8, and 11
-    /// for a Muse Glimmer target's DFlash drafter with --spec-draft-one-pass on (its default)
+    /// Disable speculative drafts at this many decoding sequences or more. Not given: 8, 2 for
+    /// NemoChonk's MTP head (at every batch size from 2: on 2 V100s its drafts lost at 4 and 16
+    /// users), and 11 for a Muse Glimmer target's DFlash drafter with --spec-draft-one-pass on (its default)
     /// on one integrated GPU: one GB10 decoded 8 users 94.7 -> 108.6 tok/s, 9 users 91.7 ->
     /// 106.7 and 10 users 100.2 -> 111.3 against no drafting (gated at 8, 8 and 9 users had
     /// 92.6 and 89.9). At this many or more, drafters following acceptance still draft up to
@@ -114,13 +115,14 @@ pub(super) struct AdaptiveSettings {
     pub spec_block_window: bool,
     /// `--spec mtp` and block drafters without --spec-fixed: the most rows a verify step takes
     /// (each drafting sequence's token and its drafts). The depth policy drafts less at large
-    /// batches to stay within it, and nothing once a row per sequence fills it. 0 (default): no
-    /// cap. Try 63 on V100s with --spec-gate-cost-model off: from 64 rows ggml runs quantized
-    /// matmuls and the output head as cuBLAS F16 GEMMs over F16 copies of the weights (2.6 GiB
-    /// per GPU for Gemma 4's head, taken from the cache). Greedy text moves as with any depth
+    /// batches to stay within it, and nothing once a row per sequence fills it. 0: no cap, the
+    /// default except for Muse Glimmer's DFlash drafter with `--tp 2` on V100s: 63 there where the
+    /// sequences' blocks would reach 64. Try 63 on V100s with --spec-gate-cost-model off: from 64
+    /// rows ggml runs quantized matmuls and the output head as cuBLAS F16 GEMMs over F16 copies of
+    /// the weights (2.6 GiB per GPU for Gemma 4's head, taken from the cache). Greedy text moves as with any depth
     /// change; --deterministic and --spec-fixed ignore it.
-    #[arg(long, default_value_t = 0, value_name = "ROWS")]
-    pub spec_max_rows: usize,
+    #[arg(long, value_name = "ROWS")]
+    pub spec_max_rows: Option<usize>,
     /// Minimum expected acceptance probability of the last draft, in (0, 1) (drafters other
     /// than `--spec mtp`, whose depth follows measured costs).
     #[arg(long, default_value_t = 0.5, value_parser = probability)]

@@ -473,7 +473,7 @@ fn cuda_wide_matches_ggml_f32_bits() {
         .expect("no GPU device")
         .init()
         .unwrap();
-    if !device_supported() {
+    if !wide_supported() {
         eprintln!("dense_mv: not supported on this GPU, skipped");
         return;
     }
@@ -597,4 +597,26 @@ fn wide_chain_needs_cublas_bf16_compute() {
     assert!(cublas_type_bf16(Some("BF16")));
     assert!(!cublas_type_bf16(Some("f32")));
     assert!(!cublas_type_bf16(Some("f16")));
+}
+
+/// In a wide verify step's graph every wide chain sums in one order (#1394, Greptile on PR
+/// #546): the output projection at 34 tokens keeps cuBLAS's slices of 768 elsewhere, and both
+/// the single and the joined launches read the same order.
+#[test]
+fn invariant_builds_take_one_chain_order() {
+    assert_eq!(chain_order(6144, 2560, 34).kslice, 768);
+    assert_eq!(chain_order(6144, 2560, 26).kslice, 0);
+    let _g = crate::model::core::verify_inv::mark(true);
+    for n in [17, 26, 34, 48] {
+        assert_eq!(
+            chain_order(6144, 2560, n),
+            WideOrder::default(),
+            "{n} tokens"
+        );
+        assert_eq!(
+            chain_order(2048, 8192, n),
+            WideOrder::default(),
+            "{n} tokens"
+        );
+    }
 }

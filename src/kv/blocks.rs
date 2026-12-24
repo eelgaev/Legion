@@ -117,6 +117,24 @@ impl BlockPool {
             .collect()
     }
 
+    /// The free blocks from `fast` on that can be handed out, ascending.
+    pub fn slow_free(&self) -> Vec<u32> {
+        let mut out: Vec<u32> = self.free_slow.iter().map(|b| b.0).collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// Allocates the free block `b` from `fast` on, with a reference count of one: a cached
+    /// block's new place ([`super::radix::RadixCache::rename`]). False if it cannot be handed out.
+    pub fn take_slow(&mut self, b: BlockId) -> bool {
+        let Some(i) = self.free_slow.iter().position(|&x| x == b) else {
+            return false;
+        };
+        self.free_slow.remove(i);
+        self.ref_counts[b.0 as usize] = 1;
+        true
+    }
+
     pub fn block_size(&self) -> u32 {
         self.block_size
     }
@@ -250,6 +268,13 @@ impl BlockPool {
         }
     }
 
+    /// Whether freeing `b` makes it [`Self::allocatable`] ([`Self::decref`]): a slotted pool's
+    /// block, or one below the fast blocks' end or the slow limit (one past the limit waits for
+    /// the limit to rise).
+    pub fn frees_allocatable(&self, b: BlockId) -> bool {
+        self.slot_blocks > 0 || b.0 < self.fast || b.0 < self.slow_limit
+    }
+
     pub fn ref_count(&self, b: BlockId) -> u32 {
         self.ref_counts[b.0 as usize]
     }
@@ -282,8 +307,22 @@ impl BlockTable {
         }
     }
 
+    /// Adds freshly allocated blocks that one reference each, all full: the cold
+    /// tier hands back the blocks it filled from disk as if they had been computed.
+    pub fn extend_owned(&mut self, blocks: &[BlockId], block_size: u32) {
+        self.blocks.extend(blocks.iter().copied());
+        self.num_tokens += blocks.len() as u32 * block_size;
+    }
+
     pub fn blocks(&self) -> &[BlockId] {
         &self.blocks
+    }
+
+    /// Puts `block`, whose one reference the table takes over, in the last block's place and
+    /// gives that one's reference back: the caller copied its contents.
+    pub fn replace_last(&mut self, pool: &mut BlockPool, block: BlockId) {
+        let last = self.blocks.last_mut().expect("a table with blocks");
+        pool.decref(std::mem::replace(last, block));
     }
 
     pub fn num_tokens(&self) -> u32 {

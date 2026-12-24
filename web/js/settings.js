@@ -35,6 +35,7 @@ export const DEFAULTS = {
   scanlines: "off", // off | on: CRT scanlines over the page
   font: "system", // system | terminal: monospace terminal lettering everywhere
   apiKey: "",
+  adminKey: "", // the server's --admin-key, read by the dashboard streams
 };
 
 // Inclusive bounds for the number fields; integer: whole numbers only.
@@ -79,6 +80,7 @@ const CONTROLS = {
   scanlines: "#s-scanlines",
   font: "#s-font",
   apiKey: "#s-api-key",
+  adminKey: "#s-admin-key",
 };
 
 // Persisted JSON merged over the defaults; anything broken or unknown falls back.

@@ -3,13 +3,15 @@
 //! The same blocks, the same reads and writes: a layout for a later lend of a pool's unused
 //! tail to the expert cache.
 
+use std::time::{Duration, Instant};
+
 use super::{LoadError, cuda_index, layout};
 use crate::engine::saved_states::SavedStates;
 use crate::ggml::BufferType;
 use crate::kv::radix::RadixCache;
 use crate::kv::{BlockId, BlockPool};
 use crate::model::core::{Executor, KV_BLOCK};
-use crate::residency::kv_vmm::{held_pieces, lend_range};
+use crate::residency::kv_vmm::{UnmapTimes, held_pieces, lend_range};
 
 #[cfg(test)]
 mod tests;
@@ -81,6 +83,10 @@ pub(super) struct KvLend {
     /// The most host bytes the pieces holding blocks in use may take while the tail is lent
     /// ([`default_host_budget`]; 0 where the GPUs cannot map host memory: they are evicted).
     pub(super) host_budget: usize,
+    /// Lends of this process that keep pieces in host memory, each up to its own
+    /// [`Self::host_budget`]: 2 for the ranks of a GPU pair (`--tp 2`), whose pieces the process
+    /// counts together, else 1.
+    lends: usize,
     /// Host bytes the pieces of the last shrink kept (0 while grown).
     pub(super) host_held: usize,
     /// Whether the GPUs can map host memory into the pools: then a grow with no VRAM left
@@ -100,6 +106,9 @@ pub(super) struct KvLend {
     /// Per stage: `--keep-vram-free` on its GPU (discrete GPUs only, else 0; #1399), which a
     /// grow never maps the tail into ([`grow_bounds`]).
     vram_reserve: Vec<usize>,
+    /// [`Self::dry`]: the pools keep all their memory; a shrink overwrites what it would have
+    /// unmapped, the blocks listed here, and a grow zeroes them as new memory is.
+    dry: Option<Vec<usize>>,
 }
 
 /// The first device of `need` (`(CUDA index, bytes to map, --keep-vram-free)`) whose free VRAM
@@ -204,15 +213,24 @@ pub(super) fn default_host_budget(lent: usize, available: u64) -> usize {
     lent.min(usize::try_from(available / 8).unwrap_or(usize::MAX))
 }
 
+/// The most bytes of host pieces the process may hold while each of its `lends` lends keeps up
+/// to `budget`.
+pub(super) fn host_cap(budget: usize, lends: usize) -> usize {
+    budget.saturating_mul(lends.max(1))
+}
+
 /// Tokens of the KV pool that keep VRAM under the bounded host expert tier (#37): the rest
 /// is lent to the VRAM expert cache until the sequences hold more than this together.
 pub(super) const KEEP_TIER: usize = 8192;
+
+/// A return of the tail that takes this long logs where the time went ([`KvLend::shrink`]).
+const SLOW_SHRINK: Duration = Duration::from_secs(1);
 
 /// How long the bounded host tier's mapped tail waits, after the last decoding sequence on
 /// it, while a cached chat still holds a block of it, before it is lent again: the next turn
 /// of a long chat maps nothing (mapping it again lends and restores the whole expert cache,
 /// most of a second before the first token).
-pub(super) const TIER_HOLD: std::time::Duration = std::time::Duration::from_secs(300);
+pub(super) const TIER_HOLD: Duration = Duration::from_secs(300);
 
 /// Whether the KV pool's tail is lent to the expert cache with no flag for the bounded host
 /// tier (`tier`: this load has one): `--kv-vmm` / `--no-kv-vmm` not given (`asked`), the VRAM
@@ -232,8 +250,21 @@ pub(super) fn tier_default(
 /// Whether the bounded host tier's mapped tail stays mapped though no decoding sequence
 /// holds a block of it: a cached chat does (`in_use`) and one decoded on it less than
 /// [`TIER_HOLD`] ago (`idle`). Nothing cached on it: it is lent again at once.
-pub(super) fn tier_holds(tier: bool, in_use: bool, idle: std::time::Duration) -> bool {
+pub(super) fn tier_holds(tier: bool, in_use: bool, idle: Duration) -> bool {
     tier && in_use && idle < TIER_HOLD
+}
+
+/// Whether the bounded host tier's lend makes room for `need` more blocks by evicting cached
+/// chats rather than mapping more of the KV pools' tail (#1232): once part of the tail is
+/// mapped (`grown`), when the blocks only cached chats hold (`cached`) and the `allocatable`
+/// ones cover `need`. Cached chats then keep the mapped tail but never make it grow: on a
+/// 4090, batches of new 4K prompts each mapped more of it for the last batch's cached
+/// replies, until all of it was (1.4 GB of the expert cache) and C=4 decode fell from ~300
+/// to ~160-230 tok/s. When the tail must grow anyway (the sequences need more than the
+/// cached chats free) or nothing is mapped yet, nothing is evicted, as before: reading a
+/// chat again costs seconds.
+pub(super) fn tier_evicts(grown: bool, need: usize, allocatable: usize, cached: usize) -> bool {
+    grown && need <= allocatable.saturating_add(cached)
 }
 
 /// The blocks the running sequences will still take for the bounded host tier's lend: per
@@ -357,6 +388,16 @@ pub(super) fn fit_host<S>(
     }
 }
 
+/// How many of `n` blocks to move to the tail before a shrink (#1451): all of them when their
+/// host copy (`bytes` of the first so many, with what is there already) fits `budget`, else
+/// half as many until it does.
+pub(super) fn movable(mut n: usize, budget: usize, bytes: impl Fn(usize) -> usize) -> usize {
+    while n > 0 && bytes(n) > budget {
+        n /= 2;
+    }
+    n
+}
+
 /// One eviction for [`fit_host`]: drops a holder of a block from `first` on. The least
 /// recently used radix entry holding one (or under one); else every saved state whose tail
 /// block is one (a chat resumes from it only with its full blocks, which go first); else a
@@ -379,7 +420,61 @@ pub(super) fn evict_tail_holder(
     !tails.is_empty() || warm(pool)
 }
 
+/// Sets every byte of `blocks` in the stages' pools to `value`.
+fn dry_fill(exec: &Executor, blocks: &[usize], value: u8) {
+    for t in exec.kv_block_tensors().into_iter().flatten() {
+        let bytes = KV_BLOCK * t.nb()[1];
+        for b in blocks {
+            t.memset(b * bytes, bytes, value);
+        }
+    }
+}
+
 impl KvLend {
+    /// The lend's bookkeeping alone, for tests without a GPU ([`super::LmConfig::kv_lend_dry`]):
+    /// blocks `keep..n_blocks` stay in the pools' memory, but the block pool hands them out as
+    /// under a real lend, and a shrink fills those no host piece keeps with NaNs, so a read of
+    /// one shows. A piece is one block; every held block fits the host budget. `None` when
+    /// `keep` covers the pool.
+    pub(super) fn dry(exec: &Executor, keep: usize, n_blocks: usize) -> Option<Self> {
+        if keep >= n_blocks {
+            return None;
+        }
+        let mut lend = Self {
+            keep,
+            n_blocks,
+            grown: true,
+            leave: Vec::new(),
+            tails: vec![Tail {
+                row: 1,
+                pieces: (keep..n_blocks).map(|b| (b * KV_BLOCK, KV_BLOCK)).collect(),
+            }],
+            host_budget: usize::MAX,
+            host_held: 0,
+            host_ok: true,
+            partial: false,
+            mapped: n_blocks,
+            stages: Vec::new(),
+            vram_reserve: Vec::new(),
+            lends: 1,
+            dry: Some(Vec::new()),
+        };
+        lend.dry_unmap(exec, None);
+        Some(lend)
+    }
+
+    /// [`Self::unmap`] of a [`Self::dry`] lend.
+    fn dry_unmap(&mut self, exec: &Executor, host: Option<&HostPlan>) {
+        self.grown = false;
+        self.mapped = self.keep;
+        let kept = host.and_then(|h| h.offsets.first()).map_or(&[][..], |o| o);
+        let gone: Vec<usize> = (self.keep..self.n_blocks)
+            .filter(|b| !kept.contains(&(b * KV_BLOCK)))
+            .collect();
+        dry_fill(exec, &gone, 0xff);
+        self.dry = Some(gone);
+    }
+
     /// Gives back the memory of every stage's blocks past `keep` (of `n_blocks`) at load,
     /// before the expert cache is sized. Per stage: the bytes given back. `None` when nothing
     /// would be (`keep` covers the pool, or the pools are not `--kv-vmm` ones).
@@ -387,7 +482,8 @@ impl KvLend {
     /// into the pools).
     ///
     /// `partial` (the bounded host tier, #37): a sequence past `keep` maps only the pieces
-    /// the blocks it needs are in ([`Self::grow`]).
+    /// the blocks it needs are in ([`Self::grow`]). `lends`: see [`Self::lends`].
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn at_load(
         exec: &Executor,
         layout: &layout::Layout,
@@ -395,6 +491,7 @@ impl KvLend {
         n_blocks: usize,
         partial: bool,
         keep_vram_free: usize,
+        lends: usize,
     ) -> Result<Option<(Self, Vec<usize>)>, LoadError> {
         if keep >= n_blocks {
             return Ok(None);
@@ -406,6 +503,7 @@ impl KvLend {
             leave: Vec::new(),
             tails: Vec::new(),
             host_budget: 0,
+            lends,
             host_held: 0,
             host_ok: false,
             partial,
@@ -414,8 +512,9 @@ impl KvLend {
             vram_reserve: (layout.stages.iter())
                 .map(|(d, _)| d.map_or(0, |d| super::reserve_on(d.kind(), keep_vram_free)))
                 .collect(),
+            dry: None,
         };
-        let (bytes, tails) = lend
+        let (bytes, tails, _) = lend
             .unmap(exec, None)
             .map_err(|e| LoadError::Device(format!("--kv-vmm-keep: {e}")))?;
         if bytes.iter().sum::<usize>() == 0 {
@@ -475,6 +574,12 @@ impl KvLend {
             .collect()
     }
 
+    /// What two ranks that lend the same tail have in common: the blocks kept, and whether a grow
+    /// may map part of the rest.
+    pub(super) fn shape(&self) -> (usize, bool) {
+        (self.keep, self.partial)
+    }
+
     /// Whether every block of the pools has memory behind it (no grow maps more).
     pub(super) fn full(&self) -> bool {
         self.grown && self.mapped >= self.n_blocks
@@ -497,12 +602,16 @@ impl KvLend {
     }
 
     /// Unmaps every stage's blocks past `keep`, keeping `host`'s pieces in host memory. Per
-    /// stage: the VRAM bytes given back; per tensor: its lent pieces.
+    /// stage: the VRAM bytes given back; per tensor: its lent pieces; and where the time went.
     fn unmap(
         &mut self,
         exec: &Executor,
         host: Option<&HostPlan>,
-    ) -> Result<(Vec<usize>, Vec<Tail>), String> {
+    ) -> Result<(Vec<usize>, Vec<Tail>, UnmapTimes), String> {
+        if self.dry.is_some() {
+            self.dry_unmap(exec, host);
+            return Ok((Vec::new(), Vec::new(), UnmapTimes::default()));
+        }
         // Even if a piece fails: the next grow maps whatever is unmapped, and the block pool
         // hands out nothing past `keep` until then.
         self.grown = false;
@@ -511,6 +620,7 @@ impl KvLend {
             s.2 = 0;
         }
         let mut tails = Vec::new();
+        let mut times = UnmapTimes::default();
         let mut k = 0;
         let mut bytes = Vec::new();
         for tensors in exec.kv_block_tensors() {
@@ -521,7 +631,9 @@ impl KvLend {
                 let keep = host
                     .and_then(|h| h.offsets.get(k))
                     .map_or(&[][..], |o| &o[..]);
-                let pieces = unmap(t, from, to, keep, self.host_budget)?;
+                let (pieces, took) =
+                    unmap(t, from, to, keep, host_cap(self.host_budget, self.lends))?;
+                times.add(&took);
                 sum += pieces.iter().map(|p| p.1).sum::<usize>();
                 tails.push(Tail { row, pieces });
                 k += 1;
@@ -530,7 +642,7 @@ impl KvLend {
         }
         self.grown = false;
         self.leave = self.leave_now();
-        Ok((bytes, tails))
+        Ok((bytes, tails, times))
     }
 
     /// Maps the blocks past `keep` again: zeroed, or with the bytes a shrink kept in host
@@ -553,6 +665,11 @@ impl KvLend {
         reserve: usize,
         blocks: usize,
     ) -> Result<(usize, usize, usize), String> {
+        if let Some(gone) = &mut self.dry {
+            dry_fill(exec, &std::mem::take(gone), 0);
+            (self.grown, self.mapped, self.host_held) = (true, self.n_blocks, 0);
+            return Ok((0, 0, 0));
+        }
         let blocks = if self.partial {
             blocks.clamp(self.keep, self.n_blocks)
         } else {
@@ -628,6 +745,14 @@ impl KvLend {
         Ok((bytes, restored, host))
     }
 
+    /// Counts none of the blocks past `keep` as mapped, whatever is: after a shrink that failed
+    /// on this rank or another. The next [`Self::grow`] maps those that are not.
+    pub(super) fn unsure(&mut self) {
+        self.grown = false;
+        self.mapped = self.keep;
+        self.leave = self.leave_now();
+    }
+
     /// Unmaps the blocks past `keep` again once no step runs: none of them may be in use but
     /// those in `host`'s pieces, which stay in host memory (#1196). Returns the VRAM bytes
     /// given back.
@@ -636,8 +761,27 @@ impl KvLend {
         exec: &mut Executor,
         host: Option<&HostPlan>,
     ) -> Result<usize, String> {
+        let t = Instant::now();
         exec.quiesce().map_err(|e| e.to_string())?;
-        let (bytes, _) = self.unmap(exec, host)?;
+        let quiesce = t.elapsed();
+        let (bytes, _, times) = self.unmap(exec, host)?;
+        if t.elapsed() >= SLOW_SHRINK {
+            let ms = |d: Duration| d.as_secs_f64() * 1e3;
+            tracing::info!(
+                devices = ?self.stages.iter().filter_map(|s| s.0).collect::<Vec<_>>(),
+                ms = ms(t.elapsed()),
+                steps_ms = ms(quiesce),
+                gpu_ms = ms(times.gpu),
+                pin_ms = ms(times.pin),
+                pinned_mib = times.pinned >> 20,
+                copy_ms = ms(times.copy),
+                map_ms = ms(times.map),
+                "a slow return of the KV pools' tail: the time went to the last steps and their \
+                 expert cache work (steps_ms), to what the GPU still had queued (gpu_ms), to \
+                 pinning new host memory (pin_ms), to copying the chats there (copy_ms) and to \
+                 changing the mappings (map_ms)"
+            );
+        }
         self.host_held = host.map_or(0, |h| h.bytes);
         Ok(bytes.iter().sum())
     }
@@ -650,7 +794,7 @@ fn unmap(
     to: usize,
     host: &[usize],
     budget: usize,
-) -> Result<Vec<(usize, usize)>, String> {
+) -> Result<(Vec<(usize, usize)>, UnmapTimes), String> {
     crate::residency::cuda::kv_vmm_unmap(t, from, to, host, budget)
 }
 
@@ -661,8 +805,8 @@ fn unmap(
     _: usize,
     _: &[usize],
     _: usize,
-) -> Result<Vec<(usize, usize)>, String> {
-    Ok(Vec::new())
+) -> Result<(Vec<(usize, usize)>, UnmapTimes), String> {
+    Ok(Default::default())
 }
 
 #[cfg(feature = "cuda")]

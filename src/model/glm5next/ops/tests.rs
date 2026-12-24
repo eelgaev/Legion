@@ -790,6 +790,19 @@ fn gb10_kernels_keep_the_plain_gemv_when_asked() {
     assert!(gb10_kernels(true, false, 512));
 }
 
+/// #1405: with the GB10 decode GEMVs off (V100) BF16 weights still take the BF16 GEMV when
+/// [`set_bf16_mv`] is on; other weights keep the plain GEMVs.
+#[test]
+fn bf16_weights_take_the_gemv_on_v100() {
+    assert!(gemv_takes(true, false, false));
+    assert!(gemv_takes(true, false, true));
+    assert!(gemv_takes(false, true, true));
+    assert!(!gemv_takes(false, true, false));
+    assert!(!gemv_takes(false, false, true));
+    assert!(gb10_kernels(true, gemv_takes(false, true, true), 4));
+    assert!(!gb10_kernels(true, gemv_takes(false, true, false), 4));
+}
+
 #[test]
 fn bf16_gemv_takes_the_debug_switch() {
     assert_eq!(bf16_gemv_of(None), BF16_GEMV_DEFAULT);
@@ -1820,6 +1833,63 @@ fn cuda_linear_bf16_short_rows_sum_like_linear_mv() {
     set_gb10_linear(false);
 }
 
+/// On CUDA with V100's settings (the GB10 kernels without their GEMV, [`set_bf16_mv`] on), the
+/// default BF16 GEMV (2) gives linear_mv's bits (0) where x doesn't fit one block (#1405:
+/// linear_mv_bf16k on a V100, x a K step at a time): a partial last K step (129 and 513 blocks),
+/// a partial row tile and several tiles a block (4097 rows), 2-8 tokens.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_linear_bf16_k_steps_sum_like_linear_mv() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let mut gpu = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    set_gb10_linear(true);
+    set_gb10_gemv(false);
+    set_bf16_mv(true);
+    let mut bad = Vec::new();
+    for (k, m, ns) in [(4128usize, 4097usize, 3usize..=8), (16416, 1601, 2..=8)] {
+        let raw: Vec<u8> = noise(k * m, 80 + k as u64)
+            .iter()
+            .flat_map(|&v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+            .collect();
+        let ws = noise(m, 81);
+        for n in ns {
+            let x = noise(k * n, 82 + n as u64);
+            let inputs = [
+                (
+                    &[k as i64, m as i64][..],
+                    Data::Raw(types::BF16, raw.clone()),
+                ),
+                (&[k as i64, n as i64][..], Data::F32(x)),
+                (&[m as i64][..], Data::F32(ws.clone())),
+            ];
+            let mut out = [0u8, 2].map(|mode| {
+                set_bf16_gemv(mode);
+                run_on(&mut gpu, &inputs, |ctx, t| {
+                    linear(ctx, t[0], t[1], 0.75, Some(t[2]))
+                })
+            });
+            let (want, got) = (std::mem::take(&mut out[0]), std::mem::take(&mut out[1]));
+            assert_eq!(got.len(), m * n);
+            let diff = (0..got.len())
+                .filter(|&j| got[j].to_bits() != want[j].to_bits())
+                .count();
+            if diff > 0 {
+                bad.push(format!("k {k} m {m} n {n}: {diff} differ"));
+            }
+        }
+    }
+    set_bf16_gemv(BF16_GEMV_DEFAULT);
+    set_bf16_mv(false);
+    set_gb10_gemv(true);
+    set_gb10_linear(false);
+    assert!(bad.is_empty(), "{bad:?}");
+}
+
 /// glu_mv's gate and up products and their GLU, on `backend`, against linear, linear and glu
 /// on it: F32 outputs of both.
 fn glu_mv_and_parts(
@@ -2028,4 +2098,75 @@ fn cuda_mla_gb_matches_tiled() {
         tiled[diff[0]]
     );
     close(&tiled, &cpu, 1e-4);
+}
+
+#[test]
+fn join_cols_takes_only_four_byte_types_of_its_parts() {
+    // #1410 review: the copy moves 4 bytes an element.
+    assert!(join_cols_type_ok(types::F32));
+    assert!(join_cols_type_ok(types::I32));
+    assert!(!join_cols_type_ok(types::F16));
+    assert!(!join_cols_type_ok(types::Q8_0));
+    let ctx = Context::new(8, 0);
+    let (a, b) = (
+        ctx.new_tensor(types::I32, &[4, 2]),
+        ctx.new_tensor(types::I32, &[4, 3]),
+    );
+    let j = join_cols_as(&ctx, &[a, b], types::I32);
+    assert_eq!((j.ty(), j.ne()), (types::I32, [4, 5, 1, 1]));
+    let f16 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let x = ctx.new_tensor(types::F16, &[4, 2]);
+        join_cols_as(&ctx, &[x, x], types::F16);
+    }));
+    assert!(f16.is_err(), "F16 output");
+    let mixed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let x = ctx.new_tensor(types::F32, &[4, 2]);
+        join_cols_as(&ctx, &[a, x], types::I32);
+    }));
+    assert!(mixed.is_err(), "an F32 part of an I32 join");
+}
+
+/// An NVFP4 table's rows (Muse Glimmer's NVFP4 package, #1428): the CPU reference is ggml's
+/// dequantizer, the CUDA kernel gives the same values bit for bit; two streams.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_nvfp4_embed_matches_the_cpu() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let mut gpu = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    let (k, m) = (384usize, 41usize);
+    // Every code, and E4M3 scales over their range (0x7f, NaN, among them).
+    let w: Vec<u8> = (0..m * k / 2).map(|i| (i * 37 % 256) as u8).collect();
+    let s: Vec<u8> = (0..m * k / 16).map(|i| (i * 11 % 128) as u8).collect();
+    let q = crate::hf::nvfp4::repack_nvfp4(&w, &s, m, k);
+    let inputs = [
+        (
+            &[k as i64, m as i64][..],
+            Data::Raw(types::NVFP4, q.clone()),
+        ),
+        (&[6][..], Data::I32(vec![0, 40, 7, 7, 19, 3])),
+    ];
+    fn f<'a>(ctx: &'a Context, t: &[Tensor<'a>]) -> Tensor<'a> {
+        embed(ctx, t[0], t[1], 2)
+    }
+    let got = run_on(&mut gpu, &inputs, f);
+    let want = run(&inputs, f);
+    let full = crate::ggml::dequantize(types::NVFP4, &q, k * m);
+    for (j, &tok) in [0usize, 40, 7, 7, 19, 3].iter().enumerate() {
+        for st in 0..2 {
+            assert_eq!(
+                &want[(j * 2 + st) * k..][..k],
+                &full[tok * k..][..k],
+                "cpu {j}"
+            );
+        }
+    }
+    assert_eq!(
+        got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        want.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
 }

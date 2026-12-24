@@ -400,6 +400,18 @@ impl Linear {
             && crate::model::nvfp4_mm::supports(w)
     }
 
+    /// Whether prompt steps run `w` (the weight `name`, `scale` its checkpoint scale) on
+    /// Legion's W4A16 NVFP4 kernels with 16-bit activations: [`Self::w4a16`] for a prompt
+    /// step's batch, and no [`Nvfp4A4`] (the fold floor, [`super::fold_floor`]).
+    pub(crate) fn prompt_w4a16(
+        &self,
+        name: &str,
+        w: Tensor<'_>,
+        scale: Option<Tensor<'_>>,
+    ) -> bool {
+        self.nvfp4_a4 == Nvfp4A4::Off && self.w4a16(name, w, scale, i64::MAX)
+    }
+
     /// Whether the weight `name` (`w`) is int8 rows ([`crate::model::i8_mm`]).
     pub fn is_int8(&self, name: &str, w: Tensor<'_>) -> bool {
         w.ty() == types::I8 && self.int8.contains(name)
@@ -478,6 +490,10 @@ impl Linear {
             // ssm_out), opt-in: one warp a row, the input quantized once per CTA, ggml's bits
             // (#814; slower than ggml's mmvq there, so off by default).
             crate::model::core::q8_head::mul_mat_out(ctx, w, x)
+        } else if super::mmq_few::dense_usable(w, x) {
+            // Q8_0 weights in steps of 2-24 tokens on llama.cpp's few-row MMQ (`--dense-mmq-few`,
+            // #1414): not ggml's MMVQ / MMQ bits.
+            super::mmq_few::mul_mat(ctx, w, x)
         } else if crate::model::q8_mmq::takes(w, x) {
             // Q8_0 weights in verify steps of 9-255 tokens: ggml's MMQ bits without its
             // stream-k fixup launch (#836).
@@ -1060,7 +1076,8 @@ impl Linear {
     /// [`Self::swiglu_ffn_id`]'s W4A16 ops (or its W4A4 ops, [`Self::skips_a4`]) with `ids` that
     /// may be -1 ([`crate::model::nvfp4_mm::skips`]): those pairs go to no expert and their rows
     /// of the out are zeros. `--tp-moe-ep` (#1176): a rank's slot table, so it computes only its
-    /// own experts' pairs. `None` unless [`Self::takes_skips`].
+    /// own experts' pairs. `None` unless [`Self::takes_skips`]. `bf16_rows` as
+    /// [`Self::swiglu_ffn_id`]'s (#1456).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn swiglu_ffn_id_skips<'a>(
         &self,
@@ -1071,19 +1088,36 @@ impl Linear {
         x: Tensor<'a>,
         ids: Tensor<'a>,
         rows: Option<Tensor<'a>>,
+        bf16_rows: bool,
     ) -> Option<Tensor<'a>> {
-        use crate::model::nvfp4_mm::{mul_mat_id, skips, swiglu_id_rows};
+        use crate::model::nvfp4_mm::{Act, mul_mat_id, mul_mat_id_act, skips, swiglu_id_rows};
         let n = x.ne()[2];
         if self.skips_a4(gate, up, down, n) {
             // As the 4-bit path of `swiglu_ffn_id`, which routes by `ids` alone (no row map).
             use crate::model::nvfp4_a4;
-            let act = skips(nvfp4_a4::swiglu_id(ctx, gate.1, up.1, x, ids, gate.2, up.2));
-            return Some(skips(nvfp4_a4::mul_mat_id(ctx, down.1, act, ids, down.2)));
+            let (g, u, d) = (gate.1, up.1, down.1);
+            if bf16_rows && nvfp4_a4::gateup_stationary() && g.ne()[1] % 64 == 0 {
+                let act = nvfp4_a4::swiglu_id_quantized(ctx, g, u, x, ids, gate.2, up.2);
+                let act = skips(act);
+                let rows = nvfp4_a4::mul_mat_id_quantized(ctx, d, act, ids, down.2, Act::Bf16);
+                return Some(ctx.cast(skips(rows), types::F32));
+            }
+            let act = nvfp4_a4::swiglu_id_out(ctx, g, u, x, ids, gate.2, up.2, bf16_rows);
+            let act = skips(act);
+            if bf16_rows {
+                let rows = nvfp4_a4::mul_mat_id_act(ctx, d, act, ids, down.2, Act::Bf16);
+                return Some(ctx.cast(skips(rows), types::F32));
+            }
+            return Some(skips(nvfp4_a4::mul_mat_id(ctx, d, act, ids, down.2)));
         }
         self.takes_skips(gate, up, down, n).then(|| {
             let act = skips(swiglu_id_rows(
                 ctx, gate.1, up.1, x, ids, gate.2, up.2, rows,
             ));
+            if bf16_rows {
+                let rows = mul_mat_id_act(ctx, down.1, act, ids, down.2, Act::Bf16);
+                return ctx.cast(skips(rows), types::F32);
+            }
             skips(mul_mat_id(ctx, down.1, act, ids, down.2))
         })
     }
@@ -1195,6 +1229,9 @@ impl Linear {
         }
         let res = if super::expert_mv::usable(w, x, ids) {
             super::expert_mv::mul_mat_id(ctx, w, x, ids)
+        } else if super::mmq_few::usable(w, x, ids) {
+            // llama.cpp's few-row MMQ on Legion's kernel (`--expert-mmq-few`, #1414).
+            super::mmq_few::mul_mat_id(ctx, w, x, ids)
         } else if super::mmq_ids::usable(w, x, ids) {
             // ggml's MMQ bits on Legion's expert-grid kernel (`--expert-mmq`, #836).
             super::mmq_ids::mul_mat_id(ctx, w, x, ids)

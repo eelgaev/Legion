@@ -27,9 +27,11 @@ use std::ops::Range;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-/// Frames before this version are refused: both ranks must run the same build. 17: rank 1's
-/// [`Reply::Hello`] says whether its MoE routers run on Legion's kernel (#1183).
-const VERSION: u32 = 17;
+/// Frames before this version are refused: both ranks must run the same build. 18: a step's
+/// sequences carry their control-vector factors ([`WireSeq::steer`], #1435). 19: a lend for whole
+/// experts is agreed on ([`ExpertsOp::Whole`], #1465). 20: KV blocks copied on every rank
+/// ([`Request::TpKvCopy`], #1472).
+const VERSION: u32 = 20;
 
 /// The node settings of a `legion serve` (`--node-rank`, `--node-peer`, `--node-split`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +67,9 @@ pub struct WireSeq {
     /// The sequence's images ([`crate::model::core::Media`]) by the id a [`Request::TpMedia`]
     /// gave them before, 0 for none (#1195).
     pub media: u32,
+    /// The control vector's factor for the sequence, as bits
+    /// ([`crate::model::core::Executor::set_steer`]); set in a [`Request::TpStep`] only.
+    pub steer: u32,
 }
 
 /// A group of a step on the wire (see [`crate::model::core::Group`]).
@@ -105,8 +110,9 @@ pub enum Request {
     /// first frame on the control connection (answered with [`Reply::Hello`]).
     /// `image_step`: the most tokens of one image rank 0's steps take whole (#1217, 0 without
     /// images): the rank's sliding-window rings must hold such a step. `dense`: which of
-    /// rank 0's steps read `--dense-fp8` copies ([`crate::model::core::Model::dense_fp8_mode`],
-    /// #1183), which the rank's must too.
+    /// rank 0's steps read `--dense-fp8` copies ([`crate::model::core::Model::fp8_copies`],
+    /// #1183), which the rank's must too. `cvec`: rank 0's control vector
+    /// ([`crate::model::core::Model::control_vector_id`]; 0: none), which every rank loads whole.
     TpHello {
         version: u32,
         n_ranks: u32,
@@ -115,6 +121,10 @@ pub enum Request {
         n_blocks: u32,
         image_step: u32,
         dense: u32,
+        cvec: u64,
+        /// The tail of rank 0's KV pool lent to its expert cache (blocks kept, mapped in parts),
+        /// for the other rank of a GPU pair; not sent over the network, where no rank lends one.
+        lend: Option<(usize, bool)>,
     },
     /// The same step as rank 0's, with the executor settings that cut a step into passes
     /// (each pass's all-reduces must line up on every rank): the micro-chunk and its taper,
@@ -243,6 +253,81 @@ pub enum Request {
     TpDraftRelease {
         seq: u64,
     },
+    /// What rank 0 did with its expert cache's VRAM before its next step: this rank does the
+    /// same with its own cache, which holds its share of the experts (#1439).
+    TpExperts(ExpertsOp),
+    /// Maps the KV pool's tail lent to the expert cache (`--kv-vmm-keep`), leaving `reserve`
+    /// bytes of VRAM free, as rank 0 is about to: every rank's pool has the same blocks.
+    TpKvGrow {
+        reserve: u64,
+    },
+    /// Gives that tail back to the expert cache: the pieces holding blocks `held` stay in host
+    /// memory.
+    TpKvShrink {
+        held: Vec<u32>,
+    },
+    /// Copies KV block `from` over the free block `to` for each pair, as rank 0 is about to:
+    /// a cached chat moves off the blocks that keep their VRAM before a [`Self::TpKvShrink`].
+    TpKvCopy {
+        pairs: Vec<(u32, u32)>,
+    },
+}
+
+/// A change of an expert cache's state that every rank makes ([`Request::TpExperts`]; the
+/// [`crate::model::core::Executor`] methods of these names).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpertsOp {
+    /// `lend_experts`: the prompts' tokens still to read, the longest one's, and whether the
+    /// lend is lean.
+    Lend {
+        tokens: u64,
+        longest: u64,
+        lean: bool,
+    },
+    LendRest,
+    ShortLend(bool),
+    Restore,
+    StepUnlent,
+    /// `refill_experts`.
+    Refill,
+    /// `whole_experts_agreed`: both caches are lent for whole experts. Answered with an error by
+    /// a rank whose cache is not, and then used by none.
+    Whole,
+}
+
+impl ExpertsOp {
+    fn wire(self) -> [u64; 4] {
+        match self {
+            Self::Lend {
+                tokens,
+                longest,
+                lean,
+            } => [0, tokens, longest, lean.into()],
+            Self::LendRest => [1, 0, 0, 0],
+            Self::ShortLend(on) => [2, on.into(), 0, 0],
+            Self::Restore => [3, 0, 0, 0],
+            Self::StepUnlent => [4, 0, 0, 0],
+            Self::Refill => [5, 0, 0, 0],
+            Self::Whole => [6, 0, 0, 0],
+        }
+    }
+
+    fn from_wire(w: [u64; 4]) -> Result<Self, String> {
+        Ok(match w {
+            [0, tokens, longest, lean] => Self::Lend {
+                tokens,
+                longest,
+                lean: lean != 0,
+            },
+            [1, ..] => Self::LendRest,
+            [2, on, ..] => Self::ShortLend(on != 0),
+            [3, ..] => Self::Restore,
+            [4, ..] => Self::StepUnlent,
+            [5, ..] => Self::Refill,
+            [6, ..] => Self::Whole,
+            _ => return Err(format!("unknown expert cache request {}", w[0])),
+        })
+    }
 }
 
 /// One sequence of a [`Request::Draft`] or [`Request::TpDraft`] (see
@@ -349,6 +434,10 @@ const K_TP_MEDIA: u32 = 17;
 const K_TP_MEDIA_DROP: u32 = 18;
 const K_TP_DRAFT: u32 = 19;
 const K_TP_DRAFT_RELEASE: u32 = 20;
+const K_TP_EXPERTS: u32 = 21;
+const K_TP_KV_GROW: u32 = 22;
+const K_TP_KV_SHRINK: u32 = 23;
+const K_TP_KV_COPY: u32 = 24;
 const R_HELLO: u32 = 101;
 const R_DONE: u32 = 102;
 const R_STEP: u32 = 103;
@@ -482,6 +571,7 @@ fn put_groups(head: &mut Vec<u8>, groups: &[WireGroup]) {
             head.push(s.logits.0);
             put_u32(head, s.logits.1);
             put_u32(head, s.media);
+            put_u32(head, s.steer);
         }
     }
 }
@@ -502,6 +592,7 @@ fn get_groups(r: &mut Cursor<'_>) -> Result<Vec<WireGroup>, String> {
                 ring: r.u32()?,
                 logits: (r.u8()?, r.u32()?),
                 media: r.u32()?,
+                steer: r.u32()?,
             });
         }
         groups.push(WireGroup { slot, verify, seqs });
@@ -556,10 +647,13 @@ impl Request {
                 n_blocks,
                 image_step,
                 dense,
+                cvec,
+                lend: _,
             } => {
                 for v in [version, n_ranks, rank, n_layer, n_blocks, image_step, dense] {
                     put_u32(&mut head, v);
                 }
+                head.extend_from_slice(&cvec.to_le_bytes());
                 K_TP_HELLO
             }
             Request::TpStep {
@@ -651,6 +745,28 @@ impl Request {
                 }
                 K_TP_COMMIT
             }
+            Request::TpExperts(op) => {
+                for v in op.wire() {
+                    head.extend_from_slice(&v.to_le_bytes());
+                }
+                K_TP_EXPERTS
+            }
+            Request::TpKvGrow { reserve } => {
+                head.extend_from_slice(&reserve.to_le_bytes());
+                K_TP_KV_GROW
+            }
+            Request::TpKvShrink { held } => {
+                put_u32s(&mut head, &held);
+                K_TP_KV_SHRINK
+            }
+            Request::TpKvCopy { pairs } => {
+                put_u32(&mut head, pairs.len() as u32);
+                for (from, to) in pairs {
+                    put_u32(&mut head, from);
+                    put_u32(&mut head, to);
+                }
+                K_TP_KV_COPY
+            }
             Request::TpPrefetch { before, tokens } => {
                 put_u32s(&mut head, &before);
                 put_u32s(&mut head, &tokens);
@@ -729,6 +845,8 @@ impl Request {
                 n_blocks: r.u32()?,
                 image_step: r.u32()?,
                 dense: r.u32()?,
+                cvec: r.u64()?,
+                lend: None,
             },
             K_TP_STEP => Request::TpStep {
                 groups: get_groups(&mut r)?,
@@ -787,6 +905,22 @@ impl Request {
                     commits.push((r.u32()?, r.u32()?));
                 }
                 Request::TpCommit { commits }
+            }
+            K_TP_EXPERTS => Request::TpExperts(ExpertsOp::from_wire([
+                r.u64()?,
+                r.u64()?,
+                r.u64()?,
+                r.u64()?,
+            ])?),
+            K_TP_KV_GROW => Request::TpKvGrow { reserve: r.u64()? },
+            K_TP_KV_SHRINK => Request::TpKvShrink { held: r.u32s()? },
+            K_TP_KV_COPY => {
+                let n = r.u32()? as usize;
+                let mut pairs = Vec::with_capacity(n.min(1 << 16));
+                for _ in 0..n {
+                    pairs.push((r.u32()?, r.u32()?));
+                }
+                Request::TpKvCopy { pairs }
             }
             K_TP_PREFETCH => Request::TpPrefetch {
                 before: r.u32s()?,
@@ -1324,6 +1458,7 @@ pub fn tp_hello(
     n_blocks: usize,
     image_step: usize,
     dense: u32,
+    cvec: u64,
 ) -> Request {
     Request::TpHello {
         version: VERSION,
@@ -1333,23 +1468,46 @@ pub fn tp_hello(
         n_blocks: n_blocks as u32,
         image_step: image_step as u32,
         dense,
+        cvec,
+        lend: None,
     }
 }
 
+/// A rank's check that it steers by rank 0's control vector `cvec`
+/// ([`crate::model::core::Model::control_vector_id`]), `mine` this rank's (0: none).
+pub fn check_tp_cvec(cvec: u64, mine: u64) -> Result<(), String> {
+    if cvec == mine {
+        return Ok(());
+    }
+    Err(match (cvec, mine) {
+        (0, _) => "rank 0 has no control vector, this rank does",
+        (_, 0) => "rank 0 has a control vector, this rank none",
+        _ => "rank 0 has another control vector than this rank",
+    }
+    .to_string()
+        + ": give every rank the same --control-vector file, --control-vector-layers and \
+           --control-vector-mode")
+}
+
 /// A rank's check that its steps read `--dense-fp8` copies as rank 0's do (#1183): `dense` is
-/// rank 0's [`crate::model::core::Model::dense_fp8_mode`], `mine` this rank's.
+/// rank 0's [`crate::model::core::Model::fp8_copies`], `mine` this rank's.
 pub fn check_tp_dense(dense: u32, mine: u32) -> Result<(), String> {
     if dense == mine {
         return Ok(());
     }
-    let runs = |m: u32| match m {
-        0 => "without --dense-fp8",
-        1 => "with --dense-fp8",
-        _ => "with --dense-fp8 --dense-fp8-prompt",
+    let runs = |m: u32| {
+        let dense = match m & 3 {
+            0 => "without --dense-fp8",
+            1 => "with --dense-fp8",
+            _ => "with --dense-fp8 --dense-fp8-prompt",
+        };
+        let mixers = if m & 4 != 0 { " --hc-fp8" } else { "" };
+        let head = if m & 8 != 0 { " --head-fp8" } else { "" };
+        format!("{dense}{mixers}{head}")
     };
     Err(format!(
-        "rank 0 runs {}, this rank {}: give every rank the same --dense-fp8 and \
-         --dense-fp8-prompt",
+        "rank 0 runs {}, this rank {}: give every rank the same --dense-fp8, \
+         --dense-fp8-prompt, --hc-fp8 and --head-fp8",
         runs(dense),
         runs(mine)
     ))

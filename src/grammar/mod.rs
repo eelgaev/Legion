@@ -306,6 +306,12 @@ impl GrammarCompiler {
         self.finish_with(&node, vec![end], &options)
     }
 
+    /// Whether [`Self::compile_tool_calls`] can follow `schema` as a tool's parameters
+    /// (`--tool-grammar` for tools that are not strict).
+    pub fn expresses_tool_params(&self, schema: &Value) -> bool {
+        tool_call::expresses_params(schema, &self.options)
+    }
+
     fn finish(&self, node: &schema::Node) -> Result<Grammar, GrammarError> {
         self.finish_with(node, self.table.stop.clone(), &self.options)
     }

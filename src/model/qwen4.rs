@@ -36,8 +36,8 @@ pub use hc_mix16::{set_hc_pre, set_mix16, set_rebuild_bf16 as set_mix_rebuild_bf
 mod hc_norm;
 pub use hc_norm::lazy_bench as hc_lazy_bench;
 pub(crate) use hc_norm::{
-    FoldSum, compact_plan, fold_moe, fold_target, lazy_fold_target, lazy_parts, lazy_streams,
-    moe_fold, set_compact, set_lazy_fold, set_no_res,
+    FoldSum, compact_plan, fold_moe, fold_target, hc_bf16, lazy_fold_target, lazy_parts,
+    lazy_streams, moe_fold, set_compact, set_lazy_fold, set_no_res,
 };
 pub use hc_norm::{
     hc_fuse, set_fused_post_norm, set_generic_post_norm, set_hc_bf16, set_hc_fuse,
@@ -92,7 +92,8 @@ use crate::model::core::pad_rows;
 use crate::model::core::state::{KvPool, QSA_SCRATCH};
 use crate::model::core::{
     Arch, ArchRef, Attention, Group, GroupShape, Hparams, InputSink, Inputs, Model, ModelError,
-    Pass, SpecPool, StatePool, TokenConv, cols, concat_cols, mmq_preq, norm_rope,
+    Pass, SpecPool, StatePool, TokenConv, cols, concat_cols, mmq_preq, norm_rope, shared_q8,
+    step_marks,
 };
 use crate::model::dense_mv;
 use crate::model::q8_mmq;
@@ -596,6 +597,26 @@ pub(crate) fn step_pools_listed(g: &Group<'_>, kpool: usize, steps: usize) -> us
         .map(|s| (s.n_past + s.tokens.len()) / kpool)
         .sum();
     (real + 1).div_ceil(pad).max(1) * pad
+}
+
+/// Pools one sequence's decode and verify steps list a multiple of ([`set_one_seq_pool_pad`]); 0: as
+/// [`step_pools_listed`].
+static ONE_SEQ_POOL_PAD: AtomicUsize = AtomicUsize::new(0);
+
+/// Pads the pools that decode and verify steps of one sequence list to a multiple of `pools` in graphs
+/// built from now on (#1467; 0: off), so that their graphs last longer as the context grows. The
+/// padding is masked ([`step_pools_listed`]): the same bits.
+pub fn set_one_seq_pool_pad(pools: usize) {
+    ONE_SEQ_POOL_PAD.store(pools, Ordering::Relaxed);
+}
+
+/// `listed` pools of `g` padded to a multiple of `pad` where `g` is one sequence's decode or verify step.
+pub(crate) fn one_seq_pools(g: &Group<'_>, listed: usize, pad: usize) -> usize {
+    let one = g.seqs.len() == 1 && (g.verify || g.seqs[0].tokens.len() == 1);
+    if pad == 0 || listed == 0 || !one {
+        return listed;
+    }
+    listed.next_multiple_of(pad)
 }
 
 /// [`Qwen4Params::group_depth`] for passes of `pass_r` positions: the passes of `pass_r` the
@@ -1107,10 +1128,50 @@ impl Model {
             // bits (#1228, #1371).
             let mv1 = self.hc_mv1_weight(prefix, inject, e * hc.n, n)?;
             let on_gpu = hc_chain::on_gpu(w("norm")?);
+            // Prompt steps of Q8_0 mixers on a GB10 (a GGUF's down and inject, 256+ tokens): the
+            // down and inject share one quantization of `xn` (below), which the norm writes
+            // itself in MMQ's layout, ggml's bytes: no pass reading `xn` back (#1375).
+            let mmq_norm = mv1.is_none()
+                && shared_q8::on()
+                && mmq_preq::fits(w("down")?, n)
+                && hc_chain::rms_mul_mmq_fits(x, w("norm")?, on_gpu);
+            // And where the up-mix op takes the up matmul and the gated mix (#526) and MMQ the
+            // inject too: the norm writes each stream's scale in place of `xn` and the up-mix
+            // rebuilds `xn` from the streams as `(x · scale) · gamma`, the norm's own two
+            // rounded multiplies, so the same bits; the blocks are freed after the inject
+            // matmul and only the scales (16 bytes a token) wait for the up-mix, not `xn`
+            // (32 KB a token at 4 x 2048 streams) (#1375). `--hc-xn-written` keeps `xn`.
+            let k = e * hc.n;
+            if mmq_norm
+                && fused
+                && hc_up_mix::rebuild()
+                && w("down")?.ne()[0] == k
+                && hc_up_mix::fits_up(w("up")?, n, hc.n)
+                && hc_chain::rms_mul_mmq_scales_fits(x, w("norm")?, on_gpu)
+                && (!inject || w("inject")?.ne()[0] == k && mmq_preq::fits(w("inject")?, n))
+            {
+                let (blocks, scales) = hc_chain::rms_mul_mmq_scales(ctx, x, w("norm")?, hp.rms_eps);
+                let lo = mmq_preq::mul_mat_cols(ctx, w("down")?, blocks, n);
+                let inj = if inject {
+                    Some(mmq_preq::mul_mat_cols(ctx, w("inject")?, blocks, n))
+                } else {
+                    None
+                };
+                let (up, scale) = (w("up")?, 1.0 / hc.n as f32);
+                let lo = hc_chain::lo_act(ctx, lo, scale, hc_chain::on_gpu(up));
+                let mixed =
+                    hc_up_mix::up_mix_rebuilt(ctx, up, lo, x, scales, w("norm")?, hc.n, scale);
+                return Ok((mixed, inj));
+            }
+            let mut xq = None;
             // On a GPU one Legion op, ggml's bits (#836); for those matvecs it also writes the
             // normed streams' Q8_1 blocks they read (no quantize launch of their own).
             let xn = if mv1.is_some() && hc_chain::rms_mul_q8_fits(x, w("norm")?, on_gpu) {
                 hc_chain::rms_mul_q8(ctx, x, w("norm")?, hp.rms_eps)
+            } else if mmq_norm {
+                let (xn, blocks) = hc_chain::rms_mul_mmq(ctx, x, w("norm")?, hp.rms_eps);
+                xq = Some(blocks);
+                xn
             } else {
                 let xn = if hc_chain::rms_mul_fits(x, w("norm")?, on_gpu) {
                     hc_chain::rms_mul(ctx, x, w("norm")?, hp.rms_eps)
@@ -1146,6 +1207,34 @@ impl Model {
             {
                 let mixed = self.hc_mix_tail(ctx, xn, Some(lo), prefix, fused, n)?;
                 return Ok((mixed, Some(inj)));
+            }
+            // Prompt steps of Q8_0 mixers on a GB10 (a GGUF's down and inject, 256+ tokens):
+            // `xn` quantized once for both with ggml's kernel, and ggml's MMQ on those blocks,
+            // which past the L2 runs in column groups (`q8_mmq::mmq_wide`): ggml's bits, one
+            // quantize pass over `xn` less and the down's input read about once (#1375; a
+            // 12,280-token step's 8192-value input is 113 MB quantized, which ggml's order read
+            // once per 128 rows).
+            let shared = match xq {
+                Some(xq) => Some(shared_q8::with_blocks(xn, xq)),
+                None if shared_q8::input_fits(xn) && mmq_preq::fits(w("down")?, n) => {
+                    Some(shared_q8::quantize(ctx, xn))
+                }
+                None => None,
+            };
+            if let Some(q) = shared {
+                let lo = q.mul_mat(ctx, w("down")?);
+                let inj = if inject {
+                    let wi = w("inject")?;
+                    Some(if q.takes(wi) {
+                        q.mul_mat(ctx, wi)
+                    } else {
+                        ctx.mul_mat(wi, xn)
+                    })
+                } else {
+                    None
+                };
+                let mixed = self.hc_mix_tail(ctx, xn, Some(lo), prefix, fused, n)?;
+                return Ok((mixed, inj));
             }
             let inject = if inject {
                 // Steps of 9-16 tokens on a V100: ggml's MMQ bits, no fixup launch (#1210).
@@ -1780,7 +1869,9 @@ impl Model {
     /// head reads), before the output rows are cropped. The third is a draft model's `taps`
     /// (layers `il`, see [`Qwen4Params`]'s `layers`): layer `il + 1`'s block input for every row, or
     /// for the last layer the final mixer's output for every row, `[n_embd, n]` F32 each, in
-    /// the order of `taps`. With the last layer among them, that layer runs on every row too.
+    /// the order of `taps`; where [`Self::mean_tap`] says so the mean over the streams of
+    /// layer `il`'s completed output, before layer `il + 1`'s per-layer embedding (#1418). With
+    /// the last layer among them, that layer runs on every row too.
     #[allow(clippy::type_complexity)]
     fn hc_layers<'a>(
         &'a self,
@@ -1804,7 +1895,12 @@ impl Model {
         };
         let last = layers.end == hp.n_layer;
         // A draft model's taps: the block inputs this stage computes, then the final mixer's.
-        let final_tap = last && taps.iter().any(|&t| tap_block(t, hp.n_layer).is_none());
+        // A recording lists every row's outputs of the last layer too.
+        let capture_rows = capture || tap.last.is_some();
+        // (Of any rank's draft model: the last layer's sums run over the same rows on every rank.)
+        let draft_taps: &[usize] = if pass.mtp { &[] } else { self.draft_taps() };
+        let final_tap =
+            last && (taps.iter().chain(draft_taps)).any(|&t| tap_block(t, hp.n_layer).is_none());
         let mut tapped: Vec<(usize, Tensor<'a>)> = Vec::with_capacity(taps.len());
         let as_tap = |t: Tensor<'a>| {
             let t = if t.ty() == types::F32 {
@@ -1813,6 +1909,19 @@ impl Model {
                 ctx.cast(t, types::F32)
             };
             if t.is_contiguous() { t } else { ctx.cont(t) }
+        };
+        // The mean over the streams `[e, hc, cols]`, as F32 `[e, cols]`.
+        let stream_mean = |r: Tensor<'a>| {
+            let r = if r.ty() == types::F32 {
+                r
+            } else {
+                ctx.cast(r, types::F32)
+            };
+            let [_, _, cols, _] = r.ne();
+            let nb = r.nb();
+            let stream = |c: usize| ctx.view_2d(r, [e, cols], nb[2], c * nb[1]);
+            let sum = (1..hc.n as usize).fold(ctx.cont(stream(0)), |m, c| ctx.add(m, stream(c)));
+            ctx.scale(sum, 1.0 / hc.n as f32)
         };
         // A block's output waits to be combined into the streams until the next mixer, which
         // does both in one op on a GPU (see `hc_mix_after`).
@@ -1841,9 +1950,9 @@ impl Model {
         // the mixers and combines on those only; each block's input is gathered from every
         // rank's share and its partial output reduce-scattered to them.
         let sp = if tap.on { None } else { self.tp_seq_par(n) };
-        // `--hc-bf16` (#1183): BF16 streams between the mixers, in prompt-only passes without
-        // the sequence-parallel split.
-        let bf16 = hc_norm::hc_bf16() && pass.prompt_only() && sp.is_none() && !tap.on;
+        // `--hc-bf16` (#1183): BF16 streams between the mixers, in prompt-only passes; under
+        // `--tp-seq-par` in each rank's share (#1456; not in `--tp-overlap`'s micro-batches).
+        let bf16 = hc_norm::hc_bf16() && pass.prompt_only() && !tap.on;
         let ple_layer = q4.ple.as_ref().map(|p| p.layer);
         let (mut split, n_all) = (false, n);
         // `--tp-overlap` (#758): the split layers in two micro-batches.
@@ -1879,6 +1988,20 @@ impl Model {
                 None => crate::tp_net::seq_par::all_gather(ctx, c, h, n_all),
             }
         };
+        // The decode weight read-ahead (#1427, after NInfer-all's): each layer forks a read of
+        // its remaining dense weights and the next layer's first ones into L2 right after its
+        // attention mixer, and the next layer joins it after its attention, by when the next
+        // layer's own read has made it stop. Writes nothing, so no output changes.
+        // The stage's GPU decides: the device holding its first layer's weights.
+        let ra_dev = self
+            .w(&format!("blk.{first}.hc_attn_up.weight"))?
+            .cuda_device();
+        let ra_on = !tap.on
+            && sp.is_none()
+            && !pass.prompt_only()
+            && crate::model::core::read_ahead::on(n, ra_dev);
+        let layers_end = layers.end;
+        let mut ra_prev: Option<Tensor<'a>> = None;
         for il in layers {
             let want = sp.is_some() && il + 1 < hp.n_layer && ple_layer.is_none_or(|p| p < il);
             if split && !want {
@@ -1888,8 +2011,16 @@ impl Model {
                 res = gather(res, &mut pending);
                 split = false;
             }
+            // The layer before this one, where a draft model reads its streams' mean: here from
+            // the streams its output is combined into, which this layer's mixer hands on. Under
+            // `--tp-seq-par` every rank takes part in gathering it, whichever captures it.
+            let mean_of = il
+                .checked_sub(1)
+                .filter(|t| self.mean_tap(*t) && !pass.mtp && (split || want || taps.contains(t)));
+            let mut mean = None;
             if q4.ple.as_ref().is_some_and(|p| p.layer == il) {
                 res = flush(res, &mut pending);
+                mean = mean_of.map(|_| stream_mean(res));
                 res = self.ple(pass, il, res)?;
             }
             if want && !split {
@@ -1908,7 +2039,9 @@ impl Model {
                 pending = pending.map(|(out, inject)| (cols(out), cols(inject)));
                 split = true;
                 let draft_taps = sp.is_some_and(|(c, ..)| crate::tp_net::micro::draft_taps(c));
-                if micro_with_taps(taps, draft_taps) {
+                // (A steered step combines whole shares: the control vector comes between the sum
+                // and the mixer.)
+                if micro_with_taps(taps, draft_taps) && pass.steer.is_none() {
                     micro = self.micro_split(sp, n_all, res, &mut pending, ctx);
                 }
             }
@@ -1919,6 +2052,16 @@ impl Model {
             let pre = format!("blk.{il}.hc_attn");
             let (r, h, mut inject) = self.hc_mix_after(ctx, res, pending.take(), &pre, bf16)?;
             res = r;
+            let mut ra = None;
+            if ra_on {
+                let next = (il + 1 < layers_end).then_some(il + 1);
+                let ws = self.read_ahead_weights(il, next);
+                ra = ra_dev
+                    .and_then(|dev| crate::model::core::read_ahead::fork(ctx, h, &ws, dev, il));
+                if let Some(node) = ra {
+                    pass.graph.borrow_mut().expand(node);
+                }
+            }
             let h = if !split {
                 h
             } else if hp.is_recurrent(il) {
@@ -1926,8 +2069,23 @@ impl Model {
             } else {
                 gather_in(h, il, "attn_q.weight")
             };
+            if let Some(t) = mean_of {
+                let m = mean.unwrap_or_else(|| stream_mean(res));
+                let m = match sp {
+                    Some((c, ..)) if split => crate::tp_net::seq_par::all_gather(ctx, c, m, n_all),
+                    _ => m,
+                };
+                // Now, not when the outputs are expanded: the ranks' exchanges run in the order of
+                // the graph, the same on every rank.
+                let mut graph = pass.graph.borrow_mut();
+                graph.expand(h);
+                graph.expand(m);
+                if taps.contains(&t) {
+                    tapped.push((t, as_tap(m)));
+                }
+            }
             for &t in taps {
-                if tap_block(t, hp.n_layer) == Some(il) {
+                if tap_block(t, hp.n_layer) == Some(il) && !self.mean_tap(t) {
                     tapped.push((t, as_tap(h)));
                 }
             }
@@ -1936,8 +2094,12 @@ impl Model {
             } else {
                 self.attention(pass, il, h)?
             };
+            if let Some(prev) = ra_prev.take() {
+                let j = crate::model::core::read_ahead::join(ctx, attn, prev);
+                pass.graph.borrow_mut().expand(j);
+            }
             if il + 1 == hp.n_layer
-                && !capture
+                && !capture_rows
                 && !final_tap
                 && let Some(rows) = pass.out_rows
             {
@@ -1951,6 +2113,13 @@ impl Model {
             }
             // A rank's share of the heads gives a partial output (`--tp-rank`, #733).
             let attn = self.tp_sum_split(ctx, attn, sp.filter(|_| split));
+            // The rows left, for the control vector's factors.
+            let rows = pass.out_rows.filter(|_| n != pass.n);
+            let steered = |sub: &str, out: Tensor<'a>| match sp.filter(|_| split) {
+                Some((_, r, n)) => pass.sublayer_split(self, il, sub, out, Some((r, n))),
+                None => pass.sublayer_rows(self, il, sub, out, rows),
+            };
+            let attn = steered("attn", attn);
             pending = Some((attn, inject));
             let pre = format!("blk.{il}.hc_ffn");
             let (r, h, inject) = self.hc_mix_after(ctx, res, pending.take(), &pre, bf16)?;
@@ -1969,12 +2138,25 @@ impl Model {
                 }
             };
             let ffn = self.tp_sum_split(ctx, ffn, sp.filter(|_| split));
+            let ffn = steered("ffn", ffn);
+            match ra {
+                // The stage's last layer joins its own read.
+                Some(node) if il + 1 == layers_end => {
+                    let j = crate::model::core::read_ahead::join(ctx, ffn, node);
+                    pass.graph.borrow_mut().expand(j);
+                }
+                _ => ra_prev = ra,
+            }
             tap.tap("ffn_out", il, ffn);
             pending = Some((ffn, inject));
             if tap.on {
                 res = flush(res, &mut pending);
             }
             tap.tap("l_last", il, res);
+            if tap.last.is_some() {
+                res = flush(res, &mut pending);
+                tap.streams(il, res);
+            }
         }
         if split {
             if let Some(st) = micro.take() {
@@ -1983,11 +2165,16 @@ impl Model {
             res = gather(res, &mut pending);
         }
         res = flush(res, &mut pending);
-        if final_tap {
+        if final_tap && taps.contains(&(hp.n_layer - 1)) {
             // The final mixer over every row for the drafter; the logits keep their own mixer
             // over the output rows below, so their bits do not depend on the tap.
-            let mixed = self.hc_mix(ctx, res, "output_hc", false, false)?.0;
-            tapped.push((hp.n_layer - 1, as_tap(mixed)));
+            let t = hp.n_layer - 1;
+            let out = if self.mean_tap(t) {
+                stream_mean(res)
+            } else {
+                self.hc_mix(ctx, res, "output_hc", false, false)?.0
+            };
+            tapped.push((t, as_tap(out)));
         }
         if let Some(il) = taps.iter().find(|il| !tapped.iter().any(|(t, _)| t == *il)) {
             // (A tap of a layer this stage does not run, or one the loop above skipped.)
@@ -2003,7 +2190,7 @@ impl Model {
         if n_out == 0 {
             return Ok((res, all, tapped));
         }
-        if (capture || final_tap)
+        if (capture_rows || final_tap)
             && let Some(rows) = pass.out_rows
         {
             let flat = ctx.get_rows(ctx.reshape_2d(res, e * hc.n, n), rows);
@@ -2014,6 +2201,82 @@ impl Model {
             all,
             tapped,
         ))
+    }
+
+    /// The weights a decode step's read-ahead at layer `il` reads, in the order its kernels come
+    /// to them (#1427, after NInfer-all's `read_ahead_spans`): the layer's remaining ones
+    /// ([`Self::read_ahead_rest`]), then layer `next`'s first ones ([`Self::read_ahead_first`]).
+    fn read_ahead_weights(&self, il: usize, next: Option<usize>) -> Vec<Tensor<'_>> {
+        let mut out = self.read_ahead_rest(il);
+        if let Some(j) = next {
+            out.extend(self.read_ahead_first(j));
+        }
+        out
+    }
+
+    /// Layer `il`'s weights of `names` that the checkpoint has.
+    fn read_ahead_named(&self, il: usize, names: &[&str]) -> Vec<Tensor<'_>> {
+        names.iter().filter_map(|n| self.lw(il, n).ok()).collect()
+    }
+
+    /// Layer `il`'s attention mixer and input projections (the read-ahead's next-layer part).
+    fn read_ahead_first(&self, il: usize) -> Vec<Tensor<'_>> {
+        let mut out = self.read_ahead_named(
+            il,
+            &[
+                "hc_attn_down_inject.weight",
+                "hc_attn_down.weight",
+                "hc_attn_up.weight",
+            ],
+        );
+        out.extend(if self.hp.is_recurrent(il) {
+            self.read_ahead_named(
+                il,
+                &[
+                    "attn_qkv_gate.weight",
+                    "attn_qkv.weight",
+                    "attn_gate.weight",
+                    "ssm_beta_alpha.weight",
+                    "ssm_alpha.weight",
+                    "ssm_beta.weight",
+                ],
+            )
+        } else {
+            self.read_ahead_named(
+                il,
+                &[
+                    "attn_q.weight",
+                    "attn_k.weight",
+                    "attn_v.weight",
+                    "indexer.q_proj.weight",
+                    "indexer.k_proj.weight",
+                ],
+            )
+        });
+        out
+    }
+
+    /// Layer `il`'s output projection, FFN mixer, router and shared expert (the read-ahead's
+    /// part after the layer's input projections).
+    fn read_ahead_rest(&self, il: usize) -> Vec<Tensor<'_>> {
+        let out = if self.hp.is_recurrent(il) {
+            "ssm_out.weight"
+        } else {
+            "attn_output.weight"
+        };
+        self.read_ahead_named(
+            il,
+            &[
+                out,
+                "hc_ffn_down_inject.weight",
+                "hc_ffn_down.weight",
+                "hc_ffn_up.weight",
+                "ffn_gate_inp.weight",
+                "ffn_gate_shexp.weight",
+                "ffn_up_shexp.weight",
+                "ffn_down_shexp.weight",
+            ],
+        )
     }
 
     /// Adds the per-layer n-gram embedding to the residual streams `res` in layer `il`.
@@ -2240,8 +2503,11 @@ impl Model {
 
     /// Reads the per-layer n-gram table's rows through `table` (opened on
     /// [`Self::ngram_table_info`]) instead of the weights' host memory.
-    pub fn set_ngram_table(&mut self, table: crate::residency::lookup_table::LookupTable) {
-        self.ngram = Some(std::sync::Arc::new(table));
+    pub fn set_ngram_table(
+        &mut self,
+        table: impl Into<std::sync::Arc<crate::residency::lookup_table::LookupTable>>,
+    ) {
+        self.ngram = Some(table.into());
     }
 
     /// [`Self::ngram_table`], shared: tensor parallelism's rows connection reads it for the
@@ -2330,6 +2596,7 @@ impl Model {
         let (Some(ple), Some(t)) = (ple, inputs.ple) else {
             return;
         };
+        step_marks::mark("before the n-gram rows");
         let rows = ngram_rows(ple, groups, |g, slot, tokens| {
             if g.verify {
                 let spec = spec.expect("a verify group needs the replay pool");
@@ -2358,6 +2625,7 @@ impl Model {
             return;
         }
         drop(late);
+        step_marks::mark("n-gram hashes");
         // Gathered while the round before computed (`Self::gather_ple_ahead`).
         let ahead = self
             .ple_ahead
@@ -2365,7 +2633,9 @@ impl Model {
             .unwrap_or_else(|e| e.into_inner())
             .take(&rows);
         let values = ahead.unwrap_or_else(|| self.gather_ple(&rows));
+        step_marks::mark("n-gram dequantize");
         sink.f32(t, &values);
+        step_marks::mark("n-gram rows to pinned");
         // The sinks copy the values before they return: the buffer is the next gather's.
         self.ple_ahead
             .lock()
@@ -2400,6 +2670,22 @@ impl Model {
     /// first layers.
     pub(crate) fn ple_rows_in_memory(&self) -> bool {
         self.ngram.as_ref().is_none_or(|s| !s.reads_disk())
+    }
+
+    /// Whether a prompt's first step never waits on reads of its n-gram rows (#1375,
+    /// [`crate::engine::lm::grid::first_cell_kept`]): no per-layer n-gram table, or a store
+    /// that holds the whole table locked in RAM (`--ngram-ram all`, the ram tier, its `mlock`
+    /// done). Not the SSD's direct reads, the page cache (mmap), the weights' host copy or a
+    /// ram tier whose lock failed (its pages may be reclaimed), whose reads can come from the
+    /// disk.
+    pub(crate) fn ple_rows_resident(&self) -> bool {
+        if params(&self.hp).and_then(|p| p.ple.as_ref()).is_none() {
+            return true;
+        }
+        self.ngram.as_ref().is_some_and(|s| {
+            let choice = s.choice();
+            choice.io == crate::residency::lookup_table::TableIo::Ram && choice.locked
+        })
     }
 
     /// Fills so far that wrote rows gathered ahead ([`Self::gather_ple_ahead`]).
@@ -2506,6 +2792,7 @@ impl Model {
                 rows.iter().map(|&r| r as usize).collect(),
             ),
         };
+        step_marks::mark("n-gram table reads");
         // Big steps dequantize on several threads; with the weights' own memory they also wait
         // on page faults at once. Every value is written below: a big step's buffer is the one
         // the last big gather used (`PleAhead::buffer`, #1402).
@@ -3177,6 +3464,10 @@ impl Arch for Qwen4Params {
         same_as(self, other)
     }
 
+    fn control_vectors(&self) -> bool {
+        true
+    }
+
     fn is_recurrent(&self, hp: &Hparams, il: usize) -> bool {
         crate::model::qwen35::is_delta_net(hp, il)
     }
@@ -3236,8 +3527,9 @@ impl Arch for Qwen4Params {
 
     fn group_pools(&self, g: &Group<'_>) -> (usize, usize) {
         let kpool = self.qsa.as_ref().map_or(0, |q| q.kpool);
+        let listed = step_pools_listed(g, kpool, STEP_POOL_STEPS.load(Ordering::Relaxed));
         (
-            step_pools_listed(g, kpool, STEP_POOL_STEPS.load(Ordering::Relaxed)),
+            one_seq_pools(g, listed, ONE_SEQ_POOL_PAD.load(Ordering::Relaxed)),
             step_pools_new(g, kpool),
         )
     }
@@ -3431,7 +3723,9 @@ impl Arch for Qwen4Params {
     /// (its attention mixer's output, after the per-layer embedding), and of the last layer
     /// the final mixer's output, `[n_embd, n]` each: the `block_input` tap of vLLM's Qwen4Exp
     /// (vllm#72364, its aux layer `il + 1`), which RadixArk's Qwen4-35B-A3B DFlash 2 drafter
-    /// reads.
+    /// reads. With [`Model::set_draft_taps`]' `stream_mean` they give the mean of their residual
+    /// streams instead, which Inco AI's Qwen3.8-Flash-Next DFlash 2 drafter reads (its SGLang capture patch;
+    /// vllm#66787 by mercant1982 taps the same).
     fn layers<'a>(
         &self,
         m: &'a Model,

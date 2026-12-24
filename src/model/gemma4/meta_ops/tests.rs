@@ -144,7 +144,7 @@ fn off_by_default() {
 /// `norm_add_norm` and ggml's nodes for the same thing on `backend`: (op's r and h, the
 /// chain's r and h), with the layer scale `s` or without.
 fn case2(backend: &mut Backend, ncols: i64, n: i64, scaled: bool) -> [Vec<f32>; 4] {
-    let eps = 1e-6f32;
+    let (eps, eps2) = (1e-6f32, 1e-3f32);
     let ctx = Context::new(48, 48);
     let x = ctx.new_tensor(types::F32, &[ncols, n]).as_input();
     let w = ctx.new_tensor(types::F32, &[ncols]).as_input();
@@ -152,13 +152,13 @@ fn case2(backend: &mut Backend, ncols: i64, n: i64, scaled: bool) -> [Vec<f32>; 
     let s = ctx.new_tensor(types::F32, &[1]).as_input();
     let w2 = ctx.new_tensor(types::F32, &[ncols]).as_input();
     let sc = scaled.then_some(s);
-    let (r, h) = norm_add_norm(&ctx, x, w, a, sc, w2, eps);
+    let (r, h) = norm_add_norm(&ctx, x, w, a, sc, w2, (eps, eps2));
     let (r, h) = (r.as_output(), h.as_output());
     let mut cr = ctx.add(ctx.mul(ctx.rms_norm(x, eps), w), a);
     if scaled {
         cr = ctx.mul(cr, s);
     }
-    let ch = ctx.mul(ctx.rms_norm(cr, eps), w2).as_output();
+    let ch = ctx.mul(ctx.rms_norm(cr, eps2), w2).as_output();
     let cr = cr.as_output();
     let mut graph = ctx.new_graph(48);
     for t in [r, h, cr, ch] {

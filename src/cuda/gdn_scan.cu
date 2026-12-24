@@ -44,6 +44,7 @@ struct legion_gdn_scan {
     int64_t sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3;
     int32_t H, n_tokens, n_seqs, n_qk, rq3;
     float scale;
+    int32_t shape;      // the kernel's: 0 the one that fits, 1 to 3 one of them (tests)
 };
 
 // 0, or -1 for shapes it does not take, or a CUDA error. Heads of 128 (the caller checks).
@@ -266,16 +267,42 @@ int launch(const legion_gdn_scan & p, cudaStream_t stream) {
     return (int) cudaGetLastError();
 }
 
+// Blocks one wave holds at 2 a multiprocessor on the current GPU, if it is of compute capability
+// 7.x (where the shapes were timed); 0 on others.
+int wave_7x() {
+    int dev = 0, major = 0, sms = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || major != 7) {
+        return 0;
+    }
+    return 2 * sms;
+}
+
 }  // namespace
 
 extern "C" int legion_gdn_scan_launch(const legion_gdn_scan * p, void * stream) {
     if (p->n_tokens < 1 || p->H < 1 || p->n_seqs < 1 || p->n_qk < 1 || p->rq3 < 1) {
         return -1;
     }
+    const cudaStream_t st = (cudaStream_t) stream;
     // V100, qwen4exp's 48 value heads: 1.50 ms against ggml's 1.86 for 2058 tokens, 2.96 against
     // 4.14 for 4096 (32 heads, 4096 tokens: 2.3 against 3.2). C = 2, 4 warps, 8-token chunks, 4
     // tokens unrolled, at most 168 registers so 3 blocks fit an SM and 48 heads' 192 blocks run
     // in one wave (with 16-token chunks the kernel needs 248 registers, 2 blocks an SM, and two
     // waves there); one column per group or 2-warp blocks measured slower.
-    return launch<2, 4, 8, 4, 3>(*p, (cudaStream_t) stream);
+    //
+    // Fewer heads leave SMs idle, and a token takes as long as its own chain of sums. Where they
+    // still run in one wave at 2 blocks an SM, the 16-token chunks, and one column per group (twice
+    // the blocks), are faster (#1465, V100, the same bits): Qwen4-35B-A3B's 32 heads, 3072 tokens
+    // 1.78 -> 1.67 ms; a rank's 16 heads (--tp 2), 8192 tokens 4.22 -> 3.02 ms.
+    const int room = p->shape == 0 ? wave_7x() : 0;
+    const int heads = p->H * p->n_seqs;
+    if (p->shape == 1 || heads * 8 <= room) {
+        return launch<1, 4, 16, 4, 2>(*p, st);
+    }
+    if (p->shape == 2 || heads * 4 <= room) {
+        return launch<2, 4, 16, 4, 2>(*p, st);
+    }
+    return launch<2, 4, 8, 4, 3>(*p, st);
 }

@@ -618,3 +618,12 @@ fn native_int8_scales_name_their_weight() {
         assert_eq!(native_scale_of(name, i8), None, "{name}");
     }
 }
+
+#[test]
+fn a_cut_inside_a_scale_tile_makes_smaller_ones() {
+    // Flash-Next's MTP experts: 640 rows in tiles of 128, half on each rank.
+    assert_eq!(tiles(128, 0, 320), (64, vec![0, 0, 1, 1, 2]));
+    assert_eq!(tiles(128, 320, 320), (64, vec![2, 3, 3, 4, 4]));
+    // On a tile's edge they stay.
+    assert_eq!(tiles(128, 256, 256), (128, vec![2, 3]));
+}

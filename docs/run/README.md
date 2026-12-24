@@ -35,9 +35,14 @@ binding removed; `--port 8090` added). All requests use temperature 0.
 - [Gemma 4 31B NVFP4 (RedHatAI), 1x DGX Spark](spark/gemma-4-31b-nvfp4-1x.md)
 - [Nemotron 3.5 Bolt E4B and 74B-A9B UD-Q4_K_XL, 1x DGX Spark](spark/nemotron-35-bolt-1x.md)
 - [Inkling-2-Mini UD-Q4_K_XL and NVFP4, 1x DGX Spark](spark/inkling-2-mini-1x.md)
-- [Muse Glimmer 30B UD-Q4_K_XL, 1x DGX Spark](spark/muse-glimmer-1x.md)
+- [Muse Glimmer 1.5 30B UD-Q4_K_XL, 1x DGX Spark](spark/muse-glimmer-1x.md)
+- [Muse Glimmer 1.5 30B NVFP4 (Meta), 1x DGX Spark](spark/muse-glimmer-nvfp4-1x.md)
 - [Qwen4-35B-A3B NVFP4 (RadixArk), 1x DGX Spark](spark/qwen4-35b-a3b-nvfp4-1x.md)
 - [Qwen4-35B-A3B Q5_K_M, 1x DGX Spark](spark/qwen4-35b-a3b-q5-k-m-1x.md)
+
+## NVIDIA L40S
+
+- [Qwen3.8-Flash-Next NVFP4, 2x L40S (tensor parallel)](l40s/qwen38-flash-next-nvfp4-2x-tp.md)
 
 ## Not benchmarked yet
 
@@ -54,6 +59,7 @@ on current kernels), the recommended setup; see [ac922.md](../ac922.md) for the 
 - [GLM-5.3-Flash UD-Q4_K_XL, IBM AC922 4x V100 SXM2 16 GB](ac922/glm-53-flash-ud-q4-k-xl-4x.md)
 - [Gemma 4 31B QAT UD-Q4_K_XL, IBM AC922 2x V100 SXM2 16 GB](ac922/gemma-4-31b-qat-ud-q4-k-xl-2x.md)
 - [Qwen3.8-27B UD-Q4_K_XL, IBM AC922 2x V100 SXM2 16 GB](ac922/qwen38-27b-ud-q4-k-xl-2x.md)
+- [NemoChonk-Nano-95B-A7B UD-Q4_K_XL, IBM AC922 2x V100 SXM2 16 GB](ac922/nemochonk-nano-95b-a7b-2x.md)
 
 ## Gaming PCs
 

@@ -87,6 +87,7 @@ pub fn to_wire_with(groups: &[Group<'_>], mut media: impl FnMut(&Media) -> u32) 
                     ring: s.ring as u32,
                     logits: logits_tag(s.logits),
                     media: s.media.map_or(super::tp_media::NONE, &mut media),
+                    steer: 0,
                 })
                 .collect(),
         })

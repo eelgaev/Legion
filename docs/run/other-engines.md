@@ -135,7 +135,8 @@ vllm serve RedHatAI/gemma-4-31B-it-NVFP4 --port 8090 \
 
 Legion: [1x DGX Spark](spark/qwen38-flash-next-ud-q4-k-xl-1x.md), [2x DGX Spark](spark/qwen38-flash-next-ud-q4-k-xl-2x-tp.md),
 [2x V100](ac922/qwen38-flash-next-ud-q4-k-xl-2x.md), [4x V100](ac922/qwen38-flash-next-ud-q4-k-xl-4x.md),
-[NVFP4](spark/qwen38-flash-next-nvfp4-1x.md), [NVFP4 2x DGX Spark](spark/qwen38-flash-next-nvfp4-2x-tp.md), [RTX 4090 gaming PC](gaming-pc/qwen38-flash-next-ud-q4-k-xl-rtx4090.md).
+[NVFP4](spark/qwen38-flash-next-nvfp4-1x.md), [NVFP4 2x DGX Spark](spark/qwen38-flash-next-nvfp4-2x-tp.md),
+[NVFP4 2x L40S](l40s/qwen38-flash-next-nvfp4-2x-tp.md), [RTX 4090 gaming PC](gaming-pc/qwen38-flash-next-ud-q4-k-xl-rtx4090.md).
 
 llama.cpp, 1x DGX Spark. `--lazy-mode on` keeps the Engram table on the SSD (the default, `auto`, turns lazy loading
 off on the GB10 and the weights then do not fit). Adding the drafter (`-md mtp-Qwen3.8-Flash-Next-Q8_0.gguf
@@ -222,6 +223,51 @@ vllm serve nvidia/Qwen3.8-Flash-Next-NVFP4 --port 8090 \
   --limit-mm-per-prompt '{"image":0,"video":0}' --skip-mm-profiling \
   --speculative-config.method mtp --speculative-config.num_speculative_tokens 2
 # rank 1: the same with --node-rank 1 --headless (no --port)
+```
+
+vLLM 0.35.0, 2x DGX Spark, with the DFlash 2 drafter: [WeCodePixels' recipe](https://github.com/WeCodePixels/qwen38-flash-next-dual-spark)
+at `d95d768` (after [MiaAI-Lab's](https://github.com/MiaAI-Lab/Qwen3.8-Flash-Next-Dual-DGX-Sparks)), 2026-12-23. The stock image
+`vllm/vllm-openai:v0.35.0@sha256:d1fdd7c61c747b95f00d537e5209733025e207e32b6af81ab3028ccf424cbef0` with their patches
+(vllm#66787, #72279, #72110, #71743, #71242 and a one-shot RDMA all-reduce) and a copy of NVIDIA's checkpoint with FP8
+dense projections, which their `build.sh` makes. About 5 minutes from start to ready. Changes to their compose files:
+`--no-enable-prefix-caching`, and `B12X_ROCE_HCA=rocep1s0f1` with `B12X_ROCE_GID_INDEX=3`, as only the first of the
+port's two RDMA devices has an IPv4 address here (NCCL still used both).
+
+```sh
+# both Sparks, in the recipe's folder, after filling in .env
+./build.sh
+# rank 1, then rank 0
+docker compose -f docker-compose.worker.yaml up -d
+docker compose -f docker-compose.head.yaml up -d
+# what rank 0 runs:
+vllm serve <fp8-dense checkpoint> --port 8000 \
+  --max-model-len 262144 --max-num-seqs 16 --max-num-batched-tokens 8192 --gpu-memory-utilization 0.80 \
+  --load-format safetensors --safetensors-load-strategy lazy --enable-chunked-prefill --no-enable-prefix-caching \
+  --reasoning-parser qwen3 --chat-template chat-template.jinja --mm-encoder-tp-mode data \
+  --enable-expert-parallel --all2all-backend allgather_reducescatter \
+  --speculative-config '{"method": "dflash", "model": "incoai/Qwen3.8-Flash-Next-DFlash2", "num_speculative_tokens": 6, "draft_lm_head_quantization": "nvfp4"}' \
+  --quantization-config '{"targets": {"re:.*_hyper_connection\\.input_mix_weight_(up|down_block_inject)$": "fp8_per_channel"}}' \
+  --compilation-config '{"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY"}' \
+  --distributed-executor-backend mp --tensor-parallel-size 2 --nnodes 2 --node-rank 0 \
+  --master-addr <rank0-ip> --master-port 29501
+```
+
+vLLM 0.35.0 (torch 2.14.0, CUDA 13.5), 2x L40S, 2026-12-24. Without a drafter, for the prefill cells and 16 users:
+
+```sh
+vllm serve nvidia/Qwen3.8-Flash-Next-NVFP4 --port 8090 \
+  --tensor-parallel-size 2 --distributed-executor-backend mp \
+  --max-num-seqs 16 --max-model-len 33280 --max-num-batched-tokens 4096 \
+  --no-enable-prefix-caching --language-model-only --reasoning-parser qwen3 \
+  --compilation-config '{"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY"}'
+```
+
+With DFlash 2, for 1 and 4 users: `--max-num-batched-tokens 2048` instead of 4096, and
+
+```sh
+  --enable-expert-parallel --all2all-backend allgather_reducescatter \
+  --speculative-config '{"method": "dflash", "model": "incoai/Qwen3.8-Flash-Next-DFlash2", "num_speculative_tokens": 6}' \
+  --quantization-config '{"targets": {"re:.*_hyper_connection\\.input_mix_weight_(up|down_block_inject)$": "fp8_per_channel"}}'
 ```
 
 llama.cpp, 2x DGX Spark: a build with `-DGGML_RPC=ON` (otherwise as above), `rpc-server` on the second Spark and

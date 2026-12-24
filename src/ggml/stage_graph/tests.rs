@@ -377,6 +377,24 @@ fn ggml_capturable_follows_ggml_cuda() {
     }
 }
 
+/// NVFP4 experts of up to 8 tokens are captured where the device takes mmvq for them (#1394),
+/// 9 tokens and more not; without `mmq_ids` only up to 4, as before.
+#[test]
+fn nvfp4_expert_batches_of_eight_are_capturable() {
+    let ctx = Context::new(64, 64);
+    let w = ctx.new_tensor(types::NVFP4, &[256, 16, 8]);
+    // SAFETY: tensors of a live context.
+    unsafe {
+        for n in 1..=9 {
+            let b = ctx.new_tensor(types::F32, &[256, 2, n]);
+            let ids = ctx.new_tensor(types::I32, &[2, n]);
+            let node = ctx.mul_mat_id(w, b, ids).raw();
+            assert_eq!(ggml_capturable(node, true), n <= 8, "{n} tokens");
+            assert_eq!(ggml_capturable(node, false), n <= 4, "{n} tokens");
+        }
+    }
+}
+
 /// Where the device takes MMQ for expert batches (#827): an MMQ type's `mul_mat_id` is
 /// captured up to [`MMQ_IDS_MAX_TOKENS`] - 1 tokens, others as before.
 #[test]
@@ -444,7 +462,7 @@ fn split_heads_cut_big_captures_after_a_short_head() {
     }
     let p = pieces(&u, |u| *u != Fill);
     assert_eq!(p, vec![Piece::Direct(0), Piece::Captured(1..201)]);
-    let s = split_heads(p, &u);
+    let s = split_heads(p, &u, &[]);
     // ceil(900 / 32) = 29 nodes: four segments and three external ops (8 + 1 + 8 + 1 + 8 + 1 + 8).
     let want = (900 + HEAD_DIV - 1) / HEAD_DIV;
     assert_eq!(
@@ -461,17 +479,17 @@ fn split_heads_cut_big_captures_after_a_short_head() {
     // Under SPLIT_MIN_NODES: whole.
     let small: Vec<Unit> = (0..10).map(|k| Segment(10 * k, 10 * k + 10)).collect();
     let p = pieces(&small, |_| true);
-    assert_eq!(split_heads(p.clone(), &small), p);
+    assert_eq!(split_heads(p.clone(), &small, &[]), p);
 
     // One unit holding everything cannot be cut (segments are ggml's to fuse).
     let one = [Segment(0, SPLIT_MIN_NODES * 2)];
     let p = pieces(&one, |_| true);
-    assert_eq!(split_heads(p.clone(), &one), p);
+    assert_eq!(split_heads(p.clone(), &one, &[]), p);
 
     // A first unit big enough to be the head alone.
     let two = [Segment(0, 600), External(600)];
     assert_eq!(
-        split_heads(pieces(&two, |_| true), &two),
+        split_heads(pieces(&two, |_| true), &two, &[]),
         vec![Piece::Captured(0..1), Piece::Captured(1..2)]
     );
 }
@@ -495,6 +513,7 @@ fn split_heads_cover_every_unit_once() {
                 mask >> i & 1 == 1
             }),
             &u,
+            &[],
         );
         let order: Vec<usize> = p
             .iter()
@@ -569,6 +588,21 @@ fn early_scope_restores_the_mark() {
         assert!(SMALL_STEP.load(Ordering::Relaxed));
     }
     assert_eq!(SMALL_STEP.load(Ordering::Relaxed), before);
+    // A thread with a mark of its own neither sees nor changes the process's.
+    let _a = EarlyScope::enter(true);
+    std::thread::spawn(|| {
+        own_small_step();
+        assert!(!small_step());
+        {
+            let _b = EarlyScope::enter(true);
+            assert!(small_step());
+        }
+        assert!(!small_step());
+        let _c = EarlyScope::enter(false);
+        assert!(SMALL_STEP.load(Ordering::Relaxed));
+    })
+    .join()
+    .unwrap();
 }
 
 /// Captures on reuse (#836): a marked graph is captured behind its second run, where an early
@@ -612,4 +646,71 @@ fn reuse_scope_holds_early_captures_back() {
         set_reuse_capture(true);
     }
     assert_eq!(REUSE_STEP.load(Ordering::Relaxed), before);
+}
+
+/// A side stream's fork and its join are captured only together: with a unit in between that
+/// cannot be, both run directly and the rest is captured as before.
+#[test]
+fn a_fork_is_captured_only_with_its_join() {
+    // 0 segment, 1 fork, 2 segment, 3 join, 4 segment
+    let u = units(9, &[2, 6], None);
+    assert_eq!(u.len(), 5);
+    let bonds = [(1, 3)];
+    assert_eq!(
+        bonded_pieces(&u, vec![true; 5], &bonds),
+        vec![Piece::Captured(0..5)]
+    );
+    assert_eq!(
+        bonded_pieces(&u, vec![true, true, false, true, true], &bonds),
+        vec![
+            Piece::Captured(0..1),
+            Piece::Direct(1),
+            Piece::Direct(2),
+            Piece::Direct(3),
+            Piece::Captured(4..5),
+        ]
+    );
+    // One of the two alone is no better.
+    assert_eq!(
+        bonded_pieces(&u, vec![true, false, true, true, true], &bonds)[3],
+        Piece::Direct(3)
+    );
+    // Without the bond the pieces are as they were.
+    assert_eq!(
+        bonded_pieces(&u, vec![true, true, false, true, true], &[]),
+        pieces(&u, |x| *x != u[2])
+    );
+}
+
+/// A bond broken by another bond's direct units is broken too.
+#[test]
+fn a_broken_bond_breaks_the_one_around_it() {
+    let u = units(12, &[1, 3, 5, 7, 9], None);
+    let k = |i: i32| u.iter().position(|x| *x == Unit::External(i)).unwrap();
+    let mut ok = vec![true; u.len()];
+    ok[k(5)] = false;
+    let p = bonded_pieces(&u, ok, &[(k(1), k(9)), (k(3), k(7))]);
+    for i in [1, 3, 5, 7, 9] {
+        assert!(p.contains(&Piece::Direct(k(i))), "{i}: {p:?}");
+    }
+}
+
+/// The head of a big capture does not end between a fork and its join.
+#[test]
+fn a_head_does_not_cut_a_bond() {
+    let n = 2 * SPLIT_MIN_NODES;
+    let ext: Vec<i32> = (0..n).step_by(4).collect();
+    let u = units(n, &ext, None);
+    let whole = vec![Piece::Captured(0..u.len())];
+    let Piece::Captured(head) = split_heads(whole.clone(), &u, &[])[0].clone() else {
+        panic!("not split");
+    };
+    let (i, j) = (head.end - 1, head.end + 3);
+    assert_eq!(
+        split_heads(whole.clone(), &u, &[(i, j)]),
+        vec![Piece::Captured(0..j + 1), Piece::Captured(j + 1..u.len())]
+    );
+    // One that ends with the head, or starts after it, moves nothing.
+    let same = split_heads(whole.clone(), &u, &[(0, head.end - 1), (head.end, j)]);
+    assert_eq!(same[0], Piece::Captured(head));
 }

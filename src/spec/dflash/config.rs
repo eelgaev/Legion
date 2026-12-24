@@ -32,6 +32,8 @@ pub struct Config {
     /// Target decoder layers whose outputs are fused, in order ([`super::ModelDrafter`]'s
     /// `hidden_layers`; 0-based, the output of layer `i` is the input of layer `i + 1`).
     pub target_layers: Vec<usize>,
+    /// How they are read from a hyper-connection target.
+    pub taps: Taps,
     /// The id of the token that stands for "not yet drafted" in the noise block.
     pub mask_token: u32,
     /// Multiplier for the token embeddings (Gemma-style targets), 1 for none.
@@ -43,6 +45,9 @@ pub struct Config {
     /// Sliding-window attention: the window, and per layer whether it applies. A layer sees
     /// the context positions `p` with `query_position - p < window`.
     pub sliding_window: Option<(usize, Vec<bool>)>,
+    /// Per layer, whether it leaves queries and keys unrotated (NoPE): `no_rope_layers` of the
+    /// config, e.g. the full-attention layer of TensorFold's NemoChonk DFlash 2 drafter.
+    pub nope: Vec<bool>,
     /// Whether the noise block attends causally inside itself (default: not).
     pub causal: bool,
     /// Multiplier and soft cap for the draft logits when they are turned into probabilities
@@ -56,6 +61,19 @@ pub struct Config {
     pub sample_from_anchor: bool,
     /// DFlash 2: the convolutions and the candidate selector ([`super::v2`]).
     pub v2: Option<Dflash2>,
+}
+
+/// What a DFlash drafter of a hyper-connection target (qwen4exp) reads at a target layer: such a
+/// layer's output is several residual streams, and the drafters were trained on different
+/// one-stream reads of them. Other targets have one stream, and one read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Taps {
+    /// The next layer's block input, its attention mixer's output (RadixArk's Qwen4-35B-A3B
+    /// DFlash 2, #1373).
+    NextBlock,
+    /// The mean over the streams of the layer's completed output, before the next layer adds
+    /// anything (Inco AI's Qwen3.8-Flash-Next DFlash 2, #1418).
+    StreamMean,
 }
 
 /// Which family of checkpoints a [`Config`] is read for.
@@ -113,6 +131,9 @@ impl Config {
             && (*w == 0 || pattern.len() != c.n_layer)
         {
             return invalid("sliding window size or per-layer pattern does not fit the layers");
+        }
+        if c.nope.len() != c.n_layer {
+            return invalid("the per-layer NoPE pattern does not fit the layers");
         }
         if let Some(v2) = &c.v2 {
             if v2.conv_kernel == 0 || v2.conv_group == 0 || !c.n_embd.is_multiple_of(v2.conv_group)
@@ -224,11 +245,13 @@ impl Config {
                 .map(|v| v as usize)
                 .unwrap_or(DEFAULT_BLOCK_SIZE),
             target_layers,
+            taps: Taps::NextBlock,
             mask_token,
             embedding_scale: f("embedding_scale").map_or(1.0, |v| v as f32),
             value_scale: f("attention.value_scale").map_or(1.0, |v| v as f32),
             attn_scale: f("attention.scale").map(|v| v as f32),
             sliding_window,
+            nope: vec![false; n_layer],
             causal: g
                 .get("dflash.attention.causal")
                 .and_then(|v| v.as_bool())
@@ -389,6 +412,20 @@ impl Config {
             }
             _ => None,
         };
+        // `no_rope_layers`: the indices of the layers without RoPE.
+        let mut nope = vec![false; n_layer];
+        if let Some(list) = c.get("no_rope_layers").and_then(Json::as_array) {
+            for l in list {
+                match l.as_u64().map(|l| l as usize) {
+                    Some(l) if l < n_layer => nope[l] = true,
+                    _ => {
+                        return invalid(format!(
+                            "`no_rope_layers` names {l}, not one of the {n_layer} layers"
+                        ));
+                    }
+                }
+            }
+        }
         let causal = c
             .get("is_causal")
             .and_then(Json::as_bool)
@@ -400,6 +437,15 @@ impl Config {
         let softcap = float(dflash.get("final_logit_softcapping"))
             .or_else(|| float(c.get("final_logit_softcapping")))
             .unwrap_or(0.0);
+        // No checkpoint says which read it was trained on. SpecForge's exports (RadixArk's, whose
+        // config carries `specforge_artifact`) take SGLang's own capture, the block input; Inco
+        // AI's DFlash 2 drafters the completed layers' stream mean (the capture patch that the
+        // Flash-Next one ships). `--spec-draft-taps` overrides it.
+        let taps = if v2.is_some() && c.get("specforge_artifact").is_none() {
+            Taps::StreamMean
+        } else {
+            Taps::NextBlock
+        };
         Self {
             n_layer,
             n_embd,
@@ -416,6 +462,7 @@ impl Config {
                 .or_else(|| num("block_size"))
                 .map_or(DEFAULT_BLOCK_SIZE, |v| v as usize),
             target_layers,
+            taps,
             mask_token,
             embedding_scale: float(dflash.get("input_embedding_scale"))
                 .or_else(|| float(c.get("input_embedding_scale")))
@@ -423,6 +470,7 @@ impl Config {
             value_scale: float(dflash.get("attention_value_scale")).unwrap_or(1.0) as f32,
             attn_scale: None,
             sliding_window,
+            nope,
             causal,
             logit_scale: output_scale as f32,
             logit_softcap: softcap.max(0.0) as f32,

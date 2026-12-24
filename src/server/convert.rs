@@ -9,9 +9,9 @@ use crate::api::{anthropic, openai};
 use crate::engine::queue::Scheduling;
 use crate::engine::sampling_defaults::SamplingDefaults;
 use crate::engine::{
-    BUDGET_KWARG, EFFORT_KWARG, GenerateRequest, ImageInput, MAX_LOGPROBS,
-    MAX_PROMPT_LOGPROBS_LAST, MAX_PROMPT_LOGPROBS_TOP, Message, Prompt, PromptLogprobs, Role,
-    SamplingParams, Tool, ToolCall,
+    BUDGET_KWARG, CONTROL_VECTOR_KWARG, EFFORT_KWARG, GenerateRequest, ImageInput, MAX_LOGPROBS,
+    MAX_PROMPT_LOGPROBS_LAST, MAX_PROMPT_LOGPROBS_TOP, Message, OFF_KWARG, Prompt, PromptLogprobs,
+    Role, SamplingParams, TOOL_CHOICE_KWARG, Tool, ToolCall,
 };
 
 /// The penalty parameters of a request; `None` keeps the engine default.
@@ -314,20 +314,27 @@ pub fn chat_request(
     if let Some(budget) = req.thinking_budget_tokens {
         template_kwargs.insert(BUDGET_KWARG.into(), budget.into());
     }
+    if req.tool_choice.as_ref().and_then(|c| c.as_str()) == Some("none") {
+        template_kwargs.insert(TOOL_CHOICE_KWARG.into(), "none".into());
+    }
     // `chat_template_kwargs.enable_thinking` wins over `reasoning_effort`.
-    let thinking = match template_kwargs.get("enable_thinking") {
-        Some(serde_json::Value::Bool(b)) => Some(*b),
+    let effort_off = req.reasoning_effort.as_deref().is_some_and(is_off);
+    let (thinking, off) = match template_kwargs.get("enable_thinking") {
+        Some(serde_json::Value::Bool(b)) => (Some(*b), !*b),
         Some(_) => {
             return Err(ApiError::invalid_param(
                 "chat_template_kwargs.enable_thinking",
                 "`enable_thinking` must be a boolean",
             ));
         }
-        None => req
-            .reasoning_effort
-            .as_deref()
-            .map(|e| !matches!(e, "none" | "minimal")),
+        None => (
+            req.reasoning_effort
+                .as_deref()
+                .map(|e| !matches!(e, "none" | "minimal" | "off")),
+            effort_off,
+        ),
     };
+    set_off(&mut template_kwargs, off);
     Ok(GenerateRequest {
         model: state.resolve_model(&req.model)?.engine_id,
         prompt: Prompt::Chat {
@@ -359,10 +366,44 @@ pub fn chat_request(
             req.response_format.as_ref(),
             "response_format",
         )?,
-        template_kwargs,
+        template_kwargs: steering_kwargs(req.control_vector, template_kwargs)?,
         cancel: CancellationToken::new(),
         scheduling: scheduling(req.priority),
     })
+}
+
+/// An effort that asks for no thinking at all (`minimal` asks for a little).
+fn is_off(effort: &str) -> bool {
+    matches!(effort, "none" | "off")
+}
+
+/// Marks a request that says no thinking for the engine ([`OFF_KWARG`]); any other, one with a
+/// template variable of that name included, has no mark.
+fn set_off(kwargs: &mut serde_json::Map<String, serde_json::Value>, off: bool) {
+    kwargs.remove(OFF_KWARG);
+    if off {
+        kwargs.insert(OFF_KWARG.into(), true.into());
+    }
+}
+
+/// `kwargs` with the request's `control_vector` for the engine ([`CONTROL_VECTOR_KWARG`]): only
+/// the field sets it, never a template variable of that name.
+fn steering_kwargs(
+    ask: Option<crate::api::ControlVector>,
+    mut kwargs: serde_json::Map<String, serde_json::Value>,
+) -> Result<serde_json::Map<String, serde_json::Value>, ApiError> {
+    use crate::api::ControlVector;
+    kwargs.remove(CONTROL_VECTOR_KWARG);
+    if matches!(ask, Some(ControlVector::Scale(x)) if !x.is_finite()) {
+        return Err(ApiError::invalid_param(
+            "control_vector",
+            "control_vector must be true, false or a number a 32-bit float holds",
+        ));
+    }
+    if let Some(ask) = ask {
+        kwargs.insert(CONTROL_VECTOR_KWARG.into(), serde_json::json!(ask));
+    }
+    Ok(kwargs)
 }
 
 /// A request's place in the engine's queue: its `priority` (lower first, default 0). The
@@ -553,7 +594,7 @@ pub fn completion_request(
             req.response_format.as_ref(),
             "response_format",
         )?,
-        template_kwargs: Default::default(),
+        template_kwargs: steering_kwargs(req.control_vector, Default::default())?,
         cancel: CancellationToken::new(),
         scheduling: scheduling(req.priority),
     })
@@ -605,7 +646,12 @@ pub fn messages_request(
             strict: false,
         })
         .collect();
-    let thinking = req.thinking.as_ref().map(|t| t.kind != "disabled");
+    // `thinking` decides; without it an effort of `none` (or `off`) is off too.
+    let effort = req.output_config.as_ref().and_then(|c| c.effort.as_ref());
+    let thinking = match &req.thinking {
+        Some(t) => Some(t.kind != "disabled"),
+        None => effort.is_some_and(|e| is_off(e)).then_some(false),
+    };
     // `thinking: {type: "enabled", budget_tokens: N}`: N reasoning tokens at most.
     let mut template_kwargs = serde_json::Map::new();
     if let Some(anthropic::ThinkingConfig {
@@ -615,6 +661,21 @@ pub fn messages_request(
         && kind == "enabled"
     {
         template_kwargs.insert(BUDGET_KWARG.into(), (*budget).into());
+    }
+    // `output_config: {"effort": ...}`, as `reasoning_effort` on chat completions.
+    if let Some(effort) = effort {
+        template_kwargs.insert(EFFORT_KWARG.into(), effort.as_str().into());
+    }
+    set_off(&mut template_kwargs, thinking == Some(false));
+    // `tool_choice: {"type": "none"}`.
+    if req
+        .tool_choice
+        .as_ref()
+        .and_then(|c| c.get("type"))
+        .and_then(|t| t.as_str())
+        == Some("none")
+    {
+        template_kwargs.insert(TOOL_CHOICE_KWARG.into(), "none".into());
     }
     Ok(GenerateRequest {
         model: state.resolve_model(&req.model)?.engine_id,
@@ -639,7 +700,7 @@ pub fn messages_request(
         min_tokens: 0,
         thinking,
         response_format: None,
-        template_kwargs,
+        template_kwargs: steering_kwargs(req.control_vector, template_kwargs)?,
         cancel: CancellationToken::new(),
         scheduling: scheduling(req.priority),
     })
@@ -964,11 +1025,10 @@ fn responses_finish_with_system(
             strict: t.get("strict").and_then(|v| v.as_bool()) == Some(true),
         });
     }
-    let thinking = req
-        .reasoning
-        .as_ref()
-        .and_then(|r| r.effort.as_deref())
-        .map(|e| !matches!(e, "none" | "minimal"));
+    let effort = req.reasoning.as_ref().and_then(|r| r.effort.as_deref());
+    let thinking = effort.map(|e| !matches!(e, "none" | "minimal" | "off"));
+    let mut template_kwargs = serde_json::Map::new();
+    set_off(&mut template_kwargs, effort.is_some_and(is_off));
     Ok(GenerateRequest {
         model: state.resolve_model(&req.model)?.engine_id,
         prompt: Prompt::Chat {
@@ -996,7 +1056,7 @@ fn responses_finish_with_system(
         min_tokens: 0,
         thinking,
         response_format: super::response_format::responses(state, req.text.as_ref())?,
-        template_kwargs: Default::default(),
+        template_kwargs: steering_kwargs(req.control_vector, template_kwargs)?,
         cancel: CancellationToken::new(),
         scheduling: scheduling(req.priority),
     })
@@ -1004,6 +1064,8 @@ fn responses_finish_with_system(
 
 #[cfg(test)]
 mod budget_tests;
+#[cfg(test)]
+mod steering_tests;
 
 #[cfg(test)]
 mod sampling_tests;
@@ -1365,6 +1427,17 @@ mod tests {
     fn messages_with(v: serde_json::Value) -> Result<GenerateRequest, ApiError> {
         let req: anthropic::MessagesRequest = serde_json::from_value(v).unwrap();
         messages_request(&state(), &req)
+    }
+
+    #[tokio::test]
+    async fn output_config_effort_is_the_effort() {
+        let base = json!({"model": "mock", "max_tokens": 10, "messages": [{"role": "user", "content": "a"}]});
+        let mut v = base.clone();
+        v["output_config"] = json!({"effort": "xhigh"});
+        let r = messages_with(v).unwrap();
+        assert_eq!(r.template_kwargs[crate::engine::EFFORT_KWARG], "xhigh");
+        assert!(r.thinking.is_none());
+        assert!(messages_with(base).unwrap().template_kwargs.is_empty());
     }
 
     #[tokio::test]

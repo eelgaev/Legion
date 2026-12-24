@@ -192,6 +192,7 @@ impl Worker {
         let out = match &plan {
             Some((g, p)) => {
                 let group = &pipe.groups[*g];
+                self.steer_slots(group.base, &group.seqs);
                 let fed = fed_tokens(&group.seqs, p);
                 // The verify rows that are padding (`pad_rows`), while the round fills inputs.
                 let _pad = crate::model::core::pad_rows::register(

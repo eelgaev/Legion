@@ -78,7 +78,9 @@ __device__ void await_flag(const legion_pair_link & p) {
             break;
         }
     }
-    __threadfence();
+    // Another GPU wrote the flag and the payload: a release and an acquire only pair up if the
+    // scope of each holds both threads (PTX ISA, 8.7 and 8.9.4).
+    __threadfence_system();
 }
 
 __global__ void __launch_bounds__(THREADS) pair_link_kernel(const legion_pair_link p) {
@@ -89,10 +91,13 @@ __global__ void __launch_bounds__(THREADS) pair_link_kernel(const legion_pair_li
             }
         }
         // Every thread's writes reach the receiver before the block counts itself done; the
-        // last block raises the flag once all of them have.
-        __threadfence_system();
+        // last block raises the flag once all of them have. One fence a block is enough: the
+        // barrier synchronizes the other threads' writes with thread 0, and a release covers
+        // what comes before its fence in causality order, which is transitive (PTX ISA, 8.8,
+        // 8.9.4 and 8.9.5).
         __syncthreads();
         if (threadIdx.x == 0) {
+            __threadfence_system();
             const uint32_t before = atomicAdd(p.done, 1u);
             if (before == gridDim.x - 1) {
                 *(volatile uint32_t *) p.done = 0;

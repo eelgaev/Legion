@@ -58,6 +58,18 @@ fn offsets(li: usize) -> Vec<i64> {
         .collect()
 }
 
+/// The Engram token map: the vocabulary folded onto 97 ids.
+fn token_map() -> Vec<i32> {
+    (0..n_vocab() as i32).map(|t| (t * 31 + 7) % 97).collect()
+}
+
+/// The Engram hash multipliers, `NGRAM` per layer.
+fn multipliers() -> Vec<i64> {
+    (0..ENGRAM_LAYERS.len() as i64 * NGRAM)
+        .map(|i| 2 * i + 1 + 1_000_003 * (i % 3))
+        .collect()
+}
+
 /// The vocabulary size of the byte tokenizer.
 pub fn n_vocab() -> i64 {
     (256 + SPECIAL_TOKENS.len()) as i64
@@ -75,6 +87,10 @@ pub enum Tables {
     Separate,
     /// Nowhere: the main GGUF alone.
     Missing,
+    /// In llama.cpp's PLE layout (the unsloth 1214 GGUFs, [`crate::gguf`]): one shared table
+    /// `per_layer_token_embd.weight`, the hash parameters as metadata, `engram_kv` and
+    /// `engram_gate` (`engram_q · engram_k`) for `engram_wkv`, `engram_q` and `engram_k`.
+    Ple,
 }
 
 /// Writes the tiny model to `path` with its Engram tables where `tables` says. The weights are
@@ -147,19 +163,43 @@ pub fn write_with(path: impl AsRef<Path>, seed: u64, tables: Tables) -> Result<(
     key("hyper_connection.sinkhorn_iterations", u(20))?;
     key("hyper_connection.epsilon", f(1e-6))?;
     key("hash_layer_count", u(0))?;
-    key("engram.present", Value::Bool(true))?;
-    key("engram.layer_ids", arr(&ENGRAM_LAYERS))?;
-    key("engram_head_dim", u(ENGRAM_DIM as u32))?;
-    key("engram_n_heads", u(ENGRAM_HEADS as u32))?;
-    key("engram_max_ngram_size", u(NGRAM as u32))?;
-    key("engram_pad_token_id", u(ENGRAM_PAD))?;
-    key("engram.file", Value::String(ENGRAM_FILE.into()))?;
-    key("engram.source", source)?;
+    let ple = tables == Tables::Ple;
     let rows: Vec<u32> = PRIMES
         .iter()
         .map(|p| p.iter().sum::<i64>() as u32)
         .collect();
-    key("engram.num_embeddings", arr(&rows))?;
+    if ple {
+        let u64s = |v: &[i64]| Value::Array(v.iter().map(|&x| Value::U64(x as u64)).collect());
+        // The heads' offsets from the shared table's first row.
+        let global: Vec<i64> = (0..PRIMES.len())
+            .flat_map(|li| {
+                let base: i64 = PRIMES[..li].iter().flatten().sum();
+                offsets(li).into_iter().map(move |o| o + base)
+            })
+            .collect();
+        key("ple.layers", arr(&ENGRAM_LAYERS))?;
+        key("ple.ngram_size", u(NGRAM as u32))?;
+        key("ple.heads_per_ngram", u(ENGRAM_HEADS as u32))?;
+        key("embedding_length_per_layer_input", u(ENGRAM_DIM as u32))?;
+        key("ple.layer_multipliers", u64s(&multipliers()))?;
+        key("ple.head_offsets", u64s(&global))?;
+        key("ple.head_vocab_sizes", u64s(&PRIMES.concat()))?;
+        key(
+            "engram.token_map",
+            Value::Array(token_map().into_iter().map(Value::I32).collect()),
+        )?;
+        key("engram.pad_token_id", u(ENGRAM_PAD))?;
+    } else {
+        key("engram.present", Value::Bool(true))?;
+        key("engram.layer_ids", arr(&ENGRAM_LAYERS))?;
+        key("engram_head_dim", u(ENGRAM_DIM as u32))?;
+        key("engram_n_heads", u(ENGRAM_HEADS as u32))?;
+        key("engram_max_ngram_size", u(NGRAM as u32))?;
+        key("engram_pad_token_id", u(ENGRAM_PAD))?;
+        key("engram.file", Value::String(ENGRAM_FILE.into()))?;
+        key("engram.source", source)?;
+        key("engram.num_embeddings", arr(&rows))?;
+    }
 
     // Shared by the F32 weights and the quantized experts, drawn in file order.
     let rng = std::cell::RefCell::new(Rng::new(seed));
@@ -178,6 +218,8 @@ pub fn write_with(path: impl AsRef<Path>, seed: u64, tables: Tables) -> Result<(
     // A weight `[n_in, n_out]` scaled for unit-variance outputs.
     let w = |n_in: i64| (3.0 / n_in as f32).sqrt();
     let nv = n_vocab();
+    // The PLE layout's shared table, the layers' rows back to back.
+    let mut shared: Vec<f32> = Vec::new();
     add(&mut g, "token_embd.weight", &[E, nv], 1.0, 0.0)?;
     add(&mut g, "output_norm.weight", &[E], 0.1, 1.0)?;
     add(&mut g, "output.weight", &[E, nv], w(E), 0.0)?;
@@ -202,7 +244,12 @@ pub fn write_with(path: impl AsRef<Path>, seed: u64, tables: Tables) -> Result<(
         add(
             &mut g,
             &t("attn_output_a.weight"),
-            &[per_group, O_LORA, O_GROUPS],
+            // The PLE layout's converter writes it flat; the same values in the same order.
+            &if ple {
+                vec![per_group, O_LORA * O_GROUPS]
+            } else {
+                vec![per_group, O_LORA, O_GROUPS]
+            },
             w(per_group),
             0.0,
         )?;
@@ -306,16 +353,36 @@ pub fn write_with(path: impl AsRef<Path>, seed: u64, tables: Tables) -> Result<(
                 .iter()
                 .position(|&l| l as usize == il)
                 .unwrap();
-            add(&mut g, &t("engram_q.weight"), &[E, HC], 0.5, 1.0)?;
-            add(&mut g, &t("engram_k.weight"), &[E, HC], 0.5, 1.0)?;
             let width = (NGRAM - 1) * ENGRAM_HEADS * ENGRAM_DIM;
-            add(
-                &mut g,
-                &t("engram_wkv.weight"),
-                &[width, (HC + 1) * E],
-                w(width),
-                0.0,
-            )?;
+            if ple {
+                // The same draws: `engram_gate` is their product.
+                let q = rand(E * HC, 0.5, 1.0);
+                let k = rand(E * HC, 0.5, 1.0);
+                let gate: Vec<f32> = q.iter().zip(&k).map(|(a, b)| a * b).collect();
+                g.add_tensor(
+                    &t("engram_gate.weight"),
+                    types::F32,
+                    &[E, HC],
+                    &bytes(&gate),
+                )?;
+                add(
+                    &mut g,
+                    &t("engram_kv.weight"),
+                    &[width, (HC + 1) * E],
+                    w(width),
+                    0.0,
+                )?;
+            } else {
+                add(&mut g, &t("engram_q.weight"), &[E, HC], 0.5, 1.0)?;
+                add(&mut g, &t("engram_k.weight"), &[E, HC], 0.5, 1.0)?;
+                add(
+                    &mut g,
+                    &t("engram_wkv.weight"),
+                    &[width, (HC + 1) * E],
+                    w(width),
+                    0.0,
+                )?;
+            }
             let rows: i64 = PRIMES[li].iter().sum();
             let shape = [ENGRAM_DIM, rows];
             let v = rand(ENGRAM_DIM * rows, 1.0, 0.0);
@@ -323,22 +390,35 @@ pub fn write_with(path: impl AsRef<Path>, seed: u64, tables: Tables) -> Result<(
                 Tables::Inline => &mut g,
                 Tables::Separate => &mut tables_file,
                 Tables::Missing => continue,
+                Tables::Ple => {
+                    shared.extend(v);
+                    continue;
+                }
             };
             into.add_tensor(&t("engram_embd.weight"), types::F32, &shape, &bytes(&v))?;
         }
     }
+    if ple {
+        let n = shared.len() as i64 / ENGRAM_DIM;
+        g.add_tensor(
+            crate::gguf::PLE_TABLE,
+            types::F32,
+            &[ENGRAM_DIM, n],
+            &bytes(&shared),
+        )?;
+        return g.write(path);
+    }
     // The hash tables: the token map folds the vocabulary onto 97 ids.
-    let map: Vec<u8> = (0..nv as i32)
-        .flat_map(|t| ((t * 31 + 7) % 97).to_ne_bytes())
+    let map: Vec<u8> = token_map()
+        .into_iter()
+        .flat_map(|t| t.to_ne_bytes())
         .collect();
     g.add_tensor("engram_token_map.weight", types::I32, &[nv], &map)?;
     let i64s = |v: &[i64]| -> Vec<u8> { v.iter().flat_map(|x| x.to_ne_bytes()).collect() };
     let n_l = ENGRAM_LAYERS.len() as i64;
     let primes: Vec<i64> = PRIMES.iter().flatten().copied().collect();
     let offs: Vec<i64> = (0..PRIMES.len()).flat_map(offsets).collect();
-    let mult: Vec<i64> = (0..n_l * NGRAM)
-        .map(|i| 2 * i + 1 + 1_000_003 * (i % 3))
-        .collect();
+    let mult = multipliers();
     let cols = (NGRAM - 1) * ENGRAM_HEADS;
     g.add_tensor(
         "engram_primes.weight",

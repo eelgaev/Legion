@@ -208,13 +208,39 @@ export function isSvgCode(lang, text) {
 /** A raw <svg> at the start of a line (markdown.js shows it as a drawing). */
 export const SVG_START = /^ {0,3}<svg(?=[\s>]|$)/i;
 
-/** The lines from `start` (an SVG_START line) to its closing </svg>: [code block, next line]. */
+/** The lines from `start` (an SVG_START line) to its closing </svg>: [code block, next line].
+ *  Tags are scanned across lines with their quoted values, so `<svg .../>` (even split over lines)
+ *  opens nothing and a "/>" inside an attribute value doesn't close one; comments and CDATA are skipped. */
 export function rawSvg(lines, start) {
   let depth = 0;
+  let tag = null; // inside a tag: "open" (<svg), "close" (</svg), "other"
+  let quote = null; // the quote char of the attribute value we're in
+  let last = ""; // last non-space char of the tag outside quotes
+  let skip = null; // inside <!-- --> or <![CDATA[ ]]>: the text that ends it
   let i = start;
   for (; i < lines.length; i++) {
-    depth += (lines[i].match(/<svg(?=[\s>]|$)/gi) ?? []).length - (lines[i].match(/<\/svg\s*>/gi) ?? []).length;
-    if (depth <= 0) break;
+    const l = lines[i];
+    for (let j = 0; j < l.length; j++) {
+      const c = l[j];
+      if (skip) {
+        if (l.startsWith(skip, j)) (j += skip.length - 1), (skip = null);
+      } else if (tag) {
+        if (quote) {
+          if (c === quote) quote = null;
+        } else if (c === '"' || c === "'") quote = c;
+        else if (c === ">") {
+          if (tag === "open" && last !== "/") depth++;
+          tag = null;
+        } else if (!/\s/.test(c)) last = c;
+      } else if (c === "<") {
+        if (l.startsWith("<!--", j)) (skip = "-->"), (j += 3);
+        else if (l.startsWith("<![CDATA[", j)) (skip = "]]>"), (j += 8);
+        else if (/^<svg(?=[\s>/]|$)/i.test(l.slice(j))) (tag = "open"), (last = ""), (j += 3);
+        else if (/^<\/svg(?=[\s>]|$)/i.test(l.slice(j))) (tag = "close"), depth--, (j += 4);
+        else if (/^<[a-z!?/]/i.test(l.slice(j, j + 2))) (tag = "other"), (last = "");
+      }
+    }
+    if (!tag && !skip && depth <= 0) break;
   }
   const block = { type: "code", lang: "svg", text: lines.slice(start, i + 1).join("\n").trim() };
   return [i >= lines.length ? { ...block, open: true } : block, i + 1];

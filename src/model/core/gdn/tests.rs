@@ -114,6 +114,73 @@ fn cases(h: i64, nk: i64) -> Vec<Case> {
     v
 }
 
+/// [`run`] with [`rows_in_place`] for the op: its rows, and the state it left over its input.
+fn run_in_place(backend: &mut Backend, c: Case) -> Out {
+    let Case { h, nk, nt, ns } = c;
+    let ctx = Context::new(32, 32);
+    let q = ctx.new_tensor(types::F32, &[S, nk, nt, ns]).as_input();
+    let k = ctx.new_tensor(types::F32, &[S, nk, nt, ns]).as_input();
+    let v = ctx.new_tensor(types::F32, &[S, h, nt, ns]).as_input();
+    let g = ctx.new_tensor(types::F32, &[1, h, nt, ns]).as_input();
+    let beta = ctx.new_tensor(types::F32, &[1, h, nt, ns]).as_input();
+    let st_ggml = ctx.new_tensor(types::F32, &[S, S, h, ns]).as_input();
+    let st_op = ctx.new_tensor(types::F32, &[S, S, h, ns]).as_input();
+    let r = rows_in_place(&ctx, q, k, v, g, beta, st_op).as_output();
+    let reference = ctx
+        .gated_delta_net(q, k, v, g, beta, st_ggml, 1)
+        .as_output();
+    let mut graph = ctx.new_graph(32);
+    graph.expand(r);
+    graph.expand(reference);
+    ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+    let n_qk = (S * nk * nt * ns) as usize;
+    let scaled = |n: usize, seed: u64, a: f32| -> Vec<f32> {
+        noise(n, seed).iter().map(|x| x * a).collect()
+    };
+    q.set_f32(&scaled(n_qk, 1, 0.15));
+    k.set_f32(&scaled(n_qk, 2, 0.15));
+    v.set_f32(&noise((S * h * nt * ns) as usize, 3));
+    let n_gb = (h * nt * ns) as usize;
+    g.set_f32(
+        &noise(n_gb, 4)
+            .iter()
+            .map(|x| -0.5 * (x + 1.0))
+            .collect::<Vec<_>>(),
+    );
+    beta.set_f32(
+        &noise(n_gb, 5)
+            .iter()
+            .map(|x| 0.5 * (x + 1.0))
+            .collect::<Vec<_>>(),
+    );
+    let s0 = scaled((S * S * h * ns) as usize, 6, 0.1);
+    st_ggml.set_f32(&s0);
+    st_op.set_f32(&s0);
+    backend.compute(&graph).unwrap();
+    let all = reference.to_f32();
+    let n_rows = (S * h * nt * ns) as usize;
+    (
+        r.to_f32(),
+        st_op.to_f32(),
+        all[..n_rows].to_vec(),
+        all[n_rows..].to_vec(),
+    )
+}
+
+#[test]
+fn cpu_rows_in_place_matches_ggml() {
+    let mut backend = Backend::cpu().unwrap();
+    backend.set_threads(4);
+    for c in cases(4, 4) {
+        let (r, s, gr, gs) = run_in_place(&mut backend, c);
+        let e = rel(&r, &gr);
+        assert!(e < 1e-5, "rows {c:?}: {e:e}");
+        let e = rel(&s, &gs);
+        assert!(e < 1e-5, "states {c:?}: {e:e}");
+    }
+}
+
 #[test]
 fn cpu_matches_ggml() {
     let mut backend = Backend::cpu().unwrap();
@@ -736,6 +803,20 @@ fn cuda_is_bit_identical_to_ggml_per_token_count() {
         }
     }
     force_warps(0);
+}
+
+/// [`rows_in_place`] (NemoChonk's DeltaProduct layers, #1414): rows and the states it leaves over
+/// its input bit for bit ggml-cuda's, per step count 1..=9.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_rows_in_place_is_bit_identical_to_ggml() {
+    let mut gpu = gpu();
+    for c in cases(32, 32).into_iter().chain(cases(4, 4)) {
+        let (r, s, gr, gs) = run_in_place(&mut gpu, c);
+        assert!(same_bits(&r, &gr), "rows {c:?}: rel {:e}", rel(&r, &gr));
+        assert!(same_bits(&s, &gs), "states {c:?}: rel {:e}", rel(&s, &gs));
+    }
 }
 
 /// [`commit_slots`]: every slot's final state bit for bit ggml-cuda's over its kept tokens alone.

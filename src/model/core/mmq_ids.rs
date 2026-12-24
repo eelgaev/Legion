@@ -288,7 +288,6 @@ struct LaunchParams {
 unsafe extern "C" {
     fn legion_mmq_ids_launch(ty: i32, p: *const LaunchParams, stream: *mut c_void) -> i32;
     fn cudaGetDevice(device: *mut std::os::raw::c_int) -> std::os::raw::c_int;
-    fn cudaMalloc(p: *mut *mut c_void, bytes: usize) -> std::os::raw::c_int;
     fn cudaGetLastError() -> std::os::raw::c_int;
 }
 
@@ -313,11 +312,8 @@ fn scratch(stream: *mut c_void) -> Result<(i32, *mut u8), String> {
         if let Some(&p) = map.get(&(dev, stream as usize)) {
             return Ok((dev, p as *mut u8));
         }
-        let mut p = std::ptr::null_mut();
-        if cudaMalloc(&mut p, SCRATCH_BYTES) != 0 {
-            cudaGetLastError();
-            return Err(format!("mmq_ids: cudaMalloc of {SCRATCH_BYTES} bytes"));
-        }
+        // VRAM, or host memory when VRAM is short (#1194).
+        let p = crate::model::core::scratch_mem::alloc(SCRATCH_BYTES, "mmq_ids")?;
         map.insert((dev, stream as usize), p as usize);
         Ok((dev, p as *mut u8))
     }

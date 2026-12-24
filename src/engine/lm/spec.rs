@@ -53,12 +53,17 @@ impl Drafting {
     /// with the rows of the target's head `dflash_vocab` names.
     /// `tp`: this rank's share of a DFlash drafter's FFN (`--tp-draft-split`). `auto_q4_head`:
     /// `--spec-draft-lm-head auto` is `q4` for a DFlash drafter's borrowed 16-bit head.
+    /// `discrete`: the target runs on a discrete GPU, where a DFlash drafter allocates its
+    /// caches at load ([`DflashOptions::reserve_caches`]). `embd_host`: that drafter's copy of the
+    /// target's embeddings stays in host memory ([`DflashOptions::embd_host`]).
     pub(super) fn new(
         cfg: &SpecConfig,
         target: &TargetInfo,
         dflash_vocab: DflashVocab,
         tp: Option<TpShare>,
         auto_q4_head: bool,
+        discrete: bool,
+        embd_host: bool,
     ) -> Result<Self, String> {
         if !cfg.enabled() {
             return Ok(Drafting::Off);
@@ -85,10 +90,12 @@ impl Drafting {
                 draft_conv: dflash_vocab.conv,
                 lm_head: cfg.draft_lm_head,
                 auto_q4_head,
+                embd_host,
                 batched_attn: cfg.draft_batched_attn,
                 hold_take_ins: cfg.draft_hold_take_ins.unwrap_or(false),
                 one_pass: cfg.draft_one_pass.unwrap_or(false),
                 tp,
+                reserve_caches: discrete && target.gpu,
                 ..Default::default()
             };
             if cfg.draft_window > 0 {
@@ -97,6 +104,14 @@ impl Drafting {
             return Ok(Drafting::Model(Box::new(DflashDrafter::load(
                 target, opts,
             )?)));
+        }
+        // A DeepSeek-V4.1 DSpark drafter (#1408): a network of its own.
+        if cfg.kind == SpecKind::Dspark
+            && crate::spec::dspark_ds41::is_ds41(target.draft.as_deref())
+        {
+            return Ok(Drafting::Model(Box::new(
+                crate::spec::dspark_ds41::Ds41Dspark::load(target, cfg.draft_temperature)?,
+            )));
         }
         if cfg.kind == SpecKind::Dspark {
             let mut opts = DsparkOptions {

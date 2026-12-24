@@ -8,10 +8,24 @@ use nvml_wrapper::{Device, Nvml};
 
 use crate::dashboard::scale::{self, LinkClass};
 
+/// NVML never reports more NVLink links per GPU than this.
+const MAX_NVLINKS: u32 = 18;
+
+/// The NVLink links GPU `d` has (0 without).
+pub(crate) fn link_count(d: &Device<'_>) -> u32 {
+    (0..MAX_NVLINKS)
+        .take_while(|&l| d.link_wrapper_for(l).is_active().is_ok())
+        .count() as u32
+}
+
 /// What a GPU is and how it is connected, read when the sampler starts.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GpuInfo {
     pub name: String,
+    /// The NUMA node the card sits on (`/sys/bus/pci/devices/<bdf>/numa_node`), where sysfs
+    /// says: an AC922's four sockets number 0 and 8, and a lane wants to know which cards
+    /// share a socket with its pinned memory. `None` when sysfs does not answer.
+    pub numa_node: Option<u32>,
     /// The link's max generation and width (the GPU's and the slot's), not the current ones:
     /// an idle link trains down to gen 1.
     pub pcie_max_gen: Option<u32>,
@@ -57,7 +71,7 @@ impl GpuInfo {
 }
 
 /// One field value as an unsigned integer, `None` when NVML does not have it.
-pub(super) fn field_u64(nvml: &Nvml, d: &Device<'_>, field: u32, scope: u32) -> Option<u64> {
+pub(crate) fn field_u64(nvml: &Nvml, d: &Device<'_>, field: u32, scope: u32) -> Option<u64> {
     use nvml_wrapper_sys::bindings::{
         nvmlFieldValue_t, nvmlValueType_enum_NVML_VALUE_TYPE_UNSIGNED_INT,
         nvmlValueType_enum_NVML_VALUE_TYPE_UNSIGNED_LONG,
@@ -89,11 +103,12 @@ pub(super) fn field_u64(nvml: &Nvml, d: &Device<'_>, field: u32, scope: u32) -> 
 
 /// Reads GPU `d`'s links and limits. `gpu_bus_ids` are every GPU's PCI bus ids (lowercase),
 /// to tell a peer link from a CPU link where NVML does not name the remote device type.
-pub(super) fn probe(nvml: &Nvml, d: &Device<'_>, links: u32, gpu_bus_ids: &[String]) -> GpuInfo {
+pub(crate) fn probe(nvml: &Nvml, d: &Device<'_>, links: u32, gpu_bus_ids: &[String]) -> GpuInfo {
     use nvml_wrapper_sys::bindings::field_id::{
         NVML_FI_DEV_C2C_LINK_COUNT, NVML_FI_DEV_C2C_LINK_GET_MAX_BW,
     };
     let name = d.name().unwrap_or_default();
+    let numa_node = d.pci_info().ok().and_then(|p| sysfs_numa_node(&p.bus_id));
     let nvlinks = (0..links)
         .map(|l| {
             let w = d.link_wrapper_for(l);
@@ -120,6 +135,7 @@ pub(super) fn probe(nvml: &Nvml, d: &Device<'_>, links: u32, gpu_bus_ids: &[Stri
         .map(|n| n as u32);
     let unified = name.to_ascii_uppercase().contains("GB10") || d.memory_info().is_err();
     GpuInfo {
+        numa_node,
         pcie_max_gen: d.max_pcie_link_gen().ok(),
         pcie_max_width: d.max_pcie_link_width().ok(),
         nvlinks,
@@ -132,6 +148,42 @@ pub(super) fn probe(nvml: &Nvml, d: &Device<'_>, links: u32, gpu_bus_ids: &[Stri
         gpm: d.gpm_support().unwrap_or(false),
         name,
     }
+}
+
+/// The NUMA node sysfs gives PCI device `bus_id`, `None` where it does not answer (no node
+/// file, `-1` for a device with no affinity, a non-POWER machine that does not name the bus
+/// the way NVML reports it). NVML writes an AC922's domain in its 8-hex-digit PHB form
+/// (`00000004:04:00.0`); sysfs uses the 4-digit one (`0004:04:00.0`), so the domain goes
+/// through [`normalize_domain`] before the lookup.
+fn sysfs_numa_node(bus_id: &str) -> Option<u32> {
+    let bus_id = bus_id.trim().to_ascii_lowercase();
+    let (domain, rest) = bus_id.split_once(':')?;
+    let hex = domain.strip_prefix("0000").unwrap_or(domain);
+    if hex.is_empty() {
+        return None;
+    }
+    let value =
+        std::fs::read_to_string(format!("/sys/bus/pci/devices/{hex}:{rest}/numa_node")).ok()?;
+    value.trim().parse().ok()
+}
+
+/// NVML's `PciInfo::bus_id` for the POWER PHB domains: 8 hex digits where sysfs carries 4.
+/// x86 hosts read as-is (`0000:` strips to `:`, which finds nothing, like a host with no
+/// affinity to report).
+#[cfg(test)]
+pub(crate) fn normalize_domain(bus_id: &str) -> String {
+    sysfs_numa_node_key(bus_id).unwrap_or_else(|| bus_id.to_string())
+}
+
+/// The sysfs directory name for an NVML bus id, `None` when the shape is not a bus id.
+fn sysfs_numa_node_key(bus_id: &str) -> Option<String> {
+    let bus_id = bus_id.trim().to_ascii_lowercase();
+    let (domain, rest) = bus_id.split_once(':')?;
+    if !rest.contains(':') {
+        return None;
+    }
+    let hex = domain.strip_prefix("0000").unwrap_or(domain);
+    (hex.len() == 4).then(|| format!("{hex}:{rest}"))
 }
 
 /// GPM metric ids (nvml.h `nvmlGpmMetricId_t`).

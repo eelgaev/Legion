@@ -52,6 +52,16 @@ impl Executor {
         self.stages[s].kept_bytes()
     }
 
+    /// The bytes the MTP head's kept draft and take-in graphs hold in their compute buffers
+    /// (each kind's shared buffer, grown to its biggest pass so far).
+    pub fn mtp_buffer_bytes(&self) -> usize {
+        self.mtp_decode.buffer_size()
+            + self.mtp_mixed.buffer_size()
+            + (self.par_mtp.iter())
+                .map(super::par_mtp::ParMtpGraphs::buffer_size)
+                .sum::<usize>()
+    }
+
     /// After stage `s` built a graph (a mixed one when `mixed`): drops its oldest kept mixed
     /// graphs while the kept buffers pass the stage's budget ([`Self::set_compute_budget`]).
     pub(super) fn fit_compute_budget(&mut self, s: usize, mixed: bool) {
@@ -65,7 +75,9 @@ impl Executor {
         }
         let sizes: Vec<usize> = buffers(st, &st.mixed).collect();
         // The shared buffers in use stay whichever graphs go: with the decode graphs' part.
-        let decode = buffers(st, &st.decode).sum::<usize>() + st.lanes_used_bytes();
+        let decode = buffers(st, &st.decode).sum::<usize>()
+            + st.lanes_used_bytes()
+            + st.verify_lanes.bytes();
         let n = evictions(&sizes, decode, mixed, budget);
         if n > 0 {
             st.mixed.drain(..n);

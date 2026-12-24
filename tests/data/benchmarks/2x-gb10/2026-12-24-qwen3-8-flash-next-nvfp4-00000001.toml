@@ -1,0 +1,97 @@
+# MADE UP for tests and the page's design: nobody measured these numbers.
+format = 1
+title = "Made up: Qwen3.8-Flash-Next NVFP4 on 2x GB10"
+description = """
+An example with made-up numbers.
+It has two machines, a separate drafter and both prompt sets."""
+date = 2026-12-24
+model = "nvidia/Qwen3.8-Flash-Next-NVFP4"
+model_file = ""
+weights_link = "https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4/tree/0000000000000000000000000000000000000001"
+drafter = "example/mtp-Qwen3.8-Flash-Next"
+drafter_file = "mtp-Qwen3.8-Flash-Next.gguf"
+drafter_link = ""
+command = "legion serve --model Qwen3.8-Flash-Next-NVFP4 --device cuda --max-seqs 16 --tp-rank 0 --tp-peers \"<rank0>,<rank1>\" --dense-fp8 --spec mtp --spec-draft mtp-Qwen3.8-Flash-Next.gguf"
+experts_on_gpu = 1.0
+changes_output = ["--dense-fp8"]
+
+[machine]
+name = "2x GB10"
+vendor = "GIGABYTE"
+product = "AI TOP ATOM"
+family = "DGX Spark"
+machines = 2
+gpu = "NVIDIA GB10"
+gpus = 1
+gpus_used = 1
+vram_gb = 128
+memory = "shared"
+cpu = "Cortex-X925 / Cortex-A725"
+sockets = 1
+cores = 20
+smt = 1
+smt_max = 1
+ram_gb = 128
+ram_type = "LPDDR5"
+ram_mts = 8533
+
+[machine.gpu_link]
+gpu_to_cpu = "nvlink-c2c"
+addressing = "ats"
+
+[machine.network]
+used = "rdma"
+type = "roce"
+card = "ConnectX-7"
+gbit = 200
+links = 1
+
+[[machine.other]]
+machine = 2
+driver = "580.173.02"
+
+[software]
+legion = "a49f607b"
+distro = "Ubuntu 24.04"
+kernel = "6.17.0"
+arch = "aarch64"
+container = false
+driver = "580.178.04"
+cuda_driver = "13.0"
+cuda_build = "13.0"
+
+[[result]]
+prompts = "v1-prose"
+users = 1
+prompt = 8192
+reply = 256
+read_tok_s = 4800
+write_tok_s = 120
+first_token_s = 1.71
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-code"
+users = 1
+prompt = 8192
+reply = 256
+read_tok_s = 4790
+write_tok_s = 160
+first_token_s = 1.71
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-code"
+users = 16
+prompt = 512
+reply = 256
+read_tok_s = 4100
+write_tok_s = 520
+first_token_s = 2
+cached_tokens = 0
+failed = 0
+runs = 3

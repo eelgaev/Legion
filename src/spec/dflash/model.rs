@@ -387,8 +387,28 @@ fn mul_mat<'a>(ctx: &'a Context, w: Tensor<'a>, x: Tensor<'a>) -> Tensor<'a> {
     } else if dense_mv::takes_wide_chain(w, x) {
         dense_mv::mul_mat_wide_chain(ctx, w, x)
     } else {
-        ctx.mul_mat(w, x)
+        in_pieces(ctx, w, x)
     }
+}
+
+/// ggml's `w @ x`; on a V100 a quantized `w` over a draft pass of several sequences' blocks
+/// (64 to [`VOLTA_PASS_ROWS`] rows) in pieces of at most [`VOLTA_ROWS`] rows. From 64 rows ggml
+/// runs it as cuBLAS over an F16 copy of the weight it makes on every call: for Muse Glimmer's
+/// head that copy is 2.5 GiB, which the drafter's GPU did not have when 16 users arrived, and
+/// the server ran out of memory (#1436). Longer take-ins of a prompt keep ggml's path.
+fn in_pieces<'a>(ctx: &'a Context, w: Tensor<'a>, x: Tensor<'a>) -> Tensor<'a> {
+    let [k, n, x2, x3] = x.ne();
+    // SAFETY: a pure lookup in ggml's type table.
+    let quantized = unsafe { ffi::ggml_is_quantized(w.ty()) };
+    let pass = (VOLTA_ROWS + 1..=VOLTA_PASS_ROWS).contains(&n) && x2 * x3 == 1;
+    if !quantized || !pass || crate::model::dense_mv::compute_capability() != Some(70) {
+        return ctx.mul_mat(w, x);
+    }
+    let row = x.nb()[1];
+    (row_pieces(n).into_iter())
+        .map(|(at, n)| ctx.mul_mat(w, ctx.view_2d(x, [k, n], row, at as usize * row)))
+        .reduce(|a, b| ctx.concat(a, b, 1))
+        .expect("at least one piece")
 }
 
 /// `w @ x` on the Q4_K matvec op (#689: ggml's bits, the weights read faster) where it takes them
@@ -433,6 +453,25 @@ fn rope<'a>(
 /// [`Model::first_row`] of a `flavor` drafter with `cfg`.
 pub fn first_row(flavor: Flavor, cfg: &Config) -> usize {
     usize::from(!(flavor == Flavor::Dspark && cfg.sample_from_anchor))
+}
+
+/// Most rows a V100's quantized matmul takes before ggml copies its weight to F16
+/// (`MMQ_DP4A_MAX_BATCH_SIZE` less one).
+const VOLTA_ROWS: i64 = 63;
+
+/// Most rows of a draft pass [`in_pieces`] cuts: 16 sequences' blocks of 16.
+const VOLTA_PASS_ROWS: i64 = 256;
+
+/// `rows` rows in as few even pieces as stay within [`VOLTA_ROWS`]: the first row and count of
+/// each.
+pub(super) fn row_pieces(rows: i64) -> Vec<(i64, i64)> {
+    let n = rows.max(0) as usize;
+    let pieces = n.div_ceil(VOLTA_ROWS as usize).max(1);
+    let step = n.div_ceil(pieces).max(1);
+    (0..n)
+        .step_by(step)
+        .map(|at| (at as i64, step.min(n - at) as i64))
+        .collect()
 }
 
 impl Model {
@@ -717,10 +756,12 @@ impl Model {
     pub fn set_tp_head(&mut self, on: bool) -> bool {
         let head = self.head();
         let plain = head.ty() == types::Q4_K && self.head_scale().is_none_or(|s| s.elements() == 1);
-        self.tp_head = match (&self.selector, self.tp) {
-            (Some(s), Some(t)) if on && plain && t.n_ranks == 2 => {
-                super::tp_head::Split::new(s.top_k, self.n_vocab)
-            }
+        self.tp_head = match (&self.selector, &self.tp) {
+            (Some(s), Some(t)) if on && plain && t.n_ranks == 2 => super::tp_head::Split::new(
+                s.top_k,
+                self.n_vocab,
+                matches!(t.sums, super::DraftSums::Pair(_)),
+            ),
             _ => None,
         };
         self.tp_head.is_some()
@@ -767,6 +808,15 @@ impl Model {
             .get("token_embd.weight")
             .or_else(|| self.store.get("target.token_embd.weight"))
             .expect("checked at load")
+    }
+
+    /// The per-tensor scale of the token embeddings (an NVFP4 table's), if any.
+    fn embd_scale(&self) -> Option<Tensor<'_>> {
+        if self.store.get("token_embd.weight").is_some() {
+            self.store.get("token_embd.scale")
+        } else {
+            self.store.get("target.token_embd.scale")
+        }
     }
 
     fn head(&self) -> Tensor<'_> {
@@ -822,7 +872,7 @@ impl Model {
         match &self.cfg.v2 {
             Some(v2) => {
                 let w = self.lw(il, &format!("{part}_conv_proj.weight"));
-                let dynamic = ctx.mul_mat(w, x);
+                let dynamic = in_pieces(ctx, w, x);
                 let base = self.conv_base(ctx, il, part);
                 (conv(ctx, w, x, dynamic, base, 0, v2, block), Some(dynamic))
             }
@@ -897,7 +947,7 @@ impl Model {
             return (q, k, v);
         };
         assert_eq!(w.ne()[1], d * (nh + 2 * kvh), "fused Q, K and V rows");
-        let out = q4k_mv(ctx, w, x, false).unwrap_or_else(|| ctx.mul_mat(w, x));
+        let out = q4k_mv(ctx, w, x, false).unwrap_or_else(|| in_pieces(ctx, w, x));
         let q = Self::heads_of(ctx, out, d, nh, 0);
         let k = Self::heads_of(ctx, out, d, kvh, d * nh);
         let v = Self::heads_of(ctx, out, d, kvh, d * (nh + kvh));
@@ -917,6 +967,9 @@ impl Model {
             ctx.rms_norm(k, c.rms_eps),
             self.lw(il, "attn_k_norm.weight"),
         );
+        if c.nope[il] {
+            return k;
+        }
         rope(ctx, k, pos, c.n_rot, c.rope_base)
     }
 
@@ -937,7 +990,7 @@ impl Model {
             let rq = (c.head_dim * c.n_head) as usize;
             let nb1 = w.nb()[1];
             let wkv = ctx.view_2d(w, [w.ne()[0], 2 * d * kvh], nb1, rq * nb1);
-            let out = q4k_mv(ctx, wkv, x, false).unwrap_or_else(|| ctx.mul_mat(wkv, x));
+            let out = q4k_mv(ctx, wkv, x, false).unwrap_or_else(|| in_pieces(ctx, wkv, x));
             let k = Self::heads_of(ctx, out, d, kvh, 0);
             let v = Self::heads_of(ctx, out, d, kvh, d * kvh);
             return (self.k_rope(ctx, il, k, pos), v);
@@ -1242,7 +1295,13 @@ impl Model {
         let row = d * kvh;
         let nb = n as i64;
         let scale = c.attn_scale.unwrap_or(1.0 / (c.head_dim as f32).sqrt());
-        let mut h = ctx.get_rows(self.embeddings(), tokens);
+        let embd = self.embeddings();
+        let mut h = if embd.ty() == types::NVFP4 {
+            // An NVFP4 table (Muse Glimmer's NVFP4 package): no CUDA get_rows of it.
+            crate::model::muse::embed_rows(&ctx, embd, self.embd_scale(), tokens)
+        } else {
+            ctx.get_rows(embd, tokens)
+        };
         if c.embedding_scale != 1.0 {
             h = ctx.scale(h, c.embedding_scale);
         }
@@ -1255,7 +1314,11 @@ impl Model {
                 ctx.rms_norm(q, c.rms_eps),
                 self.lw(il, "attn_q_norm.weight"),
             );
-            let q_all = rope(&ctx, q, pos, c.n_rot, c.rope_base);
+            let q_all = if c.nope[il] {
+                q
+            } else {
+                rope(&ctx, q, pos, c.n_rot, c.rope_base)
+            };
             let mut out = None;
             // Several sequences: each one's attention output is copied into its columns of one
             // tensor (a chain of concats copied everything before it again, ~0.9 ms a step at 16
@@ -1359,14 +1422,14 @@ impl Model {
             let down = mul_mat(&ctx, self.lw(il, "ffn_down.weight"), act);
             // `--tp-draft-split`: this rank's share of the intermediate rows, summed over the
             // ranks (the same bits on every rank).
-            let down = match self.tp {
-                Some(t) => crate::tp_net::all_reduce(&ctx, t.comm, down),
+            let down = match &self.tp {
+                Some(t) => t.sums.all_reduce(&ctx, t.rank, down),
                 None => down,
             };
             let down = self.conv_out(&ctx, il, "ffn", down, ffn_dynamic, nb);
             h = ctx.add(down, h_attn);
         }
-        let lead = self.tp.is_none_or(|t| t.leads());
+        let lead = self.tp.as_ref().is_none_or(|t| t.leads());
         // `--tp-draft-split` on two ranks: each computes its share of the head (#666).
         let split = if want_logits {
             None
@@ -1406,7 +1469,10 @@ impl Model {
         let hidden = (lead && want_hidden).then(|| ctx.cont(x).as_output());
         let head = self.head();
         if let Some(sp) = split {
-            let t = self.tp.expect("a split head is --tp-draft-split's");
+            let t = self
+                .tp
+                .as_ref()
+                .expect("a split head is --tp-draft-split's");
             let k = sp.k as i64;
             let (col0, cols) = sp.share(t.rank);
             let nb1 = head.nb()[1];
@@ -1428,7 +1494,7 @@ impl Model {
             for out in proj.into_iter().chain(hidden) {
                 graph.expand(out);
             }
-            let all = crate::tp_net::all_reduce(&ctx, t.comm, both).as_output();
+            let all = t.sums.all_reduce(&ctx, t.rank, both).as_output();
             graph.expand(all);
             // `LEGION_DEBUG_TP_DRAFT_HEAD_CHECK`: the whole head's candidates too.
             let whole = (lead && super::tp_head::checking()).then(|| {

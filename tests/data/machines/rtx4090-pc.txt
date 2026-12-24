@@ -1,0 +1,60 @@
+sys/class/dmi/id/sys_vendor: ASUS
+sys/class/dmi/id/product_name: System Product Name
+sys/class/dmi/id/product_family: To be filled by O.E.M.
+sys/class/dmi/id/board_vendor: ASUSTeK COMPUTER INC.
+sys/class/dmi/id/board_name: ROG STRIX X670E-E GAMING WIFI
+proc/cpuinfo <<
+processor	: 0
+vendor_id	: AuthenticAMD
+cpu family	: 25
+model		: 97
+model name	: AMD Ryzen 9 7950X3D 16-Core Processor
+physical id	: 0
+siblings	: 32
+core id		: 0
+cpu cores	: 16
+>>
+proc/meminfo: MemTotal:       127396944 kB\nMemFree:        119382708 kB
+proc/sys/kernel/osrelease: 7.3.6-3-cachyos
+etc/os-release: PRETTY_NAME="Ubuntu 26.04.1 LTS"\nNAME="Ubuntu"\nVERSION_ID="26.04"\nID=ubuntu
+run/systemd/container: lxc
+sys/devices/system/cpu/present: 0-31
+sys/devices/system/cpu/cpu{0-31}/topology/physical_package_id: 0
+sys/devices/system/cpu/cpu0/topology/thread_siblings_list: 0,16
+sys/devices/system/cpu/cpu1/topology/thread_siblings_list: 1,17
+sys/devices/system/cpu/cpu2/topology/thread_siblings_list: 2,18
+sys/devices/system/cpu/cpu3/topology/thread_siblings_list: 3,19
+sys/devices/system/cpu/cpu4/topology/thread_siblings_list: 4,20
+sys/devices/system/cpu/cpu5/topology/thread_siblings_list: 5,21
+sys/devices/system/cpu/cpu6/topology/thread_siblings_list: 6,22
+sys/devices/system/cpu/cpu7/topology/thread_siblings_list: 7,23
+sys/devices/system/cpu/cpu8/topology/thread_siblings_list: 8,24
+sys/devices/system/cpu/cpu9/topology/thread_siblings_list: 9,25
+sys/devices/system/cpu/cpu10/topology/thread_siblings_list: 10,26
+sys/devices/system/cpu/cpu11/topology/thread_siblings_list: 11,27
+sys/devices/system/cpu/cpu12/topology/thread_siblings_list: 12,28
+sys/devices/system/cpu/cpu13/topology/thread_siblings_list: 13,29
+sys/devices/system/cpu/cpu14/topology/thread_siblings_list: 14,30
+sys/devices/system/cpu/cpu15/topology/thread_siblings_list: 15,31
+sys/devices/system/cpu/cpu16/topology/thread_siblings_list: 0,16
+sys/devices/system/cpu/cpu17/topology/thread_siblings_list: 1,17
+sys/devices/system/cpu/cpu18/topology/thread_siblings_list: 2,18
+sys/devices/system/cpu/cpu19/topology/thread_siblings_list: 3,19
+sys/devices/system/cpu/cpu20/topology/thread_siblings_list: 4,20
+sys/devices/system/cpu/cpu21/topology/thread_siblings_list: 5,21
+sys/devices/system/cpu/cpu22/topology/thread_siblings_list: 6,22
+sys/devices/system/cpu/cpu23/topology/thread_siblings_list: 7,23
+sys/devices/system/cpu/cpu24/topology/thread_siblings_list: 8,24
+sys/devices/system/cpu/cpu25/topology/thread_siblings_list: 9,25
+sys/devices/system/cpu/cpu26/topology/thread_siblings_list: 10,26
+sys/devices/system/cpu/cpu27/topology/thread_siblings_list: 11,27
+sys/devices/system/cpu/cpu28/topology/thread_siblings_list: 12,28
+sys/devices/system/cpu/cpu29/topology/thread_siblings_list: 13,29
+sys/devices/system/cpu/cpu30/topology/thread_siblings_list: 14,30
+sys/devices/system/cpu/cpu31/topology/thread_siblings_list: 15,31
+sys/block/nvme1n1/device/model: Samsung SSD 990 PRO 4TB                 
+sys/block/nvme1n1/size: 7814037168
+sys/block/nvme1n1/device/device/current_link_speed: 8.0 GT/s PCIe
+sys/block/nvme1n1/device/device/current_link_width: 4
+sys/block/nvme1n1/device/device/max_link_speed: 16.0 GT/s PCIe
+sys/block/nvme1n1/device/device/max_link_width: 4

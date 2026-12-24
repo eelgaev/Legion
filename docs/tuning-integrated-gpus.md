@@ -18,6 +18,7 @@ command line wins.
 | `--spec-chain-stop` | `off` | `off` | **`on`** with `--spec-pad-longest on` and `--spec-draft-vocab-list builtin` for the MTP head on a Basalt pack of Qwen4-35B-A3B (1 user, means: count +15%, ipv4 and chats +4%, lru -2%, cache prose -5%), as a flag |
 | `--spec-draft-vocab-list` | none | none | **`builtin`** for the qwen4exp MTP head (Qwen4-35B-A3B on a GB10: 1 user +6-8%), as a flag |
 | `--spec-draft-vocab-conv` | `off` | `off` | **`on`** (256 rows) with `--spec-draft-vocab-list builtin` for the MTP head on a Basalt pack of Qwen4-35B-A3B (1 user: json +10%, lru +4%, chats +3%, prose -2-3%), as a flag |
+| `--spec-draft` (with `--spec mtp`) | the model's own head | the model's own head | for a Qwen4-35B-A3B file made before 2026-12-07: a dir with Qwen's 12-07 MTP head (`eelgaev/Qwen4-35B-A3B-MTP-1207`, a current RadixArk/Qwen snapshot) or a Basalt pack; with the list/conv/pad-longest/chain-stop flags, 1 user count ~95 -> ~190-207, json ~80 -> 123-135 tok/s |
 | `--spec-draft-lm-head` | `auto`: `q4` for the qwen4exp MTP head when the output head is 16-bit (Flash-Next-NVFP4, #823), `model` otherwise | `auto`: `model` | `auto`; **`q4`** on Qwen3.8-27B (DFlash and MTP), as a flag |
 
 ## Why it matters on the GB10
@@ -231,11 +232,17 @@ On the GB10 always give `--kv-cache-tokens` explicitly: the KV cache shares memo
 weights, the OS and the page cache.
 
 The load drops the model files' pages from the page cache on an integrated GPU, before it
-allocates the weights and again before the KV cache and step buffers (#836). With 20-35 GiB of
+allocates the weights, again before the KV cache and step buffers (#836), and with `--tp` over
+machines once more on rank 0 when every rank has loaded, since a rank that reads the checkpoint
+from rank 0's disk over the network fills the cache there again (#1456). With 20-35 GiB of
 checkpoint pages left in memory, free memory sat near the kernel's watermarks: the weights and
 caches got scattered pages, and reclaim and compaction kept running during requests. About one
 server start in three then ran an 8K-token Qwen3.8-Flash-Next prompt in 4.4-5.4 s instead of
-4.2 s, every prompt kernel slower, for the server's whole life. `--keep-load-cache` keeps the
+4.2 s, every prompt kernel slower, for the server's whole life. While it reads, the load also drops them
+whenever less than 8 GiB is free. Where it had to, each rank then gathers its free memory into
+large pages before the first request (it stops after about 10 s, a step under way is still
+finished, and it stays within the process's own memory limit), so the kernel doesn't do it while requests
+run (#1456). `--keep-load-cache` turns all of this off and keeps the
 pages (for comparisons); the output is the same either way.
 
 ## What these numbers do not cover
