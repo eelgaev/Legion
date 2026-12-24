@@ -14,18 +14,29 @@ use crate::model::core::GroupShape;
 #[cfg(test)]
 mod tests;
 
-/// How many of the oldest `mixed` buffers (oldest first) to drop so that they and `decode`
-/// bytes fit `budget`. The newest mixed graph stays when `keep_newest` (it was just built for
-/// the step about to run), even alone over the budget.
-pub(super) fn evictions(mixed: &[usize], decode: usize, keep_newest: bool, budget: usize) -> usize {
+/// Which of the `mixed` buffers (oldest first) to drop so that they and `decode` bytes fit `budget`:
+/// the oldest ones. The newest mixed graph stays when `keep_newest` (it was just built for
+/// the step about to run), even alone over the budget. So does a graph in a buffer others share (0
+/// bytes): dropping it frees nothing.
+pub(super) fn evictions(
+    mixed: &[usize],
+    decode: usize,
+    keep_newest: bool,
+    budget: usize,
+) -> Vec<usize> {
     let droppable = mixed.len() - usize::from(keep_newest && !mixed.is_empty());
     let mut total: usize = decode + mixed.iter().sum::<usize>();
-    let mut n = 0;
-    while n < droppable && total > budget {
-        total -= mixed[n];
-        n += 1;
+    let mut drop = Vec::new();
+    for (i, &bytes) in mixed[..droppable].iter().enumerate() {
+        if total <= budget {
+            break;
+        }
+        if bytes > 0 {
+            total -= bytes;
+            drop.push(i);
+        }
     }
-    n
+    drop
 }
 
 /// Bytes of the kept graphs' own compute buffers: what dropping each frees (none for one in a
@@ -78,13 +89,16 @@ impl Executor {
         let decode = buffers(st, &st.decode).sum::<usize>()
             + st.lanes_used_bytes()
             + st.verify_lanes.bytes();
-        let n = evictions(&sizes, decode, mixed, budget);
-        if n > 0 {
-            st.mixed.drain(..n);
+        let drop = evictions(&sizes, decode, mixed, budget);
+        if !drop.is_empty() {
+            let freed: usize = drop.iter().map(|&i| sizes[i]).sum();
+            for &i in drop.iter().rev() {
+                st.mixed.remove(i);
+            }
             tracing::debug!(
                 stage = s,
-                dropped = n,
-                kept_mib = (decode + sizes[n..].iter().sum::<usize>()) >> 20,
+                dropped = drop.len(),
+                kept_mib = (decode + sizes.iter().sum::<usize>() - freed) >> 20,
                 budget_mib = budget >> 20,
                 "kept step graphs over the compute budget: oldest dropped"
             );

@@ -12,9 +12,20 @@ fn drops_the_oldest_mixed_graphs_past_the_budget() {
     let budget = (2 * 182 + 62 + 27 + 256) * MIB;
     let decode = 2 * 27 * MIB;
     let big = 370 * MIB;
-    assert_eq!(evictions(&[big, big, big], decode, true, budget), 2);
+    assert_eq!(evictions(&[big, big, big], decode, true, budget), [0, 1]);
     // A big step, the verify batch, another big step: the oldest big one goes.
-    assert_eq!(evictions(&[big, 62 * MIB, big], decode, true, budget), 1);
+    assert_eq!(evictions(&[big, 62 * MIB, big], decode, true, budget), [0]);
+}
+
+/// Nothing to drop.
+const NONE: [usize; 0] = [];
+
+/// Graphs in a shared buffer (the verify graphs of `--tp 2` without peer access, #1467) free nothing:
+/// they stay, and the older one with a buffer of its own goes.
+#[test]
+fn graphs_in_a_shared_buffer_stay() {
+    assert_eq!(evictions(&[0, 300, 0, 300, 0], 100, true, 500), [1]);
+    assert_eq!(evictions(&[0, 0, 0], 900, true, 500), NONE);
 }
 
 /// The steps the budget was measured for keep all their graphs.
@@ -24,20 +35,20 @@ fn measured_steps_keep_every_graph() {
     let decode = 2 * 27 * MIB;
     assert_eq!(
         evictions(&[182 * MIB, 182 * MIB, 62 * MIB], decode, true, budget),
-        0
+        NONE
     );
-    assert_eq!(evictions(&[], decode, true, budget), 0);
-    assert_eq!(evictions(&[], 0, false, 0), 0);
+    assert_eq!(evictions(&[], decode, true, budget), NONE);
+    assert_eq!(evictions(&[], 0, false, 0), NONE);
 }
 
 /// The graph just built stays even alone over the budget; after a decode graph was built every
 /// mixed one may go.
 #[test]
 fn the_newest_mixed_graph_stays() {
-    assert_eq!(evictions(&[100, 900], 0, true, 500), 1);
-    assert_eq!(evictions(&[900], 0, true, 500), 0);
-    assert_eq!(evictions(&[300, 300], 600, false, 500), 2);
-    assert_eq!(evictions(&[300, 300], 100, false, 500), 1);
+    assert_eq!(evictions(&[100, 900], 0, true, 500), [0]);
+    assert_eq!(evictions(&[900], 0, true, 500), NONE);
+    assert_eq!(evictions(&[300, 300], 600, false, 500), [0, 1]);
+    assert_eq!(evictions(&[300, 300], 100, false, 500), [0]);
 }
 
 /// On an executor (the tiny Gemma 4 on the CPU): prompt steps of four shapes, each a new
