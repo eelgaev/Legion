@@ -113,6 +113,13 @@ pub(super) struct AdaptiveSettings {
     #[arg(long, value_name = "on|off", default_value = "off", action = clap::ArgAction::Set,
         value_parser = clap::builder::BoolishValueParser::new())]
     pub spec_block_window: bool,
+    /// Block drafters (DFlash 2) without --spec-fixed, several sequences: a draft depth whose verify
+    /// step was not timed yet is priced as growing with the square root of its rows, instead of at
+    /// the price of the largest step timed so far, at which every deeper one looks free. Default
+    /// `off`. Greedy text moves as with any depth change; --deterministic and --spec-fixed ignore it.
+    #[arg(long, value_name = "on|off", default_value = "off", action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new())]
+    pub spec_scale_prices: bool,
     /// `--spec mtp` and block drafters without --spec-fixed: the most rows a verify step takes
     /// (each drafting sequence's token and its drafts). The depth policy drafts less at large
     /// batches to stay within it, and nothing once a row per sequence fills it. 0: no cap, the

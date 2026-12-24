@@ -673,6 +673,7 @@ pub const PLAIN: &[&str] = &[
     "spec-chain-stop",
     "spec-fast-climb",
     "spec-block-window",
+    "spec-scale-prices",
     "spec-max-rows",
     "spec-p-floor",
     "control-vector-layers",

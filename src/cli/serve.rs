@@ -2260,6 +2260,7 @@ impl EngineArgs {
             chain_stop: self.adaptive_settings.spec_chain_stop,
             fast_climb: self.adaptive_settings.spec_fast_climb,
             block_window: self.adaptive_settings.spec_block_window,
+            scale_prices: self.adaptive_settings.spec_scale_prices,
             max_rows: self.adaptive_settings.spec_max_rows.unwrap_or(0),
             max_rows_given: self.adaptive_settings.spec_max_rows.is_some(),
             p_floor: self.adaptive_settings.spec_p_floor,

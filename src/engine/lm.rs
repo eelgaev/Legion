@@ -8878,14 +8878,15 @@ impl LmEngine {
             let (take_in, steady) = (!exec.mtp_shares_kv(), exec.meta_co_init());
             let pad_longest = cfg.spec.pad_longest && cfg.spec.row_cost;
             let fast_climb = cfg.spec.fast_climb;
+            let scale = cfg.spec.scale_prices;
             // Only where the problem was measured: `--tp 2` on two GPUs without peer access (#1467).
             let clean_prices = cfg.tp_pair.as_ref().is_some_and(|p| p.sum.over_host());
             move || {
                 policy.then(|| {
                     if block && holds {
-                        crate::spec::depth::DepthModel::block_holding()
+                        crate::spec::depth::DepthModel::block_holding().scale_untimed(scale)
                     } else if block {
-                        crate::spec::depth::DepthModel::block()
+                        crate::spec::depth::DepthModel::block().scale_untimed(scale)
                     } else {
                         crate::spec::depth::DepthModel::new(take_in)
                             .pad_longest(pad_longest)

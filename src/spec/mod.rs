@@ -473,6 +473,10 @@ pub struct SpecConfig {
     /// block and its verify step keeps the window of drafts whose stated chances pay for their
     /// rows ([`depth::DepthModel::block_window`], `--spec-block-window`; default false).
     pub block_window: bool,
+    /// Block drafters under the depth policy: several sequences' verify steps of more rows than any
+    /// timed yet are priced as growing with their rows ([`depth::DepthModel::scale_untimed`],
+    /// `--spec-scale-prices`; default false).
+    pub scale_prices: bool,
     /// Drafters under the depth policy: the most rows a verify step takes (each drafting
     /// sequence's token and its drafts); the policy's depth is lowered at large batches to stay
     /// within it ([`adaptive::rows_depth_cap`], `--spec-max-rows`; 0: no cap).

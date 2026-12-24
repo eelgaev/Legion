@@ -122,6 +122,11 @@ const BATCH_FIRST_DEPTH: usize = 1;
 const SPIKE: f64 = 1.25;
 /// Lowest head confidence [`DepthModel::confidence_floor`] lets a draft through at.
 pub const MIN_CONFIDENCE: f32 = 0.05;
+/// How a verify step's time grows with its rows past the largest timed ones, as a power of the rows
+/// ([`DepthModel::scale_untimed`]). Two DGX Sparks, Qwen3.8-Flash-Next NVFP4, 16 sequences (#1456):
+/// 84 ms at 32 rows; the square root says 103, 119, 145 and 168 at 48, 64, 96 and 128, where they
+/// took 105, 122, 146 and 161.
+const UNTIMED_GROWTH: f64 = 0.5;
 /// Head confidence buckets of [`Calibration`].
 const BUCKETS: usize = 10;
 /// Per draft judged, the weight a confidence bucket keeps of what it knew before.
@@ -678,6 +683,9 @@ pub struct DepthModel {
     /// One sequence climbs after [`FAST_CLIMB_CHAINS`] chains under its cap when every one was
     /// accepted through all its drafts ([`Self::fast_climb`]).
     fast_climb: bool,
+    /// Several sequences' rows past the largest timed ones are priced by growth and not held
+    /// ([`Self::scale_untimed`]).
+    scale_untimed: bool,
     /// What one sequence's whole cycle, from one choice to the next, took more than its
     /// modelled step cost ([`Self::record_cycle`]).
     host: Mean,
@@ -728,6 +736,7 @@ impl DepthModel {
             host: Mean::default(),
             ticked: None,
             fast_climb: false,
+            scale_untimed: false,
             chances: Chances::default(),
         }
     }
@@ -839,6 +848,15 @@ impl DepthModel {
     /// took some 30 of its ~35 steps to reach 8 (a GB10 with Qwen4-35B-A3B on a Basalt pack).
     pub fn fast_climb(mut self, on: bool) -> Self {
         self.fast_climb = on;
+        self
+    }
+
+    /// Block drafters with several sequences (`--spec-scale-prices`): a verify step of more rows than
+    /// any timed so far is priced by [`UNTIMED_GROWTH`] from the largest timed one, until it is timed
+    /// itself. Held at that one's price instead, every deeper step looks free: 16 users' first round
+    /// after a start climbed to 5-7 drafts, 145-160 ms a step, where 2-3 pay best at 105-122 (#1456).
+    pub fn scale_untimed(mut self, on: bool) -> Self {
+        self.scale_untimed = on;
         self
     }
 
@@ -1279,6 +1297,10 @@ impl DepthModel {
             .flatten()
             .filter_map(|o| self.buckets.get(o))
             .find_map(|o| Some(self.spanned(o, rows)? / self.price(o, anchor)?));
+        let ratio = ratio.or_else(|| {
+            let grows = self.scale_untimed && self.batch > 1 && rows > anchor;
+            grows.then(|| (rows as f64 / anchor as f64).powf(UNTIMED_GROWTH))
+        });
         Some(ratio.map_or(held, |r| held * r))
     }
 

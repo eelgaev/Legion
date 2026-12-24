@@ -2033,3 +2033,41 @@ fn a_choice_explains_its_prices() {
         "{s}"
     );
 }
+
+/// #1456 (`--spec-scale-prices`): several sequences' rows past the largest timed ones cost more by
+/// the square root of the rows, until they are timed; one sequence's are held, as without the flag.
+#[test]
+fn untimed_rows_of_several_sequences_are_priced_by_growth() {
+    let gains = vec![geo(0.7, 7).remove(0); 16];
+    let model = |on: bool| {
+        let mut m = past_first(DepthModel::block().scale_untimed(on));
+        steady(&mut m, 32, 84.0);
+        m.record_passes(16, 1, 12.0);
+        m.choose(&gains, 7);
+        m
+    };
+    let (off, mut on) = (model(false), model(true));
+    assert_eq!(off.step_ms(128), Some(84.0));
+    assert!((on.step_ms(128).unwrap() - 168.0).abs() < 1e-9);
+    assert!((on.step_ms(48).unwrap() - 84.0 * 1.5f64.sqrt()).abs() < 1e-9);
+    // Fewer rows than timed, and timed ones, as before.
+    assert_eq!(on.step_ms(16), off.step_ms(16));
+    assert_eq!(on.step_ms(32), Some(84.0));
+    // Held, the deepest scores best; by growth a shallower one does.
+    let best = |m: &DepthModel| {
+        (0..=7)
+            .max_by(|&a, &b| {
+                let t = |k| m.throughput(&gains, k).unwrap();
+                t(a).total_cmp(&t(b))
+            })
+            .unwrap()
+    };
+    assert_eq!(best(&off), 7);
+    assert!(best(&on) < 7, "{}", best(&on));
+    // Timed itself: its own price.
+    steady(&mut on, 128, 150.0);
+    assert_eq!(on.step_ms(128), Some(150.0));
+    // One sequence.
+    on.choose(&gains[..1], 7);
+    assert_eq!(on.step_ms(256), Some(150.0));
+}
