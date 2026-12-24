@@ -223,6 +223,10 @@ impl Arch for NemotronParams {
         same_as(self, other)
     }
 
+    fn control_vectors(&self) -> bool {
+        true
+    }
+
     fn is_recurrent(&self, _hp: &Hparams, il: usize) -> bool {
         self.blocks[il] == Block::Mamba
     }
@@ -310,8 +314,14 @@ impl Model {
                 )?,
                 Block::Ffn => self.nemotron_ffn(ctx, il, h)?,
             };
-            x = ctx.add(out, x);
+            let sub = match nm.blocks[il] {
+                Block::Ffn => "ffn",
+                _ => "attn",
+            };
+            let out = pass.recorded(self, il, sub, out);
+            x = pass.added(self, il, x, ctx.add(out, x));
             pass.tap.tap("nemotron_h_block_out", il, x);
+            pass.tap.resid(il, x);
             if capture.contains(&il) {
                 hidden.push((il, x));
             }

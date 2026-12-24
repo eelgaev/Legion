@@ -326,6 +326,14 @@ fn pick<'a>(
 }
 
 impl Arch for Gemma4Params {
+    fn residual_writers(
+        &self,
+        _hp: &Hparams,
+        _il: usize,
+    ) -> Result<Vec<&'static str>, &'static str> {
+        Err(crate::model::core::cvec::weights::NORMED_AFTER)
+    }
+
     fn name(&self) -> &'static str {
         "gemma4"
     }
@@ -666,7 +674,7 @@ impl Model {
             }
             Ok(Some(match then {
                 Some((s, w2)) if meta_ops::takes_norm_add_norm(t, s, w2) => {
-                    let (r, h) = meta_ops::norm_add_norm(ctx, t, w, res, s, w2, eps);
+                    let (r, h) = meta_ops::norm_add_norm(ctx, t, w, res, s, w2, (eps, eps));
                     (r, Some(h))
                 }
                 _ => (meta_ops::norm_add(ctx, t, w, res, eps), None),

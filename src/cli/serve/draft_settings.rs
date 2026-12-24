@@ -43,7 +43,8 @@ pub(super) struct DraftSettings {
     /// a draft pass reads instead (Qwen3.8-27B's FP8 head, 131,072 rows: 671 -> 377 MB;
     /// GLM-5.3-Flash Maya-S's Q6_K head at --spec-draft-vocab 65536: 212 -> 145 MiB, ~0.7 ms
     /// less a step on a GB10 but lower acceptance on some chats).
-    /// `auto` (default): `q4` for the qwen4exp MTP head on an integrated GPU (GB10) when the
+    /// `auto` (default): `q4` for the qwen4exp MTP head on an integrated GPU (GB10) or with --tp 2 on
+    /// two GPUs without peer access, when the
     /// target's head is 16- or 32-bit (Qwen3.8-Flash-Next-NVFP4's BF16 head), and for a DFlash
     /// drafter of a qwen4exp target borrowing such a head on one integrated GPU (Qwen4-35B-A3B
     /// NVFP4 with its DFlash 2 drafter on a GB10: chats +6-13%), else `model` (other targets'
@@ -54,6 +55,14 @@ pub(super) struct DraftSettings {
     /// DFlash drafter with its own head.
     #[arg(long, value_enum, default_value_t = legion::spec::DraftLmHead::Auto)]
     pub spec_draft_lm_head: legion::spec::DraftLmHead,
+    /// With --spec dflash on a hyper-connection target (Qwen3.8-Flash-Next, Qwen4-35B-A3B): what
+    /// the drafter reads at each of its target layers. `next-block`: the next layer's block
+    /// input (RadixArk's Qwen4-35B-A3B drafter). `stream-mean`: the layer's output averaged over
+    /// its residual streams (Inco AI's Qwen3.8-Flash-Next drafter). `auto` (default): by the
+    /// checkpoint. The wrong one still runs, with worse drafts. Every rank of --tp-rank must
+    /// pass the same.
+    #[arg(long, value_enum, default_value_t = legion::spec::DraftTaps::Auto)]
+    pub spec_draft_taps: legion::spec::DraftTaps,
     /// DFlash 2 (opt-in): the draft pass over several sequences attends all of them in one
     /// flash attention per drafter layer, their caches slots of one pool (a slot for each of
     /// --max-seqs, made when the first sequence drafts), instead of one small attention per

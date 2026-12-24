@@ -113,5 +113,82 @@ pub fn make_resident(range: &[u8], node: Option<(&Topology, u32)>) -> Resident {
     }
 }
 
+/// How many bytes of `range`'s pages (rounded out to whole pages) are not in the page cache, by
+/// `mincore`; `None` where the kernel does not say. (For a file this process may not write and does
+/// not own the kernel reports every page as present.)
+pub fn missing(range: &[u8]) -> Option<u64> {
+    // SAFETY: a plain query.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let page = usize::try_from(page).ok().filter(|&p| p >= PAGE)?;
+    let a0 = range.as_ptr() as usize & !(page - 1);
+    let a1 = range.as_ptr() as usize + range.len();
+    let mut state = vec![0u8; PIECE / page];
+    let mut gone = 0;
+    for p in (a0..a1).step_by(PIECE) {
+        let n = (a1 - p).min(PIECE);
+        // SAFETY: whole pages of the live mapping `range` borrows, a byte of `state` for each.
+        if unsafe { libc::mincore(p as *mut c_void, n, state.as_mut_ptr().cast()) } != 0 {
+            return None;
+        }
+        gone += state[..n.div_ceil(page)]
+            .iter()
+            .filter(|&&s| s & 1 == 0)
+            .count();
+    }
+    Some((gone * page) as u64)
+}
+
+/// Brings the pages of `range` that were reclaimed back from the file and maps all of them, with up
+/// to 16 threads on `cpus` (empty: wherever they run): `MADV_POPULATE_READ` (Linux 5.14), else one read
+/// a page. Reads from it then take no page fault until the kernel reclaims pages again.
+pub fn populate(range: &[u8], cpus: &[u32]) {
+    if range.is_empty() {
+        return;
+    }
+    let a0 = range.as_ptr() as usize & !(PAGE - 1);
+    let a1 = range.as_ptr() as usize + range.len();
+    let threads = if cpus.is_empty() {
+        std::thread::available_parallelism().map_or(1, |n| n.get())
+    } else {
+        cpus.len()
+    }
+    .clamp(1, MAX_THREADS);
+    let pieces = (a1 - a0).div_ceil(PIECE);
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            let next = &next;
+            scope.spawn(move || {
+                if !cpus.is_empty() {
+                    let _ = pin_current_thread(cpus);
+                }
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= pieces {
+                        break;
+                    }
+                    let p0 = a0 + i * PIECE;
+                    let n = (a1 - p0).min(PIECE);
+                    // The piece's reads start together; then its pages are waited for and mapped.
+                    // SAFETY: advice on pages of the live mapping `range` borrows (`p0` starts a
+                    // page of 4 KiB; on bigger pages the calls fail and the loop below reads).
+                    let done = unsafe {
+                        libc::madvise(p0 as *mut c_void, n, libc::MADV_WILLNEED);
+                        libc::madvise(p0 as *mut c_void, n, libc::MADV_POPULATE_READ) == 0
+                    };
+                    if !done {
+                        for p in (p0..p0 + n).step_by(PAGE) {
+                            // SAFETY: a byte of the mapping's pages, as in `make_resident`.
+                            std::hint::black_box(unsafe {
+                                std::ptr::read_volatile(p as *const u8)
+                            });
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests;

@@ -404,6 +404,19 @@ pub enum DraftLmHead {
     Q4,
 }
 
+/// What a DFlash drafter reads at the target's layers when those carry several residual streams
+/// (`--spec-draft-taps`; qwen4exp targets).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum DraftTaps {
+    /// By the drafter's checkpoint ([`dflash::Config::taps`]).
+    #[default]
+    Auto,
+    /// [`dflash::Taps::NextBlock`].
+    NextBlock,
+    /// [`dflash::Taps::StreamMean`].
+    StreamMean,
+}
+
 /// `--spec-max-batch` when neither given nor set by the model's default.
 pub const DEFAULT_MAX_BATCH: usize = 8;
 
@@ -464,6 +477,8 @@ pub struct SpecConfig {
     /// sequence's token and its drafts); the policy's depth is lowered at large batches to stay
     /// within it ([`adaptive::rows_depth_cap`], `--spec-max-rows`; 0: no cap).
     pub max_rows: usize,
+    /// Whether `--spec-max-rows` was given (0 too): the engine's default for it does not apply.
+    pub max_rows_given: bool,
     /// Minimum acceptance probability of the last draft (`--spec-p-floor`).
     pub p_floor: f32,
     /// Drafter weights (`--spec-draft`).
@@ -487,6 +502,8 @@ pub struct SpecConfig {
     /// DFlash and the MTP heads: the output head rows they draft with, as stored or as a 4-bit
     /// copy (`--spec-draft-lm-head`).
     pub draft_lm_head: DraftLmHead,
+    /// DFlash on a qwen4exp target: what the drafter reads at its layers (`--spec-draft-taps`).
+    pub draft_taps: DraftTaps,
     /// DFlash 2: one flash attention per drafter layer over every sequence of a draft pass
     /// (`--spec-draft-batched-attn`).
     pub draft_batched_attn: bool,
@@ -532,6 +549,7 @@ impl std::fmt::Debug for SpecConfig {
             .field("fast_climb", &self.fast_climb)
             .field("block_window", &self.block_window)
             .field("max_rows", &self.max_rows)
+            .field("max_rows_given", &self.max_rows_given)
             .field("p_floor", &self.p_floor)
             .field("draft", &self.draft)
             .field("token_drafter", &self.token_drafter.is_some())
@@ -542,6 +560,7 @@ impl std::fmt::Debug for SpecConfig {
             .field("draft_window", &self.draft_window)
             .field("draft_weights", &self.draft_weights)
             .field("draft_lm_head", &self.draft_lm_head)
+            .field("draft_taps", &self.draft_taps)
             .field("draft_batched_attn", &self.draft_batched_attn)
             .field("draft_hold_take_ins", &self.draft_hold_take_ins)
             .field("draft_one_pass", &self.draft_one_pass)

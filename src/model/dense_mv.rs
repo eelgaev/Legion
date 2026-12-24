@@ -539,15 +539,30 @@ pub fn mul_mat_wide_chains<'a>(
 const WIDE: i32 = 1;
 
 /// Whether [`mul_mat_wide`] takes `w @ x`: [`fits_wide`], the op on ([`set_dense_mv`]), the
-/// weight in a GPU's memory and a GPU where the op runs ([`device_supported`]). Any size: the
-/// F32 matmuls it stands for are small (the MoE router).
+/// weight in a GPU's memory and a GPU where it pays ([`wide_supported`]). Any size: the F32
+/// matmuls it stands for are small (the MoE router).
 pub fn takes_wide(w: Tensor<'_>, x: Tensor<'_>) -> bool {
     ON.load(Ordering::Relaxed)
         && cfg!(feature = "cuda")
         && fits_wide(w, x)
         && !w.is_host()
         && !w.is_meta()
-        && device_supported()
+        && wide_supported()
+}
+
+/// Whether the current GPU runs [`mul_mat_wide`]: where [`device_supported`] holds, and compute
+/// capability 8.9 (#1467); false without CUDA.
+fn wide_supported() -> bool {
+    #[cfg(feature = "cuda")]
+    {
+        unsafe extern "C" {
+            fn legion_dense_mv_wide_supported() -> i32;
+        }
+        // SAFETY: queries the current device.
+        unsafe { legion_dense_mv_wide_supported() != 0 }
+    }
+    #[cfg(not(feature = "cuda"))]
+    false
 }
 
 /// Whether the op computes `wf @ x` as ggml-cuda's `mul_mat_f<float>` would from `w`, the BF16

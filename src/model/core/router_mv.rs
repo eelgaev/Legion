@@ -17,7 +17,6 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use crate::ggml::stage_graph::SideEdge;
 use crate::ggml::{Context, ExternalOp, Tensor, ffi, types};
 
 #[cfg(test)]
@@ -128,14 +127,9 @@ pub fn set_side(wts: Tensor<'_>) {
 /// The op's parameter that says it runs on the side stream ([`set_side`]).
 const P_SIDE: usize = 1;
 
-/// What the op's weights node does to the side stream
-/// ([`crate::ggml::stage_graph::SideEdges`]): forks it where [`set_side`] put it there.
-pub(crate) fn side_edge(op: &ExternalOp, node: &ffi::ggml_tensor) -> SideEdge {
-    if std::ptr::eq(op, &ROUTER_MV) && crate::ggml::external_params(node)[P_SIDE] != 0 {
-        SideEdge::Fork
-    } else {
-        SideEdge::Stay
-    }
+/// Whether `node` of `op` is the op's weights node, on the side stream ([`set_side`]).
+pub(crate) fn on_side(op: &ExternalOp, node: &ffi::ggml_tensor) -> bool {
+    std::ptr::eq(op, &ROUTER_MV) && crate::ggml::external_params(node)[P_SIDE] != 0
 }
 
 /// Whether the router weight `w` (F32 `[k_embd, n_expert]`) of layer `il` over `x` (F32

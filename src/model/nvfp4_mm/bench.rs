@@ -445,15 +445,14 @@ pub fn run(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Row>, String> {
                 .zip(&ctxs)
                 .map(|(ffn, ctx)| build(ctx, ffn, &w, k, cfg.n_used, n_tok, cfg.layers))
                 .collect();
-            for (ctx, (x, _, graph, _)) in ctxs.iter().zip(&graphs) {
+            for (ctx, (_, _, graph, _)) in ctxs.iter().zip(&graphs) {
                 ctx.alloc_graph(graph, ComputeAllocator::new(gpu.buffer_type()))
                     .map_err(|e| e.to_string())?;
-                let mut rng = Rng(5 + n_tok as u64);
-                let xs: Vec<f32> = (0..k * n_tok)
-                    .map(|_| ((rng.next() >> 40) as f32 / (1u64 << 24) as f32) * 4.0 - 2.0)
-                    .collect();
-                x.set_f32(&xs);
             }
+            let mut rng = Rng(5 + n_tok as u64);
+            let xs: Vec<f32> = (0..k * n_tok)
+                .map(|_| ((rng.next() >> 40) as f32 / (1u64 << 24) as f32) * 4.0 - 2.0)
+                .collect();
             // A warm-up run of each variant (and its check), then the rounds.
             let picked = picked_variants(&cfg.only);
             let order: Vec<usize> = picked
@@ -470,10 +469,14 @@ pub fn run(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Row>, String> {
                 if differ[vi].is_none() {
                     continue;
                 }
-                let (_, ids, graph, outs) = &graphs[(var.ffn == Ffn::Glu) as usize];
+                let (x, ids, graph, outs) = &graphs[(var.ffn == Ffn::Glu) as usize];
                 set_variant(Some(var));
                 let mut total = 0.0;
                 for (si, set) in sets.iter().enumerate() {
+                    // Every input before every run, as a served step fills its inputs: ggml's
+                    // allocator may place a later node over an input after its last use (set once,
+                    // the runs after the first read a few tokens' rows that were no input, #1467).
+                    x.set_f32(&xs);
                     for (it, ids) in ids.iter().zip(set) {
                         it.set_i32(ids);
                     }

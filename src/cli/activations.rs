@@ -66,7 +66,12 @@ pub fn run(args: ActivationsArgs) -> anyhow::Result<()> {
             legion::model::cluster_select::set_cuda(true);
             d.init()?
         }
-        None => legion::ggml::Backend::cpu()?,
+        None => {
+            let mut cpu = legion::ggml::Backend::cpu()?;
+            // (ggml's own default is 4 threads.)
+            cpu.set_threads(std::thread::available_parallelism().map_or(4, |n| n.get()));
+            cpu
+        }
     };
     let mut model = Model::load(&gguf, |_| gpu.buffer_type())?;
     ensure!(
@@ -76,8 +81,8 @@ pub fn run(args: ActivationsArgs) -> anyhow::Result<()> {
     );
     let mut steer = 0.0;
     if let Some(o) = args.vector.options(true) {
-        let v =
-            ControlVector::open(&o, &model.hp, model.hp.arch.name()).map_err(anyhow::Error::msg)?;
+        let arch = gguf.architecture().unwrap_or_default();
+        let v = ControlVector::open(&o, &model.hp, &arch).map_err(anyhow::Error::msg)?;
         model.set_control_vector(Some(&v))?;
         steer = v.scale;
     }

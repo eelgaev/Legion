@@ -16,12 +16,12 @@ attention heads and FFN rows, and they add their results after the attention and
 |---|---|---|---|
 | Gemma 4 31B | yes | yes | MTP |
 | Qwen3.8-27B and other dense Qwen3.5+ GGUFs | yes, 2 GPUs | yes | MTP |
-| Qwen3.8-Flash-Next | no | yes | - |
+| Qwen3.8-Flash-Next | not tested | yes | - |
 | GLM-5.3-Flash | no | yes | - |
 | DeepSeek-V4.1-Flash | no | yes | - |
-| Qwen4-35B-A3B | in progress, [#585](https://github.com/eelgaev/Legion/pull/585) | not tested | - |
-| NemoChonk-Nano-95B-A7B | in progress, [#582](https://github.com/eelgaev/Legion/pull/582) | no | - |
-| Muse Glimmer 1.5 30B | in progress, [#584](https://github.com/eelgaev/Legion/pull/584) | no | - |
+| Qwen4-35B-A3B | yes, 2 GPUs, no `--tp-replicas` yet | not tested | MTP |
+| NemoChonk-Nano-95B-A7B | yes, 2 GPUs | no | MTP, DFlash |
+| Muse Glimmer 1.5 30B | yes, 2 GPUs | no | DFlash |
 | Small Gemma 4 (E2B, E4B) and the 26B MoE | no | no | - |
 
 Over several machines the drafters are MTP, DFlash and DSpark. A model that isn't supported stops at load with an
@@ -38,13 +38,74 @@ legion serve --model gemma-4-31B-it-qat-UD-Q4_K_XL.gguf --device cuda --tp 2
 - **`--tp-replicas 2`** runs a second copy on the other pair, in the same server. It helps with many users; one user
   is as fast as with one copy.
 - **Not together with** `--gpus`, `--layer-split`, or a drafter model (`--spec draft`, `eagle3`, `dflash`, `dspark`).
-- **`--tp-per-gpu`** runs each GPU as a rank of its own. Dense Qwen3.5+ models always do; for Gemma 4 it's a choice.
+  NemoChonk takes `dflash`, which then runs on the first GPU, and Muse Glimmer takes it split over both.
+- **`--tp-per-gpu`** runs each GPU as a rank of its own. Dense Qwen3.5+ models, NemoChonk,
+  Qwen4-35B-A3B and Muse Glimmer always do; for Gemma 4 it's a choice.
 
-Two V100 SXM2 16 GB on one NVLink pair, one user, with MTP:
+Two V100 SXM2 16 GB on one NVLink pair, one user, with a drafter (MTP; DFlash 2 for Muse):
 
 | Model | Layer split | `--tp 2` |
 |---|--:|--:|
 | Qwen3.8-27B UD-Q4_K_XL | 69 tok/s | 92 tok/s |
+| Muse Glimmer 1.5 30B UD-Q4_K_XL | 52 tok/s | [78 tok/s](run/ac922/muse-glimmer-15-ud-q4-k-xl-2x.md) |
+| Qwen4-35B-A3B Q4_K_M, `--experts cache` | 114 tok/s | 134 tok/s |
+
+Qwen4-35B-A3B gains with more users too (4 users 205 to 237 tok/s, 16 users 241 to 293), but reads prompts
+slower than the layer split: 4,964 against 6,427 tok/s at 32K. For long prompts and short answers keep `--gpus 2`.
+
+[NemoChonk-Nano-95B-A7B](run/ac922/nemochonk-nano-95b-a7b-2x.md) UD-Q4_K_XL on one pair, no drafting:
+
+| | Layer split | `--tp 2` |
+|---|--:|--:|
+| 1 user | 62 tok/s | 72 tok/s |
+| 16 users | 200 tok/s | 241 tok/s |
+| Prefill, 7.2K prompt | 1,310 tok/s | 1,288 tok/s |
+| Prefill, 242K prompt | 1,763 tok/s | 1,197 tok/s |
+
+Long prompts are slower with `--tp 2`: use the next section's argument, or keep the layer split for them.
+
+### Long prompts: `--tp-prefill experts`
+
+With `--tp 2`, each GPU computes half of every routed expert. In a prompt step most of an expert's cost is the same for
+half of it as for all of it, so both GPUs pay it for every expert. With `--tp-prefill experts` they share the experts
+out in long prompts: each GPU computes half of the experts, whole. Everything else of a layer is split as before, and
+decoding doesn't change.
+
+```sh
+legion serve \
+  --model NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf \
+  --port 8090 \
+  --device cuda \
+  --tp 2 \
+  --tp-prefill experts \
+  --experts cache \
+  --max-seqs 16 \
+  --ctx-size 262144
+```
+
+- **Models:** NemoChonk-Nano-95B-A7B with MXFP4 experts (UD-Q4_K_XL), with `--tp 2` and `--experts cache`. Anything
+  else stops at load with an error.
+- **When it switches:** a prompt with at least 512 tokens still to read (`--long-prompt-tokens`) borrows the expert
+  cache. While it does, every step of 128 or more tokens (`--prefill-stage-min-tokens`) computes whole experts, for the
+  requests that are decoding in the same step too. Smaller steps, shorter prompts and plain decoding run as without the
+  argument.
+- **Nothing is handed over** between prompt and reply: KV cache and recurrent states are the ones of `--tp 2`. Prefix
+  caching, `--spec mtp` and `--control-vector` work.
+- **Memory:** no extra host memory, and no expert cache slots while decoding. While a long prompt is read, the cache
+  keeps fewer experts, because the copy buffers have room for both halves of an expert.
+- **Replies can differ** from `--tp 2` without it: the prompt's sums are rounded in another order. That's why it's off
+  by default.
+
+NemoChonk UD-Q4_K_XL on one pair of V100 SXM2 16 GB, no drafting, tok/s:
+
+| | Layer split | `--tp 2` | `--tp 2 --tp-prefill experts` |
+|---|--:|--:|--:|
+| Prefill, 8K prompt | 1,314 | 1,304 | 2,064 |
+| Prefill, 33K prompt | 1,720 | 1,320 | 2,108 |
+| Prefill, 242K prompt | 1,683 | 1,187 | 1,797 |
+| Decode, 1 user | 62.6 | 74.4 | 72.8 |
+| Decode, 4 users | 174.1 | 196.5 | 192.2 |
+| Decode, 16 users | 193.8 | 227.5 | 216.8 |
 
 Gemma 4 31B on two pairs, 16 users, no drafting: 111 tok/s with one copy, 228 with `--tp-replicas 2`.
 

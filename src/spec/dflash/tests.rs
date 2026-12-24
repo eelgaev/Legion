@@ -1031,6 +1031,32 @@ fn hugging_face_names_and_configs() {
     assert!(matches!(cfg(v), Err(ConfigError::Invalid(_))));
 }
 
+/// What a drafter reads from a hyper-connection target (#1418): a DFlash 2 checkpoint the
+/// streams' mean (Inco AI's), one exported by SpecForge the next block's input (RadixArk's),
+/// a DFlash without the selector the latter as before.
+#[test]
+fn taps_follow_the_checkpoint() {
+    let taps = |v: &serde_json::Value| Config::from_hf(v, Flavor::Dflash).unwrap().taps;
+    let mut v = serde_json::json!({
+        "architectures": ["DFlash2DraftModel"],
+        "hidden_size": 64, "num_hidden_layers": 2, "num_attention_heads": 4,
+        "num_key_value_heads": 2, "intermediate_size": 96,
+        "dflash_config": {
+            "mask_token_id": 5, "target_layer_ids": [1, 3], "conv_kernel_size": 2,
+            "conv_group_size": 16, "selector_rank": 8, "selector_top_k": 4,
+        },
+    });
+    assert_eq!(taps(&v), Taps::StreamMean);
+    v["specforge_artifact"] = serde_json::json!({"format": "sglang", "version": 1});
+    assert_eq!(taps(&v), Taps::NextBlock);
+    let dflash = serde_json::json!({
+        "hidden_size": 64, "num_hidden_layers": 2, "num_attention_heads": 4,
+        "num_key_value_heads": 2, "intermediate_size": 96,
+        "dflash_config": {"mask_token_id": 5, "target_layer_ids": [1, 3]},
+    });
+    assert_eq!(taps(&dflash), Taps::NextBlock);
+}
+
 /// `--tp-draft-split`: the FFN sums of a round, one a layer of each draft pass.
 #[test]
 fn round_sums_follow_the_draft_passes() {
@@ -1062,6 +1088,20 @@ fn round_sums_follow_the_draft_passes() {
 /// usable, and the next sequence drafts as one whole drafter does.
 #[test]
 fn a_failed_draft_split_round_ends_the_other_ranks() {
+    failed_round(None);
+}
+
+/// The same over the sums of a GPU pair (`--tp 2`, #1437; their CPU twin).
+#[test]
+fn a_failed_round_ends_the_other_rank_of_a_pair() {
+    use crate::model::core::pair::sum::PairSum;
+    let cpu = crate::ggml::Backend::cpu().unwrap().buffer_type();
+    let sum = Arc::new(PairSum::new([cpu, cpu], cpu, 4096).unwrap());
+    failed_round(Some(DraftSums::Pair(sum)));
+}
+
+/// Over `pair`'s sums, or a communicator.
+fn failed_round(pair: Option<DraftSums>) {
     use std::net::{TcpListener, TcpStream};
     use std::sync::Barrier;
     use std::time::{Duration, Instant};
@@ -1085,13 +1125,16 @@ fn a_failed_draft_split_round_ends_the_other_ranks() {
         .enumerate()
         .map(|(rank, stream)| {
             let (info, tokens, done) = (fx.info(&hf), tokens.clone(), done.clone());
+            let pair = pair.clone();
             std::thread::spawn(move || {
                 let mut data = vec![None, None];
                 data[1 - rank] = Some(stream);
                 let comm = crate::tp_net::Comm::new(rank, data, Duration::from_secs(20)).unwrap();
                 let handle = crate::tp_net::register(comm);
+                let sums = pair.unwrap_or(DraftSums::Net(handle.id()));
                 let tp = TpShare {
-                    comm: handle.id(),
+                    sums: sums.clone(),
+                    gpu: 0,
                     rank,
                     n_ranks: 2,
                 };
@@ -1119,9 +1162,9 @@ fn a_failed_draft_split_round_ends_the_other_ranks() {
                 let took = t.elapsed();
                 // The engine releases a failed round's sequences on every rank.
                 d.release(1);
-                assert!(handle.comm().error().is_none(), "rank {rank}");
+                assert!(sums.error().is_none(), "rank {rank}");
                 let next = step(&mut d, 2, &tokens, 0, 12, 7, 0);
-                assert!(handle.comm().error().is_none(), "rank {rank}");
+                assert!(sums.error().is_none(), "rank {rank}");
                 // Every rank's last partials are out before a communicator stops.
                 done.wait();
                 (failed, took, next)
@@ -1170,7 +1213,8 @@ fn a_failed_draft_split_cleanup_fails_the_other_ranks_at_once() {
                 let comm = crate::tp_net::Comm::new(rank, data, Duration::from_secs(30)).unwrap();
                 let handle = crate::tp_net::register(comm);
                 let tp = TpShare {
-                    comm: handle.id(),
+                    sums: DraftSums::Net(handle.id()),
+                    gpu: 0,
                     rank,
                     n_ranks: 2,
                 };
@@ -1215,7 +1259,8 @@ fn a_failed_draft_split_cleanup_fails_the_other_ranks_at_once() {
 #[test]
 fn tp_share_rows() {
     let share = |rank, n_ranks| TpShare {
-        comm: 0,
+        sums: DraftSums::Net(0),
+        gpu: 0,
         rank,
         n_ranks,
     };

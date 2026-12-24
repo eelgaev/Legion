@@ -18,6 +18,14 @@ is no other choice (ggml reads the GGUF files).
 
 **Website:** [eelgaev.github.io/Legion](https://eelgaev.github.io/Legion/): features, models with every engine's numbers, dashboard screenshots and the [blog](https://eelgaev.github.io/Legion/blog/). Its source lives on the [`website`](https://github.com/eelgaev/Legion/tree/website) branch.
 
+> [!IMPORTANT]
+> **We believe open-weights models are a matter of freedom.** In our view, Anthropic and OpenAI behave like a
+> [cartel](https://en.wikipedia.org/wiki/Cartel): they push the US government towards AI rules that burden ordinary users and
+> those with the least power.
+>
+> A good portion of Legion was written by Claude Opus, and some of it by Codex. We use Anthropic's and OpenAI's models for as
+> long as they allow us to develop this engine with them. As soon as they forbid it, we part ways.
+
 - **Models.** First-class: [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) (Qwen4 architecture),
   [GLM5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash) and [DeepSeek4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash).
   Also supported: [Gemma 4](https://huggingface.co/google/gemma-4-31B-it), [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) and smaller
@@ -88,7 +96,7 @@ vLLM for NVFP4, Strata on gaming PCs; at 1 user by median). Legion's greedy outp
 says otherwise. Every command, Legion's and the other engines', is
 in [Run commands](#run-commands).
 
-Engines: Legion `main`; llama.cpp b12062 (`29c720e`, 2026-11-02, stock build); vLLM 0.33.0 (DGX Spark only; vLLM does not
+Engines: Legion `main`; llama.cpp b12062 (`29c720e`, 2026-11-02, stock build); vLLM 0.33.0 (0.35.0 where a row says so; DGX Spark and L40S only; vLLM does not
 support the V100); [Project Maya](https://github.com/mw00/project-maya) v1.1.51, the engine the Maya-S GGUFs are made
 for (AC922, Maya-S only, its recommended setup: one sequence, its own MTP drafting); [Strata](https://github.com/Niko1221/Strata)
 v0.2.13.1 (`628f749`, gaming PCs only, its recommended setup). All with 16 sequences (`--max-seqs 16`, `-np 16 -kvu`, `--max-num-seqs 16`) and prefix caching
@@ -111,8 +119,21 @@ off. llama.cpp runs across two DGX Sparks with its RPC backend (layer split).
 |---|---|---|--:|--:|--:|--:|--:|--:|
 | Legion | UD-Q4_K_XL GGUF | MTP ⁴ | **55-70** | **112.6** | **216.9** | **2,933** | **2,940** | **2,758** |
 | llama.cpp b12062 | UD-Q4_K_XL GGUF | none ⁵ | 23-26 | 47.4 | 75.0 | 1,066 | 1,064 | 1,014 |
-| Legion | NVFP4 | MTP ⁴ | **46-61** | **125.4** | **265.3** | **3,611** | **3,689** | **3,590** |
+| Legion | NVFP4 | MTP ⁴ | 46-61 | 125.4 | **265.3** | 3,611 | 3,689 | **3,590** |
+| Legion | NVFP4 | DFlash 2 ³² | 49-86 | 126.3 | **264.8** | 3,914 | 3,955 | — |
+| Legion | NVFP4, 8-bit copies of the BF16 weights | DFlash 2 ³² | 61-107 | 134.5 | **280.8** | 3,820 | 3,841 | — |
 | vLLM 0.33.0 | NVFP4 | MTP ⁶ | 43-58 | 116.8 | 248.5 | 3,174 | 3,257 | 3,135 |
+| vLLM 0.35.0, [WeCodePixels' recipe](https://github.com/WeCodePixels/qwen38-flash-next-dual-spark) | NVFP4, FP8 dense projections and mixers | DFlash 2 ³³ | 58-122 | 141.7 | 252.7 | 4,508 | 4,699 | — |
+
+#### 2x NVIDIA L40S
+
+| Engine | Weights | Drafting | Decode, 1 user | 4 users | 16 users | Prefill 8K | 32K | 123K |
+|---|---|---|--:|--:|--:|--:|--:|--:|
+| Legion, `--tp 2` | NVFP4, 8-bit copies of the BF16 weights | MTP ³⁵ | 134-239 | 330.7 | **613.2** | — | — | — |
+| Legion, `--tp 2` | NVFP4, 8-bit copies of the BF16 weights | DFlash 2 ³⁵ | **131-263** | 311.4 | 595.8 | — | — | — |
+| Legion, layer split | NVFP4, 8-bit copies of the BF16 weights | none ³⁵ | — | — | — | **10,415** | **12,467** | — |
+| vLLM 0.35.0 | NVFP4, FP8 mixers | DFlash 2 ³⁶ | 113-254 | 322.7 | 330.0 | — | — | — |
+| vLLM 0.35.0 | NVFP4 | none ³⁶ | 82 | 237.4 | 590.9 | 8,962 | 8,892 | — |
 
 #### AC922, 2x V100
 
@@ -255,6 +276,13 @@ Long context on the same DGX Spark, one request each, no drafting ²⁶:
 | Legion | [NVFP4 (Meta)](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) | none | 14.8 | 52.2 | 167.0 | 1,229 | 1,167 | 810 |
 | Legion | NVFP4 (Meta) | DFlash 2 ²¹ | 39-75 | 99.6 | 164.4 | 1,228 | 1,171 | 808 |
 
+#### AC922, 2x V100
+
+| Engine | Weights | Drafting | Decode, 1 user | 4 users | 16 users | Prefill 8K | 32K | 260K |
+|---|---|---|--:|--:|--:|--:|--:|--:|
+| Legion | UD-Q4_K_XL GGUF | none | 55.5-56.5 | 134 | 305 | 1,480 | 1,341 | - |
+| Legion | UD-Q4_K_XL GGUF | DFlash 2 ³⁴ | 60-104 | 136-140 | 240-273 | 1,553 | 1,391 | 486 |
+
 ### NemoChonk-Nano-95B-A7B (Mistral 5 Nano)
 
 #### DGX Spark
@@ -386,7 +414,27 @@ the positions it picks (DSA sparse attention, after llama.cpp's).
 ³¹ [TensorFold's DFlash 2 drafter](https://huggingface.co/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2) as shipped,
 with Q8_0 copies of its matrices and `--spec-k 3`, about two tokens a verify step.
 
-Measured 2026-10-20 to 2026-12-19. Each new speed record is added here.
+³² [Inco AI's DFlash 2 drafter](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) as shipped, split over the two
+Sparks, with 8-bit copies of its matrices. The second row adds FP8 copies of the BF16 weights, opt-in and output-moving
+(see the run command). A 254K-token prompt prefills at 3,658 and 3,528 tok/s. On the recipe's own prose / code prompts:
+70 / 120 tok/s at 1 user, 153 / 249 at 4 and 363 / 482 at 16, and with the 8-bit copies 86 / 143, 170 / 275 and 347 / 499.
+
+³³ The same drafter at 6 drafts a step, with patches and an FP8 copy of the dense projections (see the run command). Two
+starts: decode is the median of both, prefill the better one (the other read 2,708 and 2,913). A 254K-token prompt
+prefills at 3,463 tok/s. Prose / code: 93 / 159 tok/s at 1 user, 175 / 300 at 4 and 386 / 584 at 16; its authors
+report 97 / 159, 185 / 326 and 393 / 588 on their Sparks.
+
+³⁴ Tensor parallel (`--tp 2`), ²¹'s drafter split over the two GPUs too, with Q8_0 copies of its BF16 matrices. 1 user is the range over 8 prompts; in a
+~10K-token chat it is 57-73, 48 without drafting. The 8K and 32K prompts are 4,360 and 16,964 Muse tokens, the full
+context 260,064 at `--ctx-size 262144` (not measured without the drafter).
+
+³⁵ Without peer access between the cards. Opt-in and output-moving flags; replies and long prompts have a command each (see the
+run command). Medians of three starts. 1 user with DFlash 2 took turns with vLLM (median prompt 172.7 against 167.4 tok/s), as did both prefill
+cells (7.9K and 31.8K tokens). MTP at 4 and 16 users ran in another session than vLLM; 4 users is a tie (vLLM with MTP: 327.7).
+
+³⁶ Tensor parallel 2 with CUDA graphs, three starts, DFlash 2 at 6 drafts a step. Without drafting, 1 user is from another session.
+
+Measured 2026-10-20 to 2026-12-24. Each new speed record is added here.
 
 ## Roadmap
 
@@ -432,6 +480,10 @@ The exact `legion serve` command behind every row of the tables, and how it was 
 - [Qwen4-35B-A3B NVFP4 (RadixArk), 1x Spark](docs/run/spark/qwen4-35b-a3b-nvfp4-1x.md)
 - [Qwen4-35B-A3B Q5_K_M, 1x Spark](docs/run/spark/qwen4-35b-a3b-q5-k-m-1x.md)
 
+**NVIDIA L40S**
+
+- [Qwen3.8-Flash-Next NVFP4, 2x L40S (tensor parallel)](docs/run/l40s/qwen38-flash-next-nvfp4-2x-tp.md)
+
 **IBM AC922**
 
 - [Qwen3.8-Flash-Next UD-Q4_K_XL, 4x V100 SXM2 16 GB](docs/run/ac922/qwen38-flash-next-ud-q4-k-xl-4x.md)
@@ -441,6 +493,7 @@ The exact `legion serve` command behind every row of the tables, and how it was 
 - [Gemma 4 31B QAT UD-Q4_K_XL, 2x V100 SXM2 16 GB](docs/run/ac922/gemma-4-31b-qat-ud-q4-k-xl-2x.md)
 - [Qwen3.8-27B UD-Q4_K_XL, 2x V100 SXM2 16 GB](docs/run/ac922/qwen38-27b-ud-q4-k-xl-2x.md)
 - [NemoChonk-Nano-95B-A7B UD-Q4_K_XL, 2x V100 SXM2 16 GB](docs/run/ac922/nemochonk-nano-95b-a7b-2x.md)
+- [Muse Glimmer 1.5 30B UD-Q4_K_XL, 2x V100 SXM2 16 GB](docs/run/ac922/muse-glimmer-15-ud-q4-k-xl-2x.md)
 
 **Gaming PCs**
 
@@ -469,6 +522,7 @@ legion serve --model <model.gguf|hf-dir> --device cuda --gpus 2 --port 8090   # 
 legion serve --model <model.gguf|hf-dir> --device cuda --tp 2 --port 8090     # tensor parallel over 2 GPUs (dense models)
 legion gguf inspect model.gguf
 legion bench --url http://localhost:8090 --concurrency 1,8,32 # benchmark a server
+legion bench --submit                                        # write a result file for the benchmark page
 legion st inspect <file|dir>                  # inspect safetensors files/checkpoints
 legion st mtp-nvfp4 <head-dir> <out-dir>      # a BF16 MTP head's routed experts as NVFP4 (for --spec-draft)
 legion completions bash > ~/.local/share/bash-completion/completions/legion

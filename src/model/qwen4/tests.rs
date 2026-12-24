@@ -218,6 +218,55 @@ fn step_pools_listed_pads_many_sequences_coarser() {
     }
 }
 
+/// The shapes a full batch's verify steps go through over 256 tokens a sequence at 1-6 drafts (#1467):
+/// many more than the 32 graphs kept at 64 pools, a few at 64 steps.
+#[test]
+fn a_full_batch_settles_on_a_few_listings_at_64_steps() {
+    let tokens = [0u32; 7];
+    let shapes = |n_seqs: usize, steps: usize| {
+        let mut seen = std::collections::HashSet::new();
+        for n_tok in 2..=7 {
+            for n_past in 200..456 {
+                let g = pool_group(&tokens[..n_tok], n_seqs, n_past);
+                seen.insert((n_tok, step_pools_listed(&g, 4, steps)));
+            }
+        }
+        seen.len()
+    };
+    assert!(shapes(16, 0) > 3 * 32, "{}", shapes(16, 0));
+    assert!(shapes(16, 64) <= 12, "{}", shapes(16, 64));
+    assert!(
+        shapes(4, 64) <= 12 && shapes(4, 0) >= 24,
+        "{}",
+        shapes(4, 64)
+    );
+}
+
+/// One sequence's decode and verify steps list whole paddings (#1467), so their shape lasts; prompt
+/// chunks and several sequences list what they did.
+#[test]
+fn one_seq_pools_pads_a_lone_sequences_steps() {
+    let (one, seven, chunk) = ([0u32; 1], [0u32; 7], [0u32; 600]);
+    for n_past in [0, 250, 8_000, 8_180, 8_300] {
+        let listed = |g: &Group<'_>| pools_listed(g, 4);
+        let mut decode = pool_group(&one, 1, n_past);
+        decode.verify = false;
+        let verify = pool_group(&seven, 1, n_past);
+        for g in [&decode, &verify] {
+            let n = one_seq_pools(g, listed(g), 2048);
+            assert!(n >= listed(g) && n.is_multiple_of(2048), "{n_past}: {n}");
+            assert_eq!(one_seq_pools(g, listed(g), 0), listed(g));
+        }
+        let mut prompt = pool_group(&chunk, 1, n_past);
+        prompt.verify = false;
+        let two = pool_group(&seven, 2, n_past);
+        for g in [&prompt, &two] {
+            assert_eq!(one_seq_pools(g, listed(g), 2048), listed(g));
+        }
+    }
+    assert_eq!(one_seq_pools(&pool_group(&one, 1, 9), 0, 2048), 0);
+}
+
 /// #836: a verify group of more than kpool tokens a sequence computes a fixed number of pool
 /// keys (its shape-only bound, at least what it completes), whatever its positions; other
 /// groups as [`pools_new`].
@@ -630,4 +679,77 @@ fn pass_depth_counts_the_deepest_positions_passes() {
     let verify = [0u32; 4];
     assert_eq!(pass_depth(&pool_group(&verify, 16, 100000), r), 0);
     assert_eq!(pass_depth(&pool_group(&verify, 17, 100000), r), 4);
+}
+
+/// #1418: a draft model's captures of layers with [`Model::set_draft_taps`]' `stream_mean` are the mean over the
+/// residual streams of each layer's completed output (the trace's `l_last`), also of the layer
+/// before the per-layer embedding and of the last one; without them they are the next layer's
+/// block input. The logits do not depend on either.
+#[test]
+fn mean_taps_are_the_layers_stream_means() {
+    use crate::gguf::GgufFile;
+    use crate::model::core::{Executor, Model};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("q4.gguf");
+    tiny::write(&path, None, 5).unwrap();
+    let g = GgufFile::open(&path).unwrap();
+    let tokens: Vec<u32> = (0..12).map(|i| (i * 7 + 3) % 55).collect();
+    let load = || {
+        let b = Backend::cpu().unwrap();
+        let m = Model::load(&g, |_| b.buffer_type()).unwrap();
+        (m, b)
+    };
+    let (m, mut b) = load();
+    let (hc, e) = (m.qwen4().hc.n as usize, m.hp.n_embd as usize);
+    let (_, trace) = m.prompt_trace(&mut b, &tokens).unwrap();
+    let layers: Vec<usize> = (0..m.hp.n_layer).collect();
+    let means: Vec<Vec<f32>> = (layers.iter())
+        .map(|il| {
+            let t = (trace.iter())
+                .find(|t| t.name == format!("l_last-{il}"))
+                .unwrap();
+            assert_eq!(t.data.len(), tokens.len() * hc * e);
+            (0..tokens.len() * e)
+                .map(|i| {
+                    let (row, x) = (i / e, i % e);
+                    let sum: f32 = (0..hc).map(|c| t.data[(row * hc + c) * e + x]).sum();
+                    sum / hc as f32
+                })
+                .collect()
+        })
+        .collect();
+    let mut runs = Vec::new();
+    for mean in [true, false] {
+        let (mut m, b) = load();
+        m.set_draft_taps(layers.clone(), mean);
+        let n_layer = m.hp.n_layer;
+        let mut exec =
+            Executor::new_staged_ring(m, vec![(b, 0..n_layer)], 16, 2, 0, None, Default::default())
+                .unwrap();
+        exec.capture_hidden(layers.clone());
+        let blocks: Vec<u32> = (0..16).collect();
+        let group = Group {
+            slot: 0,
+            verify: false,
+            seqs: vec![SeqInput {
+                tokens: &tokens,
+                n_past: 0,
+                blocks: &blocks,
+                ring: 0,
+                logits: Logits::Last,
+                media: None,
+            }],
+        };
+        runs.push(exec.step(&[group]).unwrap());
+    }
+    for (il, want) in means.iter().enumerate() {
+        let scale = want.iter().fold(1f32, |m, v| m.max(v.abs()));
+        let diff = |got: &[f32]| {
+            assert_eq!(got.len(), want.len());
+            (got.iter().zip(want)).fold(0f32, |m, (a, b)| m.max((a - b).abs()))
+        };
+        assert!(diff(&runs[0].hidden[il]) <= 1e-4 * scale, "layer {il}");
+        assert!(diff(&runs[1].hidden[il]) > 1e-2 * scale, "layer {il}");
+    }
+    assert_eq!(bits(&runs[0].rows.concat()), bits(&runs[1].rows.concat()));
 }

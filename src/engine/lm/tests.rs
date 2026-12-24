@@ -23,14 +23,24 @@ fn the_load_drops_its_page_cache_on_integrated_gpus_only() {
 
 #[test]
 fn qwen4exp_drafts_up_to_eight_on_integrated_gpus() {
-    assert_eq!(default_spec_k("qwen4exp", Some(2), true, true), 8);
-    assert_eq!(default_spec_k("qwen4exp", Some(2), false, true), 2);
-    assert_eq!(default_spec_k("gemma4", Some(8), true, true), 8);
-    assert_eq!(default_spec_k("qwen35", None, true, false), 4);
-    assert_eq!(default_spec_k("qwen35", None, false, true), 4);
+    assert_eq!(default_spec_k("qwen4exp", Some(2), true, true, false), 8);
+    assert_eq!(default_spec_k("qwen4exp", Some(2), false, true, false), 2);
+    assert_eq!(default_spec_k("gemma4", Some(8), true, true, false), 8);
+    assert_eq!(default_spec_k("qwen35", None, true, false, false), 4);
+    assert_eq!(default_spec_k("qwen35", None, false, true, false), 4);
     // qwen35's own MTP head on an integrated GPU.
-    assert_eq!(default_spec_k("qwen35", None, true, true), 8);
-    assert_eq!(default_spec_k("qwen35moe", None, true, true), 8);
+    assert_eq!(default_spec_k("qwen35", None, true, true, false), 8);
+    assert_eq!(default_spec_k("qwen35moe", None, true, true, false), 8);
+}
+
+/// #1467: only the MTP head, only qwen4exp, and only a pair that sums through host memory.
+#[test]
+fn qwen4exps_head_drafts_four_on_a_pair_without_peer_access() {
+    let k = |arch, own, mtp, far| default_spec_k(arch, own, false, mtp, far);
+    assert_eq!(k("qwen4exp", Some(2), true, true), 4);
+    assert_eq!(k("qwen4exp", Some(2), true, false), 2);
+    assert_eq!(k("qwen4exp", Some(2), false, true), 2);
+    assert_eq!(k("gemma4", Some(8), true, true), 8);
 }
 
 #[test]
@@ -206,6 +216,25 @@ fn mtp_lm_head_auto_is_q4_for_a_wide_qwen4exp_head_on_integrated_gpus() {
     // An explicit choice wins.
     assert_eq!(mtp_lm_head(Model, "qwen4exp", true, true), Model);
     assert_eq!(mtp_lm_head(Q4, "qwen35", false, false), Q4);
+}
+
+/// `--tp 2 --spec mtp` on two GPUs without peer access drafts with the small copies by itself (#1467).
+#[test]
+fn flash_next_drafts_on_copies_on_a_pair_without_peer_access() {
+    use crate::model::core::DraftHeadType as T;
+    use crate::spec::DraftLmHead::{Auto, Model, Q4};
+    let far = drafts_on_copies("qwen4exp", false, true);
+    assert!(far && drafts_on_copies("qwen4exp", true, false));
+    assert_eq!(mtp_lm_head(Auto, "qwen4exp", far, true), Q4);
+    assert!(draft_head_q8(T::Auto, "qwen4exp", far, true));
+    // An explicit choice wins, and a quantized head stays as stored.
+    assert_eq!(mtp_lm_head(Model, "qwen4exp", far, true), Model);
+    assert!(!draft_head_q8(T::Model, "qwen4exp", far, true));
+    assert_eq!(mtp_lm_head(Auto, "qwen4exp", far, false), Model);
+    assert!(!draft_head_q8(T::Auto, "qwen4exp", far, false));
+    // Other discrete GPUs and other models: as before.
+    assert!(!drafts_on_copies("qwen4exp", false, false));
+    assert!(!drafts_on_copies("qwen35", false, true));
 }
 
 #[test]
@@ -2087,34 +2116,18 @@ fn dense_fp8_runs_over_machines_not_one_machines_tp() {
         ..base()
     };
     assert!(check_dense_fp8(&net).is_ok());
-    // `--head-fp8` (#1375): one machine only.
-    assert!(
-        check_dense_fp8(&LmConfig {
-            head_fp8: true,
-            ..base()
-        })
-        .is_ok()
-    );
-    let e = check_dense_fp8(&LmConfig {
-        head_fp8: true,
-        ..net.clone()
-    })
-    .unwrap_err();
-    assert!(e.contains("--head-fp8"), "{e}");
-    // `--hc-fp8` (#1375): one machine only too.
-    assert!(
-        check_dense_fp8(&LmConfig {
-            hc_fp8: true,
-            ..base()
-        })
-        .is_ok()
-    );
-    let e = check_dense_fp8(&LmConfig {
-        hc_fp8: true,
-        ..net
-    })
-    .unwrap_err();
-    assert!(e.contains("--hc-fp8"), "{e}");
+    // `--head-fp8` and `--hc-fp8` (#1375): on one machine and, every rank with the whole head
+    // and mixers, on several (#1418).
+    for cfg in [base(), net] {
+        assert!(
+            check_dense_fp8(&LmConfig {
+                head_fp8: true,
+                hc_fp8: true,
+                ..cfg
+            })
+            .is_ok()
+        );
+    }
     let e = check_dense_fp8(&LmConfig { tp: 2, ..base() }).unwrap_err();
     assert!(e.contains("--tp"), "{e}");
     // Without the flag nothing is checked.
@@ -2271,4 +2284,34 @@ fn the_largest_fitting_context_counts_its_own_step_buffers() {
     assert_eq!(most, room / (kv + kept * step));
     // Without the step buffers the same room holds more: the old "room for" number.
     assert!(room / kv > most);
+}
+
+/// #1437: a `--tp` rank on V100s keeps a block drafter's verify steps below the head's F16 copy,
+/// only where the sequences' blocks reach it and no `--spec-max-rows` or fixed depth was given.
+#[test]
+fn a_v100_ranks_verify_steps_stay_below_the_heads_f16_copy() {
+    let spec = |k: usize| crate::spec::SpecConfig {
+        k,
+        ..Default::default()
+    };
+    // Muse Glimmer's DFlash 2: 4 sequences of 16 rows.
+    assert_eq!(rank_max_rows(true, Some(15), &spec(15), 4), Some(63));
+    assert_eq!(rank_max_rows(true, Some(15), &spec(15), 3), None);
+    assert_eq!(rank_max_rows(true, Some(15), &spec(7), 4), None);
+    assert_eq!(rank_max_rows(false, Some(15), &spec(15), 4), None);
+    assert_eq!(rank_max_rows(true, None, &spec(15), 16), None);
+    // Given, also as 0 (no cap).
+    for max_rows in [0, 100] {
+        let given = crate::spec::SpecConfig {
+            max_rows,
+            max_rows_given: true,
+            ..spec(15)
+        };
+        assert_eq!(rank_max_rows(true, Some(15), &given, 4), None);
+    }
+    let fixed = crate::spec::SpecConfig {
+        fixed: true,
+        ..spec(15)
+    };
+    assert_eq!(rank_max_rows(true, Some(15), &fixed, 4), None);
 }

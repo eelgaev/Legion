@@ -19,18 +19,16 @@ use super::save;
 /// Which workload `legion bench` runs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub enum Workload {
-    /// Concurrency sweep (the original `legion bench` behaviour).
+    /// Many users at once: total speed, speed per user, waiting times.
     #[default]
     Bench,
-    /// Three fixed chat prompts after a warm-up (harness "decode" / chats set).
+    /// Three fixed chat prompts, one after the other, after a warm-up.
     Chats,
-    /// Prefill throughput: one ~N-token prompt per N, `max_tokens` 1.
+    /// One long prompt per --prompt-tokens value, with a one-token reply.
     Prefill,
-    /// Memory bandwidth (#391): one prefill, then decodes, each between two `/metrics`
-    /// scrapes of a Legion server; the analytic model bytes next to the hardware counters.
+    /// Model bytes read per phase, against the GPU's memory speed (Legion's /metrics, #391).
     Bandwidth,
-    /// Chat streams under background long prompts (#626): TTFT and ITL percentiles per class
-    /// and the chat p99/p50 ITL ratio (#51's metric). Any OpenAI-compatible server.
+    /// Chats while long prompts arrive: waiting times of both (#626).
     Mixed,
 }
 

@@ -448,11 +448,6 @@ fn plan_captures_mmq_expert_segments_with_mmq_ids() {
     }
 }
 
-/// No op forks a side stream.
-fn stay(_: &Unit) -> SideEdge {
-    SideEdge::Stay
-}
-
 /// A big capture becomes a head of at least 1/HEAD_DIV of its nodes and the rest; small
 /// captures and direct units stay as they are (#836).
 #[test]
@@ -467,7 +462,7 @@ fn split_heads_cut_big_captures_after_a_short_head() {
     }
     let p = pieces(&u, |u| *u != Fill);
     assert_eq!(p, vec![Piece::Direct(0), Piece::Captured(1..201)]);
-    let s = split_heads(p, &u, SPLIT_MIN_NODES, stay);
+    let s = split_heads(p, &u, SPLIT_MIN_NODES, &[]);
     // ceil(900 / 32) = 29 nodes: four segments and three external ops (8 + 1 + 8 + 1 + 8 + 1 + 8).
     let want = (900 + HEAD_DIV - 1) / HEAD_DIV;
     assert_eq!(
@@ -484,17 +479,17 @@ fn split_heads_cut_big_captures_after_a_short_head() {
     // Under SPLIT_MIN_NODES: whole.
     let small: Vec<Unit> = (0..10).map(|k| Segment(10 * k, 10 * k + 10)).collect();
     let p = pieces(&small, |_| true);
-    assert_eq!(split_heads(p.clone(), &small, SPLIT_MIN_NODES, stay), p);
+    assert_eq!(split_heads(p.clone(), &small, SPLIT_MIN_NODES, &[]), p);
 
     // One unit holding everything cannot be cut (segments are ggml's to fuse).
     let one = [Segment(0, SPLIT_MIN_NODES * 2)];
     let p = pieces(&one, |_| true);
-    assert_eq!(split_heads(p.clone(), &one, SPLIT_MIN_NODES, stay), p);
+    assert_eq!(split_heads(p.clone(), &one, SPLIT_MIN_NODES, &[]), p);
 
     // A first unit big enough to be the head alone.
     let two = [Segment(0, 600), External(600)];
     assert_eq!(
-        split_heads(pieces(&two, |_| true), &two, SPLIT_MIN_NODES, stay),
+        split_heads(pieces(&two, |_| true), &two, SPLIT_MIN_NODES, &[]),
         vec![Piece::Captured(0..1), Piece::Captured(1..2)]
     );
 }
@@ -519,7 +514,7 @@ fn split_heads_cover_every_unit_once() {
             }),
             &u,
             SPLIT_MIN_NODES,
-            stay,
+            &[],
         );
         let order: Vec<usize> = p
             .iter()
@@ -533,45 +528,6 @@ fn split_heads_cover_every_unit_once() {
             .collect();
         assert_eq!(order, (0..u.len()).collect::<Vec<_>>(), "mask {mask:b}");
     }
-}
-
-/// The head grows past a forked side stream to its join, and no further than 1 / HEAD_MAX_DIV
-/// of the capture: then it stays whole (#1452).
-#[test]
-fn split_heads_never_cut_an_open_fork() {
-    // 1,000 single-node units.
-    let u: Vec<Unit> = (0..1000).map(Unit::External).collect();
-    let split = |forks: &[(i32, i32)]| {
-        let s = split_heads(pieces(&u, |_| true), &u, SPLIT_MIN_NODES, |u| match u {
-            Unit::External(i) if forks.iter().any(|f| f.0 == *i) => SideEdge::Fork,
-            Unit::External(i) if forks.iter().any(|f| f.1 == *i) => SideEdge::Join,
-            _ => SideEdge::Stay,
-        });
-        match &s[..] {
-            [Piece::Captured(a), Piece::Captured(b)] => {
-                assert_eq!((a.start, a.end, b.end), (0, b.start, 1000));
-                Some(a.end)
-            }
-            [Piece::Captured(r)] => {
-                assert_eq!(*r, 0..1000);
-                None
-            }
-            s => panic!("{s:?}"),
-        }
-    };
-    // ceil(1000 / 32) nodes without a fork there, or with one joined before or forked after.
-    assert_eq!(split(&[]), Some(32));
-    assert_eq!(split(&[(3, 20), (32, 60)]), Some(32));
-    // Forked before the cut: right after the join, also across a second fork inside the first.
-    assert_eq!(split(&[(3, 50)]), Some(51));
-    assert_eq!(split(&[(31, 40)]), Some(41));
-    assert_eq!(split(&[(3, 50), (40, 60)]), Some(61));
-    // The next fork right behind the join does not matter.
-    assert_eq!(split(&[(3, 50), (51, 90)]), Some(51));
-    // Up to 1000 / 8 nodes, else whole; a fork never joined too.
-    assert_eq!(split(&[(3, 124)]), Some(125));
-    assert_eq!(split(&[(3, 126)]), None);
-    assert_eq!(split(&[(3, 2000)]), None);
 }
 
 /// A refused head goes back together with its rest, and with nothing else (#1452).
@@ -656,6 +612,21 @@ fn early_scope_restores_the_mark() {
         assert!(SMALL_STEP.load(Ordering::Relaxed));
     }
     assert_eq!(SMALL_STEP.load(Ordering::Relaxed), before);
+    // A thread with a mark of its own neither sees nor changes the process's.
+    let _a = EarlyScope::enter(true);
+    std::thread::spawn(|| {
+        own_small_step();
+        assert!(!small_step());
+        {
+            let _b = EarlyScope::enter(true);
+            assert!(small_step());
+        }
+        assert!(!small_step());
+        let _c = EarlyScope::enter(false);
+        assert!(SMALL_STEP.load(Ordering::Relaxed));
+    })
+    .join()
+    .unwrap();
 }
 
 /// Captures on reuse (#836): a marked graph is captured behind its second run, where an early
@@ -699,4 +670,77 @@ fn reuse_scope_holds_early_captures_back() {
         set_reuse_capture(true);
     }
     assert_eq!(REUSE_STEP.load(Ordering::Relaxed), before);
+}
+
+/// A side stream's fork and its join are captured only together: with a unit in between that
+/// cannot be, both run directly and the rest is captured as before.
+#[test]
+fn a_fork_is_captured_only_with_its_join() {
+    // 0 segment, 1 fork, 2 segment, 3 join, 4 segment
+    let u = units(9, &[2, 6], None);
+    assert_eq!(u.len(), 5);
+    let bonds = [(1, 3)];
+    assert_eq!(
+        bonded_pieces(&u, vec![true; 5], &bonds),
+        vec![Piece::Captured(0..5)]
+    );
+    assert_eq!(
+        bonded_pieces(&u, vec![true, true, false, true, true], &bonds),
+        vec![
+            Piece::Captured(0..1),
+            Piece::Direct(1),
+            Piece::Direct(2),
+            Piece::Direct(3),
+            Piece::Captured(4..5),
+        ]
+    );
+    // One of the two alone is no better.
+    assert_eq!(
+        bonded_pieces(&u, vec![true, false, true, true, true], &bonds)[3],
+        Piece::Direct(3)
+    );
+    // Without the bond the pieces are as they were.
+    assert_eq!(
+        bonded_pieces(&u, vec![true, true, false, true, true], &[]),
+        pieces(&u, |x| *x != u[2])
+    );
+}
+
+/// A bond broken by another bond's direct units is broken too.
+#[test]
+fn a_broken_bond_breaks_the_one_around_it() {
+    let u = units(12, &[1, 3, 5, 7, 9], None);
+    let k = |i: i32| u.iter().position(|x| *x == Unit::External(i)).unwrap();
+    let mut ok = vec![true; u.len()];
+    ok[k(5)] = false;
+    let p = bonded_pieces(&u, ok, &[(k(1), k(9)), (k(3), k(7))]);
+    for i in [1, 3, 5, 7, 9] {
+        assert!(p.contains(&Piece::Direct(k(i))), "{i}: {p:?}");
+    }
+}
+
+/// The head of a big capture does not end between a fork and its join.
+#[test]
+fn a_head_does_not_cut_a_bond() {
+    let n = 2 * SPLIT_MIN_NODES;
+    let ext: Vec<i32> = (0..n).step_by(4).collect();
+    let u = units(n, &ext, None);
+    let whole = vec![Piece::Captured(0..u.len())];
+    let Piece::Captured(head) = split_heads(whole.clone(), &u, SPLIT_MIN_NODES, &[])[0].clone()
+    else {
+        panic!("not split");
+    };
+    let (i, j) = (head.end - 1, head.end + 3);
+    assert_eq!(
+        split_heads(whole.clone(), &u, SPLIT_MIN_NODES, &[(i, j)]),
+        vec![Piece::Captured(0..j + 1), Piece::Captured(j + 1..u.len())]
+    );
+    // One that ends with the head, or starts after it, moves nothing.
+    let same = split_heads(
+        whole.clone(),
+        &u,
+        SPLIT_MIN_NODES,
+        &[(0, head.end - 1), (head.end, j)],
+    );
+    assert_eq!(same[0], Piece::Captured(head));
 }

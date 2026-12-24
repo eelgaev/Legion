@@ -18,7 +18,6 @@
 //! E4M3 here is the `fn` variant every FP8 checkpoint uses: 4 exponent bits (bias 7), 3 mantissa
 //! bits, subnormals, no infinities, `0x7f` / `0xff` NaN, largest finite 448.
 
-use crate::ggml::stage_graph::SideEdge;
 use crate::ggml::{Context, ExternalOp, Tensor, ffi, types};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -35,14 +34,9 @@ static FP8_MM: ExternalOp = ExternalOp {
 /// [`crate::model::core::l2_prefetch::on_side`] (#689 round 13, the DeltaNet z projection).
 pub(crate) const P_SIDE: usize = 2;
 
-/// What a [`mul_mat`] node does to the side stream
-/// ([`crate::ggml::stage_graph::SideEdges`]): forks it with [`P_SIDE`] set.
-pub(crate) fn side_edge(op: &ExternalOp, node: &ffi::ggml_tensor) -> SideEdge {
-    if std::ptr::eq(op, &FP8_MM) && crate::ggml::external_params(node)[P_SIDE] != 0 {
-        SideEdge::Fork
-    } else {
-        SideEdge::Stay
-    }
+/// Whether `node` of `op` is a [`mul_mat`] node on the side stream ([`P_SIDE`]).
+pub(crate) fn on_side(op: &ExternalOp, node: &ffi::ggml_tensor) -> bool {
+    std::ptr::eq(op, &FP8_MM) && crate::ggml::external_params(node)[P_SIDE] != 0
 }
 
 /// `t`, or its first source, when that is a [`mul_mat`] node (of `ctx`).
@@ -762,6 +756,47 @@ struct LaunchParams {
 #[cfg(feature = "cuda")]
 unsafe extern "C" {
     fn legion_fp8_mm_launch(p: *const LaunchParams, stream: *mut std::os::raw::c_void) -> i32;
+}
+
+/// A matmul of 1 to 9 tokens on the GEMV ([`set_small_batch_gemv`]'s kernel and bits, whatever
+/// the switch says) for an op that launches it itself: E4M3 codes `[k, m]`, a scale per row, F32
+/// activations `[k, n]` and output `[m, n]`, contiguous device memory.
+#[cfg(feature = "cuda")]
+pub(crate) struct Gemv {
+    pub w: *const u8,
+    pub scale: *const f32,
+    pub x: *const f32,
+    pub dst: *mut f32,
+    pub k: i64,
+    pub m: i64,
+    pub n: i64,
+}
+
+#[cfg(feature = "cuda")]
+impl Gemv {
+    /// # Safety
+    /// The pointers are as the type says, on the device of `stream`.
+    pub(crate) unsafe fn launch(&self, stream: *mut std::os::raw::c_void) -> Result<(), String> {
+        let p = LaunchParams {
+            w: self.w,
+            x: self.x,
+            dst: self.dst,
+            k: self.k,
+            m: self.m,
+            n: self.n,
+            x_ld: self.k,
+            x_bf16: 0,
+            wscale: self.scale,
+            wscale_stride: 1,
+            gemv_max_n: SMALL_BATCH_GEMV_MAX_N as i64,
+            sliced_k: 0,
+        };
+        // SAFETY: the caller's.
+        match unsafe { legion_fp8_mm_launch(&p, stream) } {
+            0 => Ok(()),
+            e => Err(format!("fp8 gemv: launch failed ({e})")),
+        }
+    }
 }
 
 #[cfg(feature = "cuda")]

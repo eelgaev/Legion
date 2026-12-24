@@ -27,7 +27,7 @@ struct legion_norm_add {
 int legion_norm_add_launch(const legion_norm_add * p, void * stream);
 
 // norm_add_norm: norm_add, optionally times a scalar, then the next norm of the result:
-// r = add(mul(rms_norm(x, eps), w), a) [* s], h = mul(rms_norm(r, eps), w2). Each element of r
+// r = add(mul(rms_norm(x, eps), w), a) [* s], h = mul(rms_norm(r, eps2), w2). Each element of r
 // and h has the bits ggml-cuda gives the same nodes (the fused rms_norm + mul + add, the
 // broadcast mul by s, the fused rms_norm + mul): r's sum of squares runs over the same
 // threads and columns as ggml's norm of r would, from the same values.
@@ -41,7 +41,7 @@ struct legion_norm_add_norm {
     const float * w2; // [ncols]
     float * out;      // r [ncols, n_rows] contiguous, then h [ncols, n_rows] contiguous
     int32_t ncols, n_rows, parts;
-    float eps;
+    float eps, eps2;  // of x's norm and of r's
 };
 
 int legion_norm_add_norm_launch(const legion_norm_add_norm * p, void * stream);
@@ -145,7 +145,7 @@ __global__ void __launch_bounds__(BLOCK) norm_add_norm_kernel(legion_norm_add_no
         }
     }
     tmp2 = block_sum<BLOCK>(tmp2, s_sum2);
-    const float scale2 = rsqrtf(tmp2 / ncols + p.eps);
+    const float scale2 = rsqrtf(tmp2 / ncols + p.eps2);
     const int slice = (ncols + p.parts - 1) / p.parts;
     const int lo = blockIdx.x * slice;
     const int hi = min(ncols, lo + slice);

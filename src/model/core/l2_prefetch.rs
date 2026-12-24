@@ -44,7 +44,6 @@
 use std::sync::OnceLock;
 
 use crate::ggml::external_params;
-use crate::ggml::stage_graph::SideEdge;
 use crate::ggml::{Context, ExternalOp, Tensor, ffi, types};
 
 #[cfg(test)]
@@ -257,31 +256,40 @@ pub fn side_join<'a>(ctx: &'a Context, after: Tensor<'a>, keep: &[Tensor<'a>]) -
     ctx.external(&SIDE_JOIN, types::F32, [1, 1, 1, 1], &srcs)
 }
 
-/// What a node of this module's ops does to the side stream
-/// ([`crate::ggml::stage_graph::SideEdges`]): [`ahead`] on the side stream forks it, its
-/// [`join`] and every [`side_join`] join it.
-pub(crate) fn side_edge(op: &ExternalOp, node: &ffi::ggml_tensor) -> SideEdge {
-    // As `plan`, but for the weight's address: a fork that launches nothing has a join that
-    // waits for nothing, so counting both keeps the balance.
-    let forks = |pf: &ffi::ggml_tensor| {
-        let [_, n, on_side, ..] = external_params(pf);
-        n > 0 && on_side != 0
+/// For stage graphs ([`crate::ggml::stage_graph::set_fork_of`]): the node whose side stream a
+/// [`join`] or a [`side_join`] waits for: a side-stream [`ahead`], or among the join's sources the
+/// `--shexp-side` node, an FP8 matmul or a router put on the side stream. The routed experts run
+/// between the `--shexp-side` node and its join, on some weights by a `mul_mat_id` no capture
+/// holds (#1456). The others have only ops in between that small steps capture, but a big
+/// capture's head could end there (#1452). The decode read-ahead's lanes ([`super::read_ahead`])
+/// are not in it: a capture's end joins those.
+pub(crate) fn fork_of(op: &ExternalOp, node: &ffi::ggml_tensor) -> Option<*const ffi::ggml_tensor> {
+    let forks = |s: &*mut ffi::ggml_tensor| {
+        // SAFETY: a source of a live graph's node, not null.
+        let (Some(o), s) = (unsafe { (crate::ggml::op_of(*s), &**s) }) else {
+            return false;
+        };
+        if std::ptr::eq(o, &L2_PREFETCH) {
+            // As `plan` reads them: rows to load, on the side stream.
+            let [_, n, on_side, ..] = external_params(s);
+            return n > 0 && on_side != 0;
+        }
+        o.name == super::shexp_side::NAME
+            || crate::model::fp8::on_side(o, s)
+            || super::router_mv::on_side(o, s)
     };
-    if std::ptr::eq(op, &L2_PREFETCH) && forks(node) {
-        SideEdge::Fork
-    } else if std::ptr::eq(op, &SIDE_JOIN) {
-        SideEdge::Join
-    // SAFETY: a node made by `join`: src[1] a node made by `ahead`.
-    } else if std::ptr::eq(op, &L2_JOIN) && forks(unsafe { &*node.src[1] }) {
-        SideEdge::Join
-    } else {
-        SideEdge::Stay
+    if !std::ptr::eq(op, &L2_JOIN) && !std::ptr::eq(op, &SIDE_JOIN) {
+        return None;
     }
+    (node.src.iter().skip(1))
+        .take_while(|s| !s.is_null())
+        .find(|&s| forks(s))
+        .map(|&s| s as *const _)
 }
 
 /// Runs `launch` on the side stream forked from `stream` at this point, then records the side
 /// stream's done event for a [`side_join`]. The op whose launcher calls this tells the stage
-/// graphs so ([`super::stage_ops::side_edge`]). In a capture, the node(s) `launch` captured keep the
+/// graphs so ([`fork_of`]). In a capture, the node(s) `launch` captured keep the
 /// least priority (`stage_graph::prio`).
 #[cfg(feature = "cuda")]
 pub(crate) fn on_side(

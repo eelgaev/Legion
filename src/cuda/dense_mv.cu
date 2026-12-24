@@ -46,6 +46,7 @@
 
 #include "device_cache.cuh"
 #include "hc_lo_act.cuh"
+#include "launch_pdl.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -107,6 +108,10 @@ int legion_dense_mv_launch(const legion_dense_mv * p, void * stream);
 // Whether the current device runs the op where it pays: compute capability 9.0 or newer (where
 // ggml-cuda's kernels lose `__restrict__`) and a binary with sm_80+ code for the mma kernel.
 int legion_dense_mv_supported(void);
+
+// Whether the current device runs the MoE router's matmul (f32 = 2) where it pays: as above, and
+// compute capability 8.9 (#1467, an L40S: 0.79-0.86 of ggml's time at 4-16 tokens, a 2560 x 512 router).
+int legion_dense_mv_wide_supported(void);
 
 // Launches every op from now on with `nta` tiles of 16 rows per CTA and `d` chunks in flight per
 // warp (nta 1 or 2, d 2, 4 or 8, nta * d at most 8), or the default choice for nta = 0: for
@@ -236,7 +241,7 @@ int launch_mmf(const legion_dense_mv & p, cudaStream_t s) {
         tiles += p.rows[i] / R;
     }
     if constexpr (S == 1) {
-        mmf<NTB, NTA, D, F, 1, WB, W8><<<(unsigned) tiles, dim3(32, nw), mmf_smem<NTB, NTA>(nw), s>>>(p);
+        launch_pdl(mmf<NTB, NTA, D, F, 1, WB, W8>, dim3((unsigned) tiles), dim3(32, nw), (int) mmf_smem<NTB, NTA>(nw), s, p);
     } else {
         static_assert(!F && !WB, "clusters for BF16 weights only");
         legion_dense_mv q = p;
@@ -399,6 +404,11 @@ int legion_dense_mv_force(int nta, int d) {
 
 int legion_dense_mv_supported(void) {
     return legion_device::compute_capability() >= 90 && mma_code() ? 1 : 0;
+}
+
+int legion_dense_mv_wide_supported(void) {
+    const int cc = legion_device::compute_capability();
+    return (cc >= 90 || cc == 89) && mma_code() ? 1 : 0;
 }
 
 int legion_dense_mv_launch(const legion_dense_mv * p, void * stream) {

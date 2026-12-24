@@ -398,6 +398,36 @@ unsafe fn early_rewrite(graph: *mut ffi::ggml_cgraph, _cuda: bool) -> Option<Box
     }
 }
 
+/// A relayout of [`Graph::fuse_tail`] alone as under `--tp-moe-ep`, for the tests: every
+/// graph's tails, also on the CPU (whose sums ggml does not fuse).
+#[cfg(test)]
+pub(crate) const FUSE_TAIL_RELAYOUT: Relayout = Relayout {
+    wants: early_wants,
+    rewrite: fuse_tail_rewrite,
+};
+
+#[cfg(test)]
+unsafe fn fuse_tail_rewrite(graph: *mut ffi::ggml_cgraph, _cuda: bool) -> Option<Box<dyn Relaid>> {
+    // SAFETY: the caller's: a live graph whose node array holds `n` valid tensors.
+    unsafe {
+        let n = ffi::ggml_graph_n_nodes(graph) as usize;
+        let nodes = std::slice::from_raw_parts(ffi::ggml_graph_nodes(graph), n).to_vec();
+        let mut g = Graph::new(graph, nodes);
+        let mut undo = unfolded(graph, false);
+        for i in 0..n {
+            if g.none[i] || (*g.nodes[i]).op != ffi::ggml_op_GGML_OP_MUL {
+                continue;
+            }
+            if let Some(s) = g.match_sum(i)
+                && let Some(gt) = g.match_gate(s.last)
+            {
+                g.fuse_tail(&s, &gt, true, &mut undo.saved);
+            }
+        }
+        Some(Box::new(undo))
+    }
+}
+
 impl Relaid for Undo {
     unsafe fn holds(&self, graph: *mut ffi::ggml_cgraph) -> bool {
         // SAFETY: the caller's: a live, allocated graph of valid tensors.
@@ -517,7 +547,9 @@ impl Graph {
                 // tail, #1176): a sum ggml-cuda fuses and its gate as one op at the gate's add;
                 // one it does not in the op's plain form (#1183).
                 if fused {
-                    self.fuse_tail(s, &gt, saved);
+                    let ep = crate::model::core::tp_ep::active();
+                    let ep = ep && crate::model::core::tp_ep::skip();
+                    self.fuse_tail(s, &gt, ep, saved);
                     return Ok(());
                 }
                 if !cuda {
@@ -659,8 +691,8 @@ impl Graph {
     /// The tail of the sum `s`, which ggml-cuda fuses, with its gate `gt` as one
     /// [`MOE_SUM_GATE`] in its FMA form at the gate's add (#1176): the add's values, rounded as
     /// the tail's nodes round them, without the weighted sum written and read back, and under
-    /// `--tp-moe-ep` with the rows of zero router weights not read (the other ranks' experts:
-    /// half the rows on two ranks). Saves the nodes it changes first. Whether it did.
+    /// `--tp-moe-ep` (`ep`) with the rows of zero router weights not read (the other ranks'
+    /// experts: half the rows on two ranks). Saves the nodes it changes first. Whether it did.
     ///
     /// # Safety
     /// As [`Self::fold_tail`]; `s`'s experts are `[e, k, n]` contiguous F32 and `gt` its gate.
@@ -668,6 +700,7 @@ impl Graph {
         &mut self,
         s: &Sum,
         gt: &Gate,
+        ep: bool,
         saved: &mut Vec<(Node, ffi::ggml_tensor)>,
     ) -> bool {
         // SAFETY: the caller's; nodes and their sources are valid tensors.
@@ -678,15 +711,10 @@ impl Graph {
             dead.extend(&gt.chain);
             dead.extend(&pins);
             // Rows of zero weights skipped only under --tp-moe-ep, where they hold +0.0.
-            let ep = crate::model::core::tp_ep::active() && crate::model::core::tp_ep::skip();
             let fma = if ep { FMA_SKIP } else { 1 };
             // BF16 rows read back as F32 (`--nvfp4-expert-rows-bf16`, #1183): the op reads the
-            // BF16 rows (the cast is exact) and the cast goes too, as in `fold_tail` (not under
-            // --tp-moe-ep, whose unread rows are marked from the F32 rows' node below).
-            let (x, cast) = match (!ep)
-                .then(|| self.bf16_rows(s.experts, s.at, &pins))
-                .flatten()
-            {
+            // BF16 rows (the cast is exact) and the cast goes too, as in `fold_tail`.
+            let (x, cast) = match self.bf16_rows(s.experts, s.at, &pins) {
                 Some((rows, i)) => (rows, Some(i)),
                 None => (s.experts, None),
             };
@@ -699,11 +727,13 @@ impl Graph {
             let srcs = [x, s.weights, gt.sh, gt.g];
             if ep {
                 // Then nothing reads the other ranks' rows: the grouped kernels need not store
-                // their zeros (the experts' rows read by the tail's `mul` alone, so by the new
-                // op alone).
-                let down = root(s.experts);
-                let mut readers = vec![s.at];
-                readers.extend(&pins);
+                // their zeros (the experts' rows read by the tail's `mul` alone, or BF16 ones by
+                // their cast alone (#1456), so by the new op alone).
+                let down = root(x);
+                let readers = match cast {
+                    Some(i) => vec![i],
+                    None => std::iter::once(s.at).chain(pins.iter().copied()).collect(),
+                };
                 if self.only_read_by(down, &readers) {
                     let at = |t: Node| self.index.get(&(t as usize)).copied();
                     let di = at(down);

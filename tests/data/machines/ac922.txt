@@ -1,0 +1,81 @@
+proc/device-tree/model: 8335-GTH
+proc/device-tree/compatible: ibm,powernv
+proc/cpuinfo <<
+processor	: 0
+cpu		: POWER9, altivec supported
+clock		: 3783.000000MHz
+revision	: 2.2 (pvr 004e 1202)
+
+processor	: 1
+cpu		: POWER9, altivec supported
+clock		: 3783.000000MHz
+revision	: 2.2 (pvr 004e 1202)
+
+timebase	: 512000000
+platform	: PowerNV
+model		: 8335-GTH
+machine		: PowerNV 8335-GTH
+firmware	: OPAL
+MMU		: Radix
+>>
+proc/meminfo: MemTotal:       601891520 kB\nMemFree:        198682368 kB
+proc/sys/kernel/osrelease: 6.12.112-mainline3
+etc/os-release: NAME="Red Hat Enterprise Linux"\nVERSION="8.10 (Ootpa)"\nID="rhel"\nVERSION_ID="8.10"
+sys/devices/system/node/node0/cpulist: 0-79
+sys/devices/system/node/node0/meminfo: Node 0 MemTotal:       267890368 kB
+sys/devices/system/node/node8/cpulist: 80-159
+sys/devices/system/node/node8/meminfo: Node 8 MemTotal:       267940864 kB
+sys/devices/system/node/node252/cpulist: 
+sys/devices/system/node/node252/meminfo: Node 252 MemTotal:       16515072 kB
+sys/devices/system/node/node253/cpulist: 
+sys/devices/system/node/node253/meminfo: Node 253 MemTotal:       16515072 kB
+sys/devices/system/node/node254/cpulist: 
+sys/devices/system/node/node254/meminfo: Node 254 MemTotal:       16515072 kB
+sys/devices/system/node/node255/cpulist: 
+sys/devices/system/node/node255/meminfo: Node 255 MemTotal:       16515072 kB
+sys/devices/system/cpu/present: 0-159
+sys/devices/system/cpu/cpu{0-79}/topology/physical_package_id: 0
+sys/devices/system/cpu/cpu{80-159}/topology/physical_package_id: 8
+sys/devices/system/cpu/cpu{0-3}/topology/thread_siblings_list: 0-3
+sys/devices/system/cpu/cpu{4-7}/topology/thread_siblings_list: 4-7
+sys/devices/system/cpu/cpu{8-11}/topology/thread_siblings_list: 8-11
+sys/devices/system/cpu/cpu{12-15}/topology/thread_siblings_list: 12-15
+sys/devices/system/cpu/cpu{16-19}/topology/thread_siblings_list: 16-19
+sys/devices/system/cpu/cpu{20-23}/topology/thread_siblings_list: 20-23
+sys/devices/system/cpu/cpu{24-27}/topology/thread_siblings_list: 24-27
+sys/devices/system/cpu/cpu{28-31}/topology/thread_siblings_list: 28-31
+sys/devices/system/cpu/cpu{32-35}/topology/thread_siblings_list: 32-35
+sys/devices/system/cpu/cpu{36-39}/topology/thread_siblings_list: 36-39
+sys/devices/system/cpu/cpu{40-43}/topology/thread_siblings_list: 40-43
+sys/devices/system/cpu/cpu{44-47}/topology/thread_siblings_list: 44-47
+sys/devices/system/cpu/cpu{48-51}/topology/thread_siblings_list: 48-51
+sys/devices/system/cpu/cpu{52-55}/topology/thread_siblings_list: 52-55
+sys/devices/system/cpu/cpu{56-59}/topology/thread_siblings_list: 56-59
+sys/devices/system/cpu/cpu{60-63}/topology/thread_siblings_list: 60-63
+sys/devices/system/cpu/cpu{64-67}/topology/thread_siblings_list: 64-67
+sys/devices/system/cpu/cpu{68-71}/topology/thread_siblings_list: 68-71
+sys/devices/system/cpu/cpu{72-75}/topology/thread_siblings_list: 72-75
+sys/devices/system/cpu/cpu{76-79}/topology/thread_siblings_list: 76-79
+sys/devices/system/cpu/cpu{80-83}/topology/thread_siblings_list: 80-83
+sys/devices/system/cpu/cpu{84-87}/topology/thread_siblings_list: 84-87
+sys/devices/system/cpu/cpu{88-91}/topology/thread_siblings_list: 88-91
+sys/devices/system/cpu/cpu{92-95}/topology/thread_siblings_list: 92-95
+sys/devices/system/cpu/cpu{96-99}/topology/thread_siblings_list: 96-99
+sys/devices/system/cpu/cpu{100-103}/topology/thread_siblings_list: 100-103
+sys/devices/system/cpu/cpu{104-107}/topology/thread_siblings_list: 104-107
+sys/devices/system/cpu/cpu{108-111}/topology/thread_siblings_list: 108-111
+sys/devices/system/cpu/cpu{112-115}/topology/thread_siblings_list: 112-115
+sys/devices/system/cpu/cpu{116-119}/topology/thread_siblings_list: 116-119
+sys/devices/system/cpu/cpu{120-123}/topology/thread_siblings_list: 120-123
+sys/devices/system/cpu/cpu{124-127}/topology/thread_siblings_list: 124-127
+sys/devices/system/cpu/cpu{128-131}/topology/thread_siblings_list: 128-131
+sys/devices/system/cpu/cpu{132-135}/topology/thread_siblings_list: 132-135
+sys/devices/system/cpu/cpu{136-139}/topology/thread_siblings_list: 136-139
+sys/devices/system/cpu/cpu{140-143}/topology/thread_siblings_list: 140-143
+sys/devices/system/cpu/cpu{144-147}/topology/thread_siblings_list: 144-147
+sys/devices/system/cpu/cpu{148-151}/topology/thread_siblings_list: 148-151
+sys/devices/system/cpu/cpu{152-155}/topology/thread_siblings_list: 152-155
+sys/devices/system/cpu/cpu{156-159}/topology/thread_siblings_list: 156-159
+sys/devices/pci0004:00/ata1/host0/block/sda/size: 1875385008
+sys/devices/pci0004:00/ata1/host0/block/sda/device/model: MTFDDAK960TCB   
+sys/block/sda -> sys/devices/pci0004:00/ata1/host0/block/sda

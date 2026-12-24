@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::dashboard::snapshot::{GpuSnap, HwStatus, RankSnap};
+use crate::server::setup::RankSetup;
 
 #[cfg(test)]
 mod tests;
@@ -54,6 +55,10 @@ pub struct RankHw {
     /// Its GPUs, as rank 0's own ([`crate::server::stats::gpu_snaps`]) without Legion's bytes,
     /// which rank 0 counts.
     pub gpus: Vec<GpuSnap>,
+    /// What the rank's machine is (`/v1/setup`, #1470), with its first reading only. An older
+    /// Legion does not send it, and one that does not know it skips it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<Box<RankSetup>>,
 }
 
 /// `reading` as a frame.
@@ -119,8 +124,9 @@ pub fn serve(mut s: TcpStream, rank: usize, gpus: usize) -> io::Result<()> {
         Ok(c) => tracing::info!(gpus = ?c.gpus(), "dashboard: hardware sampler started for rank 0"),
         Err(e) => tracing::info!(error = %e, "dashboard: no hardware sampler for rank 0"),
     }
+    let mut setup = Some(Box::new(RankSetup::collect(gpus)));
     loop {
-        let reading = match &counters {
+        let mut reading = match &counters {
             Ok(c) => RankHw {
                 rank: rank as u32,
                 host: host.clone(),
@@ -134,6 +140,7 @@ pub fn serve(mut s: TcpStream, rank: usize, gpus: usize) -> io::Result<()> {
                     .into_iter()
                     .filter(|g| !g.idle)
                     .collect(),
+                setup: None,
             },
             Err(e) => RankHw {
                 rank: rank as u32,
@@ -143,8 +150,10 @@ pub fn serve(mut s: TcpStream, rank: usize, gpus: usize) -> io::Result<()> {
                     reason: Some(e.clone()),
                 },
                 gpus: Vec::new(),
+                setup: None,
             },
         };
+        reading.setup = setup.take();
         let sent = s.write_all(&encode(&reading)).and_then(|()| s.flush());
         if let Err(e) = sent {
             tracing::info!("dashboard: rank 0 stopped watching, hardware sampler stopped");
@@ -176,6 +185,8 @@ pub struct Peers {
     host: String,
     wanted: AtomicBool,
     slots: Mutex<Vec<Slot>>,
+    /// What each rank above 0 said about its machine, kept once known.
+    setups: Mutex<Vec<Option<RankSetup>>>,
 }
 
 impl Peers {
@@ -186,6 +197,7 @@ impl Peers {
             host: host_name(),
             wanted: AtomicBool::new(false),
             slots: Mutex::new((0..n).map(|_| Slot::default()).collect()),
+            setups: Mutex::new(vec![None; n.saturating_sub(1)]),
         })
     }
 
@@ -251,6 +263,10 @@ impl Peers {
                 return Ok(());
             };
             reading.rank = rank as u32;
+            if let Some(s) = reading.setup.take() {
+                let mut setups = self.setups.lock().unwrap_or_else(|e| e.into_inner());
+                setups[rank - 1] = Some(*s);
+            }
             self.slots()[rank].last = Some((Instant::now(), reading));
         }
         Ok(())
@@ -264,6 +280,14 @@ impl Peers {
             .filter(|(at, _)| now.saturating_duration_since(*at) < STALE)
             .map(|(_, r)| r.clone())
             .collect()
+    }
+
+    /// What the ranks above 0 said about their machines, in rank order.
+    pub fn setups(&self) -> Vec<Option<RankSetup>> {
+        self.setups
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Rank 0's host name.

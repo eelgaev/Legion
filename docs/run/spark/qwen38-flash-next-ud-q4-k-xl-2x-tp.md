@@ -1,6 +1,6 @@
 # Qwen3.8-Flash-Next UD-Q4_K_XL: 2x DGX Spark (tensor parallel)
 
-[Back to the performance tables](../../../README.md#performance). How these runs were measured: [docs/run/README.md](../README.md).
+[Back to the performance tables](../../../README.md#performance). How these runs were measured: [docs/run/README.md](../README.md). Send in your own numbers: [two machines](../../bench.md#two-machines).
 
 One process per Spark. Rank 0 serves HTTP; `--tp-peers` lists the two ranks' addresses on the QSFP link
 (rank 0 first) and is the same on both. Prefill (8K 2,933, 32K 2,940, 123K 2,758), plain TP:

@@ -3,13 +3,10 @@
 use std::path::Path;
 
 use super::*;
-use crate::ggml::stage_graph::{
-    HEAD_MAX_DIV, Piece, SPLIT_MIN_NODES, Unit, pieces, split_heads, unit_edge, units,
-};
+use crate::ggml::stage_graph::{Piece, SPLIT_MIN_NODES, bonds, pieces, split_heads, units};
 use crate::ggml::{Backend, op_of};
 use crate::gguf::GgufFile;
 use crate::model::core::Model;
-use crate::model::core::stage_ops::side_edge as edge_of;
 use crate::model::{nemochonk, nemotron_h, qwen4, qwen35};
 
 thread_local! {
@@ -115,54 +112,36 @@ fn a_side_node_and_its_join() {
     assert!(std::ptr::eq(src[1], node.raw()));
 }
 
-/// Each op's own module tells whether a node forks the side stream or joins it.
+/// A join names the node that forked its side stream, whichever op that is, and nothing where
+/// that op stays on the compute stream.
 #[test]
-fn forks_and_joins_are_told_by_the_node() {
+fn a_join_names_its_fork() {
     let ctx = Context::new(32, 0);
-    let edge = |t: Tensor<'_>| {
+    let fork = |t: Tensor<'_>| {
         // SAFETY: a node of the live context.
-        unsafe { edge_of(op_of(t.raw()).unwrap(), &*t.raw()) }
+        unsafe { fork_of(op_of(t.raw()).unwrap(), &*t.raw()).map(|f| f as usize) }
     };
+    let at = |t: Tensor<'_>| Some(t.raw() as usize);
     let w = ctx.new_tensor(types::I8, &[5120, 6144]);
     let x = ctx.new_tensor(types::F32, &[5120, 8]);
     for side in [false, true] {
         let pf = ahead(&ctx, w, 0, 8 << 20, x, side);
-        let (fork, joined) = if side {
-            (SideEdge::Fork, SideEdge::Join)
-        } else {
-            (SideEdge::Stay, SideEdge::Stay)
-        };
-        assert_eq!(edge(pf), fork);
-        assert_eq!(edge(join(&ctx, pf, x)), joined);
+        assert_eq!(fork(pf), None);
+        assert_eq!(fork(join(&ctx, pf, x)), at(pf).filter(|_| side));
     }
     let z = crate::model::fp8::mul_mat(&ctx, w, x, None);
     let z = crate::model::fp8::mm_node(&ctx, z).unwrap();
-    assert_eq!(edge(z), SideEdge::Stay);
+    assert_eq!(fork(side_join(&ctx, x, &[z])), None);
     // SAFETY: an FP8 matmul node of this context.
     unsafe { crate::ggml::set_external_param(z.raw(), crate::model::fp8::P_SIDE, 1) };
-    assert_eq!(edge(z), SideEdge::Fork);
-    assert_eq!(edge(side_join(&ctx, x, &[z])), SideEdge::Join);
+    assert_eq!(fork(side_join(&ctx, x, &[z])), at(z));
     let r = ctx.new_tensor(types::F32, &[64, 8]);
     let h = ctx.new_tensor(types::F32, &[64, 2]);
     let (logits, ids, wts) = super::super::router_mv::router_mv(&ctx, r, h, 2, 0);
-    assert_eq!(edge(wts), SideEdge::Stay);
+    let keep = [logits, ids, wts, h];
+    assert_eq!(fork(side_join(&ctx, h, &keep)), None);
     super::super::router_mv::set_side(wts);
-    assert_eq!(edge(wts), SideEdge::Fork);
-    assert_eq!(edge(logits), SideEdge::Stay);
-    assert_eq!(edge(ids), SideEdge::Stay);
-}
-
-/// Whether every fork among `us` is joined among them, and every join follows its fork.
-fn balanced(us: &[Unit], edge: impl Fn(&Unit) -> SideEdge) -> bool {
-    let mut open = 0i32;
-    us.iter().all(|u| {
-        match edge(u) {
-            SideEdge::Stay => {}
-            SideEdge::Fork => open += 1,
-            SideEdge::Join => open -= 1,
-        }
-        open >= 0
-    }) && open == 0
+    assert_eq!(fork(side_join(&ctx, h, &keep)), at(wts));
 }
 
 /// #1452: every capture planned for the hybrid models' small steps joins each side stream it
@@ -233,29 +212,29 @@ fn every_planned_capture_joins_what_it_forks() {
                 };
                 let us = units(n, &ext, None);
                 // SAFETY: the graph above, its units.
-                let edge = |u: &Unit| unsafe { unit_edge(g, u, edge_of) };
-                forked += us.iter().filter(|u| edge(u) == SideEdge::Fork).count();
+                let pairs = unsafe { bonds(g, &us, fork_of) };
+                forked += pairs.len();
+                // The pairs a capture ends inside of.
+                let open = |split: &[Piece]| {
+                    let ends = split.iter().filter_map(|p| match p {
+                        Piece::Captured(r) => Some(r.end),
+                        Piece::Direct(_) => None,
+                    });
+                    ends.flat_map(|e| pairs.iter().filter(move |&&(i, j)| i < e && e <= j))
+                        .count()
+                };
                 let whole = pieces(&us, |_| true);
                 // The tiny graphs are under the split's threshold: lowered too.
                 for min in [1, SPLIT_MIN_NODES] {
-                    let split = split_heads(whole.clone(), &us, min, edge);
+                    let split = split_heads(whole.clone(), &us, min, &pairs);
                     cuts[m] += split.len() - whole.len();
-                    for p in &split {
-                        let Piece::Captured(r) = p else { continue };
-                        assert!(
-                            balanced(&us[r.clone()], edge),
-                            "{name}, {n_tok} tokens, threshold {min}: units {r:?} of {}",
-                            us.len()
-                        );
-                    }
-                    let blind = split_heads(whole.clone(), &us, min, |_| SideEdge::Stay);
-                    blind_open[m] += blind
-                        .iter()
-                        .filter(|p| match p {
-                            Piece::Captured(r) => !balanced(&us[r.clone()], edge),
-                            Piece::Direct(_) => false,
-                        })
-                        .count();
+                    assert_eq!(
+                        open(&split),
+                        0,
+                        "{name}, {n_tok} tokens, threshold {min}: {split:?} of {}, {pairs:?}",
+                        us.len()
+                    );
+                    blind_open[m] += open(&split_heads(whole.clone(), &us, min, &[]));
                 }
             });
             FORK_ANYWHERE.set(false);
@@ -263,7 +242,7 @@ fn every_planned_capture_joins_what_it_forks() {
         }
         assert_eq!(forked > 0, *forks, "{name}: {forked} forks");
     }
-    eprintln!("blind cuts open {blind_open:?}, cuts {cuts:?} (at most 1/{HEAD_MAX_DIV})");
+    eprintln!("blind cuts open {blind_open:?}, cuts {cuts:?}");
     assert!(
         blind_open[0] + blind_open[1] > 0,
         "no fork where a blind cut lands: the test shows nothing"

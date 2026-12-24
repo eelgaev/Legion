@@ -447,6 +447,22 @@ fn spec_draft_weights_flag() {
 }
 
 #[test]
+fn spec_draft_taps_flag() {
+    use legion::spec::DraftTaps;
+    let base = ["--spec", "dflash", "--spec-draft", "d"];
+    assert_eq!(spec(&base).unwrap().draft_taps, DraftTaps::Auto);
+    for (v, want) in [
+        ("next-block", DraftTaps::NextBlock),
+        ("stream-mean", DraftTaps::StreamMean),
+    ] {
+        let argv = [&base[..], &["--spec-draft-taps", v]].concat();
+        assert_eq!(spec(&argv).unwrap().draft_taps, want);
+    }
+    let e = spec(&["--spec", "mtp", "--spec-draft-taps", "stream-mean"]).unwrap_err();
+    assert!(e.to_string().contains("--spec-draft-taps"), "{e}");
+}
+
+#[test]
 fn spec_draft_lm_head_flag() {
     use legion::spec::DraftLmHead;
     let base = ["--spec", "dflash", "--spec-draft", "d"];
@@ -1247,4 +1263,21 @@ fn admin_keys_are_repeatable_and_empty_ones_dropped() {
     // An empty key (an empty LEGION_ADMIN_KEY) sets none.
     let c = serve_args(&["--admin-key", ""]).server.config().unwrap();
     assert!(c.admin_keys.is_empty());
+}
+
+/// `--fp8-all` is the six FP8 flags in one (#1467), and not to be mixed with the ones it rules out.
+#[test]
+fn fp8_all_is_the_whole_set() {
+    let all = serve_args(&["--fp8-all"]);
+    let m = &all.engine.model;
+    assert_eq!(m.fp8_copies(), [true; 4]);
+    let s = m.flag_switches();
+    assert_eq!((s.fp8_sliced_k, s.hc_fp8_mma), (Some(true), Some(3)));
+    let one = serve_args(&["--dense-fp8", "--hc-fp8"]);
+    let m = &one.engine.model;
+    assert_eq!(m.fp8_copies(), [true, false, false, true]);
+    let s = m.flag_switches();
+    assert_eq!((s.fp8_sliced_k, s.hc_fp8_mma), (None, None));
+    let own = serve_args(&["--fp8-all", "--hc-fp8-mma=5"]);
+    assert_eq!(own.engine.model.flag_switches().hc_fp8_mma, Some(5));
 }

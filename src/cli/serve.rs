@@ -34,6 +34,8 @@ mod adaptive_settings;
 mod device;
 mod draft_settings;
 mod pipe_split;
+pub(super) mod public_command;
+mod setup_facts;
 mod switches;
 mod tui;
 mod warmup;
@@ -318,7 +320,8 @@ pub(super) struct ModelArgs {
     /// head's bytes per step (Qwen4-35B-A3B: ~0.5 of its ~0.95 GiB). The BF16 head stays
     /// loaded for everything else that reads it (MTP and DFlash drafting, the 4-bit draft
     /// head), so the copy takes ~0.5 GiB more memory. Faster decode; moves the decoded text.
-    /// Not with --tp-rank or a model split over machines. Other models ignore it.
+    /// With --tp-rank every rank must pass it, and with --tp-head-split each reads its half of
+    /// the copy. Not with a model split over machines. Other models ignore it.
     #[arg(long, requires = "dense_fp8", conflicts_with = "dense_nvfp4")]
     pub head_fp8: bool,
     /// With --dense-fp8, Qwen3.8-Flash-Next and Qwen4-35B-A3B safetensors checkpoints only: FP8
@@ -327,10 +330,17 @@ pub(super) struct ModelArgs {
     /// verify, a few users) multiply in a few-token mixer op instead of the BF16 matrices. Half
     /// the mixers' bytes per step (Qwen4-35B-A3B: ~0.32 of ~0.64 GiB). The BF16 matrices stay
     /// loaded for the prompt steps, so the copies take ~0.32 GiB more memory. Faster decode;
-    /// moves the decoded text. Not with --tp-rank or a model split over machines. Other models
-    /// ignore it.
+    /// moves the decoded text. With --tp-rank every rank must pass it. Not with a model split
+    /// over machines. Other models ignore it.
     #[arg(long, requires = "dense_fp8", conflicts_with = "dense_nvfp4")]
     pub hc_fp8: bool,
+    /// Qwen3.8-Flash-Next and Qwen4-35B-A3B safetensors checkpoints, CUDA: every 16-bit weight that has
+    /// an FP8 copy is read from it, on the kernels made for small steps. The same as --dense-fp8
+    /// --dense-fp8-prompt --hc-fp8 --head-fp8 --fp8-sliced-k --hc-fp8-mma=3: about half the bytes of a
+    /// step's 16-bit weights, so faster prompts and faster decode; moves the generated text. Other
+    /// models take --fp8-sliced-k only.
+    #[arg(long, conflicts_with_all = ["dense_nvfp4", "fp8_small_batch_gemv"])]
+    pub fp8_all: bool,
     /// GLM-5.3-Flash safetensors checkpoints: widen the hyper-connection mixers' rows (hc_attn_fn,
     /// hc_ffn_fn; BF16 as shipped, 2 x 0.8 MB a layer) to F32 at load, exactly. Decode and verify
     /// steps of up to 8 tokens then take the few-token mix kernels (the tokens' warps in one
@@ -591,17 +601,27 @@ pub(super) struct ModelArgs {
     /// With --device cuda: tensor parallelism over this many GPUs (CUDA0, CUDA1, ...): every
     /// layer's heads and FFN rows split across them, one all-reduce after attention and one
     /// after the FFN (dense models; not with --gpus or --layer-split). A dense Qwen3.5+ model
-    /// (Qwen3.8-27B) runs --tp 2 as --tp-per-gpu does.
+    /// (Qwen3.8-27B), NemoChonk, Qwen4-35B-A3B and Muse Glimmer run --tp 2 as --tp-per-gpu does.
     #[arg(long, env = "LEGION_TP", default_value_t = 1)]
     pub tp: usize,
-    /// With --tp 2 (dense Gemma 4; always on for dense Qwen3.5+): run CUDA0 and CUDA1 as two
-    /// ranks of this process, each
-    /// with its own share of the model, executor and launch thread, instead of one ggml meta
-    /// device over both. Each GPU keeps its graphs per step shape (decode, MTP verify and
+    /// With --tp 2 (dense Gemma 4; always on for the other models --tp 2 runs): run CUDA0 and
+    /// CUDA1 as two ranks of this process, each with its own share of the model, executor and
+    /// launch thread, instead of one ggml meta device over both. Each GPU keeps its graphs per step shape (decode, MTP verify and
     /// draft) with fused ops and CUDA graphs, as one GPU alone does, and the layers' partial
-    /// sums are added over NVLink. Works with --spec mtp. Off by default (the meta device).
+    /// sums are added over NVLink. Works with --spec mtp, for NemoChonk and Muse Glimmer also with
+    /// --spec dflash. Off by default (the meta device).
     #[arg(long)]
     pub tp_per_gpu: bool,
+    /// With --tp 2 and --experts cache (NemoChonk): how the GPUs share out the routed experts of
+    /// long prompts. rows (default): half of every expert's rows on each GPU, as when decoding.
+    /// experts: half of the experts on each GPU, whole, so each GPU launches kernels for half as
+    /// many experts. It applies to the steps of at least 128 tokens (--prefill-stage-min-tokens)
+    /// while a prompt has borrowed the expert cache, which one does from 512 tokens still to read
+    /// (--long-prompt-tokens); requests decoding in those steps take part in them. Every other
+    /// step runs as with rows, and KV cache, prefix cache, drafts and control vectors are the
+    /// same. The prompt's sums are rounded in another order, so replies can differ from rows.
+    #[arg(long, value_name = "HOW", value_enum, default_value_t = legion::engine::lm::TpPrefill::Rows)]
+    pub tp_prefill: legion::engine::lm::TpPrefill,
     /// With --tp: run this many copies of the model in one server, each a --tp group of its
     /// own GPUs (replica r on CUDA r×tp .. r×tp+tp-1; on an AC922 with --tp 2, one NVLink
     /// pair each), its KV cache sized from those GPUs and, with --numa auto, its threads and
@@ -914,7 +934,8 @@ pub(super) struct ModelArgs {
     /// With --tp-mtp-chain, a decode draft round's rows from the verify step too (#1176).
     #[arg(long)]
     pub tp_mtp_local_rows: bool,
-    /// With --tp-rank on two machines, on rank 0, Qwen3.8-Flash-Next (qwen4exp), Gemma 4 or
+    /// With --tp-rank on two machines, on rank 0, or with --tp 2 on two GPUs that run as ranks,
+    /// Qwen3.8-Flash-Next (qwen4exp), Gemma 4 or
     /// GLM-5.3-Flash with a plain output head (the NVFP4 checkpoints' BF16 heads; Gemma's is
     /// tied to the embeddings, 2.8 GB on the 31B): a decode or verify step whose rows are
     /// all greedy picks computes its output head as two shares of the vocabulary, one on each
@@ -922,12 +943,12 @@ pub(super) struct ModelArgs {
     /// share's best token per row (by value, then the device argmax's tie order), rank 1
     /// answers the step with its candidates and rank 0 keeps the better one: the same pick as
     /// the whole head's. The head reads its whole weight every step (1.27 GB on
-    /// Qwen3.8-Flash-Next), so each rank reads half of it. Steps with sampled rows, log probabilities or picks below
-    /// min_tokens keep the whole head on rank 0. Off (default): rank 0 computes the head.
+    /// Qwen3.8-Flash-Next), so each rank reads half of it. Steps with sampled rows or log probabilities
+    /// keep the whole head on rank 0. Off (default): rank 0 computes the head.
     #[arg(long)]
     pub tp_head_split: bool,
-    /// With --tp-rank and --spec dflash (a Hugging Face drafter checkpoint): split the
-    /// drafter's FFN over the ranks like the target's. Without it rank 0 runs every draft
+    /// With --tp-rank and --spec dflash: split the drafter's
+    /// FFN over the ranks like the target's. Without it rank 0 runs every draft
     /// pass alone while the other ranks wait. With it each rank holds its share of every
     /// drafter layer's FFN rows (the rest of the drafter whole), every rank runs each draft
     /// round, and one all-reduce per drafter layer adds the FFN outputs. On two ranks with a
@@ -1175,16 +1196,62 @@ impl ModelArgs {
     /// Whether graphs run as stage graphs (`--stage-graphs`, on by default since #849): not
     /// turned off with `--no-stage-graphs`, and on one GPU per model part. Tensor parallelism's
     /// meta backend runs ggml's graphs itself (they would run without CUDA graphs at all), and
-    /// the spinning exchanges must not wait behind a capture.
+    /// the spinning exchanges must not wait behind a capture. The two ranks of a NemoChonk or
+    /// qwen4exp model ([`Self::pair_graphs`]) have them: each GPU runs an executor of its own, and
+    /// a sum of theirs only waits for work the other GPU has queued already.
     pub(super) fn stage_graphs(&self) -> bool {
-        self.switches.stage_graphs() && self.tp <= 1 && !self.glm_parallel_decode && !self.pair_tp
+        self.switches.stage_graphs()
+            && (self.tp <= 1 || self.pair_graphs())
+            && !self.glm_parallel_decode
+            && !self.pair_tp
+    }
+
+    /// Whether `--tp 2` runs the model as two ranks with stage graphs: NemoChonk (#1439) and qwen4exp,
+    /// as a GGUF (#1443) or a Qwen3.8-Flash-Next checkpoint (#1467). The other architectures' ranks keep
+    /// ggml's own CUDA graphs, as before.
+    fn pair_graphs(&self) -> bool {
+        self.tp == 2
+            && (self.is_arch(&[legion::model::nemochonk::ARCH, "qwen4exp"])
+                || (self.resolve_model())
+                    .is_ok_and(|p| legion::engine::lm::tp_pair::flash_next_checkpoint(&p)))
+    }
+
+    /// Whether the model is a GGUF file of one of `archs`.
+    fn is_arch(&self, archs: &[&str]) -> bool {
+        (self.resolve_model().ok())
+            .filter(|p| p.is_file())
+            .and_then(|p| legion::gguf::GgufFile::open(p).ok())
+            .and_then(|g| g.architecture())
+            .is_some_and(|a| archs.contains(&a.as_str()))
+    }
+
+    /// `--dense-fp8`, `--dense-fp8-prompt`, `--head-fp8` and `--hc-fp8`, each given or part of
+    /// `--fp8-all`.
+    pub(super) fn fp8_copies(&self) -> [bool; 4] {
+        [
+            self.dense_fp8,
+            self.dense_fp8_prompt,
+            self.head_fp8,
+            self.hc_fp8,
+        ]
+        .map(|on| on || self.fp8_all)
+    }
+
+    /// The flags' switches ([`switches::SwitchArgs::switches`]) with `--fp8-all`'s.
+    pub(super) fn flag_switches(&self) -> Switches {
+        let mut s = self.switches.switches();
+        if self.fp8_all {
+            s.fp8_sliced_k = Some(true);
+            s.hc_fp8_mma = s.hc_fp8_mma.or(Some(3));
+        }
+        s
     }
 
     /// The switches `legion serve` applies: the flags' ([`switches::SwitchArgs::switches`]),
     /// with the stage graphs on wherever they apply (the default since #849; `bind_numa` turned
     /// ggml's own CUDA graphs off for them) and untouched (off) elsewhere.
     pub(super) fn served_switches(&self) -> Switches {
-        let mut s = self.switches.switches();
+        let mut s = self.flag_switches();
         s.stage_graphs = self.stage_graphs().then_some(true);
         s
     }
@@ -1309,6 +1376,8 @@ impl ModelArgs {
             deterministic: false,
             // Set at load from the architecture (`Arch::routed_gate`).
             gateless: false,
+            // Set at load on both ranks of `--tp-prefill experts`.
+            whole_prompts: false,
         }
     }
 }
@@ -1602,6 +1671,17 @@ struct EngineArgs {
     /// --pipeline-micro micro-chunks so the GPUs work at once (0: steps of a chunk).
     #[arg(long, default_value_t = legion::engine::lm::PIPELINE_PROMPT)]
     pipeline_prompt: usize,
+    /// Model engine, several GPUs that hold every routed expert (no expert cache): size the
+    /// micro-chunks of a prompt read alone by its length (512 to 4096 tokens, as far as GPU
+    /// memory allows) and read up to 32768 tokens in one step, instead of --pipeline-micro and
+    /// --pipeline-prompt. Faster prompts: each micro-chunk reads nearly every expert once,
+    /// however many tokens it has. A request that arrives ends such a step between two micro-chunks (steps that cannot end
+    /// early, with --deterministic, --long-dataflow or states saved inside them, take at most
+    /// 16384 tokens).
+    /// Steps shared with other sequences keep their sizes. Other micro-chunk sizes sum in
+    /// another order, so greedy text can differ. Off by default.
+    #[arg(long)]
+    pipeline_auto: bool,
     /// Model engine with --prefill-staging: a prompt with at least this many tokens left
     /// borrows the expert cache's VRAM while it is read (0: never).
     #[arg(long, default_value_t = LongPrompts::default().min_tokens)]
@@ -1779,7 +1859,9 @@ struct EngineArgs {
     #[arg(long, value_name = "MIB", default_value_t = 0)]
     conv_state_cache_mib: u64,
     /// Model engine: saved recurrent states for prefix caching (one per cached prefix point,
-    /// ~50 MB each on a 4B model; default 8); 0 turns prefix caching off.
+    /// ~50 MB each on a 4B model; default 8); 0 turns prefix caching off. A model with recurrent
+    /// layers keeps two more, for where a long prompt's last steps end: the prompt sent again with
+    /// its end edited resumes there.
     #[arg(long, value_name = "N")]
     prefix_cache_states: Option<usize>,
     /// Model engine, prefix caching on a model with recurrent layers (Qwen3.5+, Flash-Next,
@@ -1903,7 +1985,8 @@ struct EngineArgs {
     #[arg(long, value_enum, default_value_t = SpecArg::None)]
     spec: SpecArg,
     /// Model engine: max draft tokens per sequence and step (with `--spec`; default: 2 for
-    /// qwen4exp, 8 on an integrated GPU such as the GB10; 8 for qwen35 MTP on an integrated GPU;
+    /// qwen4exp, 8 on an integrated GPU such as the GB10, 4 for its MTP head with --tp 2 over two
+    /// GPUs without peer access; 8 for qwen35 MTP on an integrated GPU;
     /// 8 for Gemma 4; 4 for other models).
     #[arg(long)]
     spec_k: Option<usize>,
@@ -2020,7 +2103,7 @@ struct EngineArgs {
     /// Q8_0 head has only its F32 router and BF16 indexer to copy (8 MiB): no measured change
     /// on 2x V100. `auto` (default): `q8_0` on an integrated GPU for qwen35 / qwen35moe heads
     /// and for a qwen4exp head shipped 16-bit (Flash-Next-NVFP4's own head: 175 -> 92 MiB),
-    /// `model` (as shipped) otherwise. Replaces LEGION_MTP_HEAD_TYPE. See
+    /// the latter also with --tp 2 on two GPUs without peer access; `model` (as shipped) otherwise. Replaces LEGION_MTP_HEAD_TYPE. See
     /// docs/tuning-integrated-gpus.md.
     #[arg(long, value_enum, default_value_t = DraftHeadType::Auto)]
     spec_draft_head_type: DraftHeadType,
@@ -2121,6 +2204,11 @@ impl EngineArgs {
             "--spec-draft-lm-head needs --spec dflash|mtp"
         );
         anyhow::ensure!(
+            self.draft_settings.spec_draft_taps == legion::spec::DraftTaps::Auto
+                || kind == SpecKind::Dflash,
+            "--spec-draft-taps needs --spec dflash"
+        );
+        anyhow::ensure!(
             !self.draft_settings.spec_draft_batched_attn || kind == SpecKind::Dflash,
             "--spec-draft-batched-attn needs --spec dflash"
         );
@@ -2165,7 +2253,8 @@ impl EngineArgs {
             chain_stop: self.adaptive_settings.spec_chain_stop,
             fast_climb: self.adaptive_settings.spec_fast_climb,
             block_window: self.adaptive_settings.spec_block_window,
-            max_rows: self.adaptive_settings.spec_max_rows,
+            max_rows: self.adaptive_settings.spec_max_rows.unwrap_or(0),
+            max_rows_given: self.adaptive_settings.spec_max_rows.is_some(),
             p_floor: self.adaptive_settings.spec_p_floor,
             draft: spec_draft,
             draft_temperature: self.draft_settings.spec_draft_temperature,
@@ -2177,6 +2266,7 @@ impl EngineArgs {
                 .map_or(0, |w| w as usize),
             draft_weights: self.draft_settings.spec_draft_weights,
             draft_lm_head: self.draft_settings.spec_draft_lm_head,
+            draft_taps: self.draft_settings.spec_draft_taps,
             draft_batched_attn: self.draft_settings.spec_draft_batched_attn,
             draft_hold_take_ins: self.draft_settings.spec_draft_hold_take_ins,
             draft_one_pass: self.draft_settings.spec_draft_one_pass,
@@ -2517,6 +2607,22 @@ pub async fn run(
     let mut dash_layout = legion::dashboard::snapshot::Header::default();
     let mut dash_path: Option<String> = None;
     let mut dash_spec: (&'static str, u32) = ("none", 0);
+    // What `/v1/setup` tells a benchmark (#1470).
+    let mut given = setup_facts::Given {
+        model: None,
+        drafter: e.spec_draft.clone(),
+        drafting: e.spec != SpecArg::None,
+        numa: e.numa.to_string(),
+        machines: match e.model.node_rank {
+            Some(_) => 2,
+            None => e.model.tp_peers.len().max(1) as u32,
+        },
+        conv_disk: e.conv_disk.clone(),
+        max_seqs: max_seqs_arg,
+        replicas: 1,
+        tp: e.model.tp as u32,
+    };
+    let mut setup = None;
     let kind = e.engine.unwrap_or(if e.model.is_named() {
         EngineKind::Model
     } else {
@@ -2570,6 +2676,8 @@ pub async fn run(
             anyhow::ensure!(e.model.ctx_size != Some(0), "--ctx-size must be at least 1");
             anyhow::ensure!(e.max_seqs > 0, "--max-seqs must be at least 1");
             let replicas = e.model.replicas()?;
+            given.model = Some(model_path.clone());
+            given.replicas = replicas as u32;
             let moe_ep_place = match &e.model.tp_moe_ep_place {
                 Some(p) => Some(Arc::new(
                     legion::tp_net::ep_place::Placement::load(p)
@@ -2590,6 +2698,11 @@ pub async fn run(
                     e.model.tp_rank.is_none() && e.model.node_rank.is_none(),
                     "--tp-replicas runs every replica in this process: not with --tp-rank or \
                      --node-rank"
+                );
+                anyhow::ensure!(
+                    !e.model.is_arch(&["qwen4exp"]),
+                    "--tp-replicas is not supported for qwen4exp (Qwen4-35B-A3B) yet: one \
+                     --tp 2 pair"
                 );
             }
             let device = e.model.device.choice();
@@ -2659,6 +2772,7 @@ pub async fn run(
                 conv_hydrate_budget: e.conv_disk_hydrate_budget,
                 conv_hydrate_tasks: e.conv_disk_hydrate_tasks,
                 conv_hydrate_fan: e.conv_disk_hydrate_fan,
+                kv_lend_dry: None,
                 prefix_cache_states,
                 prefix_cache_interval: e.prefix_cache_interval,
                 ring_checkpoints: e.ring_checkpoints,
@@ -2699,10 +2813,10 @@ pub async fn run(
                     hc_inject_f32: e.model.hc_inject_f32,
                 },
                 nvfp4_a4: e.model.nvfp4_a4,
-                dense_fp8: e.model.dense_fp8,
-                dense_fp8_prompt: e.model.dense_fp8_prompt,
-                head_fp8: e.model.head_fp8,
-                hc_fp8: e.model.hc_fp8,
+                dense_fp8: e.model.fp8_copies()[0],
+                dense_fp8_prompt: e.model.fp8_copies()[1],
+                head_fp8: e.model.fp8_copies()[2],
+                hc_fp8: e.model.fp8_copies()[3],
                 dense_nvfp4: e.model.dense_nvfp4,
                 glm_hc_f32: e.model.glm_hc_f32,
                 residency,
@@ -2732,6 +2846,7 @@ pub async fn run(
                 grammar_threads: e.grammar_threads,
                 pipeline_micro: e.pipeline_micro,
                 pipeline_prompt: e.pipeline_prompt,
+                pipeline_auto: e.pipeline_auto,
                 layer_split: e.model.layer_split.clone(),
                 attention: e.model.attention,
                 moe_kernel: e.model.moe_kernel,
@@ -2764,7 +2879,9 @@ pub async fn run(
                 }),
                 glm_parallel_decode: e.model.glm_parallel_decode,
                 tp_per_gpu: e.model.tp_per_gpu,
+                tp_prefill: e.model.tp_prefill,
                 tp_pair: None,
+                tp_pair_head_split: e.model.tp_head_split,
                 pair_tp: e.model.pair_tp,
                 glm_exchange_peer: e.model.glm_exchange_peer,
                 glm_prompt_step: e.model.glm_prompt_step,
@@ -2828,6 +2945,7 @@ pub async fn run(
                 vec![pipe_split::load(cfg).await?]
             };
             dash_layout = tui::layout(engines[0].load_report());
+            setup = Some(given.clone().facts(Some(engines[0].load_report())));
             if interactive {
                 let engine = &engines[0];
                 let model = engine
@@ -2842,6 +2960,13 @@ pub async fn run(
             if engines.len() == 1 {
                 Arc::new(engines.remove(0))
             } else {
+                // `--verify-warmup` on each replica: through the wrapper its requests would go to
+                // whichever is free.
+                for engine in &engines {
+                    if let Some(w) = engine.verify_warmup() {
+                        warmup::verify(engine, &w).await;
+                    }
+                }
                 Arc::new(legion::engine::replicas::ReplicaEngine::new(
                     engines,
                     max_seqs,
@@ -2857,6 +2982,9 @@ pub async fn run(
             .clone()
             .unwrap_or_else(|| warmup::default_shapes(e.model.nvfp4_a4 != Nvfp4A4::Off));
         warmup::shapes(engine.as_ref(), &sizes).await;
+        if let Some(w) = engine.verify_warmup() {
+            warmup::verify(engine.as_ref(), &w).await;
+        }
     }
     let warmed = if e.warmup_prompt > 0 {
         warmup::run(engine.as_ref(), e.warmup_prompt)
@@ -2932,6 +3060,7 @@ pub async fn run(
         .map(Duration::from_secs);
     let _status = statusline::start(engine.clone(), live_status, stats_interval);
     let state = AppState::with_config(engine, server_config);
+    let _ = (state.setup).set(setup.unwrap_or_else(|| given.facts(None)));
     if let Some(peers) = dash_tp_peers {
         state.stats.set_tp_peers(peers);
     }
