@@ -2,23 +2,30 @@
 //! parallelism over the two GPUs of a pair, `--tp-per-gpu`, #691): [`super::Link`]'s requests
 //! and replies over channels, in order, without encoding them.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use super::{Reply, Request};
 
 /// How long a waiting side polls before it blocks: the next request (or reply) of a decode
-/// loop usually comes within this, and a blocked thread takes longer to wake.
-const SPIN: Duration = Duration::from_micros(200);
+/// loop usually comes within this, and a blocked thread takes longer to wake. In microseconds.
+static SPIN: AtomicU64 = AtomicU64::new(200);
+
+/// Sets how long a waiting side polls before it blocks (`legion serve --tp-link-spin-us`).
+pub fn set_spin_us(us: u64) {
+    SPIN.store(us, Ordering::Relaxed);
+}
 
 /// Receives from `rx`, polling for up to [`SPIN`] before blocking. `None`: the other end is gone.
 fn recv<T>(rx: &mpsc::Receiver<T>) -> Option<T> {
     let t0 = Instant::now();
+    let spin = Duration::from_micros(SPIN.load(Ordering::Relaxed));
     loop {
         match rx.try_recv() {
             Ok(v) => return Some(v),
             Err(mpsc::TryRecvError::Disconnected) => return None,
-            Err(mpsc::TryRecvError::Empty) if t0.elapsed() < SPIN => std::hint::spin_loop(),
+            Err(mpsc::TryRecvError::Empty) if t0.elapsed() < spin => std::hint::spin_loop(),
             Err(mpsc::TryRecvError::Empty) => return rx.recv().ok(),
         }
     }

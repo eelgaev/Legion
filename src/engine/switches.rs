@@ -50,6 +50,9 @@ pub struct Switches {
     /// The same of the decode steps' matvecs ([`crate::model::nvfp4_mm::set_ada_mv_prefetch`];
     /// off by default).
     pub nvfp4_ada_mv_prefetch: Option<bool>,
+    /// How long the ranks of one process poll for each other's messages before they sleep, in
+    /// microseconds ([`crate::node::local::set_spin_us`]; 200 by default).
+    pub tp_link_spin_us: Option<u64>,
     /// Gated DeltaNet verify and commit steps' delta rule as Legion's op
     /// ([`crate::model::core::set_gdn`]).
     pub gdn: Option<bool>,
@@ -783,6 +786,9 @@ impl Switches {
             self.nvfp4_ada_mv_prefetch,
             crate::model::nvfp4_mm::set_ada_mv_prefetch,
         );
+        if let Some(us) = self.tp_link_spin_us {
+            crate::node::local::set_spin_us(us);
+        }
         set(self.gdn, core::set_gdn);
         set(self.gdn_decode, core::set_gdn_decode);
         set(self.gdn_replay_staged, core::set_gdn_replay_staged);

@@ -121,6 +121,11 @@ pub(in crate::cli) struct SwitchArgs {
     /// output. Off by default: not measured yet (`legion nvfp4-mv-bench`).
     #[arg(long, help_heading = HEADING)]
     nvfp4_ada_mv_prefetch: bool,
+    /// With --tp 2 and one rank per GPU: how long the second GPU's thread polls for its next step
+    /// before it sleeps, in microseconds. Longer keeps a core busy between steps and saves waking
+    /// it, which can be slow on a virtual machine. The same output.
+    #[arg(long, help_heading = HEADING, value_name = "US", value_parser = clap::value_parser!(u32).range(0..=1_000_000))]
+    tp_link_spin_us: Option<u32>,
     /// CUDA, gated DeltaNet layers in MTP verify and commit steps: ggml's gated_delta_net
     /// instead of Legion's op (the default: the same bits; the verify step skips the final
     /// states it never reads, the commit writes them in place instead of computing the rows and
@@ -2036,6 +2041,7 @@ impl SwitchArgs {
             ada_prompt: self.ada_prompt_kernels.then_some(true),
             nvfp4_ada_prefetch: self.no_nvfp4_ada_prefetch.then_some(false),
             nvfp4_ada_mv_prefetch: self.nvfp4_ada_mv_prefetch.then_some(true),
+            tp_link_spin_us: self.tp_link_spin_us.map(u64::from),
             gdn: self.gdn_ggml.then_some(false),
             gdn_decode: self.gdn_decode_ggml.then_some(false),
             gdn_replay_staged: self.gdn_replay_smem.then_some(true),
