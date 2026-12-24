@@ -2095,7 +2095,7 @@ impl Model {
             // The rows left, for the control vector's factors.
             let rows = pass.out_rows.filter(|_| n != pass.n);
             let steered = |sub: &str, out: Tensor<'a>| match sp.filter(|_| split) {
-                Some(sp) => pass.sublayer_split(self, il, sub, out, Some(sp)),
+                Some((_, r, n)) => pass.sublayer_split(self, il, sub, out, Some((r, n))),
                 None => pass.sublayer_rows(self, il, sub, out, rows),
             };
             let attn = steered("attn", attn);

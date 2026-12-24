@@ -449,17 +449,17 @@ impl<'a> Pass<'a> {
         apply(ctx, out, dirs, coef, mode, None)
     }
 
-    /// [`Self::sublayer_out`] where `out` holds only columns `share` (first, count) of the step's:
-    /// a rank's share of the tokens, as `sp` ([`Model::tp_seq_par`]) cuts the step.
+    /// [`Self::sublayer_out`] where `out` holds one rank's share of the step's tokens only:
+    /// rank `r` of `n`'s with `Some((r, n))` ([`crate::tp_net::seq_par::share`]).
     pub(crate) fn sublayer_split(
         &self,
         m: &'a Model,
         il: usize,
         sub: &str,
         out: Tensor<'a>,
-        sp: Option<(i32, usize, usize)>,
+        share: Option<(usize, usize)>,
     ) -> Tensor<'a> {
-        let (Some((_, rank, ranks)), Some((dirs, coef, mode))) = (sp, self.steering(m, il)) else {
+        let (Some((rank, ranks)), Some((dirs, coef, mode))) = (share, self.steering(m, il)) else {
             return self.sublayer_out(m, il, sub, out);
         };
         let (a, n) = crate::tp_net::seq_par::share(self.n as usize, rank, ranks);
