@@ -24,6 +24,7 @@ fn group(slot: usize, n_seqs: usize) -> GroupShape {
         captures: Vec::new(),
         fold_at: 0,
         steer: false,
+        tail_apart: false,
     }
 }
 
