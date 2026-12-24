@@ -219,3 +219,52 @@ async fn an_edited_last_message_reads_only_that_message() {
         assert_eq!(got, ask(&fresh, &next, 24).await.0, "message {i}");
     }
 }
+
+/// #1434: over several GPUs a long prompt is one step of micro-chunks, so no step ends inside it.
+/// Its states are saved between the last ones, and an edited end resumes there with the bits of
+/// a full read. Both ways a lone prompt runs: its last full block's end inside the step, and
+/// (`capture_cut`, as with the expert cache lent) ending it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edited_end_of_one_big_step_reads_its_last_micro_chunk_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("m.gguf");
+    tiny::write(&model, 5, 4096).unwrap();
+    for capture_cut in [false, true] {
+        let load = |states: usize| {
+            LmEngine::load(LmConfig {
+                prefix_cache_states: states,
+                layer_split: vec![2],
+                max_batch_tokens: 4096,
+                prefill_chunk: 4096,
+                pipeline_prompt: 4096,
+                pipeline_micro: 512,
+                prefix_capture_cut: capture_cut,
+                ..config(&model, 4096, None)
+            })
+            .unwrap()
+        };
+        let (e, plain) = (load(8), load(0));
+        let doc = text('a', 3400);
+        let first = format!(
+            "{doc} What does it say about the colour of the sky over the old harbour in the rain, and why?"
+        );
+        let (got, cached) = ask(&e, &first, 8).await;
+        assert_eq!(cached, 0);
+        assert_eq!(got, ask(&plain, &first, 8).await.0, "saving moves no bit");
+        let edited = format!("{doc} And what about the sea?");
+        let (got, cached) = ask(&e, &edited, 24).await;
+        assert_eq!(cached, 3072, "the last micro-chunk before the edit");
+        assert_eq!(got, ask(&plain, &edited, 24).await.0);
+        // Earlier than the last saved state, after the one before it.
+        let earlier = format!("{} or not? {}", &doc[..2700], &doc[2710..]);
+        let (got, cached) = ask(&e, &earlier, 24).await;
+        assert_eq!(cached, 2560, "the micro-chunk before");
+        assert_eq!(got, ask(&plain, &earlier, 24).await.0);
+        // A short prompt takes none of the slots.
+        ask(&e, &text('b', 1500), 1).await;
+        let again = format!("{doc} Or the wind?");
+        let (got, cached) = ask(&e, &again, 24).await;
+        assert!(cached >= 2560, "resumed at {cached}");
+        assert_eq!(got, ask(&plain, &again, 24).await.0);
+    }
+}

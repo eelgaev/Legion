@@ -234,6 +234,17 @@ fn step_ends_near_a_long_prompts_end_are_saved() {
 }
 
 #[test]
+fn the_last_micro_chunk_starts_worth_it_are_saved() {
+    let starts: Vec<usize> = (1..12).map(|k| k * 4096).collect();
+    assert_eq!(inside_saves(&starts, 45_506, 64), [36_864, 40_960]);
+    assert_eq!(inside_saves(&starts, 46_000, 64), [40_960, 45_056]);
+    assert_eq!(inside_saves(&[1024, 2048], 3072, 64), [2048]);
+    // Inside a block (the prompt resumed inside one), or a prompt in one graph.
+    assert!(inside_saves(&[4106, 8202], 12_000, 64).is_empty());
+    assert!(inside_saves(&[], 12_000, 64).is_empty());
+}
+
+#[test]
 fn step_saves_and_chats_leave_each_other_their_slots() {
     let mut s = SavedStates::with_steps(2, 2);
     for p in 1..=3 {

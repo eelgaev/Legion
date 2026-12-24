@@ -17,8 +17,9 @@
 //!   the block, so the entry serves the same message edited and sent again too (#1434); where
 //!   the block cannot be copied it takes the block over, and the entry goes;
 //! - where a long prompt's last steps end anyway ([`step_save_due`]): a prompt sent again
-//!   with its end edited resumes there, not at the turn before it (#1434). No step is cut for
-//!   them, so the steps and their output stay as they were. They have [`STEP_SLOTS`] slots of
+//!   with its end edited resumes there, not at the turn before it (#1434). Over several GPUs a
+//!   long prompt is one step of micro-chunks: then between its last ones ([`inside_saves`]),
+//!   each stage copying its own layers' state as it gets there. No step is cut for them, so the steps and their output stay as they were. They have [`STEP_SLOTS`] slots of
 //!   their own and push out no chat's state.
 //!
 //! Slots are few (one state is tens of MB), so they are recycled least recently used first; but
@@ -80,7 +81,7 @@ pub enum Kind {
     Reply { prompt_end: usize },
     /// A `--prefix-cache-interval` point.
     Spaced,
-    /// The end of a prompt step ([`step_save_due`]).
+    /// The end of a prompt step ([`step_save_due`]), or of a micro-chunk ([`inside_saves`]).
     Step,
 }
 
@@ -98,6 +99,25 @@ pub fn step_save_due(n_past: usize, prompt_len: usize, ran: usize, block: usize)
     (STEP_SAVE_MIN..prompt_len).contains(&n_past)
         && n_past.is_multiple_of(block)
         && prompt_len - n_past <= STEP_SLOTS * ran
+}
+
+/// Prompts shorter than this save nothing inside a step ([`inside_saves`]).
+pub const INSIDE_SAVE_MIN: usize = 3072;
+
+/// A state this close to the prompt's end is not worth a slot of [`inside_saves`]: an edit
+/// mostly lands before it.
+const INSIDE_SAVE_GAP: usize = 256;
+
+/// Which of `starts`, the positions where the micro-chunks of a prompt's last step start
+/// (ascending), to save the state at: the last [`STEP_SLOTS`] at whole blocks, not too close to
+/// either end of the prompt.
+pub fn inside_saves(starts: &[usize], prompt_len: usize, block: usize) -> Vec<usize> {
+    let mut points: Vec<usize> = (starts.iter().copied())
+        .filter(|&p| p >= STEP_SAVE_MIN && p + INSIDE_SAVE_GAP <= prompt_len)
+        .filter(|p| p.is_multiple_of(block))
+        .collect();
+    points.drain(..points.len().saturating_sub(STEP_SLOTS));
+    points
 }
 
 /// Where [`SavedStates::store`] put a state.
@@ -122,6 +142,11 @@ impl SavedStates {
             steps_from: slots,
             tick: 0,
         }
+    }
+
+    /// Whether there are slots for [`Kind::Step`].
+    pub fn saves_steps(&self) -> bool {
+        self.steps_from < self.slots.len()
     }
 
     pub fn is_empty(&self) -> bool {

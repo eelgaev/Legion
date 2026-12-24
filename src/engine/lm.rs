@@ -12460,7 +12460,7 @@ impl Worker {
             // computes ([`take_in_later`]).
             self.reserve_stash(&prefilling[i], len);
         }
-        let asked = self.ask_captures(prefilling, &plan.chunks);
+        let mut asked = self.ask_captures(prefilling, &plan.chunks);
         let fed = fed_tokens(decoding, &plan);
         // Which rows are padding, for the MoE layers' expert kernels (`pad_rows`).
         let pad = crate::model::core::pad_rows::register(
@@ -12547,6 +12547,9 @@ impl Worker {
         self.exec.set_prompt_next(hint);
         self.exec.set_prompt_next_ids(next_ids);
         self.exec.set_prompt_cuts(plan.cuts.clone());
+        if let Some(&(i, len)) = plan.chunks.last() {
+            self.ask_inside_saves(&prefilling[i], len, &groups, &mut asked);
+        }
         self.exec.set_prompt_fold(plan.fold);
         // A step of one prompt's chunk alone: its captured rows are read back only from the
         // first one the model drafter takes in (DFlash: its ring's, #1133). `history` holds at
