@@ -689,15 +689,17 @@ pub(crate) fn default_mtp_window(arch: &str, mtp: bool, integrated: bool) -> usi
 /// not `--spec-fixed`) on one integrated GPU (`single`: no tensor parallelism, no second
 /// stage or machine). There a step's rows cost little next to the weights it reads, so drafts
 /// still pay at large batches; the depth policy weighs each depth against the measured verify
-/// step and drafts nothing where it does not pay. Elsewhere the gate stays.
+/// step and drafts nothing where it does not pay. The same with `--tp 2` on two GPUs without peer
+/// access (`far_pair`, #1467), whose 16 users were measured drafting. Elsewhere the gate stays.
 pub(crate) fn default_mtp_ungated(
     arch: &str,
     mtp: bool,
     fixed: bool,
     integrated: bool,
     single: bool,
+    far_pair: bool,
 ) -> bool {
-    mtp && !fixed && integrated && single && arch == "qwen4exp"
+    mtp && !fixed && (integrated && single || far_pair) && arch == "qwen4exp"
 }
 
 /// Whether `--spec-max-batch` leaves a block drafter's depth (DFlash 2, `block`, not
@@ -6514,13 +6516,14 @@ impl LmEngine {
                     && tp_start.is_none()
                     && layout.node.is_none()
                     && layout.stages.len() == 1,
+                cfg.tp_pair.as_ref().is_some_and(|p| p.sum.over_host()),
             )
         {
             cfg.spec.gate_cost_model = false;
             tracing::info!(
                 max_batch = cfg.spec.max_batch,
                 "MTP drafts past --spec-max-batch where the depth policy finds they pay, on \
-                 this integrated GPU (--spec-gate-cost-model on: gated as elsewhere)"
+                 this kind of GPU (--spec-gate-cost-model on: gated as elsewhere)"
             );
         }
         let dflash =
