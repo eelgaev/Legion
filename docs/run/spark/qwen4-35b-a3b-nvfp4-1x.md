@@ -546,7 +546,7 @@ Both found the passphrase at every length. A 1M prompt takes Legion about 490 s 
 - `--head-fp8` (fast command, with `--dense-fp8`): an FP8 copy of the BF16 output head for the steps that read the dense copies; the BF16 head stays for the drafters.
 - `--hc-fp8` (fast command, with `--dense-fp8`): FP8 copies of the hyper-connection mixers' down and up matrices for steps of 1-8 tokens.
 - `--hc-bf16` (fast command): prompt steps keep the hyper-connection streams in BF16 between the mixers (half the stream bytes).
-- `--nvfp4-a4 experts` (fast command): prompt steps run the routed experts W4A4 on the block-scaled FP4 tensor cores (activations quantized to NVFP4).
+- `--nvfp4-a4 experts` (fast command): prompt steps of over 256 tokens run the routed experts W4A4 on the block-scaled FP4 tensor cores (activations quantized to NVFP4).
 - `--nvfp4-expert-rows-bf16` (fast command): prompt steps store the experts' down-projection rows as BF16 instead of F32.
 - `--nvfp4-a4-expert-stationary`, `--nvfp4-a4-gateup-stationary` (fast command, with `--nvfp4-a4 experts`): the W4A4 down and gate/up GEMMs keep each token tile in shared memory and walk the expert's row tiles over it. Same output as without them.
 - `--gdn-state bf16`: the DeltaNet layers' recurrent states in BF16 between steps (computed in F32, rounded on store); half the state traffic of decode and verify steps. Output-moving. Not with tensor parallelism.

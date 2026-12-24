@@ -65,7 +65,8 @@ pub enum Nvfp4A4 {
     /// W4A16 everywhere.
     #[default]
     Off,
-    /// Routed experts' grouped matmuls of batches of more than [`NVFP4_A4_MIN_N`] tokens.
+    /// Routed experts' grouped matmuls of batches of more than [`NVFP4_A4_EXPERTS_MIN_N`]
+    /// tokens (prompt steps).
     Experts,
     /// Every NVFP4 matmul of a batch of more than [`NVFP4_A4_MIN_N`] tokens (prefill): dense,
     /// fused SwiGLU and routed experts.
@@ -295,7 +296,7 @@ impl Linear {
     fn a4_batch(&self, n: i64, grouped: bool) -> bool {
         match self.nvfp4_a4 {
             Nvfp4A4::Off => false,
-            Nvfp4A4::Experts => grouped && n > NVFP4_A4_MIN_N,
+            Nvfp4A4::Experts => grouped && n > NVFP4_A4_EXPERTS_MIN_N,
             Nvfp4A4::Prefill => n > NVFP4_A4_MIN_N,
             Nvfp4A4::All => true,
             Nvfp4A4::ExpertsDecode => grouped && n > NVFP4_GGML_MAX_N,
@@ -1283,9 +1284,14 @@ impl Linear {
 /// `tests/nvfp4_a4.rs`, `cuda_decode_timings`).
 pub const NVFP4_GGML_MAX_N: i64 = 8;
 
-/// [`Nvfp4A4::Experts`] and [`Nvfp4A4::Prefill`] take batches of more than this many tokens:
-/// prefill chunks, not decode steps (up to `--max-seqs` 16 sequences of 1 + 3 drafted tokens).
+/// [`Nvfp4A4::Prefill`] takes batches of more than this many tokens: prefill chunks, and not the
+/// decode steps of up to `--max-seqs` 16 sequences of 1 + 3 drafted tokens.
 pub const NVFP4_A4_MIN_N: i64 = 64;
+
+/// [`Nvfp4A4::Experts`] takes batches of more than this many tokens: prompt chunks, not verify
+/// steps. A block drafter's verify step has 1 + 7 tokens a sequence, 128 at 16 sequences and 256
+/// at 32 (#1456): past [`NVFP4_A4_MIN_N`], so answers read 4-bit activations at many users only.
+pub const NVFP4_A4_EXPERTS_MIN_N: i64 = 256;
 
 /// BF16 weight matmuls of more than this many tokens take a BF16 cast of `x` that another
 /// matmul made ([`bf16_cast_joined`]). ggml-cuda runs BF16 weights at more than 16 tokens on

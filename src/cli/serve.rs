@@ -272,7 +272,8 @@ pub(super) struct ModelArgs {
     pub hc_inject_f32: bool,
     /// NVFP4 matmuls with 4-bit activations on the block-scaled FP4 tensor cores (builds for
     /// sm_120a / sm_121a, e.g. the GB10; W4A16 elsewhere): `off`, `experts` (routed experts'
-    /// prefill batches), `prefill` (every NVFP4 matmul of batches over 64 tokens), `all`, or
+    /// prefill batches of over 256 tokens), `prefill` (every NVFP4 matmul of batches over 64
+    /// tokens), `all`, or
     /// `experts-decode` (routed experts' prefill batches and their decode steps of 9+ tokens,
     /// e.g. 9+ concurrent sequences, on a W4A4 decode kernel; up to 8 tokens they stay on ggml,
     /// which is faster there). Faster prefill (and, with `experts-decode`, slightly faster
