@@ -280,10 +280,15 @@ impl Executor {
         if backend.device().kind() == DeviceKind::Cpu {
             return (Head::Other, false);
         }
-        // Tensor parallelism in one process: the GPUs hold the head whole each, or their rows
-        // of it; they are of one kind.
-        let dev = backend.device().discrete_cuda().unwrap_or(0);
-        let volta = matches!(per_device::cc(dev), Some((7, 0..=4)));
+        // Tensor parallelism in one process: every GPU of it, which hold the head whole each or
+        // their rows of it. Devices of no known index: any GPU there is.
+        let mut devs: Vec<usize> = (backend.devices().into_iter())
+            .filter_map(|d| d.discrete_cuda())
+            .collect();
+        if devs.len() < backend.n_devices() {
+            devs = (0..).take_while(|&d| per_device::cc(d).is_some()).collect();
+        }
+        let volta = (devs.iter()).any(|&d| matches!(per_device::cc(d), Some((7, 0..=4))));
         let Some(w) = self.model.plain_head() else {
             return (Head::Other, volta);
         };
@@ -292,10 +297,13 @@ impl Executor {
             return (Head::Volta { rows }, true);
         }
         let rows = (w.ne()[1] as u64 / backend.n_devices() as u64).next_multiple_of(128) as i64;
-        let sms = per_device::sm_count(dev) as i64;
-        let alike = [n, TAIL_PIECE, TAIL_PIECE / 2, ALIKE_MIN]
-            .into_iter()
-            .all(|n| ggml_unsplit(rows, n as i64, sms));
+        let whole_tiles = |&d: &usize| {
+            let sms = per_device::sm_count(d) as i64;
+            [n, TAIL_PIECE, TAIL_PIECE / 2, ALIKE_MIN]
+                .into_iter()
+                .all(|n| ggml_unsplit(rows, n as i64, sms))
+        };
+        let alike = !devs.is_empty() && devs.iter().all(whole_tiles);
         (if alike { Head::Alike } else { Head::Other }, false)
     }
 

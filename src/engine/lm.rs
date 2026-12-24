@@ -13338,6 +13338,7 @@ impl Worker {
             let seq = &mut prefilling[i];
             // Its rows of a scored prompt tail before the last one ([`prompt_lp`]).
             let end = seq.n_past + len;
+            let mut last = None;
             if let Some(p) = seq.active.prompt_logprobs {
                 let (first, n) = prompt_lp::scored_rows(p, len, end, seq.prompt.len());
                 let all = prompt_lp::rows(p, len, end, seq.prompt.len());
@@ -13356,11 +13357,11 @@ impl Worker {
                     })
                     .collect();
                 row_at += all;
+                // The row its first output token is sampled from: part of the tail too.
+                last = (all > n).then(|| rows.next()).flatten();
+                let no_last = last.as_ref().is_some_and(|(_, row)| row.is_empty());
                 // Not computed: this request ends with the error, the others go on.
-                if scored.len() < n {
-                    if all > n {
-                        rows.next();
-                    }
+                if scored.len() < n || no_last {
                     seq.n_past += len;
                     let e = tail_error.clone();
                     let e =
@@ -13485,7 +13486,8 @@ impl Worker {
             if !self.ring_ckpts.is_empty() {
                 self.save_checkpoint(seq.ring, seq.n_past);
             }
-            let (t, mut row) = rows.next().expect("a logits row per finished prompt");
+            let row = last.or_else(|| rows.next());
+            let (t, mut row) = row.expect("a logits row per finished prompt");
             if seq.resuming {
                 // Read again after a preemption: `next` was sampled before it.
                 seq.resuming = false;
