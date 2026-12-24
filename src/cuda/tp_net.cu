@@ -62,10 +62,42 @@ __global__ void tp_sum(const tp_sum_args a) {
 }
 
 // --tp-wire bf16 (#751): the partials travel as BF16, this rank's included (rounded the same
-// way, so every rank adds the same values), added in F32 in rank order.
+// way, so every rank adds the same values), added in F32 in rank order; 8 values a thread where
+// every pointer is 16-byte aligned (#1456), the same additions.
 __global__ void tp_sum_bf16(const tp_sum_args a) {
     const int64_t stride = (int64_t) gridDim.x * blockDim.x;
-    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < a.n; i += stride) {
+    const int64_t first = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    uintptr_t align = (uintptr_t) a.dst | (uintptr_t) a.res;
+    for (int r = 0; r < a.n_src; ++r) {
+        align |= (uintptr_t) a.src[r];
+    }
+    const int64_t nv = (align & 15) == 0 ? a.n / 8 : 0;
+    for (int64_t i = first; i < nv; i += stride) {
+        const uint4 own = ((const uint4 *) a.src[0])[i];
+        float acc[8];
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            acc[k] = __bfloat162float(((const __nv_bfloat16 *) &own)[k]);
+        }
+        for (int r = 1; r < a.n_src; ++r) {
+            const uint4 v = ((const uint4 *) a.src[r])[i];
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                acc[k] = __fadd_rn(acc[k], __bfloat162float(((const __nv_bfloat16 *) &v)[k]));
+            }
+        }
+        if (a.res) {
+            const float4 lo = ((const float4 *) a.res)[2 * i], hi = ((const float4 *) a.res)[2 * i + 1];
+            const float v[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                acc[k] = __fadd_rn(acc[k], v[k]);
+            }
+        }
+        ((float4 *) a.dst)[2 * i] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+        ((float4 *) a.dst)[2 * i + 1] = make_float4(acc[4], acc[5], acc[6], acc[7]);
+    }
+    for (int64_t i = nv * 8 + first; i < a.n; i += stride) {
         float acc = __bfloat162float(((const __nv_bfloat16 *) a.src[0])[i]);
         for (int r = 1; r < a.n_src; ++r) {
             acc = __fadd_rn(acc, __bfloat162float(((const __nv_bfloat16 *) a.src[r])[i]));
