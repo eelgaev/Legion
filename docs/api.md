@@ -683,6 +683,11 @@ request in that slot (a context meter divides it by `n_ctx`). Same API-key rule 
 ### Fields honoured
 None. This is a `GET` endpoint.
 
+With `--tp 2` and one rank per GPU, a GPU that fails stops both for good. `/health` then answers 503 with
+`"status": "stopped"` and the reason in `error`. After a grace period of five seconds the server shuts down and the
+process ends with status 1, so a supervisor (systemd's `Restart=on-failure`) can start it again. If the shutdown
+hangs, for example on a GPU that no longer answers, the process is forced to exit 15 seconds after the stop.
+
 ### Example
 
 **Request**

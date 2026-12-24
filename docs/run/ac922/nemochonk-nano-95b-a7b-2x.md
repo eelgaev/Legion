@@ -61,7 +61,8 @@ Use `--tp 2` for chats and many users with prompts up to about 8K tokens. For lo
 prompt reads in 137 s there and in 202 s with `--tp 2`. On a V100 most of a routed expert's cost in a prompt step is
 launching its kernels, which doesn't shrink when each GPU computes half of its rows.
 
-The MTP rows add `--spec mtp --spec-draft mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`. DFlash 2 (below) works with
+The MTP rows add `--spec mtp --spec-draft mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf`. A
+[control vector](../../serving.md#control-vectors) works with `--tp 2`, with or without drafting. DFlash 2 (below) works with
 `--tp 2` too, but it's slower than no drafting there: 58.2 / 95.0 / 119.1 tok/s at 1 / 4 / 16 users.
 
 ## DFlash 2

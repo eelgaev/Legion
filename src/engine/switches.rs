@@ -727,8 +727,6 @@ fn apply_stage_graphs(on: bool) {
     stage_graph::set_safe_ops(crate::model::core::stage_ops::capture_safe);
     #[cfg(feature = "cuda")]
     stage_graph::set_capture_edge(crate::model::core::read_ahead::settle);
-    #[cfg(feature = "cuda")]
-    stage_graph::set_meeting(&crate::model::core::pair::sum::MEETING);
     let ggml_off = std::env::var_os("GGML_CUDA_DISABLE_GRAPHS").is_some();
     if on && !ggml_off {
         tracing::warn!("--stage-graphs needs GGML_CUDA_DISABLE_GRAPHS set before CUDA starts; off");

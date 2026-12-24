@@ -2762,6 +2762,8 @@ pub struct LmEngine {
     /// `None` only while dropping.
     submit: Option<std::sync::mpsc::Sender<Job>>,
     worker: Option<std::thread::JoinHandle<()>>,
+    /// `--tp 2` with one rank per GPU: what the ranks sum through, the worker's.
+    pair: Option<std::sync::Weak<crate::model::core::pair::sum::PairSum>>,
     load_report: report::LoadReport,
     /// `--pipeline-mtp-split`'s measurements, shared with the worker (#765).
     split_probe: Option<Arc<Mutex<pipe_split::Probe>>>,
@@ -5690,13 +5692,13 @@ impl LmEngine {
         {
             return Err(LoadError::Device(why));
         }
-        // A sequence's steering is not sent to other ranks or nodes.
-        if cfg.control_vector.is_some()
-            && (cfg.tp > 1 || cfg.tp_per_gpu || cfg.tp_net.is_some() || cfg.node.is_some())
-        {
+        // Tensor parallel ranks get every sequence's factor with the step
+        // ([`crate::node::WireSeq::steer`]); a GPU pair's meta device and the nodes of a model
+        // split by layers do not steer.
+        if cfg.control_vector.is_some() && ((cfg.tp > 1 && !cfg.tp_per_gpu) || cfg.node.is_some()) {
             return Err(LoadError::Device(
-                "--control-vector does not run with tensor parallelism or a model split over \
-                 machines yet"
+                "--control-vector does not run with this architecture's --tp (one executor over \
+                 the GPUs) or a model split over machines by layers yet"
                     .into(),
             ));
         }
@@ -8543,7 +8545,8 @@ impl LmEngine {
                     cfg.gpus,
                 ));
             }
-            let (blocks, presized, misses) = tp_node::lead(&mut exec, start, n_blocks)?;
+            let (blocks, presized, misses) =
+                tp_node::lead(&mut exec, start, n_blocks, kv_lend.as_ref())?;
             // Every rank has loaded. One that reads the checkpoint over the network from this
             // machine has filled the page cache here again since the release above (21 GiB with
             // two DGX Sparks), and with little free memory left the kernel compacts it while
@@ -9148,6 +9151,7 @@ impl LmEngine {
             board,
             submit: Some(submit),
             worker: Some(worker),
+            pair: cfg.tp_pair.as_ref().map(|p| Arc::downgrade(&p.sum)),
             load_report,
             split_probe,
             control_vector,
@@ -9157,6 +9161,17 @@ impl LmEngine {
             refits_cache,
             refit_go,
         })
+    }
+
+    /// A pair's next step fails on rank 0.
+    #[cfg(test)]
+    pub(crate) fn fail_next_step(&self) {
+        let sum = self
+            .pair
+            .as_ref()
+            .and_then(|p| p.upgrade())
+            .expect("a pair");
+        sum.fail_step.store(true, Ordering::Release);
     }
 
     /// `--pipeline-mtp-split` (#765): what the decoding groups' rounds measured so far and the
@@ -9507,6 +9522,13 @@ impl Engine for LmEngine {
 
     fn conv_stats(&self) -> Option<conv_tier::ConvTierSnap> {
         self.conv_tier.as_ref().map(|t| t.stats_snapshot())
+    }
+
+    fn stopped(&self) -> Option<String> {
+        match self.pair.as_ref()?.upgrade() {
+            Some(sum) => sum.error(),
+            None => Some("rank 0's thread ended".into()),
+        }
     }
 
     fn conv_disk_desc(&self) -> Option<String> {
