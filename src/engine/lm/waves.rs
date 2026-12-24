@@ -8,10 +8,11 @@
 //! those. Requests that arrive while a wave runs are held until the engine is idle again.
 //! Repeatability requires the same wave membership and configuration.
 
-use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
 use super::ReplyStart;
+use super::arrivals::Take;
 use crate::engine::queue::ShareKey;
 use crate::engine::{GenerateRequest, Prompt, ResponseFormat, SamplingParams};
 
@@ -135,7 +136,7 @@ pub(super) const MAX_WINDOWS: u32 = 20;
 
 /// Receives from `rx` into `held` until nothing arrived for `quiet` (or `quiet` times
 /// [`MAX_WINDOWS`] passed). False once the sender is gone.
-pub(super) fn gather<T>(rx: &Receiver<T>, quiet: Duration, held: &mut Vec<T>) -> bool {
+pub(super) fn gather<T>(rx: &impl Take<T>, quiet: Duration, held: &mut Vec<T>) -> bool {
     let end = Instant::now() + quiet * MAX_WINDOWS;
     loop {
         let left = end.saturating_duration_since(Instant::now());
@@ -152,7 +153,7 @@ pub(super) fn gather<T>(rx: &Receiver<T>, quiet: Duration, held: &mut Vec<T>) ->
 
 /// Takes what is in `rx` now into `held`, without waiting: how many, and false once the
 /// sender is gone.
-pub(super) fn drain<T>(rx: &Receiver<T>, held: &mut Vec<T>) -> (usize, bool) {
+pub(super) fn drain<T>(rx: &impl Take<T>, held: &mut Vec<T>) -> (usize, bool) {
     let mut n = 0;
     loop {
         match rx.try_recv() {

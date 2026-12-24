@@ -66,6 +66,7 @@ fn a_state_saved_inside_a_step_resumes_as_one_saved_at_a_step_end() {
         slot: 0,
         at: AT,
         saved: 1,
+        between: false,
     };
     cap.set_state_captures(vec![asked]);
     let captured = step(&mut cap, 0, &prompt, 0, PROMPT);
@@ -98,6 +99,7 @@ fn an_unaligned_point_is_not_taken() {
         slot: 0,
         at: 100,
         saved: 0,
+        between: false,
     }]);
     step(&mut e, 0, &prompt, 0, PROMPT);
     assert!(e.take_applied_captures().is_empty());
@@ -106,7 +108,102 @@ fn an_unaligned_point_is_not_taken() {
         slot: 1,
         at: AT,
         saved: 0,
+        between: false,
     }]);
     step(&mut e, 0, &prompt, 0, 64);
     assert!(e.take_applied_captures().is_empty());
+}
+
+/// #1434: states saved between the micro-chunks of one long step over two stages, alone and with
+/// a decoding sequence riding ahead: the step's logits keep their bits, and each saved state is
+/// the one a run whose steps end there has, on both stages.
+#[test]
+fn states_saved_between_micro_chunks_are_those_of_steps_that_end_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tiny.gguf");
+    crate::model::qwen4::tiny::write(&path, None, 5).unwrap();
+    let gguf = GgufFile::open(&path).unwrap();
+    let prompt = prompt();
+    let two = || {
+        let cpu = || {
+            let mut b = Backend::cpu().unwrap();
+            b.set_threads(2);
+            b.set_use_ref(true);
+            b
+        };
+        let (b0, b1) = (cpu(), cpu());
+        let host = b0.buffer_type();
+        let model = Model::load(&gguf, |_| host).unwrap();
+        let n = model.hp.n_layer;
+        let mut e = Executor::new_staged(model, vec![(b0, 0..2), (b1, 2..n)], 16, 2, 2).unwrap();
+        e.set_pipeline_micro(64);
+        e.set_pipeline_riders(true);
+        e
+    };
+    let blocks: Vec<u32> = (0..8).collect();
+    let other: Vec<u32> = (8..16).collect();
+    fn group<'a>(slot: usize, tokens: &'a [u32], n_past: usize, blocks: &'a [u32]) -> Group<'a> {
+        Group {
+            slot,
+            verify: false,
+            seqs: vec![SeqInput {
+                tokens,
+                n_past,
+                blocks,
+                ring: 0,
+                logits: Logits::Last,
+                media: None,
+            }],
+        }
+    }
+    for rider in [false, true] {
+        let groups = || {
+            let mut g = Vec::new();
+            if rider {
+                g.push(group(0, &prompt[40..41], 40, &other));
+            }
+            g.push(group(1, &prompt, 0, &blocks));
+            g
+        };
+        let warm = |e: &mut Executor| {
+            if rider {
+                e.step(&[group(0, &prompt[..40], 0, &other)]).unwrap();
+            }
+        };
+        let mut plain = two();
+        warm(&mut plain);
+        let whole = plain.step(&groups()).unwrap().rows.concat();
+
+        let mut e = two();
+        warm(&mut e);
+        assert_eq!(e.copy_points(&groups()), [64, 128, 192, 256]);
+        let asked: Vec<StateCapture> = [(192, 0), (256, 1)]
+            .map(|(at, saved)| StateCapture {
+                slot: 1,
+                at,
+                saved,
+                between: true,
+            })
+            .into();
+        e.set_state_captures(asked.clone());
+        let got = e.step(&groups()).unwrap().rows.concat();
+        assert_eq!(e.take_applied_captures(), asked, "rider {rider}");
+        assert_eq!(bits(&got), bits(&whole), "a save changed the step");
+
+        let mut steps = two();
+        for at in (0..256).step_by(64) {
+            steps
+                .step(&[group(1, &prompt[at..at + 64], at, &blocks)])
+                .unwrap();
+            if at + 64 >= 192 {
+                let saved = (at + 64 - 192) / 64;
+                assert_eq!(
+                    e.state_digests(Pool::Saved, saved),
+                    steps.state_digests(Pool::Seq, 1),
+                    "after {} tokens, rider {rider}",
+                    at + 64
+                );
+            }
+        }
+    }
 }

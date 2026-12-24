@@ -102,6 +102,20 @@ pub(in crate::cli) struct SwitchArgs {
     /// same arithmetic, so the same bits). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_gdn_pipe: bool,
+    /// CUDA, compute capability 8.9 (RTX 40, L40S), prompt steps of qwen4exp models with BF16
+    /// mixer weights (the NVFP4 checkpoints) and of gated DeltaNet models: the kernels chosen on
+    /// a GB10 by default, instead of cuBLAS and ggml's: the mixers' up matmul and gated mix as
+    /// one op that rebuilds the normed streams, and the DeltaNet's staged kernels. With it
+    /// --hc-bf16 also acts there (faster prompts on an L40S). Off by default: cuBLAS may sum
+    /// the mixers' up matmul in another order, so greedy text can differ.
+    #[arg(long, help_heading = HEADING)]
+    ada_prompt_kernels: bool,
+    /// CUDA, compute capability 8.9 (RTX 40, L40S), NVFP4 routed experts, prompt steps: the GEMMs
+    /// prefetch each weight row into L2 a few blocks ahead, as they always do from sm_90 on. The
+    /// same output; an L40S's gate/up GEMM takes about half the time where a step uses most of
+    /// 512 experts, and prompts read 5-7% faster. Off by default.
+    #[arg(long, help_heading = HEADING)]
+    nvfp4_ada_prefetch: bool,
     /// CUDA, gated DeltaNet layers in MTP verify and commit steps: ggml's gated_delta_net
     /// instead of Legion's op (the default: the same bits; the verify step skips the final
     /// states it never reads, the commit writes them in place instead of computing the rows and
@@ -2020,6 +2034,8 @@ impl SwitchArgs {
             gdn_ahead: self.no_gdn_ahead.then_some(false),
             gdn_conv_fold: self.no_gdn_conv_fold.then_some(false),
             gdn_pipe: self.no_gdn_pipe.then_some(false),
+            ada_prompt: self.ada_prompt_kernels.then_some(true),
+            nvfp4_ada_prefetch: self.nvfp4_ada_prefetch.then_some(true),
             gdn: self.gdn_ggml.then_some(false),
             gdn_decode: self.gdn_decode_ggml.then_some(false),
             gdn_replay_staged: self.gdn_replay_smem.then_some(true),

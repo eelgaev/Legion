@@ -795,6 +795,13 @@ impl Executor {
         }
     }
 
+    /// Asks the other rank whether its expert cache is lent for whole experts too, and waits for
+    /// the answer ([`Executor::whole_experts_agreed`]).
+    pub(super) fn tp_whole_agreed(&mut self) -> Result<(), ModelError> {
+        self.tp_call_all(&Request::TpExperts(crate::node::ExpertsOp::Whole))
+            .map_err(err)
+    }
+
     /// Before this rank maps the KV pool's lent tail (`--kv-vmm-keep`): the other ranks map
     /// theirs, waited for, since the next step writes blocks there. An error: one could not (and
     /// mapped none of it); nothing without other ranks.

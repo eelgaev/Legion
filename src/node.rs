@@ -28,9 +28,10 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// Frames before this version are refused: both ranks must run the same build. 18: a step's
-/// sequences carry their control-vector factors ([`WireSeq::steer`], #1435). 19: they say how
-/// many of their rows are padding ([`WireSeq::real`], #1456).
-const VERSION: u32 = 19;
+/// sequences carry their control-vector factors ([`WireSeq::steer`], #1435). 19: a lend for whole
+/// experts is agreed on ([`ExpertsOp::Whole`], #1465). 20: a step's sequences say how many of
+/// their rows are padding ([`WireSeq::real`], #1456).
+const VERSION: u32 = 20;
 
 /// The node settings of a `legion serve` (`--node-rank`, `--node-peer`, `--node-split`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -287,6 +288,9 @@ pub enum ExpertsOp {
     StepUnlent,
     /// `refill_experts`.
     Refill,
+    /// `whole_experts_agreed`: both caches are lent for whole experts. Answered with an error by
+    /// a rank whose cache is not, and then used by none.
+    Whole,
 }
 
 impl ExpertsOp {
@@ -302,6 +306,7 @@ impl ExpertsOp {
             Self::Restore => [3, 0, 0, 0],
             Self::StepUnlent => [4, 0, 0, 0],
             Self::Refill => [5, 0, 0, 0],
+            Self::Whole => [6, 0, 0, 0],
         }
     }
 
@@ -317,6 +322,7 @@ impl ExpertsOp {
             [3, ..] => Self::Restore,
             [4, ..] => Self::StepUnlent,
             [5, ..] => Self::Refill,
+            [6, ..] => Self::Whole,
             _ => return Err(format!("unknown expert cache request {}", w[0])),
         })
     }

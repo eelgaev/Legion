@@ -342,7 +342,7 @@ unsafe fn cpu_op(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
 }
 
 #[cfg(feature = "cuda")]
-mod cuda;
+pub(super) mod cuda;
 
 #[cfg(feature = "cuda")]
 unsafe fn cuda_op(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
