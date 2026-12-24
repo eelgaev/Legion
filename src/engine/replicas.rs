@@ -315,6 +315,10 @@ impl<R: Replica> Engine for ReplicaEngine<R> {
         self.replicas.iter().find_map(|r| r.conv_disk_desc())
     }
 
+    fn stopped(&self) -> Option<String> {
+        self.replicas.iter().find_map(|r| r.stopped())
+    }
+
     fn replica_stats(&self) -> Vec<ReplicaStats> {
         (self.replicas.iter().zip(&self.assigned))
             .map(|(r, a)| ReplicaStats {

@@ -31,6 +31,7 @@
 #include "conv_silu.cuh"
 #include "device_cache.cuh"
 #include "launch_pdl.cuh"
+#include "warp_sums.cuh"
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -209,6 +210,9 @@ __global__ void __launch_bounds__(128) fp8_gemv_rows(const legion_fp8_mm p) {
         for (int t = 0; t < N; t++) {
             acc[r][t] = 0.0f;
         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" :::);
+#endif
     int64_t k0 = (int64_t) lane * 16;
     uint4 raw[R];
     if (k0 < p.k) {
@@ -217,6 +221,11 @@ __global__ void __launch_bounds__(128) fp8_gemv_rows(const legion_fp8_mm p) {
             raw[r] = __ldg((const uint4 *) (w[r] + k0));
         }
     }
+    // The first weights (no kernel's output) are on their way: now wait for the kernel ahead,
+    // whose output the activations may be (launch_pdl.cuh; a plain launch has waited already).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
     for (; k0 < p.k; k0 += 32 * 16) {
         float wf[R][16];
 #pragma unroll
@@ -250,18 +259,32 @@ __global__ void __launch_bounds__(128) fp8_gemv_rows(const legion_fp8_mm p) {
                 }
         }
     }
+    if constexpr (R * N <= 32) {
+        // Lane N * r + t: row r's sum of token t, in the tree below (the same bits).
+        float v[32];
 #pragma unroll
-    for (int r = 0; r < R; r++) {
-        const int64_t row = row0 + r;
+        for (int i = 0; i < 32; i++) {
+            v[i] = i < R * N ? acc[i / N % R][i % N] : 0.0f;
+        }
+        const float   s   = warp_sums32(v, lane);
+        const int64_t row = row0 + lane / N;
+        if (lane < R * N && row < p.m) {
+            p.dst[(lane % N) * p.m + row] = p.wscale ? s * p.wscale[row * p.wscale_stride] : s;
+        }
+    } else {
 #pragma unroll
-        for (int t = 0; t < N; t++) {
-            float s = acc[r][t];
+        for (int r = 0; r < R; r++) {
+            const int64_t row = row0 + r;
 #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) {
-                s += __shfl_xor_sync(0xffffffff, s, o);
-            }
-            if (lane == 0 && row < p.m) {
-                p.dst[t * p.m + row] = p.wscale ? s * p.wscale[row * p.wscale_stride] : s;
+            for (int t = 0; t < N; t++) {
+                float s = acc[r][t];
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) {
+                    s += __shfl_xor_sync(0xffffffff, s, o);
+                }
+                if (lane == 0 && row < p.m) {
+                    p.dst[t * p.m + row] = p.wscale ? s * p.wscale[row * p.wscale_stride] : s;
+                }
             }
         }
     }
@@ -388,7 +411,7 @@ void launch_gemv(const legion_fp8_mm & p, cudaStream_t st) {
 
 template <int N, int R>
 void launch_gemv_rows_r(const legion_fp8_mm & p, cudaStream_t st) {
-    fp8_gemv_rows<N, R><<<(unsigned) ((p.m + 4 * R - 1) / (4 * R)), 128, 0, st>>>(p);
+    launch_pdl(fp8_gemv_rows<N, R>, dim3((unsigned) ((p.m + 4 * R - 1) / (4 * R))), dim3(128), 0, st, p);
 }
 
 // 4 rows per warp while that still gives every SM ROWS_MIN_WARPS warps (4 per CTA), else 2.

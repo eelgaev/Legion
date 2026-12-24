@@ -57,6 +57,15 @@ table's row takes the 2026-11-26 prefill and keeps the 2026-11-12 decode.
 - The opt-in prefill numbers (8K 1,749 / 32K 1,800) add `--nvfp4-a4 prefill --prefill-even` to the command
   without `--spec` (an earlier build).
 
+### DFlash 2
+
+`--spec dflash --spec-draft incoai/Qwen3.8-Flash-Next-DFlash2` in place of `--spec mtp --spec-draft-vocab 65536` drafts
+with [Inco AI's DFlash 2 drafter](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) (the downloaded snapshot, as
+shipped; the output head it scores with becomes a 4-bit copy by itself). On one Spark MTP stays the better pick for mixed
+use: with the two prefill flags above, one round each on 2026-12-23, the fixed prompts read 38.6 / 81.5 / 161.4 tok/s at
+1 / 4 / 16 users against 38.6 / 88.7 / 175.9 with MTP and its three opt-ins, prefill 2,537 / 3,003 tok/s at 8K / 32K. On
+[two Sparks](qwen38-flash-next-nvfp4-2x-tp.md#dflash-2) DFlash 2 pays, most on code.
+
 ### Images
 
 The checkpoint ships its vision tower (`model.visual.*`), and the command above loads it: requests may carry

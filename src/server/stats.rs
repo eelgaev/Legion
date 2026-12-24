@@ -675,6 +675,7 @@ pub fn gpu_snaps(live: &[GpuLive], stats: &EngineStats, header: &Header) -> Vec<
                         legion_seconds: share.seconds,
                     }
                 },
+                sampled_s: Some(g.totals.seconds),
             }
         })
         .collect()

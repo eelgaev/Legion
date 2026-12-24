@@ -61,6 +61,125 @@ tell from the flag alone. On 2026-11-20's main the flag alone is a tie at 16 use
 order it measured 263.1 / 264.7 tok/s against 263.0 / 256.8 without it. The 16-user cycle shrinks only about 1%,
 because the commit moves into the verify step instead of going away. 1 and 4 users and prefill were unchanged.
 
+## DFlash 2
+
+`--spec dflash` with [Inco AI's DFlash 2 drafter](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2)
+(Apache-2.0, 1.2 GB, read as shipped) instead of the checkpoint's MTP head. The drafter proposes up to 7 tokens in
+one pass; it reads the mean of the four residual streams after layers 5, 15, 25, 35 and 45, which Legion picks from
+its config (`--spec-draft-taps`). `--spec-draft` is the downloaded snapshot, on both Sparks:
+
+```sh
+# rank 0
+legion serve \
+  --model nvidia/Qwen3.8-Flash-Next-NVFP4 \
+  --port 8090 \
+  --device cuda \
+  --max-seqs 16 \
+  --ctx-size 262144 \
+  --kv-cache-tokens 262144 \
+  --prefix-cache-states 0 \
+  --max-batch-tokens 4608 \
+  --prefill-even \
+  --warmup-prompt 13824 \
+  --tp-wire bf16 \
+  --tp-seq-par 1024 \
+  --tp-profile 1 \
+  --gdn-mma \
+  --spec dflash \
+  --spec-draft incoai/Qwen3.8-Flash-Next-DFlash2 \
+  --spec-draft-weights q8_0 \
+  --spec-draft-lm-head q4 \
+  --spec-gate-cost-model off \
+  --tp-draft-split \
+  --tp-moe-ep \
+  --prefill-slots 16 \
+  --tp-rails 2 \
+  --tp-head-split \
+  --tp-commit-in-verify-min-seqs 8 \
+  --tp-rank 0 \
+  --tp-peers <rank0-ip>:7619,<rank1-ip>:7619
+# rank 1: the same without --port, with --tp-rank 1
+```
+
+The fast version reads 8-bit copies of the BF16 weights, as the vLLM recipe below does for most of them (opt-in,
+output-moving; both ranks):
+
+```sh
+  --dense-fp8 --dense-fp8-prompt --hc-fp8 --head-fp8 \
+  --fp8-small-batch-gemv --fp8-sliced-k \
+  --nvfp4-mm legion
+```
+
+Two DGX Sparks, 2026-12-23, greedy, 16 sequences, prefix caching off, every row on the same pair of boxes, one
+server start a row (vLLM two). Prose and code are [sparkDash](https://github.com/MiaAI-Lab/sparkDash)'s decode test,
+which the vLLM recipe reports (thinking off, 400 forced tokens a request, total tok/s after the first token, median
+of 3 rounds); "fixed prompts" is the deterministic client of the other rows (8 prompts, half of them with thinking;
+the median request at 1 user, the total at 4 and 16):
+
+| 1 / 4 / 16 users | Prose | Code | Fixed prompts |
+|---|--:|--:|--:|
+| Legion, no drafting | 29.6 / 88.8 / 236.5 | 29.7 / — / — | 29.5 / 85.3 / 216.5 |
+| Legion, MTP (the command at the top) | 57.7 / 149.7 / 336.4 | 66.5 / 170.8 / 344.6 | 53.5 / 125.4 / 265.3 (2026-12-11) |
+| Legion, MTP, adaptive depth (`--spec-gate-cost-model off` instead of `--spec-k 2 --spec-fixed`) | 68.5 / 149.2 / 352.6 | 107.8 / 198.0 / 413.6 | 61.5 / — / — |
+| Legion, DFlash 2 | 70.4 / 152.7 / 363.4 | 120.3 / 249.4 / 482.1 | 55.9 / 126.3 / 264.8 |
+| Legion, DFlash 2, fast | 85.7 / 169.9 / 347.4 | 142.5 / 275.3 / 498.7 | 73.7 / 134.5 / 280.8 |
+| vLLM 0.35.0, the recipe | 93.4 / 175.4 / 386.5 | 158.7 / 299.9 / 584.2 | 77.2 / 141.7 / 252.7 |
+
+| Prefill, one request | 8K | 32K | 254K |
+|---|--:|--:|--:|
+| Legion, no drafting | 3,742 | 3,516 ¹ | 3,470 ¹ |
+| Legion, MTP | 3,890 | 3,933 | — |
+| Legion, DFlash 2 | 3,914 | 3,955 | 3,658 |
+| Legion, DFlash 2, fast | 3,820 | 3,841 | 3,528 |
+| vLLM 0.35.0, the recipe | 4,508 / 2,708 ² | 4,699 / 2,913 ² | 3,463 / 3,033 ² |
+
+¹ With one Spark at 82 °C, after the fast row in the same session. ² Its two starts; the first request after a start
+reads 2,753 / 1,120.
+
+With the weights as shipped, DFlash 2 beats the MTP command on every prose and code cell, most on code (1 user 66.5
+-> 120.3), and is about level with it on the fixed prompts. Part of that is the MTP command's fixed 2 drafts: with
+adaptive depth MTP reads 68.5 and 107.8 at 1 user, and on the fixed prompts it is ahead of DFlash 2 (61.5 against
+55.9). At 4 and 16 users DFlash 2 keeps its lead on code (249 against 198, 482 against 414).
+
+vLLM's recipe is ahead of the fast command at 1 user (9% on prose, 11% on code, 5% on the fixed prompts), on prose
+and code at 16 users (11% and 17%), at 4 users (3-9%) and on 8K and 32K prompts in its better start. The fast
+command is ahead at 16 users on the fixed prompts (11%) and on the 254K prompt.
+
+vLLM here is [WeCodePixels' recipe](https://github.com/WeCodePixels/qwen38-flash-next-dual-spark) (its command is in
+[other engines](../other-engines.md#qwen38-flash-next)): the same drafter at a fixed 6 drafts, FP8 copies of the
+dense projections and mixers, an NVFP4 copy of the output head for the drafter and one-shot RDMA sums. Its authors
+measured 97 / 185 / 393 (prose) and 159 / 326 / 588 (code) on their own pair.
+
+Where a round goes at 1 user on code (7 rows, rank 0, one profiled run of the fast command before `--nvfp4-mm
+legion`, `--head-fp8` and the split head under `min_tokens`): routed experts 15.9 ms, FP8 dense projections 9.0,
+mixers 5.6, output head 5.1, the drafter 2.9, the rest about 10, and 6.8 ms idle, 4.0 of it waiting at the sums for
+the rank whose experts were picked more. Since then the mixer kernels take 43 instead of 71 us each at 7 rows (the
+same bits), and a round is 47 ms on code (6.8 tokens) against about 40 for vLLM (6.3 tokens).
+
+- `--spec` (`dflash`), `--spec-draft`: the drafter, on both ranks (with `--tp-draft-split` each loads its share).
+- `--spec-draft-weights` (`q8_0`), `--spec-draft-lm-head` (`q4`): the drafter's matrices and the target's output
+  head it scores with, as 8-bit and 4-bit copies made at load. Drafts only: every token is verified by the full
+  model.
+- `--spec-gate-cost-model` (`off`): keeps drafting at 8 or more users, at the depth the measured step costs pick.
+- `--tp-draft-split`: both Sparks run each draft round, each with half of the drafter's FFN rows (and of its 4-bit
+  head where that splits). About 2 ms less a round at 1 user than with rank 0 drafting alone.
+- `--spec-draft-taps` (`auto`): what the drafter reads. RadixArk's Qwen4-35B-A3B drafter reads the next layer's
+  block input instead; `auto` tells them apart by the checkpoint.
+- `--hc-fp8`, `--head-fp8`: 8-bit copies of the hyper-connection mixers (steps of up to 8 rows) and of the output
+  head, whole on both ranks.
+- `--fp8-small-batch-gemv`, `--fp8-sliced-k`: 8-bit matmuls of 5-64 rows on kernels that read at memory speed.
+  Without them a 7-row verify step gains little from the 8-bit copies.
+- `--nvfp4-mm` (`legion`): the grouped expert kernels also at 2-8 rows, where they skip the pairs of the other
+  rank's experts that ggml's kernel computes with a zero weight (one run each: 1 user 77 / 134 -> 86 / 143 tok/s on
+  prose / code, 4 users 131 / 257 -> 170 / 275).
+
+Tried and slower: `--spec-draft-vocab-list builtin` for the drafter (1 user 73 / 117 instead of 78 / 133: too many
+tokens outside the list), and a 4-bit drafter (`--spec-draft-weights q4`: 87 / 131 instead of 86 / 143). The fast
+flags' effect on answers was not measured for this command; `--dense-fp8` and `--dense-fp8-prompt` alone are on the
+[one-Spark page](qwen38-flash-next-nvfp4-1x.md#what-each-flag-does).
+
+## MTP command, more options
+
 ### FP8 dense projections
 
 `--dense-fp8` and `--dense-fp8-prompt` (opt-ins, output-moving, described on the
@@ -133,7 +252,7 @@ the CPU tower).
   this, a greedy decode or verify step computes it as two halves of the vocabulary, one on each Spark, and rank 0
   keeps the better of the two candidates per row. Same output (the pick and its tie order are the whole head's).
   Decode 41-53 / 116.4 / 242.8 -> 44-58 / 121.8 / 248.6 tok/s at 1 / 4 / 16 users in the same sessions; prefill
-  unchanged. Requests with sampling, log probabilities or `min_tokens` keep the whole head on rank 0.
+  unchanged. Requests with sampling or log probabilities keep the whole head on rank 0.
 - `--tp-commit-in-verify-min-seqs` (`8`): After a verify step of 8 or more sequences, each rank advances its gated DeltaNet states inside the next verify step instead of in a separate commit pass. Same output; steps of fewer sequences run as without it.
 - `--tp-rank` (`0`): This process's rank in tensor parallelism across machines (one process per DGX Spark). Rank 0 serves HTTP.
 - `--tp-peers`: Every rank's `ip:port` on the QSFP link, in rank order, identical on all ranks.

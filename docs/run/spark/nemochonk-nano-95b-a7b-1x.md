@@ -52,7 +52,8 @@ The chat template is the model's own (the GGUF's `tokenizer.chat_template`, Mist
 reasons in `[THINK] ... [/THINK]` first; Legion returns it as `reasoning_content`, the answer as `content` and
 `[TOOL_CALLS]NAME[ARGS]{...}` calls as `tool_calls`, streamed or not. How much it reasons is the template's
 `reasoning_effort`: `low`, `high` (the template's default) or `max`. A request's `reasoning_effort` goes there;
-OpenAI's other levels map to the nearest (`none` and `minimal` to `low`, `medium` to `high`, `xhigh` to `max`).
+any other level is a 400. The template has no off, so for `none` Legion sends `low` and closes the reasoning as soon
+as it opens ([Thinking off](../../api.md#thinking-off)).
 
 ```json
 {"messages": [...], "reasoning_effort": "low"}

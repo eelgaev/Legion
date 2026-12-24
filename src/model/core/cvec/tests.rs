@@ -48,6 +48,7 @@ fn options(path: std::path::PathBuf) -> Options {
         layers: None,
         mode: None,
         default_on: false,
+        override_weights: false,
     }
 }
 

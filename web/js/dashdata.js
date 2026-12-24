@@ -64,14 +64,15 @@ const rate = (now, before, seconds) => (seconds <= 0 ? 0 : Math.max(now - before
 /** A GPU's key among every rank's: its rank and its NVML index. */
 export const gpuKey = (g) => ((g.rank ?? 0) << 16) | g.index;
 
-function linkRate(cur, prev, seconds) {
+/** `seconds` the measured bytes were counted over, `legionSeconds` the steps' time for Legion's. */
+function linkRate(cur, prev, seconds, legionSeconds) {
   const gb = (now, before) => {
     if (now == null) return null;
     if (before == null) return 0; // the link's first snapshot: no rate yet
     return rate(now, before, seconds) / 1e9;
   };
-  const lrx = prev ? rate(cur.legion_rx_bytes, prev.legion_rx_bytes, seconds) / 1e9 : 0;
-  const ltx = prev ? rate(cur.legion_tx_bytes, prev.legion_tx_bytes, seconds) / 1e9 : 0;
+  const lrx = prev ? rate(cur.legion_rx_bytes, prev.legion_rx_bytes, legionSeconds) / 1e9 : 0;
+  const ltx = prev ? rate(cur.legion_tx_bytes, prev.legion_tx_bytes, legionSeconds) / 1e9 : 0;
   return {
     tx: gb(cur.tx_bytes, prev?.tx_bytes),
     rx: gb(cur.rx_bytes, prev?.rx_bytes),
@@ -96,11 +97,16 @@ export function ratesBetween(prev, cur) {
   const dDrafted = posDelta(0);
   const dAccepts = posDelta(1);
   const streamed = (s) => s.prefill.experts_streamed + s.decode.experts_streamed + s.draft.experts_streamed;
+  const stepS = (s) => s.prefill.seconds + s.decode.seconds + s.draft.seconds;
   const links = cur.gpus.map((g) => {
     const pg = prev.gpus.find((x) => gpuKey(x) === gpuKey(g));
+    // The sampler runs on its own clock: between two snapshots it may have read the counters
+    // twice or not at all.
+    const sampled = g.sampled_s != null && pg?.sampled_s != null ? g.sampled_s - pg.sampled_s : seconds;
+    const stepped = pg ? g.memory.legion_seconds - pg.memory.legion_seconds : 0;
     return g.links.map((l, i) => {
       const pl = pg?.links[i];
-      return linkRate(l, pl && pl.kind === l.kind ? pl : null, seconds);
+      return linkRate(l, pl && pl.kind === l.kind ? pl : null, sampled, stepped);
     });
   });
   const memory = cur.gpus.map((g) => {
@@ -152,15 +158,80 @@ export function ratesBetween(prev, cur) {
     prefillTokS: rate(e.prompt_tokens, p.prompt_tokens, seconds),
     decodeTokS: rate(e.generated_tokens, p.generated_tokens, seconds),
     acceptedPerStep: dSteps > 0 ? Math.max(e.spec.accepted - p.spec.accepted, 0) / dSteps : null,
+    draftedPerStep: dSteps > 0 ? Math.max(e.spec.drafted - p.spec.drafted, 0) / dSteps : null,
     acceptRate: dDrafted > 0 ? Math.min(dAccepts / dDrafted, 1) : null,
     expertHitRate: hits + misses > 0 ? hits / (hits + misses) : null,
-    expertStreamGbS: rate(streamed(e), streamed(p), seconds) / 1e9,
+    expertStreamGbS: rate(streamed(e), streamed(p), stepS(e) - stepS(p)) / 1e9,
     links,
-    network: cur.network ? linkRate(cur.network, prev.network, seconds) : null,
+    network: cur.network ? linkRate(cur.network, prev.network, seconds, seconds) : null,
     memory,
     stepUs,
     conv,
   };
+}
+
+/** The rates to show at `cur`: ratesBetween, and where nothing new was counted since `prev` (no
+ *  new hardware sample, no step ended) the `last` ones, those shown at `prev` (Rates::after). */
+export function ratesAfter(last, prev, cur) {
+  const r = ratesBetween(prev, cur);
+  if (!last) return r;
+  const running = cur.engine.running > 0;
+  cur.gpus.forEach((g, gi) => {
+    const pi = prev.gpus.findIndex((x) => gpuKey(x) === gpuKey(g));
+    if (pi < 0) return;
+    const pg = prev.gpus[pi];
+    const sameSample = g.sampled_s != null && g.sampled_s === pg.sampled_s;
+    const sameStep = running && g.memory.legion_seconds === pg.memory.legion_seconds;
+    r.links[gi].forEach((l, i) => {
+      const was = last.links[pi]?.[i];
+      if (!was || pg.links[i]?.kind !== g.links[i].kind) return;
+      if (sameSample) Object.assign(l, { tx: was.tx, rx: was.rx });
+      if (sameStep) Object.assign(l, { legion: was.legion, legionRx: was.legionRx, legionTx: was.legionTx });
+    });
+    if (sameStep && last.memory[pi]) r.memory[gi].legion = last.memory[pi].legion;
+  });
+  const e = cur.engine;
+  const p = prev.engine;
+  const modelSteps = (s) => s.prefill.steps + s.decode.steps + s.draft.steps;
+  if (running && modelSteps(e) === modelSteps(p)) r.expertStreamGbS = last.expertStreamGbS;
+  if (running && e.spec.steps === p.spec.steps) {
+    r.acceptedPerStep = last.acceptedPerStep;
+    r.draftedPerStep = last.draftedPerStep;
+    r.acceptRate = last.acceptRate;
+  }
+  if (e.steps === p.steps) r.stepUs = last.stepUs;
+  return r;
+}
+
+/** The decode rate looks back at least this far (seconds of server time). */
+export const DECODE_WINDOW_S = 1;
+
+/** Generated tokens per second of wall time, from one landing of tokens to another at least
+ *  DECODE_WINDOW_S later: a step's tokens land together, and next to a long prompt a step takes
+ *  seconds, so tokens per interval read 0 or a spike (DecodeRate in src/dashboard/ui.rs). */
+export class DecodeRate {
+  landed = []; // [uptime, generated]; empty after attaching inside a step
+  seen = 0;
+  tokS = 0;
+  update(s, first) {
+    const now = s.uptime_s;
+    const n = s.engine.generated_tokens;
+    const was = this.seen;
+    this.seen = n;
+    if (first || n < was) this.landed = [];
+    if (!first && n > was) {
+      this.landed.push([now, n]);
+      while (this.landed.length > 2 && now - this.landed[1][0] >= DECODE_WINDOW_S) this.landed.shift();
+    } else if (s.engine.decoding === 0) this.landed = [[now, n]];
+    if (!this.landed.length) {
+      this.tokS = 0;
+      return;
+    }
+    const [t0, n0] = this.landed[0];
+    const [t1, n1] = this.landed[this.landed.length - 1];
+    const seconds = Math.max(t1 - t0, now - t1);
+    this.tokS = n1 > n0 && seconds > 0 ? (n1 - n0) / seconds : 0;
+  }
 }
 
 /** Prefill tokens over the engine's prefill time: a long prompt lands one chunk per step, so
@@ -200,6 +271,7 @@ export class Dash {
   snap = null;
   rates = null;
   prefill = new PrefillRate();
+  decode = new DecodeRate();
   anchor = null;
   history = [];
   peaks = new Map();
@@ -227,7 +299,7 @@ export class Dash {
     }
     const now = snap.uptime_s;
     if (this.snap) {
-      const r = ratesBetween(this.snap, snap);
+      const r = ratesAfter(this.rates, this.snap, snap);
       snap.gpus.forEach((g, gi) => {
         r.links[gi].forEach((l, i) => {
           this.hold(`rx:${gpuKey(g)}:${i}`, l.rx, now);
@@ -249,10 +321,11 @@ export class Dash {
         this.hold("netTx", r.network.legionTx, now);
         this.sample.lk.network = (r.network.legionRx ?? 0) + (r.network.legionTx ?? 0);
       }
-      this.hold("decode", r.decodeTokS, now);
       this.rates = r;
     }
     this.prefill.update(snap, this.snap === null);
+    this.decode.update(snap, this.snap === null);
+    if (this.snap) this.hold("decode", this.decode.tokS, now);
     this.hold("prefill", this.prefill.tokS, now);
     for (const g of snap.gpus) {
       this.hold(`sm:${gpuKey(g)}`, g.sm_busy_pct, now);

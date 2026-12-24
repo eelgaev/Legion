@@ -20,9 +20,11 @@ fn a_prompt_keeps_its_rows_to_its_end_within_the_budget() {
     assert!(!fits(1 << 20, (1 << 20) - 393_217, w, budget));
     // Nothing free: nothing kept.
     assert!(!fits(8_253, 0, w, stash_budget(0)));
-    // The floor: never below 4 GiB free after the stash.
+    // The floor: never below 4 GiB free after the stash, so just above it less than an eighth.
     assert_eq!(stash_budget(4 << 30), 0);
-    assert_eq!(stash_budget(5 << 30), 1 << 30);
+    assert_eq!(stash_budget((4 << 30) + (256 << 20)), 256 << 20);
+    // From 4 / 7 GiB above the floor on, an eighth is the smaller one.
+    assert_eq!(stash_budget(5 << 30), 640 << 20);
     assert_eq!(stash_budget(40 << 30), 5 << 30);
 }
 

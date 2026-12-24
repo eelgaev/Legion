@@ -21,16 +21,23 @@ pub(super) struct Vector {
     digest: [u8; 32],
     scale: f32,
     default_on: bool,
+    /// It is in the weights (`--control-vector-override`): every sequence runs with it.
+    fixed: bool,
 }
 
 impl Vector {
-    pub(super) fn new(v: &ControlVector) -> Self {
+    pub(super) fn new(v: &ControlVector, fixed: bool) -> Self {
         let mut h = Sha256::new();
+        // Changed weights round otherwise than the op: no cache of one serves the other.
+        if fixed {
+            h.update(b"weights");
+        }
         v.identity(|b| h.update(b));
         Self {
             digest: h.finish(),
             scale: v.scale,
-            default_on: v.default_on,
+            default_on: v.default_on || fixed,
+            fixed,
         }
     }
 
@@ -46,7 +53,11 @@ impl Vector {
         let d = h.finish();
         let salt =
             std::array::from_fn(|i| u32::from_le_bytes(std::array::from_fn(|j| d[4 * i + j])));
-        Steering { coef, salt }
+        Steering {
+            // (Nothing left to do in a step.)
+            coef: if self.fixed { 0.0 } else { coef },
+            salt: Some(salt),
+        }
     }
 }
 
@@ -54,6 +65,7 @@ impl Vector {
 pub(super) fn describe(
     path: &std::path::Path,
     v: &ControlVector,
+    fixed: bool,
 ) -> crate::engine::model_meta::ControlVector {
     let mut layers = v.layers();
     let first = layers.next().unwrap_or(0);
@@ -62,9 +74,37 @@ pub(super) fn describe(
         mode: v.mode.name().into(),
         // The shortest decimal of the F32, not its F64 widening (0.8, not 0.800000011920929).
         scale: v.scale.to_string().parse().unwrap_or(f64::from(v.scale)),
-        default: if v.default_on { "on" } else { "off" }.into(),
+        default: if v.default_on || fixed { "on" } else { "off" }.into(),
         layers: [first, layers.last().unwrap_or(first)],
+        fixed,
     }
+}
+
+/// `--control-vector-override`: reads the vector `o` names and makes the change to `gguf`'s
+/// weights ([`crate::model::core::cvec::weights`]).
+pub(super) fn override_weights(
+    gguf: &mut crate::gguf::GgufFile,
+    o: &crate::model::core::cvec::Options,
+    fp16: crate::weights::Fp16Load,
+) -> Result<ControlVector, String> {
+    use crate::model::core::cvec::weights;
+    let hp = crate::model::core::Hparams::from_gguf(gguf).map_err(|e| e.to_string())?;
+    weights::check_arch(&hp)?;
+    let v = ControlVector::open(o, &hp, hp.arch.name())?;
+    let done = weights::change_weights(gguf, &hp, &v, fp16)?;
+    let mib = |b: u64| b as f64 / (1u64 << 20) as f64;
+    tracing::info!(
+        file = %crate::engine::model_meta::file_name(&o.path).unwrap_or_default(),
+        scale = v.scale,
+        layers = ?v.layers().collect::<Vec<_>>(),
+        rank = v.rank(),
+        matrices = done.matrices,
+        mib_before = mib(done.bytes_before),
+        mib_after = mib(done.bytes_after),
+        "control vector applied to the weights in memory: every reply is steered, no file is \
+         changed"
+    );
+    Ok(v)
 }
 
 /// The setting `ask` (the request's `control_vector`) gives with vector `v` loaded, or why it
@@ -84,6 +124,12 @@ pub(super) fn resolve(
         ),
     };
     match v {
+        Some(v) if v.fixed && ask.is_some_and(|x| x != 1.0) => Err(
+            "control_vector: the server's control vector is part of the weights \
+             (--control-vector-override) and cannot be turned off or scaled per request; leave \
+             the field out or send true"
+                .into(),
+        ),
         Some(v) => {
             let s = v.steering(ask);
             if !s.coef.is_finite() {
@@ -115,7 +161,8 @@ impl super::Worker {
 pub(super) struct Steering {
     /// What its tokens are steered with ([`crate::model::core::Executor::set_steer`]); 0: nothing.
     pub(super) coef: f32,
-    salt: [u32; 8],
+    /// What sets its cache keys apart; `None`: the plain model's.
+    salt: Option<[u32; 8]>,
 }
 
 impl Steering {
@@ -123,8 +170,8 @@ impl Steering {
     /// when not steered. Each token maps to one above any vocabulary (as an image's stand-ins,
     /// `vision::image_key`), different tokens to different ones.
     fn salt(&self, key: &mut [u32]) {
-        if self.coef != 0.0 {
-            for (k, s) in key.iter_mut().zip(self.salt) {
+        if let Some(salt) = self.salt {
+            for (k, s) in key.iter_mut().zip(salt) {
                 *k = 0x8000_0000 | (*k ^ s);
             }
         }
@@ -133,7 +180,7 @@ impl Steering {
     /// The cache key of `prompt`, whose images gave it `key` (`None`: no images); `None` when it
     /// is the prompt itself.
     pub(super) fn key(&self, prompt: &[u32], key: Option<Vec<u32>>) -> Option<Vec<u32>> {
-        if self.coef == 0.0 {
+        if self.salt.is_none() {
             return key;
         }
         let mut key = key.unwrap_or_else(|| prompt.to_vec());

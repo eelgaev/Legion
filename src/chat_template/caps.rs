@@ -59,6 +59,8 @@ pub struct Effort {
     /// A request can turn thinking off: `none_value` is the template's `off` / `none`, or
     /// `enable_thinking: false` changes the render.
     pub turns_off: bool,
+    /// `enable_thinking: false` alone changes the render: the template's off needs no effort.
+    pub switches: bool,
     /// The template reads `reasoning_effort` / `reasoning_strength` / `enable_thinking`.
     pub reads_effort: bool,
     pub reads_strength: bool,
@@ -290,6 +292,7 @@ fn probe_effort(t: &ChatTemplate, caps: &mut Caps) {
         None
     };
     e.turns_off = switches;
+    e.switches = switches;
     if !caps.supports_reasoning_effort {
         return;
     }
