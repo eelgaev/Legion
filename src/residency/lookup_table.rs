@@ -17,7 +17,7 @@
 //!   rows hit most so far (the hot set, counted per row as the cache serves, whatever a row
 //!   index means: token n-grams or Engram hashes), and the rest replaces by CLOCK with a small
 //!   use counter, so rows read once cannot push out rows read again. A pool of I/O threads keeps up to
-//!   `--ngram-inflight` reads in flight, with each batch's pages deduplicated and sorted. Small
+//!   `--ngram-inflight` reads in flight, with each batch's pages deduplicated and sorted (a big one's: [`spread`]). Small
 //!   batches (a decode step's or a draft's rows, up to `--ngram-aio-max` pages) go out as Linux
 //!   AIO from the asking thread instead ([`aio`]): no thread to wake per read. With
 //!   `--ngram-keep-awake-ms`, a helper thread keeps the SSD out of its power-saving states while
@@ -1665,6 +1665,23 @@ fn read_twice() -> bool {
     std::env::var_os("LEGION_DEBUG_NGRAM_TWICE").is_some_and(|v| v == "1")
 }
 
+/// `sorted` cut into `runs` stretches of one length (the last ones shorter or none), one item of
+/// each in turn. Reads in flight together then lie all over the table instead of side by side:
+/// on a DGX Spark's NVMe disk 97,000 random 4 KiB reads at depth 256 came at 310-540K/s in file
+/// order and at 580-700K/s this way or shuffled (#1456).
+fn spread<T>(sorted: Vec<T>, runs: usize) -> Vec<T> {
+    let len = sorted.len().div_ceil(runs.max(1)).max(1);
+    let mut items: Vec<(usize, T)> = sorted.into_iter().enumerate().collect();
+    items.sort_by_key(|&(i, _)| i % len);
+    items.into_iter().map(|(_, t)| t).collect()
+}
+
+/// `LEGION_DEBUG_NGRAM_FILE_ORDER=1`: big batches' reads go out in file order, the way before
+/// #1456's [`spread`] (for A/B runs only; the same bytes either way).
+fn file_order() -> bool {
+    std::env::var_os("LEGION_DEBUG_NGRAM_FILE_ORDER").is_some_and(|v| v == "1")
+}
+
 /// `LEGION_DEBUG_NGRAM_FIFO=1`: the direct tier's I/O threads take every read in asking order,
 /// prefetches' and fetches' alike (the old queue; for A/B runs only).
 fn fifo_queue() -> bool {
@@ -1685,6 +1702,9 @@ struct Direct {
     fifo: bool,
     /// Not [`read_twice`], read at open.
     once: bool,
+    /// Big batches read all over the table at once ([`spread`]): on a disk known not to be
+    /// rotational, and not with [`file_order`]. A disk of unknown kind keeps the file order.
+    spread: bool,
     /// Asked for the rows the cache misses instead of reading them ([`LookupTable::set_peer`]).
     peer: std::sync::OnceLock<Arc<dyn PeerRows>>,
 }
@@ -1908,6 +1928,7 @@ impl Direct {
             keep_awake,
             fifo: fifo_queue(),
             once: !read_twice(),
+            spread: !file_order() && parts.files.iter().all(|p| is_rotational(p) == Some(false)),
             peer: std::sync::OnceLock::new(),
         })
     }
@@ -1943,6 +1964,9 @@ impl Direct {
         }
         let mut pages: Vec<_> = by_page.into_iter().collect();
         pages.sort_unstable_by_key(|(p, _)| *p);
+        if self.spread && pages.len() > self.workers.len() {
+            pages = spread(pages, self.workers.len());
+        }
         // A peer reads the misses (never for another peer: that rank asked this one), a batch
         // AIO takes (a decode step's few pages) too unless `small_to_peer` is off.
         let small = self.aio.is_some() && pages.len() <= self.aio_max && !small_to_peer();

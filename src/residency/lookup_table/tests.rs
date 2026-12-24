@@ -1467,3 +1467,43 @@ fn a_chunks_rows_are_read_once_for_both_ranks() {
     t.flying.lock().unwrap().push(ahead);
     assert!(t.read_for_peer(&picks, true).unwrap() == expect);
 }
+
+/// #1456: a big batch's pages go out one of each stretch of the table in turn, every page once;
+/// the rows are the file's.
+#[test]
+fn big_batches_read_all_over_the_table() {
+    assert_eq!(spread((0..10).collect(), 3), [0, 4, 8, 1, 5, 9, 2, 6, 3, 7]);
+    assert_eq!(spread((0..3).collect(), 8), [0, 1, 2]);
+    assert!(spread(Vec::<u32>::new(), 4).is_empty());
+    let mut all = spread((0..97_001).collect::<Vec<u32>>(), 256);
+    all.sort_unstable();
+    assert!(all.into_iter().eq(0..97_001));
+
+    let base = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"));
+    std::fs::create_dir_all(&base).unwrap();
+    let dir = tempfile::tempdir_in(&base).unwrap();
+    let (file, rows) = table(dir.path(), 20_000);
+    let opts = TableOptions {
+        io: TableIo::Direct,
+        ram_cache_bytes: Some(0),
+        inflight: 8,
+        aio_max: 0,
+        ..TableOptions::default()
+    };
+    let mut t = LookupTable::open(file, &opts, None).unwrap();
+    let picks: Vec<u32> = (0..4000u32).map(|i| i * 7919 % 20_000).collect();
+    let expect = want(&rows, &picks);
+    let mut reads = Vec::new();
+    for on in [false, true] {
+        let Tier::Direct(d) = &mut t.tier else {
+            panic!("a direct table");
+        };
+        d.spread = on;
+        let before = t.stats().reads;
+        assert!(t.fetch(&picks).unwrap() == expect, "spread {on}");
+        reads.push(t.stats().reads - before);
+    }
+    assert!(reads[0] > 8 && reads[0] == reads[1], "{reads:?}");
+}
