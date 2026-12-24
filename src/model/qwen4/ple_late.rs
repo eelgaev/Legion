@@ -32,23 +32,6 @@ pub(crate) fn on() -> bool {
     ON.load(Ordering::Relaxed)
 }
 
-/// Whether late rows go to the device through pinned memory ([`set_ple_late_pinned`]).
-static PINNED: AtomicBool = AtomicBool::new(true);
-
-/// Whether a step's late n-gram rows are copied to the device through pinned host memory (on by
-/// default) or straight from the vector they were gathered in (`legion serve
-/// --no-ple-late-pinned`, for comparisons). The same bytes either way. On a GB10 one copy in five
-/// of ~70 KB out of pageable memory took 0.05-3.8 ms instead of ~6 us (#1456), with the GPU
-/// waiting for it; reads back had the same stall (#506).
-pub fn set_ple_late_pinned(on: bool) {
-    PINNED.store(on, Ordering::Relaxed);
-}
-
-/// See [`set_ple_late_pinned`].
-pub(crate) fn pinned() -> bool {
-    PINNED.load(Ordering::Relaxed)
-}
-
 /// The n-gram rows a fill left to its step's compute, and their reads if the fill issued them.
 pub(crate) struct LateRows {
     pub(crate) rows: Vec<i32>,

@@ -91,15 +91,9 @@ impl Executor {
             decode,
             mixed,
             backend,
-            bounce_small,
             ..
         } = &mut self.stages[s];
         let kept = super::kept_in(decode, mixed, shape).expect("prepared");
-        // Pinned host memory the rows go to the device through (#1456); nothing else uses it
-        // until the step's outputs are read.
-        let via = (late_rows.is_some() && crate::model::qwen4::ple_late_pinned())
-            .then(|| super::bounce_for(bounce_small, backend, super::BOUNCE_MIN_BYTES))
-            .flatten();
         // The n-gram rows the fill left: read while the first layer computes.
         let took = std::cell::Cell::new(std::time::Duration::ZERO);
         let took_ref = &took;
@@ -111,7 +105,7 @@ impl Executor {
             (t, move || {
                 if let Some(rows) = rows.take() {
                     let t0 = std::time::Instant::now();
-                    model.write_ple(t, rows, via);
+                    model.write_ple(t, rows);
                     took_ref.set(t0.elapsed());
                 }
             })
