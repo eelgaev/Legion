@@ -706,6 +706,7 @@
     & > header { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px 24px; }
     & h3 { margin: 0; font-size: 1.35rem; overflow-wrap: anywhere; }
     & header p { margin: 4px 0 0; }
+    & .build { margin-top: 8px; font: 600 1rem var(--mono); & span { margin-left: 8px; font-weight: 400; font-size: 0.88rem; } }
     & .setup { display: flex; flex-wrap: wrap; gap: 6px; margin: 12px 0 0; }
     & .tag { font-size: 0.8rem; white-space: normal; overflow-wrap: anywhere; }
     & .about { max-width: 70ch; margin: 12px 0 0; white-space: pre-line; overflow-wrap: anywhere; }
@@ -737,7 +738,6 @@
     & dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 20px; margin: 0 0 14px; font-size: 0.95rem; }
     & dt { color: var(--muted); }
     & dd { margin: 0; overflow-wrap: anywhere; }
-    & .when { margin: 6px 0 0; }
   }
 
   @media (max-width: 700px) {

@@ -715,10 +715,14 @@ def card(s, view, pics):
     compare = f'          <p class="compare"><a href="{esc(s["comparison"])}">Comparison with other engines</a></p>\n' \
         if s.get("comparison") else ""
     data = " ".join(f'data-{k}="{esc(v)}"' for k, v in facets(s).items())
+    commit = s["software"]["legion"]
     half = " half" if len({r["prompts"] for r in s["result"]}) == 1 else ""
     return f"""        <article class="result{half}" {data}>
           <header>
-            <div><h3>{esc(name)}</h3>{f'<p class="muted small">{esc(sub)}</p>' if sub else ""}</div>
+            <div>
+              <h3>{esc(name)}</h3>{f'<p class="muted small">{esc(sub)}</p>' if sub else ""}
+              <p class="build">Legion <a href="{REPO}/commit/{esc(commit)}" title="This commit on GitHub">{esc(commit[:8])}</a> <span class="muted">{s["date"].isoformat()}</span></p>
+            </div>
             <div class="by">{person(s["by"], pics)}</div>
           </header>
           <p class="setup">{tags}</p>
@@ -729,7 +733,6 @@ def card(s, view, pics):
             <dl>{dl}</dl>
             <div class="command"><pre><code>{esc(s["command"])}</code></pre><button type="button" class="copy" hidden>Copy</button></div>
           </details>
-          <p class="when muted small">{s["date"].isoformat()} · Legion {esc(s["software"]["legion"])}</p>
         </article>
 """
 
@@ -980,6 +983,7 @@ def self_test():
             want(re.search(r'<a href="' + re.escape(REPO) + r'/blob/main/[^"]*\.md">Comparison with other engines</a>', text), "no comparison link")
             want('class="sample"' in text and "noindex" in text, "samples without the sample line")
             want('href="../benchmarks/" aria-current="page"' in text, "the page is not marked in its own menu")
+            want(text.count(f'<p class="build">Legion <a href="{REPO}/commit/') == len(samples), "a result without a link to its commit")
             want("measured by the project" in text and 'class="initials"' in text and "people/eelgaev.png" in text,
                  "pictures, initials or the project's mark")
             want("{{" not in text, "a placeholder is left")
