@@ -50,6 +50,9 @@ pub struct Switches {
     /// The MoE router of 4-16 tokens on Legion's kernel on compute capability 8.x too
     /// ([`crate::model::dense_mv::set_wide_ada`]; off by default).
     pub router_wide_mv: Option<bool>,
+    /// `--hc-fp8`'s mixers of this many to 16 tokens on the tensor cores ([`crate::model::qwen4::hc_fp8::set_mma`];
+    /// off by default).
+    pub hc_fp8_mma: Option<i64>,
     /// How long the ranks of one process poll for each other's messages before they sleep, in
     /// microseconds ([`crate::node::local::set_spin_us`]; 200 by default).
     pub tp_link_spin_us: Option<u64>,
@@ -783,6 +786,9 @@ impl Switches {
             crate::model::nvfp4_mm::set_ada_prefetch,
         );
         set(self.router_wide_mv, crate::model::dense_mv::set_wide_ada);
+        if let Some(from) = self.hc_fp8_mma {
+            qwen4::hc_fp8::set_mma(from);
+        }
         if let Some(us) = self.tp_link_spin_us {
             crate::node::local::set_spin_us(us);
         }

@@ -18,6 +18,7 @@ mod fp8_sliced_bench;
 mod gdn_bench;
 mod gguf;
 mod hc_down_bench;
+mod hc_fp8_bench;
 mod hc_lazy_bench;
 mod hc_mix_bench;
 mod hc_mv1_check;
@@ -182,6 +183,9 @@ enum Command {
     /// Check and time qwen4exp's hyper-connection mixer op in its kernel variants (development).
     #[command(hide = true)]
     HcMixBench(hc_mix_bench::HcMixBenchArgs),
+    /// Times --hc-fp8's mixer kernels against --hc-fp8-mma's on one GPU (#1467).
+    #[command(hide = true)]
+    HcFp8Bench(hc_fp8_bench::HcFp8BenchArgs),
     /// Time the FP8 matmuls of decode and verify steps by kernel, with a bits check (development).
     #[command(hide = true)]
     Fp8GemvBench(fp8_gemv_bench::Fp8GemvBenchArgs),
@@ -364,6 +368,7 @@ async fn run(cli: Cli, numa: Option<legion::hw::numa_bind::Placement>) -> anyhow
         Command::QSmallMBench(args) => q_small_m_bench::run(args),
         Command::Q8HeadBench(args) => q8_head_bench::run(args),
         Command::HcMixBench(args) => hc_mix_bench::run(args),
+        Command::HcFp8Bench(args) => hc_fp8_bench::run(args),
         Command::HcDownBench(args) => hc_down_bench::run(args),
         Command::Fp8GemvBench(args) => fp8_gemv_bench::run(args),
         Command::PairSumBench(args) => pair_sum_bench::run(args),

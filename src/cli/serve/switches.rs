@@ -122,6 +122,21 @@ pub(in crate::cli) struct SwitchArgs {
     /// output. Off by default: not measured yet (`legion dense-mv-bench`).
     #[arg(long, help_heading = HEADING)]
     router_wide_mv: bool,
+    /// With --hc-fp8, CUDA, compute capability 8.0+: the hyper-connection mixers of steps of
+    /// TOKENS (5 without a value) to 16 tokens (verify steps, several users) on tensor-core kernels that hold a whole matrix in flight.
+    /// Steps of 9-16 tokens then read the FP8 copies too, not the BF16 matrices. Their activations
+    /// are rounded to BF16 and the sums round in another order, so greedy text can differ from
+    /// --hc-fp8's alone. Off by default: not measured yet (`legion hc-fp8-bench`).
+    #[arg(
+        long,
+        help_heading = HEADING,
+        value_name = "TOKENS",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "5",
+        value_parser = clap::value_parser!(u8).range(1..=16)
+    )]
+    hc_fp8_mma: Option<u8>,
     /// With --tp 2 and one rank per GPU: how long the second GPU's thread polls for its next step
     /// before it sleeps, in microseconds. Longer keeps a core busy between steps and saves waking
     /// it, which can be slow on a virtual machine. The same output.
@@ -2042,6 +2057,7 @@ impl SwitchArgs {
             ada_prompt: self.ada_prompt_kernels.then_some(true),
             nvfp4_ada_prefetch: self.no_nvfp4_ada_prefetch.then_some(false),
             router_wide_mv: self.router_wide_mv.then_some(true),
+            hc_fp8_mma: self.hc_fp8_mma.map(i64::from),
             tp_link_spin_us: self.tp_link_spin_us.map(u64::from),
             gdn: self.gdn_ggml.then_some(false),
             gdn_decode: self.gdn_decode_ggml.then_some(false),
