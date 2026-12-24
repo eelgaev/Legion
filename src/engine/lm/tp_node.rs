@@ -214,15 +214,18 @@ pub(super) fn check_config(cfg: &LmConfig) -> Result<(), LoadError> {
         return no("--node-rank");
     }
     if cfg.tp_pair.is_some() {
-        // Of the drafter models, NemoChonk's DFlash runs on rank 0 alone, as over machines
+        // Of the drafter models, NemoChonk's and Flash-Next's DFlash run on rank 0 alone, as over machines
         // ([`rank0_drafting`], #1439); it is untried with the other architectures' pairs.
         if cfg.spec.enabled()
             && !super::drafts_with_mtp_head(&cfg.spec)
             && !(cfg.spec.kind == crate::spec::SpecKind::Dflash
                 && drafts_on_rank0(cfg)
-                && super::tp_pair::is_arch(cfg, &[crate::model::nemochonk::ARCH]))
+                && (super::tp_pair::is_arch(cfg, &[crate::model::nemochonk::ARCH])
+                    || super::tp_pair::flash_next_checkpoint(&cfg.model_path)))
         {
-            return no("speculative decoding other than --spec mtp (NemoChonk: mtp|dflash)");
+            return no(
+                "speculative decoding other than --spec mtp (NemoChonk, Flash-Next: mtp|dflash)",
+            );
         }
     } else if cfg.spec.enabled() && !super::drafts_with_mtp_head(&cfg.spec) && !drafts_on_rank0(cfg)
     {

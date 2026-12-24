@@ -2466,8 +2466,11 @@ impl Model {
 
     /// Reads the per-layer n-gram table's rows through `table` (opened on
     /// [`Self::ngram_table_info`]) instead of the weights' host memory.
-    pub fn set_ngram_table(&mut self, table: crate::residency::lookup_table::LookupTable) {
-        self.ngram = Some(std::sync::Arc::new(table));
+    pub fn set_ngram_table(
+        &mut self,
+        table: impl Into<std::sync::Arc<crate::residency::lookup_table::LookupTable>>,
+    ) {
+        self.ngram = Some(table.into());
     }
 
     /// [`Self::ngram_table`], shared: tensor parallelism's rows connection reads it for the

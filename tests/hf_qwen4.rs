@@ -31,6 +31,9 @@ use legion::residency::lookup_table::{self, LookupTable, TableIo, TableOptions};
 use legion::weights::Weights;
 use serde_json::json;
 
+#[path = "hf_qwen4/tests.rs"]
+mod tests;
+
 const EMBD: usize = 64;
 const HC: usize = 4;
 const HC_RANK: usize = 32;
@@ -161,7 +164,7 @@ const MTP_BLOCK: usize = 32;
 
 /// The checkpoint's tensors; the MTP head's routed experts block-scaled FP8 (`fp8_mtp`), else
 /// the same values dequantized, F32.
-fn tensors(fp8_mtp: bool) -> Ckpt {
+fn tensors<const FF: usize>(fp8_mtp: bool) -> Ckpt {
     let mut main: Vec<T> = Vec::new();
     let mut seed = 0;
     let mut next = || {
@@ -589,19 +592,19 @@ fn checkpoint(dir: &Path, order: [usize; PARTS]) -> Ckpt {
 
 /// [`checkpoint`] with the MTP head's routed experts FP8 (`fp8_mtp`) or F32.
 fn checkpoint_with(dir: &Path, order: [usize; PARTS], fp8_mtp: bool) -> Ckpt {
-    checkpoint_split(dir, order, fp8_mtp, None)
+    checkpoint_split::<FF>(dir, order, fp8_mtp, None)
 }
 
 /// [`checkpoint_with`] with the FP8 file's tensors (the table's scale, the shards in file order,
 /// the MTP experts) split over two files after the first `split` of them (Qwen4-35B-A3B's
 /// checkpoint spreads its shards over five), when given.
-fn checkpoint_split(
+fn checkpoint_split<const FF: usize>(
     dir: &Path,
     order: [usize; PARTS],
     fp8_mtp: bool,
     split: Option<usize>,
 ) -> Ckpt {
-    let mut c = tensors(fp8_mtp);
+    let mut c = tensors::<FF>(fp8_mtp);
     let mut ple: Vec<T> = Vec::new();
     let mut shards: Vec<Option<T>> = c.ple.drain(1..).map(Some).collect();
     ple.push(c.ple.pop().unwrap());
@@ -933,7 +936,7 @@ fn nvfp4_qwen4_runs_the_same_with_the_shards_over_two_files() {
     let dir = tempfile::tempdir().unwrap();
     // The scale and shards 2 and 0 in the first file, shards 3 and 1 (and the MTP experts) in
     // the second.
-    checkpoint_split(dir.path(), SHUFFLED, true, Some(3));
+    checkpoint_split::<FF>(dir.path(), SHUFFLED, true, Some(3));
     let g = GgufFile::open(dir.path()).unwrap();
     assert!(ngram_table_gathered(&g));
     assert_eq!(

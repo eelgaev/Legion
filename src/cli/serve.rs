@@ -1176,7 +1176,7 @@ impl ModelArgs {
     /// Whether graphs run as stage graphs (`--stage-graphs`, on by default since #849): not
     /// turned off with `--no-stage-graphs`, and on one GPU per model part. Tensor parallelism's
     /// meta backend runs ggml's graphs itself (they would run without CUDA graphs at all), and
-    /// the spinning exchanges must not wait behind a capture. The two ranks of a NemoChonk model
+    /// the spinning exchanges must not wait behind a capture. The two ranks of some models
     /// ([`Self::pair_graphs`]) have them: each GPU runs an executor of its own, and a sum of
     /// theirs only waits for work the other GPU has queued already.
     pub(super) fn stage_graphs(&self) -> bool {
@@ -1186,18 +1186,19 @@ impl ModelArgs {
             && !self.pair_tp
     }
 
-    /// Whether `--tp 2` runs the model as two ranks with stage graphs: NemoChonk (#1439). The
-    /// other architectures' ranks keep ggml's own CUDA graphs, as before.
+    /// Whether `--tp 2` runs the model as two ranks with stage graphs: NemoChonk (#1439) and a
+    /// Qwen3.8-Flash-Next checkpoint (#1467). The other architectures' ranks keep ggml's own CUDA graphs, as before.
     fn pair_graphs(&self) -> bool {
-        self.tp == 2
-            && self
-                .resolve_model()
-                .ok()
-                .filter(|p| p.is_file())
-                .and_then(|p| legion::gguf::GgufFile::open(p).ok())
-                .is_some_and(|g| {
+        let nemochonk = |p: &std::path::Path| {
+            p.is_file()
+                && legion::gguf::GgufFile::open(p).is_ok_and(|g| {
                     g.architecture().as_deref() == Some(legion::model::nemochonk::ARCH)
                 })
+        };
+        self.tp == 2
+            && self.resolve_model().is_ok_and(|p| {
+                nemochonk(&p) || legion::engine::lm::tp_pair::flash_next_checkpoint(&p)
+            })
     }
 
     /// The switches `legion serve` applies: the flags' ([`switches::SwitchArgs::switches`]),

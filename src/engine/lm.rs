@@ -1071,12 +1071,11 @@ fn hf_options(cfg: &LmConfig) -> crate::hf::OpenOptions {
 
 /// `--dense-fp8` runs on one device per layer, or under tensor parallelism over machines
 /// (`--tp-rank`, #1183), where each rank copies its share of the weights with the whole rows'
-/// scales ([`crate::tp_net::shard::qwen4::copy_piece`]). Not over one machine's GPUs: `--tp`'s
-/// meta device splits weights by its own rules, which would cut the copies' rows from their
-/// per-row scales, and `--tp-per-gpu` (the same shares in one process) is untried with them.
+/// scales ([`crate::tp_net::shard::qwen4::copy_piece`]), or `--tp-per-gpu` (the same shares in
+/// one process, #1467), whose check says for which models. Not on `--tp`'s meta device: it
+/// splits weights by its own rules, which would cut the copies' rows from their per-row scales.
 fn check_dense_fp8(cfg: &LmConfig) -> Result<(), String> {
-    // (A `--tp-per-gpu` rank loads with --tp 1 and its pair: `tp_pair::check` refuses first.)
-    if cfg.dense_fp8 && (cfg.tp > 1 || cfg.tp_pair.is_some()) {
+    if cfg.dense_fp8 && cfg.tp > 1 {
         return Err(
             "--dense-fp8 does not run under tensor parallelism over one machine's GPUs yet \
              (--tp; over machines, --tp-rank, it does)"
@@ -6274,7 +6273,10 @@ impl LmEngine {
             )?;
         }
         let ngram = if device.is_some() || ngram_gathered {
-            open_ngram_table(&mut model, &gguf, &layout, topo.as_ref(), &cfg.ngram)?
+            let pair = cfg.tp_pair.as_ref().map(|p| &*p.table);
+            tp_pair::one_table(pair, &mut model, |model| {
+                open_ngram_table(model, &gguf, &layout, topo.as_ref(), &cfg.ngram)
+            })?
         } else {
             None
         };
