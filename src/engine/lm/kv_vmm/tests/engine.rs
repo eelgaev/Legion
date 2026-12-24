@@ -260,6 +260,25 @@ async fn a_move_that_fails_on_one_rank_moves_nothing() {
     }
 }
 
+/// #1434 under `--tp 2` (#1472): the partly filled last block is copied on both ranks, so the last
+/// message can be edited again and again.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_ranks_copy_an_edited_chats_last_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("m.gguf");
+    tiny::write(&model, 5, 4096).unwrap();
+    let e = LmEngine::load(two_ranks(&model, None)).unwrap();
+    let chat = text('a', 300);
+    ask(&e, &chat, 1).await;
+    for message in [" And then?", " And before?"] {
+        let next = format!("{chat}{message}");
+        let (got, cached) = ask(&e, &next, 24).await;
+        assert_eq!(cached, 300, "{message}");
+        let fresh = LmEngine::load(two_ranks(&model, None)).unwrap();
+        assert_eq!(got, ask(&fresh, &next, 24).await.0, "{message}");
+    }
+}
+
 /// #1434: a long prompt sent again with its last part edited reads one step again, not all of
 /// it, with the steps (and so the output) of a run that saves nothing.
 #[tokio::test(flavor = "multi_thread")]

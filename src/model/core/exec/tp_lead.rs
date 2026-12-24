@@ -425,8 +425,8 @@ impl TpLead {
             .collect()
     }
 
-    /// [`Self::call`] for a change of the KV pools' blocks, which this rank makes only once the
-    /// others have. A pair's rank 1 that does not answer within [`KV_WAIT`] stops the pair, and
+    /// [`Self::call`] for a change of the KV pools' blocks or a lend for whole experts, which this
+    /// rank makes (or uses) only once the others have. A pair's rank 1 that does not answer within [`KV_WAIT`] stops the pair, and
     /// nothing asks it again.
     fn call_kv(&mut self, req: &Request) -> Result<(), ModelError> {
         self.failed()?;
@@ -436,7 +436,9 @@ impl TpLead {
         self.since_run += 1;
         l.call_within(req.clone(), KV_WAIT).map_err(|e| {
             if l.owed() > 0 {
-                sum.abort(format!("rank 1, at a change of the KV pools: {e}"));
+                sum.abort(format!(
+                    "rank 1, at a change of its KV pool or expert cache: {e}"
+                ));
             }
             err(format!("rank 1: {e}"))
         })?;
