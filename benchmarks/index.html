@@ -452,6 +452,108 @@
           <header>
             <div>
               <h3>2x L40S</h3><p class="muted small">virtual machine</p>
+              <p class="build">Legion <a href="https://github.com/eelgaev/Legion/commit/a2c8d6d9" title="This commit on GitHub">a2c8d6d9</a> <span class="muted">2026-12-24</span></p>
+            </div>
+            <div class="by"><a class="person" href="https://github.com/eelgaev"><img src="people/eelgaev.jpg" alt="" width="24" height="24" loading="lazy">eelgaev</a><small>measured by the project</small></div>
+          </header>
+          <p class="setup"><span class="tag on">DFlash</span> <span class="tag">--tp 2</span></p>
+          <p class="about">With these prompts, Muse repeats the prompt while thinking, so its drafter is right much more often than in a normal chat.</p>
+          <div class="tests">
+            <table>
+              <caption>Writing a story</caption>
+              <thead><tr><th>Test</th><th>Writes<small>tokens/s</small></th><th>Reads<small>tokens/s</small></th><th>First word<small>seconds</small></th></tr></thead>
+              <tbody>
+              <tr data-users="1" data-prompt="512" data-text="v1-prose" data-write="398">
+                <th scope="row">1 user<small>512-token prompt</small></th>
+                <td><b>398</b></td>
+                <td><b>2,043</b></td>
+                <td><b>0.25</b></td>
+              </tr>
+              <tr data-users="4" data-prompt="512" data-text="v1-prose" data-write="1036">
+                <th scope="row">4 users<small>512-token prompt</small></th>
+                <td><b>1,036</b><small>259 each</small></td>
+                <td><b>2,272</b></td>
+                <td><b>0.91</b></td>
+              </tr>
+              <tr data-users="16" data-prompt="512" data-text="v1-prose" data-write="1539">
+                <th scope="row">16 users<small>512-token prompt</small></th>
+                <td><b>1,539</b><small>96 each</small></td>
+                <td><b>2,254</b></td>
+                <td><b>3.7</b></td>
+              </tr>
+              <tr data-users="1" data-prompt="4096" data-text="v1-prose" data-write="180">
+                <th scope="row">1 user<small>4K-token prompt</small></th>
+                <td><b>180</b></td>
+                <td><b>2,518</b></td>
+                <td><b>1.6</b></td>
+              </tr>
+              <tr data-users="4" data-prompt="4096" data-text="v1-prose" data-write="763">
+                <th scope="row">4 users<small>4K-token prompt</small></th>
+                <td><b>763</b><small>191 each</small></td>
+                <td><b>2,504</b></td>
+                <td><b>6.5</b></td>
+              </tr>
+              <tr data-users="16" data-prompt="4096" data-text="v1-prose" data-write="950">
+                <th scope="row">16 users<small>4K-token prompt</small></th>
+                <td><b>950</b><small>59 each</small></td>
+                <td><b>2,247</b></td>
+                <td><b>29.1</b></td>
+              </tr>
+              </tbody>
+            </table>
+            <table>
+              <caption>Writing code</caption>
+              <thead><tr><th>Test</th><th>Writes<small>tokens/s</small></th><th>Reads<small>tokens/s</small></th><th>First word<small>seconds</small></th></tr></thead>
+              <tbody>
+              <tr data-users="1" data-prompt="512" data-text="v1-code" data-write="400">
+                <th scope="row">1 user<small>512-token prompt</small></th>
+                <td><b>400</b></td>
+                <td><b>2,028</b></td>
+                <td><b>0.25</b></td>
+              </tr>
+              <tr data-users="4" data-prompt="512" data-text="v1-code" data-write="1022">
+                <th scope="row">4 users<small>512-token prompt</small></th>
+                <td><b>1,022</b><small>256 each</small></td>
+                <td><b>2,255</b></td>
+                <td><b>0.91</b></td>
+              </tr>
+              <tr data-users="16" data-prompt="512" data-text="v1-code" data-write="1564">
+                <th scope="row">16 users<small>512-token prompt</small></th>
+                <td><b>1,564</b><small>98 each</small></td>
+                <td><b>2,270</b></td>
+                <td><b>3.6</b></td>
+              </tr>
+              <tr data-users="1" data-prompt="4096" data-text="v1-code" data-write="243">
+                <th scope="row">1 user<small>4K-token prompt</small></th>
+                <td><b>243</b></td>
+                <td><b>2,481</b></td>
+                <td><b>1.6</b></td>
+              </tr>
+              <tr data-users="4" data-prompt="4096" data-text="v1-code" data-write="762">
+                <th scope="row">4 users<small>4K-token prompt</small></th>
+                <td><b>762</b><small>190 each</small></td>
+                <td><b>2,482</b></td>
+                <td><b>6.6</b></td>
+              </tr>
+              <tr data-users="16" data-prompt="4096" data-text="v1-code" data-write="1153">
+                <th scope="row">16 users<small>4K-token prompt</small></th>
+                <td><b>1,153</b><small>72 each</small></td>
+                <td><b>2,189</b></td>
+                <td><b>29.9</b></td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <details><summary>Machine, versions and command</summary>
+            <p><strong>Muse-Glimmer-1.5-30B UD-Q4_K_XL on 2x L40S</strong></p>
+            <dl><dt>Model</dt><dd><a href="https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/blob/main/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf" rel="nofollow noopener">Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf</a></dd><dt>Drafter</dt><dd><a href="https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/blob/main/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf" rel="nofollow noopener">dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf</a>, unsloth/Muse-Glimmer-1.5-30B-GGUF</dd><dt>Machine</dt><dd>2x L40S, Red Hat KVM, Red Hat Enterprise Linux</dd><dt>GPU</dt><dd>2x NVIDIA L40S, 45 GB, 350 W limit</dd><dt>CPU</dt><dd>Intel Xeon Gold 6448Y, 1 socket, 56 cores</dd><dt>RAM</dt><dd>128 GB, RAM</dd><dt>GPU to GPU</dt><dd>The cards can&#x27;t read each other&#x27;s memory. What they share goes through the computer&#x27;s own memory.</dd><dt>GPU to CPU</dt><dd>PCIe 4.0 x16, HMM</dd><dt>Software</dt><dd>Legion a2c8d6d9, Arch Linux, kernel 7.3.9, x86_64, driver 620.85.02, CUDA 13.5, driver supports CUDA 13.5, in a virtual machine</dd><dt>Replies</dt><dd>256 tokens; 1K for 16 users with a 4K-token prompt</dd><dt>Texts</dt><dd>v1-code, v1-prose</dd><dt>Runs</dt><dd>each number is the middle of 3</dd></dl>
+            <div class="command"><pre><code>legion serve --model Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf --tp 2 --spec dflash --spec-draft dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --max-seqs 16 --ctx-size 65536 --prefix-cache-states 0 --spec-gate-cost-model off --device cuda</code></pre><button type="button" class="copy" hidden>Copy</button></div>
+          </details>
+        </article>
+        <article class="result" data-model="Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf" data-machine="2x L40S" data-vendor="">
+          <header>
+            <div>
+              <h3>2x L40S</h3><p class="muted small">virtual machine</p>
               <p class="build">Legion <a href="https://github.com/eelgaev/Legion/commit/5f34c374" title="This commit on GitHub">5f34c374</a> <span class="muted">2026-12-24</span></p>
             </div>
             <div class="by"><a class="person" href="https://github.com/eelgaev"><img src="people/eelgaev.jpg" alt="" width="24" height="24" loading="lazy">eelgaev</a><small>measured by the project</small></div>
