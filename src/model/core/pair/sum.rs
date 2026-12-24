@@ -101,6 +101,9 @@ pub struct PairSum {
     /// Rank 0's next step fails (tests).
     #[cfg(test)]
     pub(crate) fail_step: std::sync::atomic::AtomicBool,
+    /// Per rank: its next KV block copy fails (tests).
+    #[cfg(test)]
+    pub(crate) fail_copy: [std::sync::atomic::AtomicBool; 2],
 }
 
 // SAFETY: the contexts are only read after construction (their tensors' addresses); the
@@ -156,7 +159,15 @@ impl PairSum {
             why: OnceLock::new(),
             #[cfg(test)]
             fail_step: Default::default(),
+            #[cfg(test)]
+            fail_copy: Default::default(),
         })
+    }
+
+    /// Whether rank `rank`'s KV block copy fails now ([`Self::fail_copy`]).
+    #[cfg(test)]
+    pub(crate) fn fails_copy(&self, rank: usize) -> bool {
+        self.fail_copy[rank].swap(false, Ordering::AcqRel)
     }
 
     /// The bytes of one slot: a bigger sum goes in pieces of this.

@@ -8517,6 +8517,12 @@ impl LmEngine {
             );
             exec.set_remote(remote);
         }
+        if let Some(tokens) = cfg.kv_lend_dry
+            && kv_lend.is_none()
+        {
+            let keep = crate::residency::kv_vmm::keep_blocks(tokens, KV_BLOCK, n_blocks);
+            kv_lend = kv_vmm::KvLend::dry(&exec, keep, n_blocks);
+        }
         // Tensor parallelism over machines (#619): the ranks above 0 run rank 0's steps from
         // here on; rank 0 connects to them, and every rank keeps the fewest KV blocks.
         let mut tp_buffer_bytes = 0u64;
@@ -8929,12 +8935,6 @@ impl LmEngine {
             );
             cfg.prompt_first_cell = first_cell;
         }
-        if let Some(tokens) = cfg.kv_lend_dry
-            && kv_lend.is_none()
-        {
-            let keep = crate::residency::kv_vmm::keep_blocks(tokens, KV_BLOCK, n_blocks);
-            kv_lend = kv_vmm::KvLend::dry(&exec, keep, n_blocks);
-        }
         let worker = Worker {
             exec,
             tokenizer: tokenizer.clone(),
@@ -9156,6 +9156,17 @@ impl LmEngine {
             .and_then(|p| p.upgrade())
             .expect("a pair");
         sum.fail_step.store(true, Ordering::Release);
+    }
+
+    /// Rank `rank` of a pair fails its next KV block copy.
+    #[cfg(test)]
+    pub(crate) fn fail_next_copy(&self, rank: usize) {
+        let sum = self
+            .pair
+            .as_ref()
+            .and_then(|p| p.upgrade())
+            .expect("a pair");
+        sum.fail_copy[rank].store(true, Ordering::Release);
     }
 
     /// `--pipeline-mtp-split` (#765): what the decoding groups' rounds measured so far and the
@@ -11956,7 +11967,9 @@ impl Worker {
     /// those chats there too, off the kept blocks, as far as the tail's free blocks and the
     /// host `budget` go. A long chat fills the kept blocks before it reaches the tail; left
     /// there, the next short request evicted all of it for a few blocks, and the chat's next turn
-    /// read everything again (#1451). Resuming it maps the tail either way. Not under the
+    /// read everything again (#1451). Under `--tp 2` every rank copies the blocks (#1472); when one
+    /// cannot, the chat stays where it is on all of them, and the copies made are on free blocks
+    /// that the shrink after this takes back. Resuming it maps the tail either way. Not under the
     /// bounded host tier, which maps the tail rather than evict.
     fn kv_move_to_tail(&mut self, keep: u32, budget: usize) {
         let (Some(radix), Some(lend)) = (&mut self.radix, &self.kv_lend) else {
