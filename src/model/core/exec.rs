@@ -5482,6 +5482,7 @@ impl Executor {
         // never replaced while it is kept; the kept graphs are dropped first.
         let mut kept = unsafe { KeptGraph::new(ctx, parts) };
         let split = if verify_ahead::building_ahead() {
+            crate::ggml::stage_graph::stats::count_ahead_build();
             crate::ggml::stage_graph::stats::Split::BuildAheadNs
         } else {
             crate::ggml::stage_graph::stats::Split::BuildStepNs

@@ -26,6 +26,7 @@ static UPDATES: AtomicU64 = AtomicU64::new(0);
 static UPDATE_FAILS: AtomicU64 = AtomicU64::new(0);
 static STEALS: AtomicU64 = AtomicU64::new(0);
 static MTP_BUILDS: AtomicU64 = AtomicU64::new(0);
+static AHEAD_BUILDS: AtomicU64 = AtomicU64::new(0);
 static REWORDS: AtomicU64 = AtomicU64::new(0);
 static WHY: [AtomicU64; Why::COUNT] = [const { AtomicU64::new(0) }; Why::COUNT];
 static SPLIT: [AtomicU64; Split::COUNT] = [const { AtomicU64::new(0) }; Split::COUNT];
@@ -218,6 +219,24 @@ pub(crate) fn count_update(ok: bool) {
 /// Counts one executable graph taken over from a kept capture ([`super::spare`], CUDA only).
 pub(crate) fn count_steal() {
     STEALS.fetch_add(1, Relaxed);
+}
+
+/// Counts one kept graph built ahead of its step (also counted by [`count_build`]).
+pub fn count_ahead_build() {
+    AHEAD_BUILDS.fetch_add(1, Relaxed);
+}
+
+/// Goes up whenever a step of this process built or captured a graph while it ran: not for the MTP
+/// head's graphs, nor for one built ahead beside a running step. Read before and after a step, two
+/// values that differ say that the step took longer than it will without (#1467).
+pub fn step_work() -> u64 {
+    let builds = BUILDS.load(Relaxed);
+    let others = MTP_BUILDS.load(Relaxed) + AHEAD_BUILDS.load(Relaxed);
+    let captures: u64 = WHY.iter().map(|n| n.load(Relaxed)).sum();
+    let mtp = SPLIT[Split::NewMtp as usize].load(Relaxed);
+    builds
+        .saturating_sub(others)
+        .wrapping_add(captures.saturating_sub(mtp))
 }
 
 /// Counts one of the MTP head's kept graphs built (also counted by [`count_build`]).

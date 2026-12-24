@@ -8852,6 +8852,8 @@ impl LmEngine {
             let (take_in, steady) = (!exec.mtp_shares_kv(), exec.meta_co_init());
             let pad_longest = cfg.spec.pad_longest && cfg.spec.row_cost;
             let fast_climb = cfg.spec.fast_climb;
+            // Only where the problem was measured: `--tp 2` on two GPUs without peer access (#1467).
+            let clean_prices = cfg.tp_pair.as_ref().is_some_and(|p| p.sum.over_host());
             move || {
                 policy.then(|| {
                     if block && holds {
@@ -8863,6 +8865,7 @@ impl LmEngine {
                             .pad_longest(pad_longest)
                             .steady_prices(steady)
                             .fast_climb(fast_climb)
+                            .clean_prices(clean_prices)
                     }
                 })
             }
@@ -9360,6 +9363,7 @@ impl LmEngine {
             keep_vram_free: cfg.keep_vram_free,
             auto_recover,
             last_prompt_step: 0,
+            work_before: 0,
             kv_tier,
             kv_tail_used: Instant::now(),
             kv_use: kv_vmm::TierUse {
@@ -10078,6 +10082,9 @@ struct Worker {
     /// The largest prompt chunk of the last step whose target forward pass failed (0: none, or
     /// the pass ran), for [`auto_recover::AutoRecover::shrink`].
     last_prompt_step: usize,
+    /// [`crate::ggml::stage_graph::stats::step_work`] before the last step: whether that step built or
+    /// captured a graph, for the depth policy.
+    work_before: u64,
     /// The KV tail is lent with no flag for the bounded host tier ([`kv_vmm::tier_default`]).
     kv_tier: bool,
     /// When the tail was last mapped for, or held by, a decoding sequence
@@ -12981,6 +12988,7 @@ impl Worker {
             let (sent, taken) = self.arrived.watch();
             self.exec.set_prompt_stop(sent, taken);
         }
+        self.work_before = crate::ggml::stage_graph::stats::step_work();
         let t_step = Instant::now();
         let out = self.exec.step(&groups).map_err(|e| e.to_string());
         // `--auto-recover-memory`: only this pass failing runs again smaller; after it ran, an
@@ -14028,24 +14036,26 @@ impl Worker {
             if let (Some(d), Some(rows)) = (&mut self.depth, timed_rows) {
                 d.set_context(span);
                 let ms = step_ms + commit_ms + sample_ms;
-                d.record_step(rows, ms);
+                let built = crate::ggml::stage_graph::stats::step_work() != self.work_before;
+                let priced = d.record_step_timed(rows, ms, built);
                 // One sequence decoding in the whole batch (with groups in flight, of every
                 // group), as `--spec-block-window` picks its window.
                 if self.spec_config.block_window && batch == 1 {
                     d.record_lone_step(rows, ms);
                 }
-                if self.spec_config.row_cost {
+                if self.spec_config.row_cost && priced {
                     d.record_fill(rows, drafted, ms);
                 }
             }
         } else if let (Some(d), Some(rows)) = (&mut self.depth, timed_rows) {
             d.set_context(span);
             let ms = step_ms + sample_ms;
-            d.record_step(rows, ms);
+            let built = crate::ggml::stage_graph::stats::step_work() != self.work_before;
+            let priced = d.record_step_timed(rows, ms, built);
             if self.spec_config.block_window && batch == 1 {
                 d.record_lone_step(rows, ms);
             }
-            if self.spec_config.row_cost {
+            if self.spec_config.row_cost && priced {
                 d.record_decode_fill(rows, ms);
             }
         }
@@ -14120,6 +14130,9 @@ impl Worker {
                 let runs = |s: &&Seq<'_>| s.runs_depth(crate::spec::depth::FIRST_TIMED, max_ctx);
                 d.set_runs_choice(!fixed && !window && drafting.iter().all(runs));
                 let c = d.choose(&gains, k_max);
+                if crate::ggml::stage_graph::stats::logging() {
+                    tracing::info!("draft depth: {}", d.explain(&gains, c));
+                }
                 let p_min = self.spec_config.p_min;
                 // A model's fixed depth below the gate ([`nemochonk_mtp_fixed_below_gate`]):
                 // every drafting step below `--spec-max-batch` sequences drafts the ceiling, as
