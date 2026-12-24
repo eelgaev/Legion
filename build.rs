@@ -3,6 +3,8 @@
 
 use std::env;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 // Shared with tests/git_watch.rs so the tests run the build script's own code.
 #[path = "build/git_watch.rs"]
@@ -283,123 +285,126 @@ fn build_cuda_kernels(ggml: &Path) {
             "cargo:warning=Hopper WGMMA is unavailable unless this build includes sm_90a: use CMAKE_CUDA_ARCHITECTURES=90a (or include 90a-real in a portable list). Plain 90 and unresolved native/all targets can leave --hopper-gemm and --hopper-attn on fallback kernels."
         );
     }
-    let mut b = cuda_build(ggml, &archs);
     // The slowest translation units first, so the parallel build starts them first (#955:
     // expert_mv and paged_attn are split by weight type and head size, nvfp4_mm by kernel and
     // tile width).
-    b.file("src/cuda/paged_attn/d512.cu")
-        .file("src/cuda/expert_mv/iq2.cu")
-        .file("src/cuda/expert_mv/iq3.cu")
-        .file("src/cuda/expert_mv/iq_low.cu")
-        .file("src/cuda/expert_mv/mxfp4.cu")
-        .file("src/cuda/nc_hc.cu")
-        .file("src/cuda/nc_ops.cu")
-        .file("src/cuda/cvec.cu")
-        .file("src/cuda/expert_mv/q4_k.cu")
-        .file("src/cuda/expert_mv/q5_k.cu")
-        .file("src/cuda/expert_mv/q5_1.cu")
-        .file("src/cuda/expert_mv/q6_k.cu")
-        .file("src/cuda/expert_mv/q8_0.cu")
-        .file("src/cuda/paged_attn/d256.cu")
-        .file("src/cuda/paged_attn/d512_compact.cu")
-        .file("src/cuda/paged_attn/d128.cu")
-        .file("src/cuda/expert_mv/k_low.cu")
-        .file("src/cuda/expert_mv/dispatch.cu")
-        .file("src/cuda/paged_attn/dispatch.cu")
-        .file("src/cuda/shim.cu")
-        .file("src/cuda/qsa_attn.cu")
-        .file("src/cuda/moe_gemm.cu")
-        .file("src/cuda/qwen4_hc.cu")
-        .file("src/cuda/fp8_mm.cu")
-        .file("src/cuda/fp8_act.cu")
-        .file("src/cuda/i8_mm.cu")
-        .file("src/cuda/fp8_block.cu")
-        .file("src/cuda/bf16_experts.cu")
-        .file("src/cuda/nvfp4_mm/mvg_nt1.cu")
-        .file("src/cuda/nvfp4_mm/mv_nt4.cu")
-        .file("src/cuda/nvfp4_mm/gemm_mi2.cu")
-        .file("src/cuda/nvfp4_mm/mv_nt2.cu")
-        .file("src/cuda/nvfp4_mm/gemm_mi1.cu")
-        .file("src/cuda/nvfp4_mm/gemm_glu.cu")
-        .file("src/cuda/nvfp4_mm/mv_nt1.cu")
-        .file("src/cuda/nvfp4_mm/mv_nt8.cu")
-        .file("src/cuda/nvfp4_mm/mv_parts.cu")
-        .file("src/cuda/nvfp4_mm/swiglu_mv.cu")
-        .file("src/cuda/nvfp4_mm/mvg_nt4.cu")
-        .file("src/cuda/nvfp4_mm/mvg_nt2.cu")
-        .file("src/cuda/nvfp4_mm/dispatch.cu")
-        .file("src/cuda/nvfp4_mm/sm70.cu")
-        .file("src/cuda/fused.cu")
-        .file("src/cuda/norm_add.cu")
-        .file("src/cuda/router_mv.cu")
-        .file("src/cuda/legion_router.cu")
-        .file("src/cuda/router_tf32.cu")
-        .file("src/cuda/mvf_bf16.cu")
-        .file("src/cuda/l2_prefetch.cu")
-        .file("src/cuda/read_ahead.cu")
-        .file("src/cuda/mmq_preq.cu")
-        .file("src/cuda/mmq_ids.cu")
-        .file("src/cuda/mmq_few.cu")
-        .file("src/cuda/relu_clamp.cu")
-        .file("src/cuda/mmid_group.cu")
-        .file("src/cuda/whole_experts.cu")
-        .file("src/cuda/hc_up_mix.cu")
-        .file("src/cuda/hc_down.cu")
-        .file("src/cuda/hc_mix16.cu")
-        .file("src/cuda/hc_chain.cu")
-        .file("src/cuda/hc_mv1.cu")
-        .file("src/cuda/hc_fp8.cu")
-        .file("src/cuda/hc_pack8.cu")
-        .file("src/cuda/mma_peak.cu")
-        .file("src/cuda/gate_q8.cu")
-        .file("src/cuda/decode_fuse.cu")
-        .file("src/cuda/node_fuse.cu")
-        .file("src/cuda/shexp.cu")
-        .file("src/cuda/ple.cu")
-        .file("src/cuda/mtp_in.cu")
-        .file("src/cuda/gdn_scan.cu")
-        .file("src/cuda/gdn_mma.cu")
-        .file("src/cuda/gdn.cu")
-        .file("src/cuda/norm_rope.cu")
-        .file("src/cuda/sm120/nvfp4_a4.cu")
-        .file("src/cuda/sm120/nvfp4_mvq.cu")
-        .file("src/cuda/dequant.cu")
-        .file("src/cuda/cpu_share.cu")
-        .file("src/cuda/dense_mv.cu")
-        .file("src/cuda/q8_mv.cu")
-        .file("src/cuda/q8_group.cu")
-        .file("src/cuda/nvfp4_once.cu")
-        .file("src/cuda/q8_head.cu")
-        .file("src/cuda/q4k_head.cu")
-        .file("src/cuda/q_small_m.cu")
-        .file("src/cuda/q4k_mv.cu")
-        .file("src/cuda/head_mm.cu")
-        .file("src/cuda/q8_mmq.cu")
-        .file("src/cuda/q40_mm.cu")
-        .file("src/cuda/dflash_draft.cu")
-        .file("src/cuda/tu_mmq.cu")
-        .file("src/cuda/sm90/cluster_select.cu")
-        .file("src/cuda/glm5next.cu")
-        .file("src/cuda/deepseek41.cu")
-        .file("src/cuda/kimik3.cu")
-        .file("src/cuda/glm_dsa.cu")
-        .file("src/cuda/inkling2.cu")
-        .file("src/cuda/vision.cu")
-        .file("src/cuda/glm_exchange.cu")
-        .file("src/cuda/glm_prefetch.cu")
-        .file("src/cuda/pair_link.cu")
-        .file("src/cuda/pair_sum.cu")
-        .file("src/cuda/mtp_cond.cu")
-        .file("src/cuda/stage_pull.cu")
-        .file("src/cuda/input_pack.cu")
-        .file("src/cuda/turboquant.cu")
-        .file("src/cuda/tp_net.cu");
-    b.compile("legion_cuda");
-    // The Hopper wgmma kernels (#1215), each a library of its own: cc compiles a build of more
-    // than one CUDA file as relocatable device code (--device-c), and there ptxas ignores
-    // setmaxnreg (C7504), so the consumer warpgroups keep the launch bound's 168 registers (the
-    // GEMMs spill, the attention kernel for heads of 256 spills and serializes its wgmma). A
-    // build of one file is compiled whole-program. Neither file shares device symbols.
+    let files = [
+        "src/cuda/paged_attn/d512.cu",
+        "src/cuda/expert_mv/iq2.cu",
+        "src/cuda/expert_mv/iq3.cu",
+        "src/cuda/expert_mv/iq_low.cu",
+        "src/cuda/expert_mv/mxfp4.cu",
+        "src/cuda/nc_hc.cu",
+        "src/cuda/nc_ops.cu",
+        "src/cuda/cvec.cu",
+        "src/cuda/expert_mv/q4_k.cu",
+        "src/cuda/expert_mv/q5_k.cu",
+        "src/cuda/expert_mv/q5_1.cu",
+        "src/cuda/expert_mv/q6_k.cu",
+        "src/cuda/expert_mv/q8_0.cu",
+        "src/cuda/paged_attn/d256.cu",
+        "src/cuda/paged_attn/d512_compact.cu",
+        "src/cuda/paged_attn/d128.cu",
+        "src/cuda/expert_mv/k_low.cu",
+        "src/cuda/expert_mv/dispatch.cu",
+        "src/cuda/paged_attn/dispatch.cu",
+        "src/cuda/shim.cu",
+        "src/cuda/qsa_attn.cu",
+        "src/cuda/moe_gemm.cu",
+        "src/cuda/qwen4_hc.cu",
+        "src/cuda/fp8_mm.cu",
+        "src/cuda/fp8_act.cu",
+        "src/cuda/i8_mm.cu",
+        "src/cuda/fp8_block.cu",
+        "src/cuda/bf16_experts.cu",
+        "src/cuda/nvfp4_mm/mvg_nt1.cu",
+        "src/cuda/nvfp4_mm/mv_nt4.cu",
+        "src/cuda/nvfp4_mm/gemm_mi2.cu",
+        "src/cuda/nvfp4_mm/mv_nt2.cu",
+        "src/cuda/nvfp4_mm/gemm_mi1.cu",
+        "src/cuda/nvfp4_mm/gemm_glu.cu",
+        "src/cuda/nvfp4_mm/mv_nt1.cu",
+        "src/cuda/nvfp4_mm/mv_nt8.cu",
+        "src/cuda/nvfp4_mm/mv_parts.cu",
+        "src/cuda/nvfp4_mm/swiglu_mv.cu",
+        "src/cuda/nvfp4_mm/mvg_nt4.cu",
+        "src/cuda/nvfp4_mm/mvg_nt2.cu",
+        "src/cuda/nvfp4_mm/dispatch.cu",
+        "src/cuda/nvfp4_mm/sm70.cu",
+        "src/cuda/fused.cu",
+        "src/cuda/norm_add.cu",
+        "src/cuda/router_mv.cu",
+        "src/cuda/legion_router.cu",
+        "src/cuda/router_tf32.cu",
+        "src/cuda/mvf_bf16.cu",
+        "src/cuda/l2_prefetch.cu",
+        "src/cuda/read_ahead.cu",
+        "src/cuda/mmq_preq.cu",
+        "src/cuda/mmq_ids.cu",
+        "src/cuda/mmq_few.cu",
+        "src/cuda/relu_clamp.cu",
+        "src/cuda/mmid_group.cu",
+        "src/cuda/whole_experts.cu",
+        "src/cuda/hc_up_mix.cu",
+        "src/cuda/hc_down.cu",
+        "src/cuda/hc_mix16.cu",
+        "src/cuda/hc_chain.cu",
+        "src/cuda/hc_mv1.cu",
+        "src/cuda/hc_fp8.cu",
+        "src/cuda/hc_pack8.cu",
+        "src/cuda/mma_peak.cu",
+        "src/cuda/gate_q8.cu",
+        "src/cuda/decode_fuse.cu",
+        "src/cuda/node_fuse.cu",
+        "src/cuda/shexp.cu",
+        "src/cuda/ple.cu",
+        "src/cuda/mtp_in.cu",
+        "src/cuda/gdn_scan.cu",
+        "src/cuda/gdn_mma.cu",
+        "src/cuda/gdn.cu",
+        "src/cuda/norm_rope.cu",
+        "src/cuda/sm120/nvfp4_a4.cu",
+        "src/cuda/sm120/nvfp4_mvq.cu",
+        "src/cuda/dequant.cu",
+        "src/cuda/cpu_share.cu",
+        "src/cuda/dense_mv.cu",
+        "src/cuda/q8_mv.cu",
+        "src/cuda/q8_group.cu",
+        "src/cuda/nvfp4_once.cu",
+        "src/cuda/q8_head.cu",
+        "src/cuda/q4k_head.cu",
+        "src/cuda/q_small_m.cu",
+        "src/cuda/q4k_mv.cu",
+        "src/cuda/head_mm.cu",
+        "src/cuda/q8_mmq.cu",
+        "src/cuda/q40_mm.cu",
+        "src/cuda/dflash_draft.cu",
+        "src/cuda/tu_mmq.cu",
+        "src/cuda/sm90/cluster_select.cu",
+        "src/cuda/glm5next.cu",
+        "src/cuda/deepseek41.cu",
+        "src/cuda/kimik3.cu",
+        "src/cuda/glm_dsa.cu",
+        "src/cuda/inkling2.cu",
+        "src/cuda/vision.cu",
+        "src/cuda/glm_exchange.cu",
+        "src/cuda/glm_prefetch.cu",
+        "src/cuda/pair_link.cu",
+        "src/cuda/pair_sum.cu",
+        "src/cuda/mtp_cond.cu",
+        "src/cuda/stage_pull.cu",
+        "src/cuda/input_pack.cu",
+        "src/cuda/turboquant.cu",
+        "src/cuda/tp_net.cu",
+    ];
+    let objects = whole_program_objects(ggml, &archs, &files);
+    cc::Build::new()
+        .cuda(true)
+        .cudart("shared")
+        .objects(objects)
+        .compile("legion_cuda");
+    // The Hopper wgmma kernels (#1215), each a library of its own: relocatable device code would
+    // also make ptxas ignore their setmaxnreg (C7504). Neither file shares device symbols.
     for (file, lib) in [
         ("src/cuda/sm90/wgmma_gemm.cu", "legion_cuda_wgmma_gemm"),
         (
@@ -409,6 +414,34 @@ fn build_cuda_kernels(ggml: &Path) {
     ] {
         cuda_build(ggml, &archs).file(file).compile(lib);
     }
+}
+
+/// The objects of `files`, each compiled whole-program by a cc build of its own, in parallel and
+/// in the given order. One cc build of several CUDA files compiles them as relocatable device code
+/// (`--device-c`), and there nvcc spills registers in the big kernels: the fused NVFP4 SwiGLU
+/// GEMM ran 1.6x slower on an L40S. No file may use another's device symbols.
+fn whole_program_objects(ggml: &Path, archs: &str, files: &[&str]) -> Vec<PathBuf> {
+    let jobs = env::var("NUM_JOBS")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(1usize)
+        .clamp(1, files.len());
+    let next = AtomicUsize::new(0);
+    let objects = Mutex::new(vec![PathBuf::new(); files.len()]);
+    std::thread::scope(|s| {
+        for _ in 0..jobs {
+            s.spawn(|| {
+                while let Some((i, file)) = {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    files.get(i).map(|f| (i, f))
+                } {
+                    let mut o = cuda_build(ggml, archs).file(file).compile_intermediates();
+                    objects.lock().unwrap()[i] = o.pop().expect("one object per CUDA file");
+                }
+            });
+        }
+    });
+    objects.into_inner().unwrap()
 }
 
 /// A cc build of CUDA files with Legion's nvcc flags, for `archs` (a CMake-style list).
@@ -423,6 +456,10 @@ fn cuda_build(ggml: &Path, archs: &str) -> cc::Build {
         .flag("-std=c++17")
         .flag("-O3")
         .flag("--use_fast_math")
+        // Whole-program objects hold their machine code uncompressed otherwise (+95 MB for one
+        // architecture).
+        .flag("-Xfatbin")
+        .flag("-compress-all")
         // No device debug code (cc passes nvcc -G whenever the profile has debug info, as the
         // dev and test profiles do): -G kernels need more registers than their
         // __launch_bounds__ allow and nvlink refuses them, so `cargo test --features cuda`
