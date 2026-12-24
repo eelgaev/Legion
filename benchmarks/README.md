@@ -39,10 +39,10 @@ not in the file.
 ## Good to know
 
 - Let the machine do nothing else while it measures.
-- The writing speed is what all users get together while all of them are writing, so prompts still
-  being read don't slow it down.
-- Results only stand next to each other when model file, prompts, users and lengths are the same. Your
-  own sizes are fine too, also 1M tokens.
+- The writing speed counts only the time in which all users are writing, so prompts still being read
+  don't slow it down.
+- Results only stand next to each other when model file, prompts, users and prompt length are the
+  same. Your own sizes are fine too, also 1M tokens.
 - Found a better command? Send in another file, the old one can stay.
 - What each field means: [docs/bench.md](../docs/bench.md#send-in-a-result).
 

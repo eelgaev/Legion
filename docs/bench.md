@@ -95,6 +95,8 @@ legion bench --submit --concurrency 1,2 --prompt-tokens 8192,131072    # your ow
 - **How it measures:** all users send their prompt at the same moment, one request each, three times
   per row. The file has the middle values. If the first replies would end before all users write, it
   makes the replies of that row longer and says so; `reply` has the length it used.
+- **Writing speed:** it counts only the time in which all users are writing. Prompts still being read
+  before that don't slow it down.
 - **What it leaves out:** rows with more users than `--max-seqs`, rows that don't fit the context and
   rows with failed requests. It says so.
 - **What it asks:** the model's Hugging Face name if the server can't tell, the memory's type and
