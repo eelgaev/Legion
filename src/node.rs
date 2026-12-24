@@ -29,8 +29,9 @@ use std::time::{Duration, Instant};
 
 /// Frames before this version are refused: both ranks must run the same build. 18: a step's
 /// sequences carry their control-vector factors ([`WireSeq::steer`], #1435). 19: a lend for whole
-/// experts is agreed on ([`ExpertsOp::Whole`], #1465).
-const VERSION: u32 = 19;
+/// experts is agreed on ([`ExpertsOp::Whole`], #1465). 20: KV blocks copied on every rank
+/// ([`Request::TpKvCopy`], #1472).
+const VERSION: u32 = 20;
 
 /// The node settings of a `legion serve` (`--node-rank`, `--node-peer`, `--node-split`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -265,6 +266,11 @@ pub enum Request {
     TpKvShrink {
         held: Vec<u32>,
     },
+    /// Copies KV block `from` over the free block `to` for each pair, as rank 0 is about to:
+    /// a cached chat moves off the blocks that keep their VRAM before a [`Self::TpKvShrink`].
+    TpKvCopy {
+        pairs: Vec<(u32, u32)>,
+    },
 }
 
 /// A change of an expert cache's state that every rank makes ([`Request::TpExperts`]; the
@@ -431,6 +437,7 @@ const K_TP_DRAFT_RELEASE: u32 = 20;
 const K_TP_EXPERTS: u32 = 21;
 const K_TP_KV_GROW: u32 = 22;
 const K_TP_KV_SHRINK: u32 = 23;
+const K_TP_KV_COPY: u32 = 24;
 const R_HELLO: u32 = 101;
 const R_DONE: u32 = 102;
 const R_STEP: u32 = 103;
@@ -752,6 +759,14 @@ impl Request {
                 put_u32s(&mut head, &held);
                 K_TP_KV_SHRINK
             }
+            Request::TpKvCopy { pairs } => {
+                put_u32(&mut head, pairs.len() as u32);
+                for (from, to) in pairs {
+                    put_u32(&mut head, from);
+                    put_u32(&mut head, to);
+                }
+                K_TP_KV_COPY
+            }
             Request::TpPrefetch { before, tokens } => {
                 put_u32s(&mut head, &before);
                 put_u32s(&mut head, &tokens);
@@ -899,6 +914,14 @@ impl Request {
             ])?),
             K_TP_KV_GROW => Request::TpKvGrow { reserve: r.u64()? },
             K_TP_KV_SHRINK => Request::TpKvShrink { held: r.u32s()? },
+            K_TP_KV_COPY => {
+                let n = r.u32()? as usize;
+                let mut pairs = Vec::with_capacity(n.min(1 << 16));
+                for _ in 0..n {
+                    pairs.push((r.u32()?, r.u32()?));
+                }
+                Request::TpKvCopy { pairs }
+            }
             K_TP_PREFETCH => Request::TpPrefetch {
                 before: r.u32s()?,
                 tokens: r.u32s()?,

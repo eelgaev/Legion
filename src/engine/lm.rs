@@ -43,6 +43,7 @@ mod host_time;
 mod kv_fit;
 mod kv_vmm;
 mod layout;
+mod load_cache;
 mod mtp_ngram;
 mod node;
 mod pair_tp;
@@ -6190,6 +6191,11 @@ impl LmEngine {
         if drop_cache {
             gguf.release_page_cache();
         }
+        // And while the load reads, wherever little memory is left (#1456).
+        let mut cache_watch = drop_cache.then(|| {
+            let files = gguf.file_cache();
+            load_cache::Watch::start(load_cache::mem_free, move || files.release())
+        });
         let mut model = Model::load_converted(&gguf, place, &opts, cfg.fp16)?;
         if let Some(s) = &tp_start {
             s.set_sums(&mut model);
@@ -8558,6 +8564,12 @@ impl LmEngine {
             );
             exec.set_remote(remote);
         }
+        if let Some(tokens) = cfg.kv_lend_dry
+            && kv_lend.is_none()
+        {
+            let keep = crate::residency::kv_vmm::keep_blocks(tokens, KV_BLOCK, n_blocks);
+            kv_lend = kv_vmm::KvLend::dry(&exec, keep, n_blocks);
+        }
         // Tensor parallelism over machines (#619): the ranks above 0 run rank 0's steps from
         // here on; rank 0 connects to them, and every rank keeps the fewest KV blocks.
         let mut tp_buffer_bytes = 0u64;
@@ -8579,6 +8591,9 @@ impl LmEngine {
                     Drafting::Model(d) => Some(d),
                     _ => None,
                 };
+                if cache_watch.take().is_some_and(|w| w.finish() > 0) {
+                    load_cache::gather_free();
+                }
                 return Err(tp_node::follow(
                     exec,
                     start,
@@ -8591,10 +8606,21 @@ impl LmEngine {
             }
             let (blocks, presized, misses) =
                 tp_node::lead(&mut exec, start, n_blocks, kv_lend.as_ref())?;
+            // Every rank has loaded. One that reads the checkpoint over the network from this
+            // machine has filled the page cache here again since the release above (21 GiB with
+            // two DGX Sparks), and with little free memory left the kernel compacts it while
+            // requests run (#1456).
+            if drop_cache {
+                gguf.release_page_cache();
+            }
             peer_router_miss.extend(misses);
             tp_buffer_bytes = presized.map_or(0, |p| p.bytes as u64);
             n_blocks = n_blocks.min(blocks);
             hbm_blocks = hbm_blocks.min(blocks);
+        }
+
+        if cache_watch.take().is_some_and(|w| w.finish() > 0) {
+            load_cache::gather_free();
         }
 
         // #1159: VRAM the fit could not see free (it measured the steps' buffers next to
@@ -9034,12 +9060,6 @@ impl LmEngine {
             );
             cfg.prompt_first_cell = first_cell;
         }
-        if let Some(tokens) = cfg.kv_lend_dry
-            && kv_lend.is_none()
-        {
-            let keep = crate::residency::kv_vmm::keep_blocks(tokens, KV_BLOCK, n_blocks);
-            kv_lend = kv_vmm::KvLend::dry(&exec, keep, n_blocks);
-        }
         let worker = Worker {
             exec,
             tokenizer: tokenizer.clone(),
@@ -9266,6 +9286,17 @@ impl LmEngine {
             .and_then(|p| p.upgrade())
             .expect("a pair");
         sum.fail_step.store(true, Ordering::Release);
+    }
+
+    /// Rank `rank` of a pair fails its next KV block copy.
+    #[cfg(test)]
+    pub(crate) fn fail_next_copy(&self, rank: usize) {
+        let sum = self
+            .pair
+            .as_ref()
+            .and_then(|p| p.upgrade())
+            .expect("a pair");
+        sum.fail_copy[rank].store(true, Ordering::Release);
     }
 
     /// `--pipeline-mtp-split` (#765): what the decoding groups' rounds measured so far and the
@@ -12112,7 +12143,9 @@ impl Worker {
     /// those chats there too, off the kept blocks, as far as the tail's free blocks and the
     /// host `budget` go. A long chat fills the kept blocks before it reaches the tail; left
     /// there, the next short request evicted all of it for a few blocks, and the chat's next turn
-    /// read everything again (#1451). Resuming it maps the tail either way. Not under the
+    /// read everything again (#1451). Under `--tp 2` every rank copies the blocks (#1472); when one
+    /// cannot, the chat stays where it is on all of them, and the copies made are on free blocks
+    /// that the shrink after this takes back. Resuming it maps the tail either way. Not under the
     /// bounded host tier, which maps the tail rather than evict.
     fn kv_move_to_tail(&mut self, keep: u32, budget: usize) {
         let (Some(radix), Some(lend)) = (&mut self.radix, &self.kv_lend) else {

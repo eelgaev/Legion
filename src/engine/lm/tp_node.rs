@@ -673,6 +673,7 @@ pub(super) fn follow(
                     &req,
                     Request::TpKvGrow { .. }
                         | Request::TpKvShrink { .. }
+                        | Request::TpKvCopy { .. }
                         | Request::EnableRingSaves { .. }
                         | Request::TpExperts(ExpertsOp::Whole)
                 );
@@ -1375,6 +1376,18 @@ fn handle(
             let lend = kv.as_mut().ok_or(NO_KV_TAIL)?;
             let host = Some(lend.host_plan(&held)).filter(|h| h.bytes > 0);
             lend.shrink(exec, host.as_ref())?;
+            Reply::Done
+        }
+        Request::TpKvCopy { pairs } => {
+            if !exec.copy_kv_blocks(&pairs).map_err(|e| e.to_string())? {
+                return Err("this rank cannot copy KV blocks".into());
+            }
+            #[cfg(test)]
+            if let Sums::Pair(s) = comm
+                && s.fails_copy(mine.1)
+            {
+                return Err("a block copy failed by the test".into());
+            }
             Reply::Done
         }
         Request::TpDraftRelease { seq } => {
