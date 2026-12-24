@@ -2198,21 +2198,9 @@ impl Model {
         out
     }
 
-    /// Layer `il`'s weights of `names` that the checkpoint has, each as a small step's kernels read
-    /// it: a mixer's FP8 copy (`--hc-fp8`) and the router's BF16 one in place of the weight, which
-    /// nothing reads then (#1467).
+    /// Layer `il`'s weights of `names` that the checkpoint has.
     fn read_ahead_named(&self, il: usize, names: &[&str]) -> Vec<Tensor<'_>> {
-        let read = |n: &&str| {
-            let w = self.lw(il, n).ok()?;
-            if let Some((codes, _)) = self.mixer_twin(&format!("blk.{il}.{n}")) {
-                return Some(codes);
-            }
-            if *n == "ffn_gate_inp.weight" {
-                return Some(self.router_bf16(il, w).unwrap_or(w));
-            }
-            Some(w)
-        };
-        names.iter().filter_map(read).collect()
+        names.iter().filter_map(|n| self.lw(il, n).ok()).collect()
     }
 
     /// Layer `il`'s attention mixer and input projections (the read-ahead's next-layer part).
