@@ -141,3 +141,31 @@ fn off_by_default_and_only_small_steps() {
     assert!(!fits(gate, up, down, gi, h(10)));
     assert!(!fits(gate, down, down, gi, h(2)));
 }
+
+/// Stage graphs learn from the join which node forked, and from another join nothing.
+#[test]
+fn the_join_names_its_fork() {
+    use crate::model::core::l2_prefetch::{fork_of, side_join};
+    let ctx = Context::new(32, 0);
+    let copy = |k: usize, m: usize| {
+        (
+            ctx.new_tensor(types::I8, &[k as i64, m as i64]),
+            ctx.new_tensor(types::F32, &[m as i64]),
+        )
+    };
+    let (gate, up, down) = (copy(K, FF), copy(K, FF), copy(FF, K));
+    let gi = ctx.new_tensor(types::F32, &[K as i64, 1]);
+    let h = ctx.new_tensor(types::F32, &[K as i64, 3]);
+    let (node, ..) = shexp(&ctx, gate, up, down, gi, h);
+    let beside = ctx.mul(h, h);
+    // SAFETY: nodes of a live context.
+    let fork = |t: Tensor<'_>| unsafe {
+        fork_of(crate::ggml::op_of(t.raw()).unwrap(), &*t.raw()).map(|f| f as usize)
+    };
+    assert_eq!(
+        fork(side_join(&ctx, beside, &[node, h])),
+        Some(node.raw() as usize)
+    );
+    assert_eq!(fork(side_join(&ctx, beside, &[h])), None);
+    assert_eq!(fork(node), None);
+}

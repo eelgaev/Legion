@@ -101,7 +101,7 @@ pub(crate) const PURE: &[&str] = &[
     "moe_sum_gate",
     "ids_remap",
     // The shared expert on the side stream (#1456): its fork here, its `side_join` after the routed
-    // experts of the same layer, so in the same capture.
+    // experts of the same layer. Captured only together ([`super::l2_prefetch::fork_of`]).
     "shexp_side",
     "gate_q8",
     "shared_q8",

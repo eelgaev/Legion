@@ -728,6 +728,7 @@ pub struct Switches {
 fn apply_stage_graphs(on: bool) {
     use crate::ggml::stage_graph;
     stage_graph::set_safe_ops(crate::model::core::stage_ops::capture_safe);
+    stage_graph::set_fork_of(crate::model::core::l2_prefetch::fork_of);
     #[cfg(feature = "cuda")]
     stage_graph::set_capture_edge(crate::model::core::read_ahead::settle);
     #[cfg(feature = "cuda")]
