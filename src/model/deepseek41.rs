@@ -623,6 +623,10 @@ impl Arch for Ds41Params {
         same_as(self, other)
     }
 
+    fn control_vectors(&self) -> bool {
+        true
+    }
+
     fn is_recurrent(&self, _hp: &Hparams, _il: usize) -> bool {
         false
     }
@@ -1063,6 +1067,7 @@ impl Model {
             // ([`crate::tp_net::shard::deepseek41`]); `out` itself without.
             let out = self.tp_sum(ctx, self.ds41_attn(pass, il, h, &mut st)?);
             tap.tap("attn_out", il, out);
+            let out = pass.sublayer_out(self, il, "attn", out);
             res = glm_ops::hc_post(ctx, out, None, res, &am);
 
             let fm = self.ds41_hc(ctx, il, "ffn", res)?;
@@ -1078,13 +1083,22 @@ impl Model {
                     Ok(_) => ctx.add(moe, self.ds41_shexp(ctx, il, h)?),
                     Err(_) => moe,
                 };
-                res = glm_ops::hc_post(ctx, self.tp_sum(ctx, ffn), None, res, &fm);
+                let ffn = pass.sublayer_out(self, il, "ffn", self.tp_sum(ctx, ffn));
+                res = glm_ops::hc_post(ctx, ffn, None, res, &fm);
             } else {
                 let sh = self.ds41_shexp(ctx, il, h)?;
                 tap.tap("ffn_shexp", il, sh);
-                res = glm_ops::hc_post(ctx, moe, Some(sh), res, &fm);
+                res = if pass.steers(self, il) || tap.last.is_some() {
+                    let ffn = pass.sublayer_out(self, il, "ffn", ctx.add(moe, sh));
+                    glm_ops::hc_post(ctx, ffn, None, res, &fm)
+                } else {
+                    glm_ops::hc_post(ctx, moe, Some(sh), res, &fm)
+                };
             }
             tap.tap("l_out", il, res);
+            if tap.last.is_some() {
+                tap.streams(il, res);
+            }
             if capture.contains(&il) {
                 taps.push((il, glm_ops::stream_mean(ctx, res)));
             }

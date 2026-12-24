@@ -11,7 +11,8 @@ mod tests;
 pub struct ControlVectorArgs {
     /// Control vector GGUF (llama.cpp's format, rank 1 or more a layer) applied to what each
     /// sub-layer writes, times SCALE (1 if not given). Requests opt in with `"control_vector": true`
-    /// or a factor (see --control-vector-default). NemoChonk and Muse Glimmer so far.
+    /// or a factor (see --control-vector-default). Every architecture but Gemma 4,
+    /// GLM-DSA and Kimi K3.
     #[arg(long, value_name = "FILE[:SCALE]")]
     pub control_vector: Option<String>,
     /// Only these layers of the vector, first and last (0-based, e.g. 8-31); all it has when not

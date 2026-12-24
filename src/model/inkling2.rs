@@ -491,6 +491,10 @@ impl Arch for Ink2Params {
         same_as(self, other)
     }
 
+    fn control_vectors(&self) -> bool {
+        true
+    }
+
     fn is_recurrent(&self, _hp: &Hparams, _il: usize) -> bool {
         false
     }
@@ -1062,15 +1066,17 @@ impl Model {
         // Otherwise the residual add is the post conv's own, unless a trace wants the
         // attention's output by itself.
         let starts = ip % p.block == 0;
-        let fold = !starts && !tap.on;
+        let traced = tap.on || tap.last.is_some();
+        let fold = !starts && !traced;
         let out = self.ink_attn(pass, il, ip, &inputs, fold.then_some(inp_sa))?;
         tap.tap("attn_out", il, out);
         let cur = if starts {
             blocks.push(inp_sa);
-            out
+            pass.sublayer_out(self, il, "attn", out)
         } else if fold {
-            out
+            pass.added(self, il, inp_sa, out)
         } else {
+            let out = pass.sublayer_out(self, il, "attn", out);
             glm_ops::add(ctx, inp_sa, out)
         };
 
@@ -1093,14 +1099,17 @@ impl Model {
         tap.tap("ffn_moe_out", il, y);
         let kvw = hp.head_dim * hp.n_head_kv;
         let name = "ffn_post_conv.weight";
-        let out = if tap.on {
+        let out = if traced {
             let y = self.ink_conv(pass, il, ip, name, y, None, 2 * kvw + e)?;
             tap.tap("ffn_out", il, y);
+            let y = pass.sublayer_out(self, il, "ffn", y);
             glm_ops::add(ctx, ffn_inp, y)
         } else {
-            self.ink_conv_add(pass, il, ip, name, y, None, 2 * kvw + e, Some(ffn_inp))?
+            let out = self.ink_conv_add(pass, il, ip, name, y, None, 2 * kvw + e, Some(ffn_inp))?;
+            pass.added(self, il, ffn_inp, out)
         };
         tap.tap("l_out", il, out);
+        tap.resid(il, out);
         Ok(out)
     }
 

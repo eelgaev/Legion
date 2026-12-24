@@ -1,0 +1,16 @@
+sys/class/dmi/id/sys_vendor: Example
+sys/class/dmi/id/product_name: Desktop 7
+proc/cpuinfo: processor	: 0\nmodel name	: Intel(R) Core(TM) i7-3770 CPU @ 3.40GHz
+proc/meminfo: MemTotal:       16317412 kB
+proc/sys/kernel/osrelease: 6.8.0-45-generic
+etc/os-release: NAME="Ubuntu"\nVERSION_ID="24.04"
+sys/devices/system/cpu/present: 0-7
+sys/devices/system/cpu/cpu{0-7}/topology/physical_package_id: 0
+sys/devices/system/cpu/cpu0/topology/thread_siblings_list: 0,4
+sys/devices/system/cpu/cpu1/topology/thread_siblings_list: 1,5
+sys/devices/system/cpu/cpu2/topology/thread_siblings_list: 2,6
+sys/devices/system/cpu/cpu3/topology/thread_siblings_list: 3,7
+sys/devices/system/cpu/cpu4/topology/thread_siblings_list: 0,4
+sys/devices/system/cpu/cpu5/topology/thread_siblings_list: 1,5
+sys/devices/system/cpu/cpu6/topology/thread_siblings_list: 2,6
+sys/devices/system/cpu/cpu7/topology/thread_siblings_list: 3,7

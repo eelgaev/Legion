@@ -425,6 +425,28 @@ impl<'a> Tap<'a> {
     }
 }
 
+impl<'a> Tap<'a> {
+    /// A recording's residual stream after layer `il` (`[n_embd, n]`).
+    pub(crate) fn resid(&self, il: usize, x: Tensor<'a>) {
+        if self.last.is_some() {
+            self.sublayer("resid", il, x);
+        }
+    }
+
+    /// [`Self::resid`] of parallel streams (`[n_embd, streams, n]`): their mean.
+    pub(crate) fn streams(&self, il: usize, x: Tensor<'a>) {
+        let [e, hc, n, _] = x.ne();
+        let part = |h: i64| {
+            let v = self
+                .ctx
+                .view_2d(x, [e, n], x.nb()[2], h as usize * x.nb()[1]);
+            self.ctx.cont(v)
+        };
+        let sum = (1..hc).fold(part(0), |sum, h| self.ctx.add(sum, part(h)));
+        self.resid(il, self.ctx.scale(sum, 1.0 / hc as f32));
+    }
+}
+
 /// What a single-sequence pass returns besides logits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Traced {

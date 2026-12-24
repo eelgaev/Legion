@@ -69,6 +69,7 @@ fn filled(steps: usize, fails_at: Option<usize>) -> usize {
     let n = fill_in_steps(
         steps * GATHER_STEP,
         || clock.get(),
+        || u64::MAX,
         |at, len| {
             assert_eq!((at, len), (next, GATHER_STEP), "in order, a step at a time");
             next += len;
@@ -93,6 +94,7 @@ fn the_last_step_is_what_is_left() {
     let n = fill_in_steps(
         GATHER_STEP + (2 << 20),
         || Duration::ZERO,
+        || u64::MAX,
         |_, len| {
             steps.push(len);
             true
@@ -102,4 +104,32 @@ fn the_last_step_is_what_is_left() {
         (n, steps),
         (GATHER_STEP + (2 << 20), vec![GATHER_STEP, 2 << 20])
     );
+}
+
+/// Steps gathered of 20 with `extra` steps' room past the margin at first, of which each step
+/// takes its own and another server `other` more.
+fn gathered_beside(extra: u64, other: u64) -> usize {
+    let step = GATHER_STEP as u64;
+    let room = std::cell::Cell::new(LEAVE_BYTES + extra * step);
+    let n = fill_in_steps(
+        20 * GATHER_STEP,
+        || Duration::ZERO,
+        || room.get(),
+        |_, len| {
+            assert!(room.get() >= LEAVE_BYTES + len as u64, "into the margin");
+            room.set(room.get().saturating_sub(len as u64 + other * step));
+            true
+        },
+    );
+    n / GATHER_STEP
+}
+
+#[test]
+fn gathering_stops_at_the_margin_another_load_eats_into() {
+    // Alone it takes the room there is, up to what it came for.
+    assert_eq!(gathered_beside(20, 0), 20);
+    assert_eq!(gathered_beside(6, 0), 6);
+    // With another load taking as much a step, half of it.
+    assert_eq!(gathered_beside(6, 1), 3);
+    assert_eq!(gathered_beside(0, 0), 0);
 }

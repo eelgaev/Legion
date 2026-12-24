@@ -115,17 +115,20 @@ fn gather_bytes(free: u64, allowed: Option<u64>) -> usize {
 const GATHER_STEP: usize = 256 << 20;
 const GATHER_TIME: Duration = Duration::from_secs(10);
 
-/// Fills `len` bytes by `fill(offset, bytes)`, [`GATHER_STEP`] at a time, until it fails or a step
-/// would begin [`GATHER_TIME`] or later after the start (`elapsed`): the bytes filled.
+/// Fills `len` bytes by `fill(offset, bytes)`, [`GATHER_STEP`] at a time, until it fails, a step
+/// would begin [`GATHER_TIME`] or later after the start (`elapsed`), or one would leave less than
+/// [`LEAVE_BYTES`] of the `room` there is by then: the bytes filled. The room is asked for before
+/// every step, as another server that loads under the same limit may take of it too.
 fn fill_in_steps(
     len: usize,
     elapsed: impl Fn() -> Duration,
+    room: impl Fn() -> u64,
     mut fill: impl FnMut(usize, usize) -> bool,
 ) -> usize {
     let mut filled = 0;
     while filled < len && elapsed() < GATHER_TIME {
         let step = GATHER_STEP.min(len - filled);
-        if !fill(filled, step) {
+        if room() < LEAVE_BYTES + step as u64 || !fill(filled, step) {
             break;
         }
         filled += step;
@@ -138,8 +141,8 @@ fn fill_in_steps(
 /// where transparent huge pages are off, or the kernel is older than 5.14, nothing changes.
 pub(super) fn gather_free() {
     let Some(free) = mem_free() else { return };
-    let allowed = crate::hw::mem_limit::bound().map(|b| b.headroom);
-    let len = gather_bytes(free, allowed);
+    let allowed = || crate::hw::mem_limit::bound().map(|b| b.headroom);
+    let len = gather_bytes(free, allowed());
     if len == 0 {
         return;
     }
@@ -163,6 +166,7 @@ pub(super) fn gather_free() {
             filled = fill_in_steps(
                 len,
                 || t.elapsed(),
+                || mem_free().map_or(0, |free| allowed().map_or(free, |a| free.min(a))),
                 |at, n| libc::madvise(p.byte_add(at), n, libc::MADV_POPULATE_WRITE) == 0,
             );
         }

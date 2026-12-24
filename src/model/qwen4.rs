@@ -1895,6 +1895,8 @@ impl Model {
         };
         let last = layers.end == hp.n_layer;
         // A draft model's taps: the block inputs this stage computes, then the final mixer's.
+        // A recording lists every row's outputs of the last layer too.
+        let capture_rows = capture || tap.last.is_some();
         // (Of any rank's draft model: the last layer's sums run over the same rows on every rank.)
         let draft_taps: &[usize] = if pass.mtp { &[] } else { self.draft_taps() };
         let final_tap =
@@ -2037,7 +2039,9 @@ impl Model {
                 pending = pending.map(|(out, inject)| (cols(out), cols(inject)));
                 split = true;
                 let draft_taps = sp.is_some_and(|(c, ..)| crate::tp_net::micro::draft_taps(c));
-                if micro_with_taps(taps, draft_taps) {
+                // (A steered step combines whole shares: the control vector comes between the sum
+                // and the mixer.)
+                if micro_with_taps(taps, draft_taps) && pass.steer.is_none() {
                     micro = self.micro_split(sp, n_all, res, &mut pending, ctx);
                 }
             }
@@ -2095,7 +2099,7 @@ impl Model {
                 pass.graph.borrow_mut().expand(j);
             }
             if il + 1 == hp.n_layer
-                && !capture
+                && !capture_rows
                 && !final_tap
                 && let Some(rows) = pass.out_rows
             {
@@ -2109,6 +2113,13 @@ impl Model {
             }
             // A rank's share of the heads gives a partial output (`--tp-rank`, #733).
             let attn = self.tp_sum_split(ctx, attn, sp.filter(|_| split));
+            // The rows left, for the control vector's factors.
+            let rows = pass.out_rows.filter(|_| n != pass.n);
+            let steered = |sub: &str, out: Tensor<'a>| match sp.filter(|_| split) {
+                Some((_, r, n)) => pass.sublayer_split(self, il, sub, out, Some((r, n))),
+                None => pass.sublayer_rows(self, il, sub, out, rows),
+            };
+            let attn = steered("attn", attn);
             pending = Some((attn, inject));
             let pre = format!("blk.{il}.hc_ffn");
             let (r, h, inject) = self.hc_mix_after(ctx, res, pending.take(), &pre, bf16)?;
@@ -2127,6 +2138,7 @@ impl Model {
                 }
             };
             let ffn = self.tp_sum_split(ctx, ffn, sp.filter(|_| split));
+            let ffn = steered("ffn", ffn);
             match ra {
                 // The stage's last layer joins its own read.
                 Some(node) if il + 1 == layers_end => {
@@ -2141,6 +2153,10 @@ impl Model {
                 res = flush(res, &mut pending);
             }
             tap.tap("l_last", il, res);
+            if tap.last.is_some() {
+                res = flush(res, &mut pending);
+                tap.streams(il, res);
+            }
         }
         if split {
             if let Some(st) = micro.take() {
@@ -2174,7 +2190,7 @@ impl Model {
         if n_out == 0 {
             return Ok((res, all, tapped));
         }
-        if (capture || final_tap)
+        if (capture_rows || final_tap)
             && let Some(rows) = pass.out_rows
         {
             let flat = ctx.get_rows(ctx.reshape_2d(res, e * hc.n, n), rows);
@@ -3446,6 +3462,10 @@ impl Arch for Qwen4Params {
 
     fn same(&self, other: &dyn Arch) -> bool {
         same_as(self, other)
+    }
+
+    fn control_vectors(&self) -> bool {
+        true
     }
 
     fn is_recurrent(&self, hp: &Hparams, il: usize) -> bool {

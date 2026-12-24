@@ -504,6 +504,10 @@ impl Arch for Glm5Params {
         same_as(self, other)
     }
 
+    fn control_vectors(&self) -> bool {
+        true
+    }
+
     fn is_recurrent(&self, _hp: &Hparams, il: usize) -> bool {
         !self.mla.get(il).copied().unwrap_or(true)
     }
@@ -1057,7 +1061,12 @@ impl Model {
         }
         // `--tp-overlap` (#560 r11): the mixers in two micro-batches, the sums' wire time
         // under them (`tp_overlap`).
-        let mut micro = self.glm_micro_split(ctx, sp, n_all, res);
+        // (Not in a steered step: the control vector comes between the sum and the mixer.)
+        let mut micro = match pass.steer {
+            None => self.glm_micro_split(ctx, sp, n_all, res),
+            Some(_) => None,
+        };
+        let share = sp.map(|(_, rank, ranks)| (rank, ranks));
         let mut taps = Vec::with_capacity(capture.len());
         // A sublayer's input from every rank's share of the tokens, and its partial output
         // summed: over the ranks for every token, or with `sp` for this rank's share only.
@@ -1099,6 +1108,7 @@ impl Model {
             // Tensor parallelism over machines (#560, `tp_net::shard::glm5`): this rank's heads'
             // partial output, summed over the ranks.
             let out = sum(out);
+            let out = pass.sublayer_split(self, il, "attn", out, share);
             res = ops::hc_post(ctx, out, None, res, &pre);
             tap.tap("hc_attn_post", il, res);
 
@@ -1112,6 +1122,7 @@ impl Model {
                 let out = self.glm_ffn(ctx, il, "", p.clamp_shexp[il], h)?;
                 let out = sum(out);
                 tap.tap("ffn_out", il, out);
+                let out = pass.sublayer_split(self, il, "ffn", out, share);
                 ops::hc_post(ctx, out, None, res, &pre)
             } else {
                 // Room for this layer's pieces: what is left once the rest of this layer and
@@ -1127,12 +1138,19 @@ impl Model {
                 if self.tp_on() {
                     // This rank's rows of the routed and the shared experts: one sum of both.
                     let ffn = sum(ops::add(ctx, moe, sh));
+                    let ffn = pass.sublayer_split(self, il, "ffn", ffn, share);
+                    ops::hc_post(ctx, ffn, None, res, &pre)
+                } else if pass.steers(self, il) || tap.last.is_some() {
+                    let ffn = pass.sublayer_out(self, il, "ffn", ops::add(ctx, moe, sh));
                     ops::hc_post(ctx, ffn, None, res, &pre)
                 } else {
                     ops::hc_post(ctx, moe, Some(sh), res, &pre)
                 }
             };
             tap.tap("l_out", il, res);
+            if tap.last.is_some() {
+                tap.streams(il, res);
+            }
             if capture.contains(&il) {
                 // Every token's row: with `sp` this rank's share, gathered from every rank.
                 taps.push((il, gather(ops::stream_mean(ctx, res))));

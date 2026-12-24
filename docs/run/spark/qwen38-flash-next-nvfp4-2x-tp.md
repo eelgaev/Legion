@@ -1,6 +1,6 @@
 # Qwen3.8-Flash-Next NVFP4: 2x DGX Spark (tensor parallel)
 
-[Back to the performance tables](../../../README.md#performance). How these runs were measured: [docs/run/README.md](../README.md).
+[Back to the performance tables](../../../README.md#performance). How these runs were measured: [docs/run/README.md](../README.md). Send in your own numbers: [two machines](../../bench.md#two-machines).
 
 `--model` is the downloaded snapshot of `nvidia/Qwen3.8-Flash-Next-NVFP4` on each Spark. One process per Spark.
 Rank 0 serves HTTP; `--tp-peers` lists the two ranks' addresses on the QSFP link (rank 0 first) and is the same on
@@ -173,9 +173,10 @@ same bits), and a round is 47 ms on code (6.8 tokens) against about 40 for vLLM 
   rank's experts that ggml's kernel computes with a zero weight (one run each: 1 user 77 / 134 -> 86 / 143 tok/s on
   prose / code, 4 users 131 / 257 -> 170 / 275).
 
-Tried and slower: `--spec-draft-vocab-list builtin` for the drafter (1 user 73 / 117 instead of 78 / 133: too many
-tokens outside the list), and a 4-bit drafter (`--spec-draft-weights q4`: 87 / 131 instead of 86 / 143). The fast
-flags' effect on answers was not measured for this command; `--dense-fp8` and `--dense-fp8-prompt` alone are on the
+Tried and slower: a 4-bit drafter (`--spec-draft-weights q4`: 87 / 131 instead of 86 / 143), and a drafter over the
+shipped token list (1 user 73 / 117 instead of 78 / 133: too many tokens outside the list). The list was a test build:
+`--spec-draft-vocab-list` is for one machine, with `--tp-rank` it is ignored with a warning. The fast flags' effect on
+answers was not measured for this command; `--dense-fp8` and `--dense-fp8-prompt` alone are on the
 [one-Spark page](qwen38-flash-next-nvfp4-1x.md#what-each-flag-does).
 
 ## MTP command, more options

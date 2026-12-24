@@ -54,6 +54,28 @@ use std::time::{Duration, Instant};
 /// 2: a data connection starts with the transport offers (`rdma::Offer`). 3: the rows
 /// connection ([`rows`]). 4: the hardware connection ([`hw`], #1222).
 pub const VERSION: u32 = 4;
+/// How this process reaches the other ranks ([`network`]).
+static NETWORK: std::sync::OnceLock<crate::hw::machine::network::InUse> =
+    std::sync::OnceLock::new();
+
+/// Keeps what the ranks' connections run over, once they are made; `local` is this end's address,
+/// which gives TCP its network interface.
+pub(crate) fn set_network(
+    used: crate::hw::machine::network::InUse,
+    local: Option<std::net::IpAddr>,
+) {
+    use crate::hw::machine::network::{InUse, interface_of};
+    let _ = NETWORK.set(match used {
+        InUse::Tcp(None) => InUse::Tcp(local.and_then(interface_of)),
+        used => used,
+    });
+}
+
+/// What the ranks' connections run over (`/v1/setup`, #1470); `None` on one machine.
+pub fn network() -> Option<crate::hw::machine::network::InUse> {
+    NETWORK.get().cloned()
+}
+
 /// The most ranks the sum kernel adds (`src/cuda/tp_net.cu`).
 pub const MAX_RANKS: usize = 8;
 const MAGIC: u32 = u32::from_le_bytes(*b"LgTP");

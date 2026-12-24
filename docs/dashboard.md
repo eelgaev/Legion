@@ -86,7 +86,7 @@ TTFT, age) as before.
 
 The three routes behind the dashboard (`/v1/stats`, `/v1/stats/stream`, `/v1/logs/stream`) are
 admin routes (#1406): they show every request in flight and the server's logs, so a chat key
-does not open them.
+does not open them. `/v1/setup` (`legion bench --submit`) follows the same rules.
 
 ```bash
 legion serve -m model.gguf --api-key CHAT_KEY --admin-key ADMIN_KEY

@@ -105,7 +105,7 @@ Supported devices: `cpu` or `cuda`.
 | `--control-vector`, `--control-vector-layers`, `--control-vector-mode`, `--control-vector-default` | - | off | Steer replies with a control vector file (requests opt in). See [Control vectors](#control-vectors). |
 | `--control-vector-override` | - | off | Apply the control vector to the weights at load instead: no cost per step, always on. See [In the weights](#in-the-weights---control-vector-override). |
 | `--api-key` | `LEGION_API_KEY` | - | Require this API key (`Authorization: Bearer <key>` or `x-api-key: <key>`) on every route except GET /health. |
-| `--admin-key` | `LEGION_ADMIN_KEY` | - | Require this admin key on the admin routes (`/v1/stats`, `/v1/stats/stream`, `/v1/logs/stream`: `legion top` and the web UI's Dashboard). Repeatable; an admin key also works on the chat routes, an `--api-key` gets 403 on the admin routes. Without it the admin routes answer callers on this machine only (not through a reverse proxy that sends `Forwarded`, `X-Forwarded-For` or `X-Real-IP`). See [dashboard.md](dashboard.md#access). |
+| `--admin-key` | `LEGION_ADMIN_KEY` | - | Require this admin key on the admin routes (`/v1/stats`, `/v1/stats/stream`, `/v1/logs/stream`: `legion top` and the web UI's Dashboard; `/v1/setup`: `legion bench --submit`). Repeatable; an admin key also works on the chat routes, an `--api-key` gets 403 on the admin routes. Without it the admin routes answer callers on this machine only (not through a reverse proxy that sends `Forwarded`, `X-Forwarded-For` or `X-Real-IP`). See [dashboard.md](dashboard.md#access). |
 | `--cors` | - | - | Allow this origin in CORS responses, e.g. `http://localhost:3000`. |
 | `--no-webui` | - | `false` | Do not serve the built-in web UI at `/`. |
 | `--max-request-mb` | - | `64` | Refuse request bodies larger than this many megabytes. |
@@ -702,10 +702,16 @@ written; llama.cpp adds its vector once per block, to the stream itself, so the 
 want another scale here. A file of another width, for another model, or with a direction past the
 model's last layer is refused at load, as is one split over several files and one whose metadata assigns its directions to different phases of a reply: it does not say how they combine.
 
-- NemoChonk and Muse Glimmer so far, also with `--tp 2`, where both GPUs load the vector and steer the summed
-  outputs. Muse Glimmer is steered after its post norms. A step with a steered sequence then runs them unfused on a
+- Every architecture but Gemma 4, GLM-DSA and Kimi K3, which refuse the flag. A vector is made for one
+  model: width, layers and `model_hint` have to fit.
+- It works with `--tp 2` and over several machines (`--tp-rank`): every GPU loads the vector and steers the
+  summed outputs. GLM-5.3-Flash with `--tp-rank` or `--glm-parallel-decode` and models split over
+  machines by layers refuse the flag.
+- In Inkling 2 a layer is a slot of its loop: the core blocks have one for every pass. What an n-gram
+  table or Engram adds to the streams isn't steered.
+- Muse Glimmer is steered after its post norms. A step with a steered sequence then runs them unfused on a
   GPU, so an unsteered reply that shares its steps can round differently.
-  Other architectures and models split over machines by layers refuse the flag.
+- How strong a vector can be depends on the model. Start low (0.1) and raise it, or steer fewer layers.
 - Requests with different settings share batches; each sequence has its own factor.
 - Requests that are not steered give the output of a server without the flag, and share its prefix
   cache. Prefix cache blocks, saved recurrent states and the conversation disk tier are never shared
@@ -766,6 +772,7 @@ applied where blocks write and switched per request as in XeStrata.
 | `POST` | `/v1/responses` | Anthropic-compatible responses |
 | `GET` | `/v1/stats` | The live dashboard's snapshot (JSON, [dashboard.md](dashboard.md)); admin route (`--admin-key`, or local callers only) |
 | `GET` | `/v1/stats/stream` | The snapshot as server-sent events (`?interval_ms=` 100-5000, default 250) |
+| `GET` | `/v1/setup` | The machine, versions and cleaned command for a benchmark file ([bench.md](bench.md#send-in-a-result)); admin route |
 | `GET` | `/v1/logs/stream` | The last 2,000 log lines and new ones as server-sent events (`?level=`) |
 
 ## Clients

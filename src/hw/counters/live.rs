@@ -8,6 +8,16 @@ use nvml_wrapper::{Device, Nvml};
 
 use crate::dashboard::scale::{self, LinkClass};
 
+/// NVML never reports more NVLink links per GPU than this.
+const MAX_NVLINKS: u32 = 18;
+
+/// The NVLink links GPU `d` has (0 without).
+pub(crate) fn link_count(d: &Device<'_>) -> u32 {
+    (0..MAX_NVLINKS)
+        .take_while(|&l| d.link_wrapper_for(l).is_active().is_ok())
+        .count() as u32
+}
+
 /// What a GPU is and how it is connected, read when the sampler starts.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GpuInfo {
@@ -61,7 +71,7 @@ impl GpuInfo {
 }
 
 /// One field value as an unsigned integer, `None` when NVML does not have it.
-pub(super) fn field_u64(nvml: &Nvml, d: &Device<'_>, field: u32, scope: u32) -> Option<u64> {
+pub(crate) fn field_u64(nvml: &Nvml, d: &Device<'_>, field: u32, scope: u32) -> Option<u64> {
     use nvml_wrapper_sys::bindings::{
         nvmlFieldValue_t, nvmlValueType_enum_NVML_VALUE_TYPE_UNSIGNED_INT,
         nvmlValueType_enum_NVML_VALUE_TYPE_UNSIGNED_LONG,
@@ -93,7 +103,7 @@ pub(super) fn field_u64(nvml: &Nvml, d: &Device<'_>, field: u32, scope: u32) -> 
 
 /// Reads GPU `d`'s links and limits. `gpu_bus_ids` are every GPU's PCI bus ids (lowercase),
 /// to tell a peer link from a CPU link where NVML does not name the remote device type.
-pub(super) fn probe(nvml: &Nvml, d: &Device<'_>, links: u32, gpu_bus_ids: &[String]) -> GpuInfo {
+pub(crate) fn probe(nvml: &Nvml, d: &Device<'_>, links: u32, gpu_bus_ids: &[String]) -> GpuInfo {
     use nvml_wrapper_sys::bindings::field_id::{
         NVML_FI_DEV_C2C_LINK_COUNT, NVML_FI_DEV_C2C_LINK_GET_MAX_BW,
     };

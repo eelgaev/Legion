@@ -57,6 +57,17 @@ pub struct RequestOutcome {
     pub e2e: Duration,
     /// From the server's `usage` when it reports one, else the number of deltas.
     pub output_tokens: u64,
+    /// The prompt's length, and how much of it came from a prefix cache, from the server's `usage`
+    /// (OpenAI API; `None` and 0 where it does not say).
+    pub prompt_tokens: Option<u64>,
+    pub cached_tokens: u64,
+    /// When the server was done with the reply (its `usage` or end mark, after the last token).
+    /// Later than the last delta when the last tokens had no text, as past an ignored end of
+    /// sequence.
+    pub done: Option<Duration>,
+    /// From the reply's first token, with text or not, to its last, by the server's own clock
+    /// (`timings.predicted_ms`: Legion, llama.cpp).
+    pub writing: Option<Duration>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -350,6 +361,11 @@ pub struct EventInfo {
     pub delta: bool,
     /// Completion tokens reported by the server.
     pub usage: Option<u64>,
+    /// Prompt tokens reported by the server, and those of them it had cached (OpenAI API).
+    pub prompt: Option<u64>,
+    pub cached: Option<u64>,
+    /// The server's time from the reply's first token to its last, in ms (OpenAI API).
+    pub writing_ms: Option<f64>,
     pub done: bool,
     pub error: Option<String>,
 }
@@ -378,6 +394,11 @@ pub fn parse_event(api: Api, data: &str) -> EventInfo {
             info.usage = v
                 .pointer("/usage/completion_tokens")
                 .and_then(Value::as_u64);
+            info.prompt = v.pointer("/usage/prompt_tokens").and_then(Value::as_u64);
+            info.cached = v
+                .pointer("/usage/prompt_tokens_details/cached_tokens")
+                .and_then(Value::as_u64);
+            info.writing_ms = v.pointer("/timings/predicted_ms").and_then(Value::as_f64);
         }
         Api::Anthropic => match v.get("type").and_then(Value::as_str) {
             Some("content_block_delta") => {
@@ -466,6 +487,14 @@ async fn stream_request(
                 }
             }
             usage = info.usage.or(usage);
+            out.prompt_tokens = info.prompt.or(out.prompt_tokens);
+            out.cached_tokens = info.cached.unwrap_or(out.cached_tokens);
+            if let Some(ms) = info.writing_ms {
+                out.writing = Duration::try_from_secs_f64(ms / 1000.0).ok();
+            }
+            if out.done.is_none() && (info.usage.is_some() || info.done) {
+                out.done = Some(now - start);
+            }
             done |= info.done;
         }
     }
@@ -667,6 +696,11 @@ mod tests {
         assert!(parse_event(a, think).delta);
         let usage = r#"{"choices":[],"usage":{"completion_tokens":42}}"#;
         assert_eq!(parse_event(a, usage).usage, Some(42));
+        let more = r#"{"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":42,
+            "prompt_tokens_details":{"cached_tokens":3}},"timings":{"predicted_ms":12.5}}"#;
+        let more = parse_event(a, more);
+        assert_eq!((more.prompt, more.cached), (Some(7), Some(3)));
+        assert_eq!(more.writing_ms, Some(12.5));
         assert!(parse_event(a, "[DONE]").done);
         assert!(
             parse_event(a, r#"{"error":{"message":"x"}}"#)

@@ -11,6 +11,7 @@ mod middleware;
 pub mod registry;
 mod response_format;
 mod routes;
+pub mod setup;
 pub mod stats;
 mod stop;
 mod tls;
@@ -37,6 +38,8 @@ pub struct AppState {
     metrics: Arc<metrics::Metrics>,
     /// The live dashboard's data (`/v1/stats`, `serve --tui`; #1198).
     pub stats: Arc<stats::StatsHub>,
+    /// What `/v1/setup` tells a benchmark (#1470), set once the model is loaded.
+    pub setup: Arc<std::sync::OnceLock<setup::Facts>>,
 }
 
 impl AppState {
@@ -60,6 +63,7 @@ impl AppState {
             in_flight: Default::default(),
             metrics,
             stats,
+            setup: Default::default(),
         }
     }
 
