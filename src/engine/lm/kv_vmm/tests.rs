@@ -383,6 +383,7 @@ fn a_failed_shrink_leaves_no_tail_to_hand_out() {
         mapped: 10,
         stages: vec![(Some(0), 64, 0)],
         vram_reserve: vec![0],
+        dry: None,
     };
     assert!(lend.full());
     let mut pool = BlockPool::with_fast(10, 64, 4);

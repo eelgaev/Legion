@@ -445,6 +445,7 @@ impl KvLend {
                 pieces: (keep..n_blocks).map(|b| (b * KV_BLOCK, KV_BLOCK)).collect(),
             }],
             host_budget: usize::MAX,
+            lends: 1,
             host_held: 0,
             host_ok: true,
             partial: false,
