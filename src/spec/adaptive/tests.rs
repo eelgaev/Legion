@@ -330,3 +330,31 @@ fn gated_depth_caps_past_the_gate() {
     assert_eq!(adaptive_k(1.0, 15, 11, &zero), 0);
     assert_eq!(gated_depth(&zero), 0);
 }
+
+/// One estimate over all sequences: a step of 16 chains weighs as one step, so a lucky one moves it
+/// little, where 20 chains are all [`AdaptiveState`] keeps.
+#[test]
+fn shared_gains_remember_steps_not_chains() {
+    let mut g = SharedGains::default();
+    assert!((g.gains(3)[3] - geometric_gain(PRIOR_RATE, 3)).abs() < 1e-5);
+    let half: Vec<_> = (0..16)
+        .map(|i| (3, if i % 2 == 0 { 3 } else { 0 }))
+        .collect();
+    for _ in 0..200 {
+        g.record_step(&half);
+    }
+    let was = g.gains(5);
+    assert!((was[1] - 1.5).abs() < 0.01, "{was:?}");
+    assert!((was[3] - 2.5).abs() < 0.02, "{was:?}");
+    assert!(
+        was[5] > was[3],
+        "positions past the cap follow the one before"
+    );
+    g.record_step(&[(3, 3); 16]);
+    assert!(g.gains(1)[1] - was[1] < 0.04);
+    // Four sequences' steps count as much as sixteen's.
+    for _ in 0..200 {
+        g.record_step(&[(3, 0); 4]);
+    }
+    assert!(g.gains(1)[1] < 1.03); // what is left of the prior
+}

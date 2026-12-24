@@ -103,6 +103,12 @@ pub(super) struct DraftSettings {
     #[arg(long, value_name = "on|off", action = clap::ArgAction::Set,
         value_parser = clap::builder::BoolishValueParser::new())]
     pub spec_draft_shared_prior: Option<bool>,
+    /// A block drafter (DFlash 2) without --spec-fixed: with several users, choose the draft
+    /// depth from how often drafts are accepted over all of them, remembered longer, and take the
+    /// shallowest depth within 2% of the best one. Changes the depths drafted, so greedy text can
+    /// move.
+    #[arg(long)]
+    pub spec_steady_depth: bool,
 }
 
 fn temperature(value: &str) -> Result<f32, String> {

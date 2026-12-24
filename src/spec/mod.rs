@@ -519,6 +519,9 @@ pub struct SpecConfig {
     /// chains, not the fixed prior (`--spec-draft-shared-prior`, #1373); `None`: the engine's
     /// default (on for qwen4exp targets only).
     pub draft_shared_prior: Option<bool>,
+    /// A block drafter's depth for several sequences follows one steadier estimate over all of
+    /// them, and stays shallow where a deeper one gains little (`--spec-steady-depth`, #1456).
+    pub steady_depth: bool,
     /// MTP: draft the continuation of an earlier occurrence of the sequence's last this many
     /// tokens or more, instead of the head's drafts, where that pays ([`mtp_ngram`],
     /// `--spec-mtp-ngram`; 0: off).
@@ -565,6 +568,7 @@ impl std::fmt::Debug for SpecConfig {
             .field("draft_hold_take_ins", &self.draft_hold_take_ins)
             .field("draft_one_pass", &self.draft_one_pass)
             .field("draft_shared_prior", &self.draft_shared_prior)
+            .field("steady_depth", &self.steady_depth)
             .field("mtp_ngram", &self.mtp_ngram)
             .field("mtp_ngram_k", &self.mtp_ngram_k)
             .finish()

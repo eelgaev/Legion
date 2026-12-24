@@ -2033,3 +2033,62 @@ fn a_choice_explains_its_prices() {
         "{s}"
     );
 }
+
+/// `--spec-steady-depth`: the shallowest depth close to the best one, a step up at a time.
+#[test]
+fn a_steady_depth_stays_shallow_where_deeper_gains_little() {
+    // Depths 3 to 7 within 1% of the best: 3, from above and from below.
+    let flat = [60.0, 80.0, 92.0, 99.2, 99.0, 99.0, 100.0, 99.0];
+    assert_eq!(DepthModel::near_best(&flat, 3), 3);
+    assert_eq!(DepthModel::near_best(&flat, 1), 2);
+    assert_eq!(DepthModel::near_best(&flat, 7), 3);
+    // 2 is 2.5% below: no reason to leave it, nor to go there.
+    let near = [60.0, 80.0, 97.5, 99.2, 100.0];
+    assert_eq!(DepthModel::near_best(&near, 2), 2);
+    assert_eq!(DepthModel::near_best(&near, 4), 3);
+    // Deep drafts that pay are taken.
+    let steep = [30.0, 50.0, 65.0, 75.0, 82.0, 88.0, 95.0, 100.0];
+    assert_eq!(DepthModel::near_best(&steep, 6), 7);
+    assert!(!DepthModel::new(true).steady_depth(true).calm);
+}
+
+/// A shape that only ran right after its graph was built is priced without what such a run took
+/// more on another shape; its own steady step then replaces that.
+#[test]
+fn a_steady_depth_prices_a_first_run_without_its_build() {
+    let mut m = DepthModel::block().steady_depth(true);
+    m.record_step(12, 62.0);
+    m.record_step(12, 53.0);
+    m.record_step(16, 64.0);
+    assert_eq!(m.step_ms(16), Some(55.0));
+    m.record_step(16, 56.0);
+    assert_eq!(m.step_ms(16), Some(56.0));
+    // Without it, the first run is the price.
+    let mut m = DepthModel::block();
+    m.record_step(12, 62.0);
+    m.record_step(12, 53.0);
+    m.record_step(16, 64.0);
+    assert_eq!(m.step_ms(16), Some(64.0));
+}
+
+/// Every depth worth it is probed in turn, not only the neighbours of the one held: a first price
+/// far too high does not last.
+#[test]
+fn a_steady_depth_probes_the_depth_not_run_for_longest() {
+    let ms = |k: usize| 40.0 + 3.0 * k as f64;
+    let mut m = DepthModel::block().steady_depth(true);
+    m.record_passes(4, 1, 8.0);
+    // Two early steps at depth 7 took far longer than it runs.
+    steady(&mut m, 4 * 8, 97.5);
+    let gains = geo(0.9, 7);
+    let gains = vec![gains[0].clone(); 4];
+    let mut ran = [0; 8];
+    for _ in 0..600 {
+        let k = m.choose(&gains, 7);
+        m.record_step(4 * (1 + k), ms(k));
+        ran[k] += 1;
+    }
+    let price = m.step_ms(4 * 8).unwrap();
+    assert!((price - ms(7)).abs() < 2.0, "{price} {ran:?}");
+    assert!(ran[6] + ran[7] > 300, "{ran:?}");
+}

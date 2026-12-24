@@ -218,6 +218,51 @@ impl AdaptiveState {
     }
 }
 
+/// Verify steps [`SharedGains`] remembers (about: a step's weight falls by `1 / 16` a step).
+const SHARED_STEPS: f32 = 16.0;
+
+/// How often a drafter's drafts are accepted by position, over every sequence of the batch
+/// (`--spec-steady-depth`): one estimate for the one depth they all run, instead of the sum of
+/// each sequence's own. It weighs verify steps, not chains: a sequence's estimates, and the ones
+/// a new sequence starts from, keep about 20 chains, which at 16 sequences is little more than
+/// one step, so 16 users who came together all started from the same few chains (#1456).
+#[derive(Debug, Clone, Default)]
+pub struct SharedGains {
+    hits: [f32; MAX_GAIN_DEPTH],
+    tries: [f32; MAX_GAIN_DEPTH],
+}
+
+impl SharedGains {
+    /// A verify step's chains, each `(cap, accepted)` as [`AdaptiveState::record_chain`] takes
+    /// them. A position few of them reached keeps more of what it knew.
+    pub fn record_step(&mut self, chains: &[(usize, usize)]) {
+        let all = chains.len() as f32;
+        for j in 0..MAX_GAIN_DEPTH {
+            let reached = chains.iter().filter(|(cap, a)| *cap > j && *a >= j).count() as f32;
+            if reached == 0.0 {
+                break;
+            }
+            let passed = chains.iter().filter(|(cap, a)| *cap > j && *a > j).count() as f32;
+            let keep = (1.0 - 1.0 / SHARED_STEPS).powf(reached / all);
+            self.hits[j] = keep * self.hits[j] + passed;
+            self.tries[j] = keep * self.tries[j] + reached;
+        }
+    }
+
+    /// Expected tokens from a step with a cap of `0..=k_max` drafts ([`AdaptiveState::gain`]).
+    pub fn gains(&self, k_max: usize) -> Vec<f32> {
+        let (mut rate, mut chance, mut sum) = (PRIOR_RATE, 1.0, 1.0);
+        let mut out = vec![1.0];
+        for j in 0..k_max.min(MAX_GAIN_DEPTH) {
+            rate = (self.hits[j] + PRIOR_TRIES * rate) / (self.tries[j] + PRIOR_TRIES);
+            chance *= rate;
+            sum += chance;
+            out.push(sum);
+        }
+        out
+    }
+}
+
 impl Default for SpecConfig {
     fn default() -> Self {
         Self {
@@ -254,6 +299,7 @@ impl Default for SpecConfig {
             draft_hold_take_ins: None,
             draft_one_pass: None,
             draft_shared_prior: None,
+            steady_depth: false,
             mtp_ngram: 0,
             mtp_ngram_k: 0,
         }

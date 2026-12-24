@@ -8878,14 +8878,15 @@ impl LmEngine {
             let (take_in, steady) = (!exec.mtp_shares_kv(), exec.meta_co_init());
             let pad_longest = cfg.spec.pad_longest && cfg.spec.row_cost;
             let fast_climb = cfg.spec.fast_climb;
+            let steady_depth = cfg.spec.steady_depth;
             // Only where the problem was measured: `--tp 2` on two GPUs without peer access (#1467).
             let clean_prices = cfg.tp_pair.as_ref().is_some_and(|p| p.sum.over_host());
             move || {
                 policy.then(|| {
                     if block && holds {
-                        crate::spec::depth::DepthModel::block_holding()
+                        crate::spec::depth::DepthModel::block_holding().steady_depth(steady_depth)
                     } else if block {
-                        crate::spec::depth::DepthModel::block()
+                        crate::spec::depth::DepthModel::block().steady_depth(steady_depth)
                     } else {
                         crate::spec::depth::DepthModel::new(take_in)
                             .pad_longest(pad_longest)
@@ -9384,6 +9385,8 @@ impl LmEngine {
             // A block drafter's new sequences start from its recent chains (#1373,
             // `--spec-draft-shared-prior`).
             seq_prior: (block && depth.is_some() && cfg.spec.draft_shared_prior == Some(true))
+                .then(Default::default),
+            shared_gains: (block && depth.is_some() && cfg.spec.steady_depth)
                 .then(Default::default),
             depth,
             mtp_k: spec_k.min(cfg.spec.k),
@@ -10074,6 +10077,9 @@ struct Worker {
     /// draft 7 deep for their first ~30 steps where the drafter's recent sequences settled at 4,
     /// each of those verify steps ~8% dearer for nothing.
     seq_prior: Option<crate::spec::adaptive::AdaptiveState>,
+    /// `--spec-steady-depth`: the acceptance over all sequences that several ones' depth is
+    /// chosen from.
+    shared_gains: Option<crate::spec::adaptive::SharedGains>,
     /// The depth the drafts in flight were made for: verify steps take `1 +` this many rows per
     /// sequence (with `depth`; otherwise `1 + spec_k`).
     mtp_k: usize,
@@ -12308,6 +12314,9 @@ impl Worker {
             if let Some(p) = &mut self.seq_prior {
                 *p = Default::default();
             }
+            if let Some(g) = &mut self.shared_gains {
+                *g = Default::default();
+            }
         }
     }
 
@@ -13679,6 +13688,8 @@ impl Worker {
         // Per finished sequence: the tokens its recurrent state holds ([`Self::save_end`]).
         let mut done_at = Vec::new();
         let mut step_spec = SpecCounters::default();
+        // `--spec-steady-depth`: the step's chains, (cap, accepted).
+        let mut chains: Vec<(usize, usize)> = Vec::new();
         // Per decoding sequence: (first position run, positions kept).
         let mut ran = Vec::with_capacity(decoding.len());
         // Tokens sampled this step, a sequence's last (its stop, or the length cap) included,
@@ -13764,6 +13775,9 @@ impl Worker {
                         .record_chain(seq.draft_cap, drafts.tokens.len(), o.accepted);
                     if let Some(p) = &mut self.seq_prior {
                         p.record_chain(seq.draft_cap, drafts.tokens.len(), o.accepted);
+                    }
+                    if self.shared_gains.is_some() && seq.draft_cap > 0 {
+                        chains.push((seq.draft_cap, o.accepted.min(drafts.tokens.len())));
                     }
                 }
                 if let Some(d) = &mut self.depth {
@@ -14116,6 +14130,9 @@ impl Worker {
                 d.record_decode_fill(rows, ms);
             }
         }
+        if let (Some(g), false) = (&mut self.shared_gains, chains.is_empty()) {
+            g.record_step(&chains);
+        }
         if matches!(self.drafting, Drafting::Model(_) | Drafting::Mtp(_)) {
             let k = self.spec_k;
             // These drafts will be verified by the next decode batch, including prompts
@@ -14172,9 +14189,12 @@ impl Worker {
                 if let [one] = drafting[..] {
                     d.one_sequence(one.id);
                 }
-                let gains: Vec<Vec<f32>> = (drafting.iter())
-                    .map(|s| (0..=k_max).map(|j| s.adaptive.gain(j)).collect())
-                    .collect();
+                let gains: Vec<Vec<f32>> = match &self.shared_gains {
+                    Some(g) if drafting.len() > 1 => vec![g.gains(k_max); drafting.len()],
+                    _ => (drafting.iter())
+                        .map(|s| (0..=k_max).map(|j| s.adaptive.gain(j)).collect())
+                        .collect(),
+                };
                 // The next step reads about this step's span, and the prompts joining it.
                 d.set_context(draft_span);
                 // The two rules below replace the choice.

@@ -2291,6 +2291,7 @@ impl EngineArgs {
             draft_hold_take_ins: self.draft_settings.spec_draft_hold_take_ins,
             draft_one_pass: self.draft_settings.spec_draft_one_pass,
             draft_shared_prior: self.draft_settings.spec_draft_shared_prior,
+            steady_depth: self.draft_settings.spec_steady_depth,
             // --deterministic (#1261): every draft of the fixed depth, so the verify steps'
             // contents do not follow the draft head's probabilities.
             p_min: (self.spec_p_min).unwrap_or(if self.deterministic { 0.0 } else { 0.5 }),

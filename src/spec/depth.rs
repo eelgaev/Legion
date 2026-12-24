@@ -97,6 +97,22 @@ pub const HYSTERESIS: f64 = 1.02;
 /// with Qwen4-35B-A3B NVFP4 and DFlash 2, depth 7 beat depth 6 by 2-3% on a list chat, about
 /// [`HYSTERESIS`] itself, so the policy stayed at 6 on half the servers (#1385).
 const BLOCK_CLIMB: f64 = 1.01;
+/// [`DepthModel::steady_depth`]: a batch holds the shallowest depth whose predicted throughput is
+/// within this share of the best one's (climbs at 1.5 times it, drops at half of it).
+const NEAR_BEST: f64 = 0.02;
+/// [`DepthModel::steady_depth`]: choices between a batch's probes, for [`PROBE_EVERY`].
+const STEADY_PROBE_EVERY: usize = 32;
+/// [`DepthModel::steady_depth`]: a probe passes over a depth predicted below this share of the
+/// best one's throughput on at least [`PROBED_ENOUGH`] steady steps.
+const PROBE_WORTH: f64 = 0.75;
+const PROBED_ENOUGH: u32 = 3;
+/// [`DepthModel::steady_depth`]: the least weight of a new sample in a step price, for [`EWMA`]
+/// (a price is the plain average of its samples until then): of the shape held, and of another,
+/// whose samples are few and far between.
+const STEADY_EWMA: f64 = 0.05;
+const PROBED_EWMA: f64 = 0.4;
+/// The most a shape's first run counts above its steady price ([`DepthModel::shape_ms`]).
+const FIRST_RUN_MOST: f64 = 0.3;
 /// Depth before anything is measured.
 const FIRST_DEPTH: usize = 2;
 /// The depths a block drafter runs first in each context bucket: no drafts, then one, each twice
@@ -465,6 +481,10 @@ impl SoloCap {
 #[derive(Debug, Clone, Default)]
 struct Costs {
     step: Vec<Mean>,
+    /// With [`DepthModel::steady_depth`]: by verify shape, its first step's time.
+    first_ms: Vec<f64>,
+    /// With [`DepthModel::steady_depth`]: by verify shape, the choice it last ran for.
+    ran_at: Vec<usize>,
     /// With [`DepthModel::clean_prices`]: by verify shape, the steps that built or captured a graph,
     /// and the tries of a depth whose data is thin ([`DepthModel::thin`]).
     built: Vec<Mean>,
@@ -562,10 +582,15 @@ impl Mean {
     /// keeps is rebuilt: the second sample replaces a higher first one, and later samples count
     /// at most [`SPIKE`] times the mean.
     fn add(&mut self, ms: f64) {
+        self.add_weighing(ms, EWMA);
+    }
+
+    /// [`Self::add`] with weight `w` for a sample past the second.
+    fn add_weighing(&mut self, ms: f64, w: f64) {
         self.ms = match self.n {
             0 => ms,
             1 => self.ms.min(ms),
-            _ => self.ms + EWMA * (ms.min(SPIKE * self.ms) - self.ms),
+            _ => self.ms + w * (ms.min(SPIKE * self.ms) - self.ms),
         };
         self.n = self.n.saturating_add(1);
     }
@@ -683,6 +708,9 @@ pub struct DepthModel {
     host: Mean,
     /// A block drafter's drafts' acceptance by their stated chance ([`Self::block_window`]).
     chances: Chances,
+    /// [`Self::steady_depth`], and what a shape's first run took more than its first steady one.
+    calm: bool,
+    first_run: Mean,
 }
 
 impl DepthModel {
@@ -729,6 +757,8 @@ impl DepthModel {
             ticked: None,
             fast_climb: false,
             chances: Chances::default(),
+            calm: false,
+            first_run: Mean::default(),
         }
     }
 
@@ -856,6 +886,84 @@ impl DepthModel {
     pub fn clean_prices(mut self, on: bool) -> Self {
         self.clean = on && !self.block;
         self
+    }
+
+    /// `--spec-steady-depth`, for a block drafter's batches of several sequences (#1456). On two
+    /// DGX Sparks with Flash-Next NVFP4, 16 users' predicted throughput differs by 2-5% between
+    /// depths 2 and 7, less than the estimates move, so the depth wandered from round to round:
+    /// prose ran at 272 tok/s where a fixed depth of 3 gives 298. With this:
+    ///
+    /// - The batch holds the shallowest depth within [`NEAR_BEST`] of the best one. Drafting
+    ///   deeper for next to nothing also spreads the ends of the replies, and a draft made close
+    ///   to the last verified token is accepted more often than the deep steps tell.
+    /// - A depth without a steady step is priced without what a shape's first run takes more (its
+    ///   graph build): at 4 users depth 3 kept the 63.8 ms of its first step where it runs in 55.8,
+    ///   and was never tried again from depth 7.
+    /// - Prices average more steps, and probes come every [`STEADY_PROBE_EVERY`] choices, to the
+    ///   depth not run for longest ([`Self::stalest`]).
+    ///
+    /// The caller gives gains over all sequences ([`crate::spec::adaptive::SharedGains`]).
+    pub fn steady_depth(mut self, on: bool) -> Self {
+        self.calm = on && self.block;
+        self
+    }
+
+    /// The weight of a new sample in a step price that has `n`: at least `least`, and with
+    /// [`Self::steady_depth`] the plain average until then.
+    fn price_weight(least: Option<f64>, n: u32) -> f64 {
+        least.map_or(EWMA, |w| (1.0 / (f64::from(n) + 1.0)).max(w))
+    }
+
+    /// [`Self::price_weight`]'s least weight for a step of `rows` rows, with
+    /// [`Self::steady_depth`].
+    fn least_weight(&self, rows: usize) -> Option<f64> {
+        let held = self.batch * (1 + self.current.unwrap_or(0));
+        self.calm.then_some(if rows == held {
+            STEADY_EWMA
+        } else {
+            PROBED_EWMA
+        })
+    }
+
+    /// Notes that `b` sequences run depth `k` for this choice.
+    fn stamp(&mut self, b: usize, k: usize) {
+        let ran_at = &mut self.buckets[self.active].ran_at;
+        if ran_at.len() <= b * (1 + k) {
+            ran_at.resize(b * (1 + k) + 1, 0);
+        }
+        ran_at[b * (1 + k)] = self.choices;
+    }
+
+    /// The depth a [`Self::steady_depth`] probe runs: the one not run for longest, next to `best`
+    /// or not. Probing only neighbours, a depth further off kept its first price for good: on two
+    /// DGX Sparks 4 users held depth 2 on code for a whole run, depth 7 priced at the 97.5 ms of
+    /// two early steps where it runs in 80 (#1456).
+    fn stalest(&mut self, b: usize, best: usize, scores: &[f64]) -> usize {
+        let costs = &self.buckets[self.active];
+        let ran = |k: usize| costs.ran_at.get(b * (1 + k)).copied().unwrap_or(0);
+        let k = (1..scores.len())
+            .filter(|&k| k != best)
+            .filter(|&k| {
+                scores[k] >= PROBE_WORTH * scores[best] || self.timings(b * (1 + k)) < PROBED_ENOUGH
+            })
+            .min_by_key(|&k| ran(k))
+            .unwrap_or(best);
+        self.stamp(b, k);
+        k
+    }
+
+    /// The depth [`Self::steady_depth`] holds next, from `scores` by depth.
+    fn near_best(scores: &[f64], cur: usize) -> usize {
+        let best = scores.iter().copied().fold(0.0, f64::max);
+        let within = |share: f64| {
+            let enough = best * (1.0 - share);
+            scores.iter().position(|&s| s >= enough).unwrap_or(cur)
+        };
+        if cur < within(1.5 * NEAR_BEST) {
+            cur + 1
+        } else {
+            cur.min(within(0.5 * NEAR_BEST))
+        }
     }
 
     /// How many timings the price of a step of `rows` rows stands on in the active bucket.
@@ -1100,6 +1208,10 @@ impl DepthModel {
         self.stepped = Some(rows);
         self.switched = self.last_rows != Some(rows);
         self.last_rows = Some(rows);
+        let weight = {
+            let least = self.least_weight(rows);
+            move |n: u32| Self::price_weight(least, n)
+        };
         let costs = &mut self.buckets[self.active];
         if self.clean && built {
             if costs.built.len() <= rows {
@@ -1115,8 +1227,13 @@ impl DepthModel {
         }
         if costs.step.len() <= rows {
             costs.step.resize(rows + 1, Mean::default());
+            costs.first_ms.resize(rows + 1, 0.0);
         }
-        costs.step[rows].add(ms);
+        if costs.step[rows].n == 0 {
+            costs.first_ms[rows] = ms;
+        }
+        let w = weight(costs.step[rows].n);
+        costs.step[rows].add_weighing(ms, w);
         if !self.steady {
             return true;
         }
@@ -1126,7 +1243,11 @@ impl DepthModel {
         }
         let steady = costs.steady[rows];
         if !self.switched {
-            costs.steady[rows].add(ms);
+            if self.calm && steady.n == 0 && costs.step[rows].n == 2 {
+                let more = costs.first_ms[rows] - ms;
+                self.first_run.follow(more.clamp(0.0, FIRST_RUN_MOST * ms));
+            }
+            costs.steady[rows].add_weighing(ms, weight(steady.n));
         } else if steady.n > 0 {
             costs.switch[rows].follow((ms - steady.ms).min((SPIKE - 1.0) * steady.ms));
         }
@@ -1138,6 +1259,10 @@ impl DepthModel {
     /// (and for a MTP head) every step's.
     fn shape_ms(&self, c: &Costs, rows: usize) -> Option<f64> {
         let steady = c.steady.get(rows).filter(|m| self.steady && m.n > 0);
+        if self.calm && steady.is_none() {
+            let once = c.step.get(rows).filter(|m| m.n > 0)?;
+            return Some(once.ms - self.first_run.ms);
+        }
         steady
             .or_else(|| c.step.get(rows).filter(|m| m.n > 0))
             // A shape that built at every step so far.
@@ -1198,6 +1323,7 @@ impl DepthModel {
             return None;
         }
         let mean = self.fill_mean(rows)?;
+        let least = self.least_weight(rows);
         let costs = &mut self.buckets[self.active];
         if costs.fill.len() <= rows {
             costs.fill.resize(rows + 1, Fill::default());
@@ -1209,7 +1335,7 @@ impl DepthModel {
             // The second step replaced the first one's time only if it was not higher.
             (2, Some(_)) if ms <= mean.ms => x,
             (2, Some(base)) => base,
-            (_, Some(base)) => base + EWMA * (x - base),
+            (n, Some(base)) => base + Self::price_weight(least, n - 1) * (x - base),
         });
         Some(mean)
     }
@@ -1658,7 +1784,10 @@ impl DepthModel {
         } else {
             HYSTERESIS
         };
-        let best = if scores[top] <= scores[cur] * margin {
+        let calm = self.calm && b > 1;
+        let best = if calm {
+            Self::near_best(&scores, cur)
+        } else if scores[top] <= scores[cur] * margin {
             cur
         } else if top > cur {
             if self.climb_pays(gains, cur, false) {
@@ -1684,9 +1813,17 @@ impl DepthModel {
             }
             tries[rows] += 1;
         }
+        if calm {
+            self.stamp(b, best);
+        }
+        let probe_every = if calm {
+            STEADY_PROBE_EVERY
+        } else {
+            PROBE_EVERY
+        };
         let k = if thin || best == cur && self.early_probe(gains, best, k_max) {
             best + 1
-        } else if self.choices.is_multiple_of(PROBE_EVERY) {
+        } else if self.choices.is_multiple_of(probe_every) {
             // A neighbour, alternating up and down, so both sides stay measured. A MTP head
             // skips a probe up that could not pay even if every chain were accepted
             // ([`Self::climb_pays`]): on a GB10 with Qwen4-35B-A3B, 4 sequences' 3- and 4-row
@@ -1696,8 +1833,9 @@ impl DepthModel {
             // never probed again (Gemma 4 31B under `--meta-co-init` on an AC922 with 2 GPUs:
             // one user stayed at depth 2, its 4-row shape priced at 51.6 ms where it runs 23.7
             // against 21.8 at 3 rows, #1371).
-            let up = (self.choices / PROBE_EVERY) % 2 == 1;
+            let up = (self.choices / probe_every) % 2 == 1;
             let probe = match (up, best) {
+                _ if calm => self.stalest(b, best, &scores),
                 (true, d)
                     if d < k_max
                         && (b > 1 || self.settled(2 + d))
