@@ -132,27 +132,73 @@ fn a_straddling_buffer_is_copied_between_gpus_with_and_without_peer_access() {
     });
 }
 
-/// What one plain `cudaMemcpy` does with such a buffer, printed for each pair and current GPU
-/// (#648's diagnosis; nothing to pass or fail).
-#[test]
-#[ignore = "needs two GPUs; a measurement"]
-fn what_a_plain_copy_does_with_a_straddling_buffer() {
-    each_pair(|a, b, peer, n| {
-        let Some((_keep, mapped)) = half_spilled(a) else {
+/// What one plain `cudaMemcpy` does with such a buffer on GPU 0 (#648's diagnosis; nothing to
+/// pass or fail). Between it and the last GPU, or on GPU 0 alone (`near`), `into` the buffer or
+/// out of it, with GPU `current` current. One case per test, each to run in a process of its
+/// own: without peer access the driver may crash (signal 11, driver 550 on an AC922).
+fn plain_copy(peer: bool, into: bool, near: bool, current: impl Fn(usize) -> Option<usize>) {
+    let n = crate::ggml::cuda_device_count();
+    let Some(current) = current(n).filter(|&c| n > 1 && c < n) else {
+        println!("skipped: {n} CUDA GPUs");
+        return;
+    };
+    let b = n - 1;
+    if peer {
+        if !(can_access(0, b) && can_access(b, 0)) {
+            println!("skipped: GPUs 0 and {b} have no peer access");
             return;
-        };
-        let ((_keep_a, near), (_keep_b, far)) = (plain(a), plain(b));
-        write(a, mapped, &noise(3));
-        for current in 0..n {
-            for (name, dst, src) in [
-                ("mapped to far", far, mapped),
-                ("far to mapped", mapped, far),
-                ("near to mapped", mapped, near),
-            ] {
-                // SAFETY: live buffers of `SIZE` bytes.
-                let r = unsafe { copy_on(current, dst, src, SIZE) };
-                println!("GPUs {a} and {b}, peer {peer}, GPU {current} current, {name}: {r:?}");
-            }
         }
-    });
+        enable_peers(&[(0, b)]).unwrap();
+        share_lent_steps(&[(0, b)]);
+    }
+    let Some((_keep, mapped)) = half_spilled(0) else {
+        println!("skipped: no mapped host memory here");
+        return;
+    };
+    let on = if near { 0 } else { b };
+    let (_keep_other, other) = plain(on);
+    let (to, from) = if into { (0, on) } else { (on, 0) };
+    let (dst, src) = if into {
+        (mapped, other)
+    } else {
+        (other, mapped)
+    };
+    let v = noise(3);
+    write(from, src, &v);
+    // SAFETY: live buffers of `SIZE` bytes.
+    let r = unsafe { copy_on(current, dst, src, SIZE) };
+    let same = r.is_ok().then(|| read(to, dst) == v);
+    println!("RESULT GPU {from} to {to}, GPU {current} current: {r:?}, right bytes {same:?}");
+}
+
+macro_rules! plain_copies {
+    ($($name:ident: $peer:expr, $into:expr, $near:expr, $current:expr;)*) => {$(
+        #[test]
+        #[ignore = "needs two GPUs; a measurement that may crash"]
+        fn $name() {
+            plain_copy($peer, $into, $near, $current);
+        }
+    )*};
+}
+
+/// Neither GPU of the pair: needs three.
+fn third(n: usize) -> Option<usize> {
+    (n > 2).then_some(1)
+}
+
+plain_copies! {
+    plain_out_peer_owner: true, false, false, |_| Some(0);
+    plain_out_peer_far: true, false, false, |n| n.checked_sub(1);
+    plain_out_peer_third: true, false, false, third;
+    plain_into_peer_owner: true, true, false, |_| Some(0);
+    plain_into_peer_far: true, true, false, |n| n.checked_sub(1);
+    plain_near_peer_owner: true, true, true, |_| Some(0);
+    plain_near_peer_far: true, true, true, |n| n.checked_sub(1);
+    plain_near_peer_third: true, true, true, third;
+    plain_out_alone_owner: false, false, false, |_| Some(0);
+    plain_out_alone_far: false, false, false, |n| n.checked_sub(1);
+    plain_into_alone_owner: false, true, false, |_| Some(0);
+    plain_into_alone_far: false, true, false, |n| n.checked_sub(1);
+    plain_near_alone_owner: false, true, true, |_| Some(0);
+    plain_near_alone_far: false, true, true, |n| n.checked_sub(1);
 }
