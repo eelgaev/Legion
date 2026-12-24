@@ -13,8 +13,14 @@
 //! - when a sequence ends, after its reply ([`Saved::tail`]): the next turn of a chat resends
 //!   the reply and resumes past it instead of computing it again. That state sits wherever the
 //!   reply stopped, inside a KV block; the saved entry keeps that partly filled block (the
-//!   radix tree holds full blocks only), and the prompt that resumes from it takes the block
-//!   over, so such an entry serves one prompt.
+//!   radix tree holds full blocks only). A prompt that resumes from it writes into a copy of
+//!   the block, so the entry serves the same message edited and sent again too (#1434); where
+//!   the block cannot be copied it takes the block over, and the entry goes;
+//! - where a long prompt's last steps end anyway ([`step_save_due`]): a prompt sent again
+//!   with its end edited resumes there, not at the turn before it (#1434). Over several GPUs a
+//!   long prompt is one step of micro-chunks: then between its last ones ([`inside_saves`]),
+//!   each stage copying its own layers' state as it gets there. No step is cut for them, so the steps and their output stay as they were. They have [`STEP_SLOTS`] slots of
+//!   their own and push out no chat's state.
 //!
 //! Slots are few (one state is tens of MB), so they are recycled least recently used first; but
 //! a request saves two (its prompt's end and its reply's), and a reply's goes before any
@@ -31,6 +37,8 @@ use crate::kv::BlockId;
 #[derive(Debug)]
 pub struct SavedStates {
     slots: Vec<Option<Saved>>,
+    /// The first slot of those for [`Kind::Step`] (the last ones).
+    steps_from: usize,
     tick: u64,
 }
 
@@ -42,6 +50,8 @@ struct Saved {
     spaced: bool,
     /// A state past a reply: the length of its prompt's own saved prefix ([`Kind::Reply`]).
     prompt_end: Option<usize>,
+    /// A prompt resumed from it and saves its own: it goes before any other.
+    spent: bool,
     /// Which [`SavedStates::store`] made it ([`Stored::id`]).
     id: u64,
     /// Its state is not copied into the slot yet.
@@ -71,6 +81,55 @@ pub enum Kind {
     Reply { prompt_end: usize },
     /// A `--prefix-cache-interval` point.
     Spaced,
+    /// The end of a prompt step ([`step_save_due`]), or of a micro-chunk ([`inside_saves`]).
+    Step,
+}
+
+/// Slots for [`Kind::Step`] beside `--prefix-cache-states`.
+pub const STEP_SLOTS: usize = 2;
+
+/// Positions less than this past where the prompt resumed (0: read from its start) are not worth
+/// a [`Kind::Step`] save: reading so little again is quick, and the small steps of an edited
+/// end would push out the states farther back, which the next edit may need.
+const STEP_SAVE_MIN: usize = 2048;
+
+/// Whether the state is saved where a prompt step of `ran` tokens just ended, after `n_past` of
+/// `prompt_len` tokens, the first `resumed` of them from the cache: at whole blocks, and near the prompt's end (its rest fits in
+/// [`STEP_SLOTS`] more steps like this one), where an edited prompt leaves the cached one.
+pub fn step_save_due(
+    n_past: usize,
+    prompt_len: usize,
+    resumed: usize,
+    ran: usize,
+    block: usize,
+) -> bool {
+    (resumed + STEP_SAVE_MIN..prompt_len).contains(&n_past)
+        && n_past.is_multiple_of(block)
+        && prompt_len - n_past <= STEP_SLOTS * ran
+}
+
+/// Prompts shorter than this save nothing inside a step ([`inside_saves`]).
+pub const INSIDE_SAVE_MIN: usize = 3072;
+
+/// A state this close to the prompt's end is not worth a slot of [`inside_saves`]: an edit
+/// mostly lands before it.
+const INSIDE_SAVE_GAP: usize = 256;
+
+/// Which of `starts`, the positions where the micro-chunks of a prompt's last step start
+/// (ascending), to save the state at: the last [`STEP_SLOTS`] at whole blocks, not too close to
+/// the prompt's end or to where it resumed (`resumed`).
+pub fn inside_saves(
+    starts: &[usize],
+    prompt_len: usize,
+    resumed: usize,
+    block: usize,
+) -> Vec<usize> {
+    let mut points: Vec<usize> = (starts.iter().copied())
+        .filter(|&p| p >= resumed + STEP_SAVE_MIN && p + INSIDE_SAVE_GAP <= prompt_len)
+        .filter(|p| p.is_multiple_of(block))
+        .collect();
+    points.drain(..points.len().saturating_sub(STEP_SLOTS));
+    points
 }
 
 /// Where [`SavedStates::store`] put a state.
@@ -85,10 +144,21 @@ pub struct Stored {
 
 impl SavedStates {
     pub fn new(slots: usize) -> Self {
+        Self::with_steps(slots, 0)
+    }
+
+    /// `slots` slots and `steps` more for [`Kind::Step`] saves.
+    pub fn with_steps(slots: usize, steps: usize) -> Self {
         Self {
-            slots: (0..slots).map(|_| None).collect(),
+            slots: (0..slots + steps).map(|_| None).collect(),
+            steps_from: slots,
             tick: 0,
         }
+    }
+
+    /// Whether there are slots for [`Kind::Step`].
+    pub fn saves_steps(&self) -> bool {
+        self.steps_from < self.slots.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -126,6 +196,15 @@ impl SavedStates {
     /// back.
     pub fn take(&mut self, slot: usize) -> Option<BlockId> {
         self.slots[slot].take().and_then(|s| s.tail)
+    }
+
+    /// `slot`'s entry stays after a prompt resumed from it with a copy of its tail block, for the
+    /// same message edited and sent again. The first to go when a slot is needed: before, it
+    /// was gone by now.
+    pub fn spend(&mut self, slot: usize) {
+        if let Some(s) = &mut self.slots[slot] {
+            s.spent = true;
+        }
     }
 
     /// The tail blocks the entries hold ([`Saved::tail`]): what [`Self::drop_tails`] gives back.
@@ -214,7 +293,7 @@ impl SavedStates {
     /// The least recently used reply's state whose chat keeps another one: its prompt's end.
     /// Not one of this step's: with several chats ending in it, each would take the last one's.
     fn spare_reply(&self) -> Option<usize> {
-        (0..self.slots.len())
+        (0..self.steps_from)
             .filter_map(|i| {
                 let s = self.slots[i].as_ref().filter(|s| !s.pending)?;
                 let end = s.prompt_end.filter(|&n| n > 0 && n < s.prefix.len())?;
@@ -228,21 +307,37 @@ impl SavedStates {
     /// [`Saved::tail`]): a free one, else the least recently used reply's whose prompt's end is
     /// saved too, else the least recently used. A spaced save replaces the
     /// least recently used spaced save once those fill half the slots. `None` if that prefix
-    /// is already saved or there are no slots (the caller keeps `tail`).
+    /// is already saved or there are no slots (the caller keeps `tail`). A step's end takes one
+    /// of its own slots, the least recently used; nothing else does.
     pub fn store(&mut self, prefix: &[u32], kind: Kind, tail: Option<BlockId>) -> Option<Stored> {
         if self.slots.is_empty() || self.contains(prefix) {
             return None;
         }
         self.tick += 1;
+        let own = match kind {
+            Kind::Step => self.steps_from..self.slots.len(),
+            _ => 0..self.steps_from,
+        };
+        if own.is_empty() {
+            return None;
+        }
+        let spent = (own.clone())
+            .filter_map(|i| {
+                let s = self.slots[i].as_ref()?;
+                s.spent.then_some((s.last_used, i))
+            })
+            .min()
+            .map(|(_, i)| i);
         let lru = |only_spaced: bool| {
-            (0..self.slots.len())
+            (own.clone())
                 .filter(|&i| !only_spaced || self.slots[i].as_ref().is_some_and(|s| s.spaced))
                 .min_by_key(|&i| self.slots[i].as_ref().map_or(0, |s| s.last_used))
         };
         let spaced = self.slots.iter().flatten().filter(|s| s.spaced).count();
-        let slot = match self.slots.iter().position(Option::is_none) {
+        let slot = match own.clone().find(|&i| self.slots[i].is_none()).or(spent) {
             Some(i) => i,
-            None if kind == Kind::Spaced && spaced >= (self.slots.len() / 2).max(1) => {
+            None if kind == Kind::Step => lru(false).unwrap(),
+            None if kind == Kind::Spaced && spaced >= (self.steps_from / 2).max(1) => {
                 lru(true).unwrap()
             }
             None => self.spare_reply().unwrap_or_else(|| lru(false).unwrap()),
@@ -256,6 +351,7 @@ impl SavedStates {
                 Kind::Reply { prompt_end } => Some(prompt_end),
                 _ => None,
             },
+            spent: false,
             id: self.tick,
             pending: true,
             tail,

@@ -253,6 +253,23 @@ pub fn side_join<'a>(ctx: &'a Context, after: Tensor<'a>, keep: &[Tensor<'a>]) -
     ctx.external(&SIDE_JOIN, types::F32, [1, 1, 1, 1], &srcs)
 }
 
+/// For stage graphs ([`crate::ggml::stage_graph::set_fork_of`]): the `--shexp-side` node whose
+/// side stream a [`side_join`] waits for. The routed experts run between the two, on some
+/// weights by a `mul_mat_id` no capture holds (#1456). The other uses of [`side_join`] have only
+/// ops in between that small steps capture.
+pub(crate) fn fork_of(op: &ExternalOp, node: &ffi::ggml_tensor) -> Option<*const ffi::ggml_tensor> {
+    if op.name != SIDE_JOIN.name {
+        return None;
+    }
+    (node.src.iter().skip(1))
+        .take_while(|s| !s.is_null())
+        // SAFETY: the sources of a live graph's node.
+        .find(|&&s| unsafe {
+            crate::ggml::op_of(s).is_some_and(|o| o.name == super::shexp_side::NAME)
+        })
+        .map(|&s| s as *const _)
+}
+
 /// Runs `launch` on the side stream forked from `stream` at this point, then records the side
 /// stream's done event for a [`side_join`]. In a capture, the node(s) `launch` captured keep the
 /// least priority (`stage_graph::prio`).

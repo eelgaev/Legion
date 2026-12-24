@@ -42,6 +42,9 @@ pub(super) enum Pad {
     /// left (less than [`PAD_KEEPS_FREE`] beside them), whose next pass's graph needs up to
     /// ~1 MiB more than the one before.
     Pass,
+    /// At least this many bytes ([`at_least`]): a prompt's micro-chunks over several GPUs, whose graphs
+    /// take each other's buffers and differ by hundreds of MiB (#1467).
+    AtLeast(usize),
 }
 
 /// What [`Pad::Pass`] adds where the quarter does not pad: a pass's graph needs ~0.1-1 MiB
@@ -94,6 +97,12 @@ unsafe fn free_on(buft: ffi::ggml_backend_buffer_type_t) -> usize {
     dev.memory().0
 }
 
+/// `floor` bytes for a request of up to as many, as far as [`PAD_KEEPS_FREE`] stays free; more as
+/// asked.
+fn at_least(size: usize, free: usize, floor: usize) -> usize {
+    pad_by(size, free, floor.saturating_sub(size))
+}
+
 struct Padded {
     inner: ffi::ggml_backend_buffer_type_t,
     pad: Pad,
@@ -131,6 +140,7 @@ unsafe extern "C" fn alloc_buffer(
             Pad::Quarter => padded(size, free_on(inner)),
             Pad::Light => light(size, free_on(inner)),
             Pad::Pass => pass(size, free_on(inner)),
+            Pad::AtLeast(floor) => at_least(size, free_on(inner), floor),
         };
         ffi::ggml_backend_buft_alloc_buffer(inner, size)
     }

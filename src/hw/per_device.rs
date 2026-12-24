@@ -4,7 +4,7 @@
 //! one answer per device ordinal, worked out the first time it is asked: a relaxed load on the
 //! hot path, no driver call after the first.
 
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 /// Device ordinals with a slot; a higher one is asked every time (no box has that many).
 pub const DEVICES: usize = 64;
@@ -103,6 +103,34 @@ pub fn sm_count(dev: usize) -> i32 {
 pub fn smem_optin(dev: usize) -> i32 {
     static SMEM: PerDevice = PerDevice::new();
     SMEM.get(dev, cuda::smem_optin)
+}
+
+/// `--ada-prompt-kernels` (#1467): whether the prompt kernels written for a GB10 whose code also
+/// runs on Ada (8.9) are chosen there too.
+static ADA_PROMPT: AtomicBool = AtomicBool::new(false);
+
+/// See [`ada_prompt`]; for graphs built from now on.
+pub fn set_ada_prompt(on: bool) {
+    ADA_PROMPT.store(on, Ordering::Relaxed);
+}
+
+/// Whether a GPU of compute capability `cc` takes a GB10's prompt kernels under
+/// `--ada-prompt-kernels`: switched on, and an 8.9.
+pub fn ada_prompt(cc: Option<(i32, i32)>) -> bool {
+    ada_prompt_by(cc, ADA_PROMPT.load(Ordering::Relaxed))
+}
+
+/// [`ada_prompt`] with the switch `on` (the tests').
+fn ada_prompt_by(cc: Option<(i32, i32)>, on: bool) -> bool {
+    on && cc == Some((8, 9))
+}
+
+/// [`sms_if_cc12_on`] that also answers for the GPUs of [`ada_prompt`].
+pub fn prompt_sms_on(dev: Option<usize>, engine: i32) -> i32 {
+    match dev {
+        Some(d) if ada_prompt(cc(d)) => sm_count(d).max(0),
+        _ => sms_if_cc12_on(dev, engine),
+    }
 }
 
 /// Device `dev`'s SM count when its compute capability is 12.x (GB10, RTX 50), else 0: the GPUs
