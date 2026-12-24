@@ -469,6 +469,9 @@ pub struct SpecConfig {
     /// cap where both were accepted through every draft ([`depth::DepthModel::fast_climb`],
     /// `--spec-fast-climb`; default false).
     pub fast_climb: bool,
+    /// A MTP head's take-in is priced apart from its further drafts
+    /// ([`depth::DepthModel::price_take_in`], `--spec-price-take-in`).
+    pub price_take_in: bool,
     /// Block drafters (DFlash 2) under the depth policy: one decoding sequence drafts the whole
     /// block and its verify step keeps the window of drafts whose stated chances pay for their
     /// rows ([`depth::DepthModel::block_window`], `--spec-block-window`; default false).
@@ -545,6 +548,7 @@ impl std::fmt::Debug for SpecConfig {
             .field("pad_longest", &self.pad_longest)
             .field("chain_stop", &self.chain_stop)
             .field("fast_climb", &self.fast_climb)
+            .field("price_take_in", &self.price_take_in)
             .field("block_window", &self.block_window)
             .field("max_rows", &self.max_rows)
             .field("p_floor", &self.p_floor)

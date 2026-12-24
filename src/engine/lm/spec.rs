@@ -456,6 +456,8 @@ pub(super) struct MtpDrafter {
     first_p_min: f32,
     /// Per sequence: the target's residual at its last position taken in (or its last few).
     pending: HashMap<SeqId, Pending>,
+    /// What the last round took through its first pass (ms), where its passes ran one by one here.
+    first_ms: Option<f64>,
     /// The sequences with images: the head embeds their image rows and places every position
     /// as the target does (M-RoPE, #1195).
     media: HashMap<SeqId, Arc<Media>>,
@@ -479,11 +481,22 @@ impl MtpDrafter {
             p_min,
             first_p_min: p_min,
             pending: HashMap::new(),
+            first_ms: None,
             media: HashMap::new(),
             verify_rows: 0,
             chain: None,
             conv: None,
         }
+    }
+
+    /// What the round since [`Self::forget_first_pass`] took through its first pass (ms); `None` for
+    /// one that ran as a chain or on another machine.
+    pub(super) fn first_pass_ms(&self) -> Option<f64> {
+        self.first_ms
+    }
+
+    pub(super) fn forget_first_pass(&mut self) {
+        self.first_ms = None;
     }
 
     /// Sets the floor of every draft, the first included ([`Self::set_first_p_min`]).
@@ -867,6 +880,7 @@ impl MtpDrafter {
             exec.set_mtp_conv(rows.map(|&i| conv[i].clone()).collect());
         }
         let out = exec.mtp_step(&groups, &h).map_err(|e| e.to_string())?;
+        self.first_ms = Some(t0.elapsed().as_secs_f64() * 1e3);
         let mut passes = 1;
         drop(groups);
         for r in batch.iter() {

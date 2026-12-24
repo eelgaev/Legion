@@ -101,6 +101,13 @@ pub(super) struct AdaptiveSettings {
     #[arg(long, value_name = "on|off", default_value = "off", action = clap::ArgAction::Set,
         value_parser = clap::builder::BoolishValueParser::new())]
     pub spec_fast_climb: bool,
+    /// `--spec mtp` without --spec-fixed: the depth policy prices the head's first pass of a round,
+    /// which takes the step's rows in at any depth, apart from the passes of its further drafts,
+    /// instead of all of them at their average. Drafting deeper then looks as cheap as it is.
+    /// Greedy text moves as with any depth change. Default `off`.
+    #[arg(long, hide = true, value_name = "on|off", default_value = "off", action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new())]
+    pub spec_price_take_in: bool,
     /// Block drafters that state a chance for each draft (DFlash 2: its selector's share of
     /// each pick) without --spec-fixed: while one sequence decodes, it drafts the whole block
     /// and its verify step takes the window (padded only to it) with the most expected tokens

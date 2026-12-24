@@ -8792,6 +8792,7 @@ impl LmEngine {
             let (take_in, steady) = (!exec.mtp_shares_kv(), exec.meta_co_init());
             let pad_longest = cfg.spec.pad_longest && cfg.spec.row_cost;
             let fast_climb = cfg.spec.fast_climb;
+            let price_take_in = cfg.spec.price_take_in;
             move || {
                 policy.then(|| {
                     if block && holds {
@@ -8803,6 +8804,7 @@ impl LmEngine {
                             .pad_longest(pad_longest)
                             .steady_prices(steady)
                             .fast_climb(fast_climb)
+                            .price_take_in(price_take_in)
                     }
                 })
             }
@@ -14388,6 +14390,7 @@ impl Worker {
                     }
                     Drafting::Mtp(d) => {
                         let t = Instant::now();
+                        d.forget_first_pass();
                         // The next verify step's rows a sequence, padding included, where
                         // the round's drafts do not decide them (`verify_rows`).
                         d.set_verify_rows(if self.spec_config.pad_longest || !spec::pads_ahead() {
@@ -14414,7 +14417,12 @@ impl Worker {
                             (&mut self.depth, chunks.is_empty() && !ngram_drafts)
                         {
                             depth.set_context(draft_span);
-                            depth.record_passes(batch.len(), passes, ms);
+                            match d.first_pass_ms() {
+                                Some(first) => {
+                                    depth.record_round(batch.len(), passes, first, ms);
+                                }
+                                None => depth.record_passes(batch.len(), passes, ms),
+                            }
                         }
                     }
                     _ => unreachable!(),

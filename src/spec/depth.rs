@@ -659,6 +659,8 @@ pub struct DepthModel {
     host: Mean,
     /// A block drafter's drafts' acceptance by their stated chance ([`Self::block_window`]).
     chances: Chances,
+    /// Whether a MTP head's take-in pass has a price of its own ([`Self::price_take_in`]).
+    apart: bool,
 }
 
 impl DepthModel {
@@ -701,7 +703,18 @@ impl DepthModel {
             ticked: None,
             fast_climb: false,
             chances: Chances::default(),
+            apart: false,
         }
+    }
+
+    /// `--spec-price-take-in`: a MTP head's round costs its first pass once, which takes the step's
+    /// rows in at any depth, and each further draft what the passes after it took
+    /// ([`Self::record_round`]). Averaged over a round's passes, a head that drafts one is charged a
+    /// whole take-in for a second draft too, and the longer it drafts one, the dearer the second looks
+    /// (#1467).
+    pub fn price_take_in(mut self, on: bool) -> Self {
+        self.apart = on && !self.block && self.take_in;
+        self
     }
 
     /// Whether this prices a block drafter ([`Self::block`]).
@@ -1133,6 +1146,18 @@ impl DepthModel {
         pass[seqs].add(ms / passes as f64);
     }
 
+    /// A MTP head's round of `passes` passes over (at most) `seqs` sequences took `ms`, its first
+    /// pass `first` of them.
+    pub fn record_round(&mut self, seqs: usize, passes: usize, first: f64, ms: f64) {
+        if !self.apart {
+            return self.record_passes(seqs, passes, ms);
+        }
+        self.record_take_in(seqs, first);
+        if passes > 1 {
+            self.record_passes(seqs, passes - 1, (ms - first).max(0.0));
+        }
+    }
+
     /// A block drafter's round over `seqs` sequences that drafted nothing (depth 0) and only took
     /// in the step's rows took `ms`: what depth 0 pays instead of a pass ([`Self::block`]).
     /// Charged a whole pass, not drafting looked dearer than it is, and hard prompts kept
@@ -1219,8 +1244,15 @@ impl DepthModel {
     }
 
     /// Predicted time of one draft pass over `seqs` sequences (as [`Self::step_ms`]).
+    /// With [`Self::price_take_in`], one after the take-in (the take-in's until one ran).
     pub fn pass_ms(&self, seqs: usize) -> Option<f64> {
-        self.nearest(|c| predict(&c.pass, seqs))
+        let take = || self.apart.then(|| self.take_ms(seqs)).flatten();
+        self.nearest(|c| predict(&c.pass, seqs)).or_else(take)
+    }
+
+    /// Predicted time of a round's take-in over `seqs` sequences ([`Self::record_take_in`]).
+    fn take_ms(&self, seqs: usize) -> Option<f64> {
+        self.nearest(|c| predict(&c.take, seqs))
     }
 
     /// `f` of the active bucket, else of the nearest bucket where it has a value (the shorter
@@ -1250,8 +1282,12 @@ impl DepthModel {
         // Before the first draft pass, a tenth of the step (the heads are a layer or a few).
         let pass = self.pass_ms(b).unwrap_or(step / 10.0);
         if self.block && self.take_in && k == 0 {
-            let take = self.nearest(|c| predict(&c.take, b));
-            return Some(step + take.unwrap_or(pass));
+            return Some(step + self.take_ms(b).unwrap_or(pass));
+        }
+        if self.apart
+            && let Some(take) = self.take_ms(b)
+        {
+            return Some(step + take + pass * k.saturating_sub(1) as f64);
         }
         let passes = match (self.block, self.take_in) {
             (true, true) => 1,

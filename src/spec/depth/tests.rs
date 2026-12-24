@@ -1932,3 +1932,46 @@ fn a_context_gives_up_on_its_first_depths() {
         assert_eq!(picks[BLOCK_FIRST_TRIES], FIRST_DEPTH, "{picks:?}");
     }
 }
+
+/// `--spec-price-take-in` (#1467): a round's take-in is paid once. A head that has drafted one a round
+/// knows the second draft's pass from its first probe, not as another take-in.
+#[test]
+fn a_take_in_is_not_charged_again_for_each_draft() {
+    let costs = |on: bool| {
+        let mut m = DepthModel::new(true).price_take_in(on);
+        for rows in [4, 8, 12, 16] {
+            for _ in 0..4 {
+                m.record_step(rows, 16.0 + 0.5 * rows as f64);
+            }
+        }
+        // Mostly one pass, 4 ms; once two more, 1 ms each.
+        m.record_round(4, 3, 4.0, 6.0);
+        for _ in 0..40 {
+            m.record_round(4, 1, 4.0, 4.0);
+        }
+        [1, 2, 3].map(|k| m.step_cost(4, k).unwrap())
+    };
+    let near = |a: f64, b: f64| assert!((a - b).abs() < 0.05, "{a} {b}");
+    let [one, two, three] = costs(true);
+    near(one, 20.0 + 4.0);
+    near(two, 22.0 + 5.0);
+    near(three, 24.0 + 6.0);
+    // Averaged, the third draft costs a third take-in.
+    let [one, _, three] = costs(false);
+    near(one, 20.0 + 4.0);
+    near(three, 24.0 + 12.0);
+}
+
+/// Until a further pass ran it is priced as the take-in, as before.
+#[test]
+fn a_further_draft_costs_a_take_in_until_one_is_timed() {
+    let mut m = DepthModel::new(true).price_take_in(true);
+    m.record_round(4, 1, 4.0, 4.0);
+    assert_eq!(m.pass_ms(4), Some(4.0));
+    m.record_round(4, 2, 4.0, 5.0);
+    assert_eq!(m.pass_ms(4), Some(1.0));
+    assert!(
+        !DepthModel::block().price_take_in(true).apart,
+        "one pass at any depth"
+    );
+}
