@@ -9,6 +9,8 @@
 
 use std::sync::{Arc, Mutex};
 
+pub(super) mod pool;
+
 use super::{DeviceChoice, LmConfig, LmEngine, LoadError};
 use crate::ggml::BufferType;
 use crate::model::core::pair::sum::{PairSum, SLOT_BYTES};
@@ -30,6 +32,8 @@ pub struct TpPairRank {
     pub group: u64,
     /// `--tp-prefill experts`: where each rank's halves of the experts are.
     pub(super) halves: Halves,
+    /// Where the ranks agree on their KV pools' size.
+    pub(super) pool: pool::PoolSize,
     ends: Arc<Mutex<Ends>>,
 }
 
@@ -96,6 +100,7 @@ impl TpPairRank {
             rank1: None,
         }));
         let halves = Halves::default();
+        let pool = pool::PoolSize::default();
         let group = super::host_tier::new_group();
         [0, 1].map(|rank| Self {
             rank,
@@ -103,6 +108,7 @@ impl TpPairRank {
             sum: sum.clone(),
             group,
             halves: halves.clone(),
+            pool: pool.clone(),
             ends: ends.clone(),
         })
     }
@@ -310,10 +316,13 @@ pub(super) fn load(cfg: LmConfig) -> Result<LmEngine, LoadError> {
     );
     let rank0 = cfg0.tp_pair.clone().expect("rank 0");
     let guard = AbortOnPanic(rank0.sum.clone());
+    let _loading = rank0.pool.loading(0);
+    let loading1 = rank0.pool.loading(1);
     let rank1 = std::thread::Builder::new()
         .name("legion-tp-rank1".into())
         .spawn(move || {
             let _guard = guard;
+            let _loading = loading1;
             // Returns once rank 0 stops (or rank 1 cannot load: rank 0's load then fails at
             // its hello).
             if let Err(e) = LmEngine::load(cfg1) {
