@@ -31,6 +31,9 @@ use super::{
 use crate::ggml::model_bytes::{Kind, MAX_STAGES};
 use crate::ggml::pinned_io::PinnedIo;
 pub use capture::StateCapture;
+#[cfg(test)]
+pub(crate) use tail_head::FAIL_TAIL_ROWS;
+pub use tail_head::{TailRead, TailUse};
 
 mod after_split;
 mod budget;
@@ -60,6 +63,7 @@ mod rows_out;
 mod spare;
 mod step_fill;
 mod step_front;
+mod tail_head;
 mod take_in_stash;
 mod taper;
 mod tp_lead;
@@ -1107,6 +1111,9 @@ pub struct Executor {
     /// the ones the last step took.
     captures: Vec<StateCapture>,
     applied: Vec<StateCapture>,
+    /// See [`Self::set_tail_use`], and the running step's tails ([`tail_head`]).
+    tail_use: TailUse,
+    tails: Vec<tail_head::TailRows>,
     model: Model,
 }
 
@@ -1368,6 +1375,8 @@ impl Executor {
             ext_rows: Default::default(),
             captures: Vec::new(),
             applied: Vec::new(),
+            tail_use: TailUse::default(),
+            tails: Vec::new(),
             model,
         })
     }
@@ -4077,6 +4086,7 @@ impl Executor {
         let t_entry = std::time::Instant::now();
         self.step_laps = None;
         self.step_partial = false;
+        self.tails.clear();
         // Read by this step only (`prompt_ahead`).
         let prompt_next = self.prompt_next.take();
         let prompt_next_ids = std::mem::take(&mut self.prompt_next_ids);
@@ -4723,6 +4733,7 @@ impl Executor {
                 }
             }
         }
+        self.run_tails(&mut out);
         Ok(out)
     }
 
@@ -5553,9 +5564,19 @@ impl Executor {
         {
             r.push_rows(read_rows(bounce, bounce_small, spare, backend, t));
         }
+        // The head's input of a long scored tail ([`tail_head`]). Not through the round's bounce
+        // buffers: a deferred copy may still read them.
+        let unread = matches!(self.tail_use, TailUse::Unread);
+        let head_in = inputs.head_in.filter(|_| !unread).map(|t| {
+            match bounce_for(bounce_small, backend, t.nbytes().max(BOUNCE_MIN_BYTES)) {
+                Some(via) => t.to_f32_via(via),
+                None => t.to_f32(),
+            }
+        });
         if s + 1 == n_stages {
             // The micro-chunks' rows one after another (a prompt's earlier micro-chunks have
             // none).
+            let first_row = out.rows.len();
             match shape.first().map_or(0, |g| g.head_half) {
                 0 => out.argmax.extend(o.argmax),
                 // A split head's graph returns its share's candidates in the argmaxes' place
@@ -5607,6 +5628,10 @@ impl Executor {
                 }
             }
             out.rows.extend(o.rows);
+            if let Some(x) = head_in {
+                self.tails
+                    .push(tail_head::leave_room(shape, first_row, x, out));
+            }
         }
     }
 
