@@ -37,7 +37,14 @@ const INDIRECT: &[&str] = &[
     "src/engine/lm/tests/hc_norm_fma_kl.rs",
     "src/engine/lm/tests/kv_quant_kl.rs",
     "src/engine/lm/tests/pair_out_kl.rs",
+    // LEGION_DEBUG_* switches whose names stand in a list beside the call.
+    "src/model/core/fused.rs",
+    "src/model/inkling2.rs",
+    "src/model/inkling2/tests.rs",
 ];
+
+/// The inputs of ignored tests (a model's path): any `tests.rs` may read them.
+const TEST_PREFIX: &str = "LEGION_TEST_";
 
 /// The calls that read the environment, in Rust and in the CUDA/C sources.
 const READS: &[&str] = &["env::var(", "env::var_os(", "getenv("];
@@ -122,6 +129,8 @@ fn legion_variables_are_read_only_where_allowed() {
     let mut bad = Vec::new();
     let mut seen = Vec::new();
     let mut seen_debug = Vec::new();
+    // Documented switches named in a file that passes the names on.
+    let mut named = Vec::new();
     for path in &files {
         let rel = path
             .strip_prefix(root)
@@ -129,6 +138,9 @@ fn legion_variables_are_read_only_where_allowed() {
             .to_string_lossy()
             .replace('\\', "/");
         let text = std::fs::read_to_string(path).unwrap();
+        if INDIRECT.contains(&rel.as_str()) {
+            named.extend((rows.iter().filter(|n| text.contains(&format!("\"{n}\"")))).cloned());
+        }
         for read in reads(&text) {
             match read {
                 Some(name) if name.starts_with(DEBUG_PREFIX) => {
@@ -139,6 +151,9 @@ fn legion_variables_are_read_only_where_allowed() {
                             "{rel}: reads {name}, which has no row in docs/debug-env.md"
                         ));
                     }
+                }
+                Some(name) if name.starts_with(TEST_PREFIX) && rel.ends_with("/tests.rs") => {
+                    seen.push((rel.clone(), name));
                 }
                 Some(name) if name.starts_with("LEGION_") => {
                     if ALLOWED.contains(&(rel.as_str(), name.as_str())) {
@@ -170,7 +185,7 @@ fn legion_variables_are_read_only_where_allowed() {
     // So do the doc's rows.
     for name in &rows {
         assert!(
-            seen_debug.contains(name),
+            seen_debug.contains(name) || named.contains(name),
             "nothing reads {name} any more: drop its row from docs/debug-env.md"
         );
     }

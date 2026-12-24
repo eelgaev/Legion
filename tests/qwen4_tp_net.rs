@@ -372,12 +372,24 @@ async fn two_ranks_take_in_prompt_rows_from_their_own_copy() {
     }
 }
 
+/// Whether this build runs the tiny model's `--tp-moe-ep` steps: built with CUDA, prompt steps take
+/// the fused expert op also on the CPU, which refuses experts this small.
+fn whole_experts_run() -> bool {
+    if cfg!(feature = "cuda") {
+        eprintln!("skipped: needs a build without the cuda feature");
+    }
+    !cfg!(feature = "cuda")
+}
+
 /// `--tp-moe-ep` (#798): each rank holds half the experts whole and runs only the pairs routed
 /// to them; the all-reduce adds the halves. On ggml's `mul_mat_id` path (remapped ids, masked
 /// weights) and on the fused op (its table skips the other half), plain and drafting with the
 /// MTP head cut the same way, with the tokens split too.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_ranks_split_the_experts() {
+    if !whole_experts_run() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("q4.gguf");
     let mtp = dir.path().join("mtp.gguf");
@@ -407,6 +419,9 @@ async fn two_ranks_split_the_experts() {
 /// others; still the output of one rank, on both expert paths.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_ranks_split_the_experts_by_a_placement() {
+    if !whole_experts_run() {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("q4.gguf");
     let mtp = dir.path().join("mtp.gguf");
