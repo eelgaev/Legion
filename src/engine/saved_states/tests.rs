@@ -79,7 +79,7 @@ fn replaced_and_dropped_tails_go_back_to_the_caller() {
     s.store(&[1], Kind::Anchor, Some(BlockId(1))).unwrap();
     s.store(&[2], Kind::Anchor, None).unwrap();
     s.store(&[3], Kind::Anchor, Some(BlockId(3))).unwrap();
-    let mut d = s.drop_tails();
+    let mut d = s.drop_tails(None);
     d.sort_by_key(|b| b.0);
     assert_eq!(d, vec![BlockId(1), BlockId(3)]);
     assert!(s.contains(&[2]) && !s.contains(&[1]) && !s.contains(&[3]));
@@ -94,7 +94,7 @@ fn tails_lists_what_drop_tails_gives_back() {
     s.store(&[3], Kind::Anchor, Some(BlockId(3))).unwrap();
     let mut t: Vec<_> = s.tails().collect();
     t.sort_by_key(|b| b.0);
-    let mut d = s.drop_tails();
+    let mut d = s.drop_tails(None);
     d.sort_by_key(|b| b.0);
     assert_eq!(t, d);
     assert_eq!(s.tails().count(), 0);
@@ -198,6 +198,32 @@ fn prefix_len_of_a_slot() {
 }
 
 #[test]
+fn a_reply_whose_prompt_is_saved_goes_before_any_chats_last_state() {
+    let mut s = SavedStates::new(4);
+    let chat = |s: &mut SavedStates, t: u32| {
+        s.store(&[t, 1], Kind::Anchor, None).unwrap();
+        s.store(&[t, 1, 2], Kind::Reply { prompt_end: 2 }, None)
+            .unwrap();
+    };
+    chat(&mut s, 1);
+    chat(&mut s, 2);
+    s.settle();
+    // The older chat's reply goes, then the newer one's: both prompts stay.
+    s.store(&[3, 1], Kind::Anchor, None).unwrap();
+    assert!(!s.contains(&[1, 1, 2]) && s.contains(&[2, 1, 2]));
+    s.store(&[3, 1, 2], Kind::Reply { prompt_end: 2 }, None)
+        .unwrap();
+    assert!(s.contains(&[1, 1]) && s.contains(&[2, 1]) && !s.contains(&[2, 1, 2]));
+    // Three prompts and one reply; a reply without its prompt's state is a chat's last one.
+    s.settle();
+    s.store(&[4, 1, 2], Kind::Reply { prompt_end: 2 }, None)
+        .unwrap();
+    assert!(!s.contains(&[3, 1, 2]));
+    s.store(&[5], Kind::Anchor, None).unwrap();
+    assert!(!s.contains(&[1, 1]) && s.contains(&[4, 1, 2]));
+}
+
+#[test]
 fn a_slot_taken_again_is_no_longer_the_first_entrys() {
     let mut s = SavedStates::new(1);
     let a = s.store(&[1], Kind::Anchor, None).unwrap();
@@ -210,12 +236,32 @@ fn a_slot_taken_again_is_no_longer_the_first_entrys() {
 }
 
 #[test]
+fn replies_of_one_step_leave_each_other_their_slots() {
+    let mut s = SavedStates::new(4);
+    for t in 1..=4 {
+        store(&mut s, &[t]);
+    }
+    s.settle();
+    // Two chats end in one step with every slot taken: the oldest two go, not each other's.
+    let reply = Kind::Reply { prompt_end: 1 };
+    let a = s.store(&[3, 0], reply, None).unwrap();
+    let b = s.store(&[4, 0], reply, None).unwrap();
+    assert!(s.holds(a.slot, a.id) && s.holds(b.slot, b.id));
+    assert!(!s.contains(&[1]) && !s.contains(&[2]));
+    // In a later step they are spare again.
+    s.settle();
+    store(&mut s, &[5]);
+    assert!(!s.contains(&[3, 0]) && s.contains(&[3]));
+}
+
+#[test]
 fn a_failed_step_leaves_no_entry_without_its_state() {
     let mut s = SavedStates::new(3);
     store(&mut s, &[1]);
     s.settle();
     store(&mut s, &[2]);
-    s.store(&[3, 4], Kind::Anchor, Some(BlockId(6))).unwrap();
+    s.store(&[3, 4], Kind::Reply { prompt_end: 1 }, Some(BlockId(6)))
+        .unwrap();
     assert_eq!(s.drop_pending(), vec![BlockId(6)]);
     assert!(s.contains(&[1]) && !s.contains(&[2]) && !s.contains(&[3, 4]));
     assert!(s.drop_pending().is_empty());

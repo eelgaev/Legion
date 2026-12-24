@@ -49,6 +49,9 @@
 //! to plain decoding: a verify step sums its rows in another order than a one-token step, so
 //! near-tied tokens can differ (#49, as Legion's other spec modes).
 //!
+//! `--tp 2` runs every layer on both GPUs of a pair, each with half of the heads and half of
+//! every routed expert's rows ([`tp`]), one exchange a layer in small steps.
+//!
 //! `--spec dflash` reads TensorFold's DFlash 2 drafter (safetensors as shipped): its target
 //! layers' taps are the next layer's normed read of the streams ([`Arch::capture_runs_in`]).
 //!
@@ -67,6 +70,7 @@ mod sparse;
 mod tests;
 #[cfg(test)]
 pub(crate) mod tiny;
+mod tp;
 
 use std::ops::Range;
 
@@ -378,9 +382,11 @@ pub(crate) fn parse(g: &GgufFile) -> Result<Hparams, ModelError> {
     // conv channels spelled through `ssm_n_group` (the shape's own numbers are in [`Gdp`]).
     let state_inner = gdp.d_key * gdp.heads;
     let rest = gdp.conv_channels() - state_inner;
-    if rest % (2 * gdp.d_key) != 0 {
-        return Err(bad("conv channels"));
-    }
+    // In units of the keys' 128 dims, or of a power of two below for a rank's heads (`--tp`)
+    // that do not make whole ones.
+    let unit = std::iter::successors(Some(gdp.d_key), |u| (u % 2 == 0).then_some(u / 2))
+        .find(|u| rest % (2 * u) == 0)
+        .ok_or_else(|| bad("conv channels"))?;
     let native = u("context_length")?;
     static CAPPED: std::sync::Once = std::sync::Once::new();
     if native > MAX_CTX {
@@ -404,8 +410,8 @@ pub(crate) fn parse(g: &GgufFile) -> Result<Hparams, ModelError> {
         // Unused: `mixers` says which layers are which.
         full_attention_interval: 1,
         ssm_d_conv: gdp.d_conv,
-        ssm_d_state: gdp.d_key,
-        ssm_n_group: rest / (2 * gdp.d_key),
+        ssm_d_state: unit,
+        ssm_n_group: rest / (2 * unit),
         ssm_dt_rank: gdp.heads,
         ssm_d_inner: state_inner,
         n_vocab,
@@ -778,9 +784,25 @@ impl Model {
             if il > 0 && capture.contains(&(il - 1)) {
                 hidden.push((il - 1, cur));
             }
+            // Under `--tp`: this rank's part of the routed experts, before the mixer, so that
+            // one exchange sums it with the mixer's ([`tp`]).
+            let experts = match routed {
+                Some(h) if self.tp_on() => Some(self.nemochonk_routed(pass, il, h, n)?),
+                _ => None,
+            };
+            if let Some(x) = experts {
+                pass.graph.borrow_mut().expand(x);
+            }
             let out = match p.mixers[il] {
                 Mixer::Gdp => self.nemochonk_gdp(pass, il, cur)?,
                 Mixer::Attention => self.nemochonk_attention(pass, il, cur, true)?,
+            };
+            let (out, experts) = match experts {
+                Some(x) => {
+                    let (out, x) = self.nemochonk_sum_pair(ctx, out, x);
+                    (out, Some(x))
+                }
+                None => (self.tp_sum(ctx, out), None),
             };
             let out = pass.sublayer_out(self, il, "attn", out);
             // The last update of this layer reads the next layer's inputs.
@@ -814,9 +836,15 @@ impl Model {
                         w("ffn_norm.weight")?,
                     )
                 };
-                let out = match routed {
-                    Some(routed) => self.nemochonk_moe(pass, il, cur, routed, n)?,
-                    None => self.nemochonk_relu_sqr(ctx, il, "ffn_up", "ffn_down", cur)?,
+                let out = match (experts, routed) {
+                    (Some(sum), _) => self.nemochonk_moe_out(pass, il, cur, sum, n)?,
+                    (None, Some(routed)) => {
+                        let sum = self.nemochonk_routed(pass, il, routed, n)?;
+                        self.nemochonk_moe_out(pass, il, cur, sum, n)?
+                    }
+                    (None, None) => self.nemochonk_by_tokens(ctx, n, &[cur], |x| {
+                        self.nemochonk_relu_sqr(ctx, il, "ffn_up", "ffn_down", x[0])
+                    })?,
                 };
                 let out = pass.sublayer_out(self, il, "ffn", out);
                 last = (w("hc_ffn_mix.weight")?, w("hc_ffn_write.weight")?, out);
@@ -893,14 +921,14 @@ impl Model {
         self.lmm(ctx, il, &format!("{down}.weight"), act)
     }
 
-    /// The latent MoE (`build_moe` and `build_moe_ffn`) of `n` tokens: the router and the
-    /// latent projection of `routed`, the experts at the latent width, the weighted sum's RMS
-    /// norm and its projection back up, plus the shared expert of `x`.
-    fn nemochonk_moe<'a>(
+    /// The routed half of the latent MoE (`build_moe` and `build_moe_ffn`) of `n` tokens: the
+    /// router and the latent projection of `routed`, the experts at the latent width and their
+    /// weighted sum ([`Self::nemochonk_moe_out`] takes it on). Under `--tp` this rank's part of
+    /// it, to be summed over the ranks.
+    fn nemochonk_routed<'a>(
         &'a self,
         pass: &Pass<'a>,
         il: usize,
-        x: Tensor<'a>,
         routed: Tensor<'a>,
         n: i64,
     ) -> Result<Tensor<'a>, ModelError> {
@@ -976,14 +1004,31 @@ impl Model {
             }
             sum
         };
+        Ok(sum)
+    }
+
+    /// The latent MoE from the routed experts' weighted `sum` ([`Self::nemochonk_routed`]) of
+    /// `n` tokens: its RMS norm and its projection back up, plus the shared expert of `x`.
+    fn nemochonk_moe_out<'a>(
+        &'a self,
+        pass: &Pass<'a>,
+        il: usize,
+        x: Tensor<'a>,
+        sum: Tensor<'a>,
+        n: i64,
+    ) -> Result<Tensor<'a>, ModelError> {
+        let ctx = pass.ctx;
         let sum = ctx.mul(
-            ctx.rms_norm(sum, hp.rms_eps),
+            ctx.rms_norm(sum, self.hp.rms_eps),
             self.lw(il, "ffn_routed_norm.weight")?,
         );
-        tap.tap("ffn_moe_out", il, sum);
-        let shared = self.nemochonk_relu_sqr(ctx, il, "ffn_up_shexp", "ffn_down_shexp", x)?;
-        let up = self.lmm(ctx, il, "ffn_latent_up.weight", sum)?;
-        Ok(ctx.add(shared, up))
+        pass.tap.tap("ffn_moe_out", il, sum);
+        self.nemochonk_by_tokens(ctx, n, &[x, sum], |xs| {
+            let shared =
+                self.nemochonk_relu_sqr(ctx, il, "ffn_up_shexp", "ffn_down_shexp", xs[0])?;
+            let up = self.lmm(ctx, il, "ffn_latent_up.weight", xs[1])?;
+            Ok(ctx.add(shared, up))
+        })
     }
 
     /// The routed experts `down(act(up · x))` (`[width, used, n]`) of `selected` over layer

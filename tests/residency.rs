@@ -691,6 +691,7 @@ fn refs<'a>(v: &[legion::ggml::Tensor<'a>]) -> legion::model::moe_ffn::ExpertRef
         gate: v[1],
         down: v[2],
         table: None,
+        scale: None,
     }
 }
 
@@ -1201,6 +1202,7 @@ fn cuda_cache(dir: &std::path::Path, slots: u64, budget: usize) -> Executor {
         hp.n_expert as usize,
         hp.n_expert_used as usize,
         |n| model.tensor(n),
+        |_| None,
         |_| {
             Some(LayerPlace {
                 cuda: Some(0),

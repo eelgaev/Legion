@@ -830,6 +830,33 @@ impl Run<'_> {
         }
     }
 
+    /// The op of `units` whose launches meet another GPU's thread ([`super::set_meeting`]), its
+    /// first node and how many of them there are; `None` without any.
+    ///
+    /// # Safety
+    /// As for [`Self::unit`].
+    unsafe fn meets(
+        &self,
+        units: &[Unit],
+    ) -> Option<(&'static super::Meeting, *mut ffi::ggml_tensor, u64)> {
+        let m = *super::MEETING.get()?;
+        let (mut first, mut n) = (std::ptr::null_mut(), 0);
+        for u in units {
+            if let Unit::External(i) = *u {
+                // SAFETY: the caller's; node indices in range.
+                let node = unsafe { ffi::ggml_graph_node(self.g, i) };
+                // SAFETY: a node of the graph.
+                if unsafe { op_of(node) }.is_some_and(|op| op.name == m.op) {
+                    if n == 0 {
+                        first = node;
+                    }
+                    n += 1;
+                }
+            }
+        }
+        (n > 0).then_some((m, first, n))
+    }
+
     /// Units `us`' node range and its first and last nodes' names, for an error.
     ///
     /// # Safety
@@ -887,7 +914,17 @@ impl Run<'_> {
                     None => *refused = true,
                 }
             }
-            let launched = match &e.execs[k] {
+            // Kernels in it that wait for another GPU's: its thread is met around the launch.
+            // SAFETY: the caller's; node indices in range.
+            let meets = match &e.execs[k] {
+                Some(_) => unsafe { self.meets(&self.units[range.clone()]) },
+                None => None,
+            };
+            if let Some((m, node, n)) = meets {
+                // SAFETY: a node of the op.
+                unsafe { (m.before)(&*node, n) }.map_err(GgmlError::External)?;
+            }
+            let launch = match &e.execs[k] {
                 // SAFETY: a capture of this device's kernels; its stream.
                 Some(x) => unsafe { x.launch(self.stream) }.map_err(|status| {
                     // SAFETY: the caller's; node indices in range.
@@ -898,9 +935,20 @@ impl Run<'_> {
                     // Named before the sync that follows aborts on a sticky error.
                     tracing::error!("{e}");
                     GgmlError::External(e)
-                })?,
-                None => false,
+                }),
+                None => Ok(false),
             };
+            // After a failed launch too, as a single sum's: the other thread must not wait here
+            // for two minutes. Not where nothing launched: the units meet one by one below.
+            let mut met = Ok(());
+            if !matches!(launch, Ok(false))
+                && let Some((m, node, n)) = meets
+            {
+                // SAFETY: as above.
+                met = unsafe { (m.after)(&*node, n) }.map_err(GgmlError::External);
+            }
+            let launched = launch?;
+            met?;
             if !launched {
                 // Not captured (refused), or taken over since the check above: the same units
                 // directly.
@@ -999,7 +1047,9 @@ impl Run<'_> {
                 return None;
             }
             let mut none = None;
+            super::CAPTURING.set(true);
             let recorded = units.iter().try_for_each(|u| self.unit(*u, &mut none));
+            super::CAPTURING.set(false);
             super::capture_edge(self.stream);
             let mut graph = std::ptr::null_mut();
             let end = cudaStreamEndCapture(self.stream, &mut graph);

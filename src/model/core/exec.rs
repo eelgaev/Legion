@@ -1799,9 +1799,10 @@ impl Executor {
 
     /// Whether the cold tier can address every pool's host tier: a tensor-parallel
     /// tier's host part lives in per-GPU meta slices the dump cannot name, so the
-    /// tier stays off there.
+    /// tier stays off there. So it does with one executor per rank (`--tp-per-gpu`,
+    /// `--tp-rank`): the dumps and a restore cover this rank's blocks and states only.
     pub fn conv_tiers_addressable(&self) -> bool {
-        self.kv_tiers.iter().flatten().all(|t| t.split.is_none())
+        !self.model.tp_active() && self.kv_tiers.iter().flatten().all(|t| t.split.is_none())
     }
 
     /// The CUDA index a stage's blocks live on, for the cold tier's device copies.
@@ -1923,6 +1924,27 @@ impl Executor {
     /// ([`KvPool::block_tensors`]). The MTP head's own pool is not among them.
     pub fn kv_block_tensors(&self) -> Vec<Vec<Tensor<'_>>> {
         self.stages.iter().map(|s| s.kv.block_tensors()).collect()
+    }
+
+    /// Copies KV block `from` over block `to` for each pair, in every stage's pool and the MTP
+    /// head's own, once nothing queued runs any more. No block may be in two pairs. False
+    /// (nothing copied) where another process or rank holds part of the pools, or with a host tier.
+    pub fn copy_kv_blocks(&mut self, pairs: &[(u32, u32)]) -> Result<bool, ModelError> {
+        let tiered = self.kv_tiers.iter().any(Option::is_some);
+        if self.remote.is_some() || self.tp.is_some() || tiered {
+            return Ok(false);
+        }
+        self.quiesce()?;
+        for s in &mut self.stages {
+            s.kv.copy_blocks(&mut s.backend, pairs)?;
+        }
+        if let (Some(m), Some(last)) = (&self.mtp_kv, self.stages.last_mut()) {
+            m.copy_blocks(&mut last.backend, pairs)?;
+        }
+        for s in &mut self.stages {
+            s.backend.synchronize();
+        }
+        Ok(true)
     }
 
     /// Waits until no queued step, commit or deferred pass of any stage still runs: before
@@ -5606,6 +5628,12 @@ impl Executor {
         if self.model.experts().is_some_and(|r| r.is_lent()) {
             return Ok(true);
         }
+        let lean = self.model.experts().is_some_and(|r| r.lean_lend());
+        self.tp_mirror_experts(crate::node::ExpertsOp::Lend {
+            tokens: tokens as u64,
+            longest: longest as u64,
+            lean,
+        });
         self.keep_spares();
         self.drop_mixed();
         // The shared prompt buffers too (#836): the lend wants their memory. Graphs kept after
@@ -5669,6 +5697,7 @@ impl Executor {
         if !self.model.experts().is_some_and(|r| r.lean_left()) {
             return Ok(0);
         }
+        self.tp_mirror_experts(crate::node::ExpertsOp::LendRest);
         self.wait_commit();
         self.flush_deferred()?;
         self.model
@@ -5689,6 +5718,7 @@ impl Executor {
         if self.model.experts().is_none_or(|r| r.short_lend() == on) {
             return Ok(());
         }
+        self.tp_mirror_experts(crate::node::ExpertsOp::ShortLend(on));
         self.wait_commit();
         self.flush_deferred()?;
         self.drop_mixed();
@@ -5807,6 +5837,7 @@ impl Executor {
         if !self.model.experts().is_some_and(|r| r.is_lent()) {
             return Ok(());
         }
+        self.tp_mirror_experts(crate::node::ExpertsOp::Restore);
         let t = std::time::Instant::now();
         // Decode graphs big enough to have staged in this lend read its staging, which the
         // restore releases ([`lend_decode`]): built again on their next step.
@@ -5863,6 +5894,7 @@ impl Executor {
         if !self.model.experts().is_some_and(|r| r.refill_at_admit()) {
             return Ok(());
         }
+        self.tp_mirror_experts(crate::node::ExpertsOp::StepUnlent);
         self.wait_commit();
         self.flush_deferred()?;
         match self.model.experts_mut() {
@@ -5901,6 +5933,7 @@ impl Executor {
     /// Refills the expert slots [`Self::restore_experts_leaving`] left without VRAM, while the
     /// cache is not lent (the steps' graphs stay: they look experts up in the tables).
     pub fn refill_experts(&mut self) -> Result<(), ModelError> {
+        self.tp_mirror_experts(crate::node::ExpertsOp::Refill);
         self.wait_commit();
         self.flush_deferred()?;
         match self.model.experts_mut() {
