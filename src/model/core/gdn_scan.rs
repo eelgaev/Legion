@@ -299,12 +299,12 @@ struct GdnScan {
     n_qk: i32,
     rq3: i32,
     scale: f32,
-    variant: i32,
+    shape: i32,
 }
 
-/// The kernel's shape, for timing them (0: the default).
+/// The kernel's shape: 0 the one that fits the group and the GPU, 1 to 3 one of them (tests).
 #[cfg(feature = "cuda")]
-static VARIANT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+static SHAPE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 #[cfg(feature = "cuda")]
 unsafe extern "C" {
@@ -337,7 +337,7 @@ unsafe fn cuda_gdn_scan(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(
             rq3: (ns / q.ne[3]) as i32,
             // ggml: 1.0f / sqrtf((float) S_v)
             scale: 1.0 / (s_v as f32).sqrt(),
-            variant: VARIANT.load(Ordering::Relaxed),
+            shape: SHAPE.load(Ordering::Relaxed),
         };
         match legion_gdn_scan_launch(&p, stream) {
             0 => Ok(()),

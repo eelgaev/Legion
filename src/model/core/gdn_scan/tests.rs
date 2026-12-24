@@ -293,18 +293,23 @@ fn cuda_gdn_scan_shapes() {
         .expect("no GPU device")
         .init()
         .unwrap();
-    for c in [(16, 8, 8192, 1), (32, 16, 3072, 1), (16, 8, 611, 2)] {
-        for variant in 0..=8 {
-            VARIANT.store(variant, Ordering::Relaxed);
+    for c in [
+        (16, 8, 8192, 1),
+        (32, 16, 3072, 1),
+        (16, 8, 611, 2),
+        (48, 16, 2058, 1),
+    ] {
+        for shape in 0..=3 {
+            SHAPE.store(shape, Ordering::Relaxed);
             let (op, reference, op_ms, ref_ms) = case(&mut gpu, c, 10);
-            println!("gdn_scan {c:?} shape {variant}: {op_ms:.3} ms, ggml {ref_ms:.3} ms");
+            println!("gdn_scan {c:?} shape {shape}: {op_ms:.3} ms, ggml {ref_ms:.3} ms");
             let differ = (op.iter().zip(&reference))
                 .filter(|(x, y)| x.to_bits() != y.to_bits())
                 .count();
-            assert_eq!(differ, 0, "{c:?} shape {variant}");
+            assert_eq!(differ, 0, "{c:?} shape {shape}");
         }
     }
-    VARIANT.store(0, Ordering::Relaxed);
+    SHAPE.store(0, Ordering::Relaxed);
 }
 
 #[test]
