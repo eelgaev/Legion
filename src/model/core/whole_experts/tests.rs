@@ -47,6 +47,27 @@ fn pairs_are_grouped_by_the_ranks_own_experts() {
     assert!(plan(&[4], &map).is_none() && plan(&[-1], &map).is_none());
 }
 
+/// What a GPU cannot compute is refused by its type or shape, which the load error names.
+#[test]
+fn a_gpu_refuses_experts_that_are_not_mxfp4() {
+    let ctx = Context::new(8, 0);
+    let stacks = |ty, [k, half]: [i64; 2]| {
+        let up = ctx.new_tensor(ty, &[k, half, 4]);
+        (up, ctx.new_tensor(ty, &[half, k, 4]))
+    };
+    let (up, down) = stacks(types::MXFP4, [768, 2048]);
+    assert_eq!(refused(up, down), None);
+    let (q_up, q_down) = stacks(types::Q4_K, [768, 2048]);
+    let e = refused(q_up, q_down).unwrap();
+    assert!(e.contains("up experts are q4_K"), "{e}");
+    // One stack of another type is enough.
+    let e = refused(up, q_down).unwrap();
+    assert!(e.contains("down experts are q4_K"), "{e}");
+    let (up, down) = stacks(types::MXFP4, [768, 128]);
+    let e = refused(up, down).unwrap();
+    assert!(e.contains("768 x 128 up"), "{e}");
+}
+
 #[test]
 fn the_scratchs_parts_do_not_overlap() {
     for (pairs, width, rows) in [(10, 768, 4096), (81_920, 768, 4096), (1, 256, 512)] {
