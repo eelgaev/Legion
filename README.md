@@ -88,7 +88,7 @@ vLLM for NVFP4, Strata on gaming PCs; at 1 user by median). Legion's greedy outp
 says otherwise. Every command, Legion's and the other engines', is
 in [Run commands](#run-commands).
 
-Engines: Legion `main`; llama.cpp b12062 (`29c720e`, 2026-11-02, stock build); vLLM 0.33.0 (0.35.0 where a row says so; DGX Spark only; vLLM does not
+Engines: Legion `main`; llama.cpp b12062 (`29c720e`, 2026-11-02, stock build); vLLM 0.33.0 (0.35.0 where a row says so; DGX Spark and L40S only; vLLM does not
 support the V100); [Project Maya](https://github.com/mw00/project-maya) v1.1.51, the engine the Maya-S GGUFs are made
 for (AC922, Maya-S only, its recommended setup: one sequence, its own MTP drafting); [Strata](https://github.com/Niko1221/Strata)
 v0.2.13.1 (`628f749`, gaming PCs only, its recommended setup). All with 16 sequences (`--max-seqs 16`, `-np 16 -kvu`, `--max-num-seqs 16`) and prefix caching
@@ -116,6 +116,16 @@ off. llama.cpp runs across two DGX Sparks with its RPC backend (layer split).
 | Legion | NVFP4, 8-bit copies of the BF16 weights | DFlash 2 ³² | 61-107 | 134.5 | **280.8** | 3,820 | 3,841 | — |
 | vLLM 0.33.0 | NVFP4 | MTP ⁶ | 43-58 | 116.8 | 248.5 | 3,174 | 3,257 | 3,135 |
 | vLLM 0.35.0, [WeCodePixels' recipe](https://github.com/WeCodePixels/qwen38-flash-next-dual-spark) | NVFP4, FP8 dense projections and mixers | DFlash 2 ³³ | 58-122 | 141.7 | 252.7 | 4,508 | 4,699 | — |
+
+#### 2x NVIDIA L40S
+
+| Engine | Weights | Drafting | Decode, 1 user | 4 users | 16 users | Prefill 8K | 32K | 123K |
+|---|---|---|--:|--:|--:|--:|--:|--:|
+| Legion, `--tp 2` | NVFP4, 8-bit copies of the BF16 weights | MTP ³⁵ | 134-239 | 330.7 | **613.2** | — | — | — |
+| Legion, `--tp 2` | NVFP4, 8-bit copies of the BF16 weights | DFlash 2 ³⁵ | **131-263** | 311.4 | 595.8 | — | — | — |
+| Legion, layer split | NVFP4, 8-bit copies of the BF16 weights | none ³⁵ | — | — | — | **10,415** | **12,467** | — |
+| vLLM 0.35.0 | NVFP4, FP8 mixers | DFlash 2 ³⁶ | 113-254 | 322.7 | 330.0 | — | — | — |
+| vLLM 0.35.0 | NVFP4 | none ³⁶ | 82 | 237.4 | 590.9 | 8,962 | 8,892 | — |
 
 #### AC922, 2x V100
 
@@ -410,6 +420,12 @@ report 97 / 159, 185 / 326 and 393 / 588 on their Sparks.
 ~10K-token chat it is 57-73, 48 without drafting. The 8K and 32K prompts are 4,360 and 16,964 Muse tokens, the full
 context 260,064 at `--ctx-size 262144` (not measured without the drafter).
 
+³⁵ Without peer access between the cards. Opt-in and output-moving flags; replies and long prompts have a command each (see the
+run command). Medians of three starts. 1 user with DFlash 2 took turns with vLLM (median prompt 172.7 against 167.4 tok/s), as did both prefill
+cells (7.9K and 31.8K tokens). MTP at 4 and 16 users ran in another session than vLLM; 4 users is a tie (vLLM with MTP: 327.7).
+
+³⁶ Tensor parallel 2 with CUDA graphs, three starts, DFlash 2 at 6 drafts a step. Without drafting, 1 user is from another session.
+
 Measured 2026-10-20 to 2026-12-24. Each new speed record is added here.
 
 ## Roadmap
@@ -455,6 +471,10 @@ The exact `legion serve` command behind every row of the tables, and how it was 
 - [NemoChonk-Nano-95B-A7B UD-Q4_K_XL, 1x Spark](docs/run/spark/nemochonk-nano-95b-a7b-1x.md)
 - [Qwen4-35B-A3B NVFP4 (RadixArk), 1x Spark](docs/run/spark/qwen4-35b-a3b-nvfp4-1x.md)
 - [Qwen4-35B-A3B Q5_K_M, 1x Spark](docs/run/spark/qwen4-35b-a3b-q5-k-m-1x.md)
+
+**NVIDIA L40S**
+
+- [Qwen3.8-Flash-Next NVFP4, 2x L40S (tensor parallel)](docs/run/l40s/qwen38-flash-next-nvfp4-2x-tp.md)
 
 **IBM AC922**
 
