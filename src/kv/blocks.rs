@@ -117,6 +117,24 @@ impl BlockPool {
             .collect()
     }
 
+    /// The free blocks from `fast` on that can be handed out, ascending.
+    pub fn slow_free(&self) -> Vec<u32> {
+        let mut out: Vec<u32> = self.free_slow.iter().map(|b| b.0).collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// Allocates the free block `b` from `fast` on, with a reference count of one: a cached
+    /// block's new place ([`super::radix::RadixCache::rename`]). False if it cannot be handed out.
+    pub fn take_slow(&mut self, b: BlockId) -> bool {
+        let Some(i) = self.free_slow.iter().position(|&x| x == b) else {
+            return false;
+        };
+        self.free_slow.remove(i);
+        self.ref_counts[b.0 as usize] = 1;
+        true
+    }
+
     pub fn block_size(&self) -> u32 {
         self.block_size
     }

@@ -20,7 +20,7 @@ attention heads and FFN rows, and they add their results after the attention and
 | GLM-5.3-Flash | no | yes | - |
 | DeepSeek-V4.1-Flash | no | yes | - |
 | Qwen4-35B-A3B | in progress, [#585](https://github.com/eelgaev/Legion/pull/585) | not tested | - |
-| NemoChonk-Nano-95B-A7B | in progress, [#582](https://github.com/eelgaev/Legion/pull/582) | no | - |
+| NemoChonk-Nano-95B-A7B | yes, 2 GPUs | no | MTP, DFlash |
 | Muse Glimmer 1.5 30B | in progress, [#584](https://github.com/eelgaev/Legion/pull/584) | no | - |
 | Small Gemma 4 (E2B, E4B) and the 26B MoE | no | no | - |
 
@@ -38,13 +38,26 @@ legion serve --model gemma-4-31B-it-qat-UD-Q4_K_XL.gguf --device cuda --tp 2
 - **`--tp-replicas 2`** runs a second copy on the other pair, in the same server. It helps with many users; one user
   is as fast as with one copy.
 - **Not together with** `--gpus`, `--layer-split`, or a drafter model (`--spec draft`, `eagle3`, `dflash`, `dspark`).
-- **`--tp-per-gpu`** runs each GPU as a rank of its own. Dense Qwen3.5+ models always do; for Gemma 4 it's a choice.
+  NemoChonk takes `dflash`, which then runs on the first GPU.
+- **`--tp-per-gpu`** runs each GPU as a rank of its own. Dense Qwen3.5+ models and NemoChonk always
+  do; for Gemma 4 it's a choice.
 
 Two V100 SXM2 16 GB on one NVLink pair, one user, with MTP:
 
 | Model | Layer split | `--tp 2` |
 |---|--:|--:|
 | Qwen3.8-27B UD-Q4_K_XL | 69 tok/s | 92 tok/s |
+
+[NemoChonk-Nano-95B-A7B](run/ac922/nemochonk-nano-95b-a7b-2x.md) UD-Q4_K_XL on one pair, no drafting:
+
+| | Layer split | `--tp 2` |
+|---|--:|--:|
+| 1 user | 62 tok/s | 72 tok/s |
+| 16 users | 200 tok/s | 241 tok/s |
+| Prefill, 7.2K prompt | 1,310 tok/s | 1,288 tok/s |
+| Prefill, 242K prompt | 1,763 tok/s | 1,197 tok/s |
+
+Keep the layer split for it when prompts are long.
 
 Gemma 4 31B on two pairs, 16 users, no drafting: 111 tok/s with one copy, 228 with `--tp-replicas 2`.
 
