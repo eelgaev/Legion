@@ -343,7 +343,9 @@ fn spaced_saves_move_to_the_nearest_micro_chunk_start() {
     // 4096 -> 3072, 8192 -> 9216, 12288 is a start itself, and so on.
     assert_eq!(at[..6], [3072, 9216, 12288, 15360, 21504, 24576]);
     assert_eq!(at.len(), points.len());
-    for (p, s) in points.iter().zip(&at) {
+    // The last point (118,784) is past the last start: that one, 2,048 before it.
+    assert_eq!(at.last(), starts.last());
+    for (p, s) in points.iter().zip(&at).take(28) {
         assert!(starts.contains(s) && s.abs_diff(*p) <= 1536);
     }
 }
