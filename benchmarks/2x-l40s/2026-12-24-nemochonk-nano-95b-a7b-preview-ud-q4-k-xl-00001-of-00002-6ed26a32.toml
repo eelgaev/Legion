@@ -1,0 +1,122 @@
+format = 1
+title = "NemoChonk-Nano-95B-A7B-Preview UD-Q4_K_XL on 2x L40S"
+description = ""
+date = 2026-12-24
+model = "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"
+model_file = "NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf"
+weights_link = "https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF/blob/main/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf"
+command = "legion serve --model NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf --tp 2 --tp-prefill experts --experts cache --max-seqs 16 --ctx-size 65536 --kv-cache-tokens 262144 --prefix-cache-states 0 --device cuda"
+experts_on_gpu = 1.0
+changes_output = ["--tp-prefill experts"]
+
+[machine]
+name = "2x L40S"
+vendor = "Red Hat"
+product = "KVM"
+family = "Red Hat Enterprise Linux"
+machines = 1
+gpu = "NVIDIA L40S"
+gpus = 2
+gpus_used = 2
+vram_gb = 45
+memory = "separate"
+power_w = 350
+cpu = "Intel Xeon Gold 6448Y"
+sockets = 1
+cores = 56
+smt = 1
+smt_max = 1
+ram_gb = 128
+ram_type = "RAM"
+
+[machine.gpu_link]
+gpu_to_gpu = "none"
+gpu_to_cpu = "pcie"
+pcie_gen = 4
+pcie_lanes = 16
+pcie_gen_max = 4
+pcie_lanes_max = 16
+addressing = "hmm"
+
+[software]
+legion = "5f34c374"
+distro = "Arch Linux"
+kernel = "7.3.9"
+arch = "x86_64"
+container = false
+virtual_machine = true
+driver = "620.85.02"
+cuda_driver = "13.5"
+cuda_build = "13.5"
+
+[[result]]
+prompts = "v1-prose"
+users = 1
+prompt = 512
+reply = 256
+read_tok_s = 3000
+write_tok_s = 115
+first_token_s = 0.169
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-prose"
+users = 1
+prompt = 8192
+reply = 256
+read_tok_s = 3068
+write_tok_s = 102
+first_token_s = 2.67
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-prose"
+users = 4
+prompt = 512
+reply = 256
+read_tok_s = 1691
+write_tok_s = 290
+first_token_s = 1.21
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-prose"
+users = 4
+prompt = 8192
+reply = 256
+read_tok_s = 3237
+write_tok_s = 247
+first_token_s = 10.1
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-prose"
+users = 16
+prompt = 512
+reply = 256
+read_tok_s = 1735
+write_tok_s = 617
+first_token_s = 4.71
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-prose"
+users = 16
+prompt = 8192
+reply = 256
+read_tok_s = 3367
+write_tok_s = 546
+first_token_s = 38.9
+cached_tokens = 0
+failed = 0
+runs = 3
