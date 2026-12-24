@@ -8378,15 +8378,19 @@ impl LmEngine {
                 tokens = tokens.min(cfg.pipeline_micro);
             }
             let n_past = cfg.ctx_size.saturating_sub(tokens);
-            let reserved = exec.reserve_prompt_buffers(tokens, n_past).map_err(|e| {
-                LoadError::Device(format!("cannot build a {tokens}-token prompt step: {e}"))
-            })?;
+            // What the KV fit charged each kept graph on a GPU sharing the host's memory
+            // ([`uma_step_graph_bytes`], at 64K depth). Plus the context-long part an
+            // architecture's steps hold (#1410). The buffers take all of it: a smaller step
+            // early in the context can need more than the full one at its end.
+            let charged =
+                shared.then(|| uma_step_graph_bytes(cfg.max_batch_tokens, chunked) + ctx_step());
+            let room = charged.unwrap_or(0);
+            let reserved = exec
+                .reserve_prompt_buffers(tokens, n_past, room)
+                .map_err(|e| {
+                    LoadError::Device(format!("cannot build a {tokens}-token prompt step: {e}"))
+                })?;
             if reserved.iter().any(|&(n, _)| n > 0) {
-                // What the KV fit charged each kept graph on a GPU sharing the host's memory
-                // ([`uma_step_graph_bytes`], at 64K depth), beside what the step took here.
-                // Plus the context-long part an architecture's steps hold (#1410).
-                let charged = shared
-                    .then(|| uma_step_graph_bytes(cfg.max_batch_tokens, chunked) + ctx_step());
                 tracing::info!(
                     tokens,
                     n_past,

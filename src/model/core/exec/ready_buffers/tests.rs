@@ -1,5 +1,6 @@
 use super::{
-    KEEP_FREE, PROMPT_BUFFERS, fits, kept_as_reserved, prompt_buffers, shared, sharing, wanted,
+    KEEP_FREE, PROMPT_BUFFERS, fits, kept_as_reserved, prompt_buffers, shared, sharing, size,
+    wanted,
 };
 use crate::ggml::DeviceKind;
 
@@ -237,4 +238,21 @@ fn leaving_the_lanes_keeps_no_more_buffers_than_charged() {
     assert_eq!(plain, left);
     assert_eq!(kept_plain, [1, 2, 3, 3, 3]);
     assert_eq!(kept_left, [1, 2, 1, 2, 2]);
+}
+
+/// #1456: the reserved buffers take the room the KV fit left for them, where all of them fit.
+#[test]
+fn buffers_take_the_charged_room_where_it_fits() {
+    let (mib, gib) = (1usize << 20, 1usize << 30);
+    let (step, room) = (3121 * mib, 3706 * mib);
+    assert_eq!(size(step, room, 3, 63 * gib), room);
+    // No room charged, or less than the step took.
+    assert_eq!(size(step, 0, 3, 63 * gib), step);
+    assert_eq!(size(room, step, 3, 63 * gib), room);
+    // Three do not fit beside the memory kept free: the step's size as before.
+    let all = 3 * (room + room / 16);
+    assert_eq!(size(step, room, 3, all + KEEP_FREE), room);
+    assert_eq!(size(step, room, 3, all + KEEP_FREE - 1), step);
+    // Nothing measured, nothing reserved.
+    assert_eq!(size(0, room, 0, 63 * gib), 0);
 }
