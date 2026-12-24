@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
   <url><loc>https://eelgaev.github.io/Legion/benchmarks/</loc></url>
+  <url><loc>https://eelgaev.github.io/Legion/benchmarks/machines.html</loc></url>
   <url><loc>https://eelgaev.github.io/Legion/blog/2026-12-12-one-night-of-gains.html</loc><lastmod>2026-12-12T17:56Z</lastmod></url>
   <url><loc>https://eelgaev.github.io/Legion/blog/2026-12-12-spark-long-prompt-prefill.html</loc><lastmod>2026-12-12T19:16Z</lastmod></url>
   <url><loc>https://eelgaev.github.io/Legion/blog/2026-12-13-gemma-setup-behind-prompt.html</loc><lastmod>2026-12-13T06:36Z</lastmod></url>

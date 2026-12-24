@@ -51,7 +51,17 @@
 
   <main>
     <h1>Benchmarks</h1>
-    <p class="lede">What people measured with Legion on their own machines.</p>
+    <p class="lede">What people measured with Legion on their own machines. To compare two of them, pick the same
+    users, prompt length and text.</p>
+    <nav class="tabs" aria-label="View"><a class="tag on" href="./" aria-current="page">By model</a><a class="tag" href="machines.html">By machine</a></nav>
+    <form class="filters" hidden>
+      <label>Model<select name="model"><option value="">All</option><option value="Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf">Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf</option><option value="nvidia/Qwen3.8-Flash-Next-NVFP4">nvidia/Qwen3.8-Flash-Next-NVFP4</option><option value="Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf">Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf</option></select></label>
+      <label>Users<select name="users"><option value="">All</option><option value="1">1</option><option value="4">4</option><option value="16">16</option></select></label>
+      <label>Prompt length<select name="prompt"><option value="">All</option><option value="512">512</option><option value="4096">4K</option><option value="8192">8K</option></select></label>
+      <label>Text<select name="text"><option value="">All</option><option value="v1-code">Writing code, v1</option><option value="v1-prose">Writing a story, v1</option></select></label>
+      <button type="reset">Show all</button>
+      <output class="muted small" aria-live="polite"></output>
+    </form>
     <section class="bench" id="nvidia-qwen3-8-flash-next-nvfp4">
       <h2>nvidia/Qwen3.8-Flash-Next-NVFP4</h2>
       <div class="results">
@@ -256,6 +266,220 @@
             <p><strong>Qwen3.8-Flash-Next NVFP4 on 2x L40S</strong></p>
             <dl><dt>Model</dt><dd>nvidia/Qwen3.8-Flash-Next-NVFP4</dd><dt>Machine</dt><dd>2x L40S, Red Hat KVM, Red Hat Enterprise Linux</dd><dt>GPU</dt><dd>2x NVIDIA L40S, 45 GB, 350 W limit</dd><dt>CPU</dt><dd>Intel Xeon Gold 6448Y, 1 socket, 56 cores</dd><dt>RAM</dt><dd>128 GB, RAM</dd><dt>GPU to GPU</dt><dd>The cards can&#x27;t read each other&#x27;s memory. What they share goes through the computer&#x27;s own memory.</dd><dt>GPU to CPU</dt><dd>PCIe 4.0 x16, HMM</dd><dt>Experts</dt><dd>100% in GPU memory</dd><dt>Software</dt><dd>Legion 5274f11d, Arch Linux, kernel 7.3.9, x86_64, driver 620.85.02, CUDA 13.5, driver supports CUDA 13.5, in a virtual machine</dd><dt>Replies</dt><dd>256 tokens</dd><dt>Texts</dt><dd>v1-code, v1-prose</dd><dt>Runs</dt><dd>each number is the middle of 3</dd><dt>May change replies slightly</dt><dd><code>--fp8-all</code></dd></dl>
             <div class="command"><pre><code>legion serve --model Qwen3.8-Flash-Next-NVFP4 --device cuda --tp 2 --spec mtp --fp8-all --spec-draft-vocab 65536 --spec-gate-cost-model off --max-seqs 16 --ctx-size 16384 --no-mmproj</code></pre><button type="button" class="copy" hidden>Copy</button></div>
+          </details>
+        </article>
+      </div>
+    </section>
+    <section class="bench" id="muse-glimmer-1-5-30b-ud-q4-k-xl-gguf">
+      <h2>Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf</h2>
+      <p class="muted small">unsloth/Muse-Glimmer-1.5-30B-GGUF</p>
+      <div class="results">
+        <article class="result" data-model="Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf" data-machine="2x L40S" data-vendor="">
+          <header>
+            <div>
+              <h3>2x L40S</h3><p class="muted small">virtual machine</p>
+              <p class="build">Legion <a href="https://github.com/eelgaev/Legion/commit/5f34c374" title="This commit on GitHub">5f34c374</a> <span class="muted">2026-12-24</span></p>
+            </div>
+            <div class="by"><a class="person" href="https://github.com/eelgaev"><img src="people/eelgaev.jpg" alt="" width="24" height="24" loading="lazy">eelgaev</a><small>measured by the project</small></div>
+          </header>
+          <p class="setup"><span class="tag on">DFlash</span> <span class="tag">--tp 2</span></p>
+          <div class="tests">
+            <table>
+              <caption>Writing a story</caption>
+              <thead><tr><th>Test</th><th>Writes<small>tokens/s</small></th><th>Reads<small>tokens/s</small></th><th>First word<small>seconds</small></th></tr></thead>
+              <tbody>
+              <tr data-users="1" data-prompt="512" data-text="v1-prose" data-write="375">
+                <th scope="row">1 user<small>512-token prompt</small></th>
+                <td><b>375</b></td>
+                <td><b>2,036</b></td>
+                <td><b>0.25</b></td>
+              </tr>
+              <tr data-users="4" data-prompt="512" data-text="v1-prose" data-write="1101">
+                <th scope="row">4 users<small>512-token prompt</small></th>
+                <td><b>1,101</b><small>275 each</small></td>
+                <td><b>2,238</b></td>
+                <td><b>0.92</b></td>
+              </tr>
+              <tr data-users="16" data-prompt="512" data-text="v1-prose" data-write="443">
+                <th scope="row">16 users<small>512-token prompt</small></th>
+                <td><b>443</b><small>28 each</small></td>
+                <td><b>2,284</b></td>
+                <td><b>3.6</b></td>
+              </tr>
+              <tr data-users="1" data-prompt="8192" data-text="v1-prose" data-write="161">
+                <th scope="row">1 user<small>8K-token prompt</small></th>
+                <td><b>161</b></td>
+                <td><b>2,560</b></td>
+                <td><b>3.2</b></td>
+              </tr>
+              <tr data-users="4" data-prompt="8192" data-text="v1-prose" data-write="639">
+                <th scope="row">4 users<small>8K-token prompt</small></th>
+                <td><b>639</b><small>160 each</small></td>
+                <td><b>2,513</b></td>
+                <td><b>13.0</b></td>
+              </tr>
+              <tr data-users="16" data-prompt="8192" data-text="v1-prose" data-write="392">
+                <th scope="row">16 users<small>8K-token prompt</small></th>
+                <td><b>392</b><small>24 each</small></td>
+                <td><b>2,428</b></td>
+                <td><b>53.9</b></td>
+              </tr>
+              </tbody>
+            </table>
+            <table>
+              <caption>Writing code</caption>
+              <thead><tr><th>Test</th><th>Writes<small>tokens/s</small></th><th>Reads<small>tokens/s</small></th><th>First word<small>seconds</small></th></tr></thead>
+              <tbody>
+              <tr data-users="1" data-prompt="512" data-text="v1-code" data-write="413">
+                <th scope="row">1 user<small>512-token prompt</small></th>
+                <td><b>413</b></td>
+                <td><b>2,033</b></td>
+                <td><b>0.25</b></td>
+              </tr>
+              <tr data-users="4" data-prompt="512" data-text="v1-code" data-write="1103">
+                <th scope="row">4 users<small>512-token prompt</small></th>
+                <td><b>1,103</b><small>276 each</small></td>
+                <td><b>2,293</b></td>
+                <td><b>0.90</b></td>
+              </tr>
+              <tr data-users="16" data-prompt="512" data-text="v1-code" data-write="446">
+                <th scope="row">16 users<small>512-token prompt</small></th>
+                <td><b>446</b><small>28 each</small></td>
+                <td><b>2,329</b></td>
+                <td><b>3.5</b></td>
+              </tr>
+              <tr data-users="1" data-prompt="8192" data-text="v1-code" data-write="243">
+                <th scope="row">1 user<small>8K-token prompt</small></th>
+                <td><b>243</b></td>
+                <td><b>2,538</b></td>
+                <td><b>3.2</b></td>
+              </tr>
+              <tr data-users="4" data-prompt="8192" data-text="v1-code" data-write="457">
+                <th scope="row">4 users<small>8K-token prompt</small></th>
+                <td><b>457</b><small>114 each</small></td>
+                <td><b>2,513</b></td>
+                <td><b>13.1</b></td>
+              </tr>
+              <tr data-users="16" data-prompt="8192" data-text="v1-code" data-write="393">
+                <th scope="row">16 users<small>8K-token prompt</small></th>
+                <td><b>393</b><small>25 each</small></td>
+                <td><b>2,418</b></td>
+                <td><b>54.3</b></td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <details><summary>Machine, versions and command</summary>
+            <p><strong>Muse-Glimmer-1.5-30B UD-Q4_K_XL on 2x L40S</strong></p>
+            <dl><dt>Model</dt><dd><a href="https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/blob/main/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf" rel="nofollow noopener">Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf</a></dd><dt>Drafter</dt><dd><a href="https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF/blob/main/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf" rel="nofollow noopener">dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf</a>, unsloth/Muse-Glimmer-1.5-30B-GGUF</dd><dt>Machine</dt><dd>2x L40S, Red Hat KVM, Red Hat Enterprise Linux</dd><dt>GPU</dt><dd>2x NVIDIA L40S, 45 GB, 350 W limit</dd><dt>CPU</dt><dd>Intel Xeon Gold 6448Y, 1 socket, 56 cores</dd><dt>RAM</dt><dd>128 GB, RAM</dd><dt>GPU to GPU</dt><dd>The cards can&#x27;t read each other&#x27;s memory. What they share goes through the computer&#x27;s own memory.</dd><dt>GPU to CPU</dt><dd>PCIe 4.0 x16, HMM</dd><dt>Software</dt><dd>Legion 5f34c374, Arch Linux, kernel 7.3.9, x86_64, driver 620.85.02, CUDA 13.5, driver supports CUDA 13.5, in a virtual machine</dd><dt>Replies</dt><dd>256 tokens; 1K for 16 users with a 8K-token prompt; 2K for 16 users with a 8K-token prompt</dd><dt>Texts</dt><dd>v1-code, v1-prose</dd><dt>Runs</dt><dd>each number is the middle of 3</dd></dl>
+            <div class="command"><pre><code>legion serve --model Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf --tp 2 --spec dflash --spec-draft dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf --max-seqs 16 --ctx-size 65536 --prefix-cache-states 0 --device cuda</code></pre><button type="button" class="copy" hidden>Copy</button></div>
+          </details>
+        </article>
+      </div>
+    </section>
+    <section class="bench" id="qwen4-35b-a3b-ud-q4-k-m-00001-of-00002-gguf">
+      <h2>Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf</h2>
+      <p class="muted small">unsloth/Qwen4-35B-A3B-GGUF</p>
+      <div class="results">
+        <article class="result" data-model="Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf" data-machine="2x L40S" data-vendor="">
+          <header>
+            <div>
+              <h3>2x L40S</h3><p class="muted small">virtual machine</p>
+              <p class="build">Legion <a href="https://github.com/eelgaev/Legion/commit/5f34c374" title="This commit on GitHub">5f34c374</a> <span class="muted">2026-12-24</span></p>
+            </div>
+            <div class="by"><a class="person" href="https://github.com/eelgaev"><img src="people/eelgaev.jpg" alt="" width="24" height="24" loading="lazy">eelgaev</a><small>measured by the project</small></div>
+          </header>
+          <p class="setup"><span class="tag on">MTP</span> <span class="tag">--tp 2</span></p>
+          <div class="tests">
+            <table>
+              <caption>Writing a story</caption>
+              <thead><tr><th>Test</th><th>Writes<small>tokens/s</small></th><th>Reads<small>tokens/s</small></th><th>First word<small>seconds</small></th></tr></thead>
+              <tbody>
+              <tr data-users="1" data-prompt="512" data-text="v1-prose" data-write="230">
+                <th scope="row">1 user<small>512-token prompt</small></th>
+                <td><b>230</b></td>
+                <td><b>4,901</b></td>
+                <td><b>0.10</b></td>
+              </tr>
+              <tr data-users="4" data-prompt="512" data-text="v1-prose" data-write="543">
+                <th scope="row">4 users<small>512-token prompt</small></th>
+                <td><b>543</b><small>136 each</small></td>
+                <td><b>4,926</b></td>
+                <td><b>0.42</b></td>
+              </tr>
+              <tr data-users="16" data-prompt="512" data-text="v1-prose" data-write="740">
+                <th scope="row">16 users<small>512-token prompt</small></th>
+                <td><b>740</b><small>46 each</small></td>
+                <td><b>5,514</b></td>
+                <td><b>1.5</b></td>
+              </tr>
+              <tr data-users="1" data-prompt="8192" data-text="v1-prose" data-write="225">
+                <th scope="row">1 user<small>8K-token prompt</small></th>
+                <td><b>225</b></td>
+                <td><b>5,511</b></td>
+                <td><b>1.5</b></td>
+              </tr>
+              <tr data-users="4" data-prompt="8192" data-text="v1-prose" data-write="508">
+                <th scope="row">4 users<small>8K-token prompt</small></th>
+                <td><b>508</b><small>127 each</small></td>
+                <td><b>5,648</b></td>
+                <td><b>5.8</b></td>
+              </tr>
+              <tr data-users="16" data-prompt="8192" data-text="v1-prose" data-write="681">
+                <th scope="row">16 users<small>8K-token prompt</small></th>
+                <td><b>681</b><small>43 each</small></td>
+                <td><b>5,704</b></td>
+                <td><b>23.0</b></td>
+              </tr>
+              </tbody>
+            </table>
+            <table>
+              <caption>Writing code</caption>
+              <thead><tr><th>Test</th><th>Writes<small>tokens/s</small></th><th>Reads<small>tokens/s</small></th><th>First word<small>seconds</small></th></tr></thead>
+              <tbody>
+              <tr data-users="1" data-prompt="512" data-text="v1-code" data-write="232">
+                <th scope="row">1 user<small>512-token prompt</small></th>
+                <td><b>232</b></td>
+                <td><b>5,399</b></td>
+                <td><b>0.10</b></td>
+              </tr>
+              <tr data-users="4" data-prompt="512" data-text="v1-code" data-write="541">
+                <th scope="row">4 users<small>512-token prompt</small></th>
+                <td><b>541</b><small>135 each</small></td>
+                <td><b>5,681</b></td>
+                <td><b>0.36</b></td>
+              </tr>
+              <tr data-users="16" data-prompt="512" data-text="v1-code" data-write="749">
+                <th scope="row">16 users<small>512-token prompt</small></th>
+                <td><b>749</b><small>47 each</small></td>
+                <td><b>5,559</b></td>
+                <td><b>1.5</b></td>
+              </tr>
+              <tr data-users="1" data-prompt="8192" data-text="v1-code" data-write="228">
+                <th scope="row">1 user<small>8K-token prompt</small></th>
+                <td><b>228</b></td>
+                <td><b>5,300</b></td>
+                <td><b>1.6</b></td>
+              </tr>
+              <tr data-users="4" data-prompt="8192" data-text="v1-code" data-write="521">
+                <th scope="row">4 users<small>8K-token prompt</small></th>
+                <td><b>521</b><small>130 each</small></td>
+                <td><b>5,688</b></td>
+                <td><b>5.8</b></td>
+              </tr>
+              <tr data-users="16" data-prompt="8192" data-text="v1-code" data-write="684">
+                <th scope="row">16 users<small>8K-token prompt</small></th>
+                <td><b>684</b><small>43 each</small></td>
+                <td><b>5,673</b></td>
+                <td><b>23.1</b></td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <details><summary>Machine, versions and command</summary>
+            <p><strong>Qwen4-35B-A3B UD-Q4_K_M on 2x L40S</strong></p>
+            <dl><dt>Model</dt><dd><a href="https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf" rel="nofollow noopener">Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf</a></dd><dt>Drafter</dt><dd><a href="https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/blob/main/MTP/mtp-Qwen4-35B-A3B-Q4_K.gguf" rel="nofollow noopener">mtp-Qwen4-35B-A3B-Q4_K.gguf</a>, unsloth/Qwen4-35B-A3B-GGUF</dd><dt>Machine</dt><dd>2x L40S, Red Hat KVM, Red Hat Enterprise Linux</dd><dt>GPU</dt><dd>2x NVIDIA L40S, 45 GB, 350 W limit</dd><dt>CPU</dt><dd>Intel Xeon Gold 6448Y, 1 socket, 56 cores</dd><dt>RAM</dt><dd>128 GB, RAM</dd><dt>GPU to GPU</dt><dd>The cards can&#x27;t read each other&#x27;s memory. What they share goes through the computer&#x27;s own memory.</dd><dt>GPU to CPU</dt><dd>PCIe 4.0 x16, HMM</dd><dt>Experts</dt><dd>100% in GPU memory</dd><dt>Software</dt><dd>Legion 5f34c374, Arch Linux, kernel 7.3.9, x86_64, driver 620.85.02, CUDA 13.5, driver supports CUDA 13.5, in a virtual machine</dd><dt>Replies</dt><dd>256 tokens</dd><dt>Texts</dt><dd>v1-code, v1-prose</dd><dt>Runs</dt><dd>each number is the middle of 3</dd></dl>
+            <div class="command"><pre><code>legion serve --model Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --tp 2 --spec mtp --spec-draft mtp-Qwen4-35B-A3B-Q4_K.gguf --max-seqs 16 --ctx-size 65536 --prefix-cache-states 0 --device cuda</code></pre><button type="button" class="copy" hidden>Copy</button></div>
           </details>
         </article>
       </div>
