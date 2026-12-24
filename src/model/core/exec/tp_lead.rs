@@ -137,8 +137,9 @@ enum LeadComm {
 }
 
 impl LeadComm {
-    fn is_pair(&self) -> bool {
-        matches!(self, Self::Pair(_))
+    /// Two GPUs of this process without peer access.
+    fn is_far_pair(&self) -> bool {
+        matches!(self, Self::Pair(s) if s.over_host())
     }
 
     fn error(&self) -> Option<String> {
@@ -740,12 +741,12 @@ impl Executor {
     /// asked ([`Executor::set_hidden_on_device`] without [`Executor::set_hidden_on_device_from`],
     /// a decode or verify step's), every rank alike: with `--tp-draft-split`, where every
     /// rank's share of the drafter takes them in ([`draft_device_rows`], #1133), and on a pair
-    /// of GPUs, where the drafter sits on rank 0's and reads them there (#1467). Over machines
-    /// without the split they are read back, as before.
+    /// of GPUs without peer access, where Flash-Next's drafter sits on rank 0's and reads them there
+    /// (#1467). Over machines and on NVLink pairs without the split they are read back, as before.
     pub(super) fn tp_keeps_draft_rows(&self) -> bool {
         self.hidden_on_device.is_some()
             && self.hidden_dev_from.is_none()
-            && (self.tp.as_ref()).is_some_and(|l| l.draft_split || l.comm.is_pair())
+            && (self.tp.as_ref()).is_some_and(|l| l.draft_split || l.comm.is_far_pair())
             && draft_device_rows()
     }
 
@@ -798,6 +799,13 @@ impl Executor {
         if let Some(lead) = self.tp.as_mut() {
             lead.mirror(&Request::TpExperts(op));
         }
+    }
+
+    /// Asks the other rank whether its expert cache is lent for whole experts too, and waits for
+    /// the answer ([`Executor::whole_experts_agreed`]).
+    pub(super) fn tp_whole_agreed(&mut self) -> Result<(), ModelError> {
+        self.tp_call_all(&Request::TpExperts(crate::node::ExpertsOp::Whole))
+            .map_err(err)
     }
 
     /// Before this rank maps the KV pool's lent tail (`--kv-vmm-keep`): the other ranks map

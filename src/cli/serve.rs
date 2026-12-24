@@ -610,6 +610,16 @@ pub(super) struct ModelArgs {
     /// sums are added over NVLink. Works with --spec mtp. Off by default (the meta device).
     #[arg(long)]
     pub tp_per_gpu: bool,
+    /// With --tp 2 and --experts cache (NemoChonk): how the GPUs share out the routed experts of
+    /// long prompts. rows (default): half of every expert's rows on each GPU, as when decoding.
+    /// experts: half of the experts on each GPU, whole, so each GPU launches kernels for half as
+    /// many experts. It applies to the steps of at least 128 tokens (--prefill-stage-min-tokens)
+    /// while a prompt has borrowed the expert cache, which one does from 512 tokens still to read
+    /// (--long-prompt-tokens); requests decoding in those steps take part in them. Every other
+    /// step runs as with rows, and KV cache, prefix cache, drafts and control vectors are the
+    /// same. The prompt's sums are rounded in another order, so replies can differ from rows.
+    #[arg(long, value_name = "HOW", value_enum, default_value_t = legion::engine::lm::TpPrefill::Rows)]
+    pub tp_prefill: legion::engine::lm::TpPrefill,
     /// With --tp: run this many copies of the model in one server, each a --tp group of its
     /// own GPUs (replica r on CUDA r×tp .. r×tp+tp-1; on an AC922 with --tp 2, one NVLink
     /// pair each), its KV cache sized from those GPUs and, with --numa auto, its threads and
@@ -1364,6 +1374,8 @@ impl ModelArgs {
             deterministic: false,
             // Set at load from the architecture (`Arch::routed_gate`).
             gateless: false,
+            // Set at load on both ranks of `--tp-prefill experts`.
+            whole_prompts: false,
         }
     }
 }
@@ -1845,7 +1857,9 @@ struct EngineArgs {
     #[arg(long, value_name = "MIB", default_value_t = 0)]
     conv_state_cache_mib: u64,
     /// Model engine: saved recurrent states for prefix caching (one per cached prefix point,
-    /// ~50 MB each on a 4B model; default 8); 0 turns prefix caching off.
+    /// ~50 MB each on a 4B model; default 8); 0 turns prefix caching off. A model with recurrent
+    /// layers keeps two more, for where a long prompt's last steps end: the prompt sent again with
+    /// its end edited resumes there.
     #[arg(long, value_name = "N")]
     prefix_cache_states: Option<usize>,
     /// Model engine, prefix caching on a model with recurrent layers (Qwen3.5+, Flash-Next,
@@ -2844,6 +2858,7 @@ pub async fn run(
                 }),
                 glm_parallel_decode: e.model.glm_parallel_decode,
                 tp_per_gpu: e.model.tp_per_gpu,
+                tp_prefill: e.model.tp_prefill,
                 tp_pair: None,
                 tp_pair_head_split: e.model.tp_head_split,
                 pair_tp: e.model.pair_tp,

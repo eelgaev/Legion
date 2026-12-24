@@ -170,6 +170,9 @@ pub struct Switches {
     /// The router op's kernel on a side stream beside the shared expert
     /// ([`crate::model::core::router_mv::set_router_side`]); `None` is automatic (an RTX 40).
     pub router_side: Option<bool>,
+    /// Small steps' shared expert on a side stream beside the routed experts
+    /// ([`crate::model::core::shexp_side::set_shexp_side`]).
+    pub shexp_side: Option<bool>,
     /// The decode weight read-ahead into L2 ([`crate::model::core::read_ahead::set_mode`],
     /// #1427); `None` is automatic (an RTX 40).
     pub read_ahead: Option<bool>,
@@ -737,6 +740,7 @@ pub struct Switches {
 fn apply_stage_graphs(on: bool) {
     use crate::ggml::stage_graph;
     stage_graph::set_safe_ops(crate::model::core::stage_ops::capture_safe);
+    stage_graph::set_fork_of(crate::model::core::l2_prefetch::fork_of);
     #[cfg(feature = "cuda")]
     stage_graph::set_capture_edge(crate::model::core::read_ahead::settle);
     let ggml_off = std::env::var_os("GGML_CUDA_DISABLE_GRAPHS").is_some();
@@ -865,6 +869,7 @@ impl Switches {
         );
         set(self.router_mv, core::set_router_mv);
         set(self.router_side, core::router_mv::set_router_side);
+        set(self.shexp_side, core::shexp_side::set_shexp_side);
         core::read_ahead::set_mode(self.read_ahead);
         set(self.mvf_ab, core::set_mvf_ab);
         set(self.router_join, core::set_router_join);

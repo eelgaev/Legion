@@ -72,6 +72,7 @@ pub mod media;
 pub mod mma_peak;
 pub mod mmid_group;
 pub mod read_ahead;
+pub(crate) mod whole_experts;
 pub use mmid_group::set_mmid_group;
 pub mod mmq_few;
 pub use mmq_few::{set_dense_mmq_few, set_mmq_few};
@@ -107,6 +108,7 @@ pub mod pad_rows;
 pub(crate) mod paged;
 pub mod pair;
 pub(crate) mod picks;
+pub(crate) mod shexp_side;
 mod spec;
 pub(crate) mod stable_fusions;
 pub mod stage_ops;
@@ -529,6 +531,8 @@ pub struct Model {
     /// Expert parallelism of the routed experts under tensor parallelism (`--tp-moe-ep`,
     /// [`tp_ep`]): this rank's experts and their lookup tables.
     tp_ep: Option<tp_ep::TpEp>,
+    /// Whole experts in prompt steps, read in place ([`Self::set_whole_experts`], the CPU).
+    whole: Option<whole_experts::InPlace>,
     /// GLM's parallel decode (`--glm-parallel-decode`): who does what and the GPUs' exchange.
     pub(crate) glm_par: Option<crate::model::glm5next::par::GlmPar>,
     /// Pair parallelism of the routed experts (`--pair-tp`, [`pair`]).
@@ -1928,6 +1932,7 @@ impl Model {
             tp_comm: None,
             tp_pair: None,
             tp_ep: None,
+            whole: None,
             glm_par: None,
             pair: None,
             cvec: None,
@@ -1988,6 +1993,7 @@ impl Model {
             tp_comm: None,
             tp_pair: None,
             tp_ep: None,
+            whole: None,
             glm_par: None,
             pair: None,
             cvec: None,
@@ -6574,6 +6580,22 @@ impl Model {
             graph.borrow_mut().expand(join);
             shexp_built = Some((sh, g));
         }
+        // `--shexp-side` (#1456): the shared expert on a side stream beside the routed experts,
+        // which go into the graph after it; the join after them keeps its node and input.
+        let mut shexp_side = None;
+        if shexp_side::on()
+            && !tap.on
+            && fused.is_none()
+            && !df
+            && gate_logit.is_none()
+            && shexp_built.is_none()
+            && !h.is_host()
+            && let Some((node, sh, g)) = self.shexp_side(ctx, il, h)?
+        {
+            graph.borrow_mut().expand(node);
+            shexp_side = Some(node);
+            shexp_built = Some((sh, g));
+        }
         let experts = if let Some(t) = self.experts.as_ref().and_then(|r| r.layer(il)) {
             // Tiered: cached experts from VRAM slots, the others from host memory in place.
             // With `--moe-pad-remap-tiered`, a verify step whose experts all run on Legion's
@@ -6997,6 +7019,10 @@ impl Model {
                 Some(self.lmm_id(ctx, il, "ffn_down_exps.weight", act, selected)?)
             }
         };
+        if let (Some(node), Some(after)) = (shexp_side, summed.or(experts)) {
+            let join = l2_prefetch::side_join(ctx, after, &[node, h]);
+            graph.borrow_mut().expand(join);
+        }
         if df
             && summed.is_none()
             && let Some(experts) = experts
@@ -7050,6 +7076,23 @@ impl Model {
         let sh = ctx.mul(sh, ctx.sigmoid(g));
         tap.tap("ffn_shexp_gated", il, sh);
         Ok(ctx.add(out, sh))
+    }
+
+    /// [`Self::shexp`] of `h` as one op on a side stream ([`shexp_side`]) where the FP8 copies of
+    /// the shared expert's matrices are read and the op takes them.
+    fn shexp_side<'a>(
+        &'a self,
+        ctx: &'a Context,
+        il: usize,
+        h: Tensor<'a>,
+    ) -> Result<Option<(Tensor<'a>, Tensor<'a>, Tensor<'a>)>, ModelError> {
+        let copy = |p: &str| self.mixer_twin(&format!("blk.{il}.ffn_{p}_shexp.weight"));
+        let (Some(gate), Some(up), Some(down)) = (copy("gate"), copy("up"), copy("down")) else {
+            return Ok(None);
+        };
+        let gi = self.lw(il, "ffn_gate_inp_shexp.weight")?;
+        Ok(shexp_side::fits(gate, up, down, gi, h)
+            .then(|| shexp_side::shexp(ctx, gate, up, down, gi, h)))
     }
 
     /// Layer `il`'s shared expert of `h` (`hq`: `h` quantized for its projections) and its gate

@@ -89,6 +89,46 @@ fn each_rank_takes_its_own_end_once() {
     assert!(Arc::ptr_eq(&r0.sum, &r1.sum));
 }
 
+#[test]
+fn whole_experts_need_nemochonk_on_a_pair_with_the_cache() {
+    use super::super::TpPrefill;
+    use crate::residency::{ExpertMode, ResidencyConfig};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.gguf");
+    crate::model::nemochonk::tiny::write(&path, 3, 4096).unwrap();
+    let ask = |tp: usize, device, mode| LmConfig {
+        tp,
+        tp_prefill: TpPrefill::Experts,
+        residency: ResidencyConfig {
+            mode,
+            ..Default::default()
+        },
+        ..LmConfig::new(&path, device)
+    };
+    let ok = ask(2, DeviceChoice::Cuda, ExpertMode::Cache);
+    assert_eq!(whole_refused(&ok), None);
+    let e = whole_refused(&ask(1, DeviceChoice::Cuda, ExpertMode::Cache)).unwrap();
+    assert!(e.contains("--tp 2"), "{e}");
+    let e = whole_refused(&ask(2, DeviceChoice::Cuda, ExpertMode::Auto)).unwrap();
+    assert!(e.contains("--experts cache"), "{e}");
+    let other = LmConfig {
+        model_path: "m.gguf".into(),
+        ..ok.clone()
+    };
+    assert!(whole_refused(&other).unwrap().contains("NemoChonk"));
+    // Both ranks' caches stage whole experts, and no prompt borrows them as a short one.
+    for r in rank_configs(&ok, cpu_sum(), 0) {
+        assert!(r.residency.whole_prompts && whole_refused(&r).is_none());
+        assert_eq!(r.long_prompts.short_min_tokens, Some(0));
+    }
+    let rows = LmConfig {
+        tp_prefill: TpPrefill::Rows,
+        ..ok
+    };
+    assert_eq!(whole_refused(&rows), None);
+    assert!(!rank_configs(&rows, cpu_sum(), 0)[0].residency.whole_prompts);
+}
+
 /// Greedy replies of `cfg`'s engine to a few prompts, all at once, then one of them again.
 async fn replies(cfg: LmConfig) -> Vec<String> {
     use crate::engine::{Engine, GenerateRequest, Prompt, SamplingParams, TokenEvent};

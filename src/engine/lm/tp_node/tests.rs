@@ -197,12 +197,21 @@ fn an_error_on_rank_1_stops_the_pair() {
             let via = Via::Pair {
                 sum,
                 end: End::Serve(serve),
+                halves: None,
             };
             follow(exec, Start { rank: 1, via }, 4, vec![], None, None, 1);
         }
     });
     let grow = Request::TpKvGrow { reserve: 0 };
     assert!(link.call(grow).unwrap_err().contains("KV pool"));
+    assert!(!sum.failed());
+    // No cache lent for whole experts here: rank 0 takes its own lend back.
+    let whole = || Request::TpExperts(ExpertsOp::Whole);
+    assert!(link.call(whole()).unwrap_err().contains("expert cache"));
+    assert!(link.call(whole()).is_err());
+    assert!(!sum.failed());
+    // Rank 1 still answers, and takes the change that ends the lend.
+    link.call(Request::TpExperts(ExpertsOp::Restore)).unwrap();
     assert!(!sum.failed());
     // A change of a drafter this rank does not have.
     assert!(link.call(Request::TpDraftRelease { seq: 1 }).is_err());

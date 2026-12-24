@@ -7,7 +7,7 @@ use futures::StreamExt;
 use serde_json::{Value as Json, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::engine::lm::{DeviceChoice, LmConfig, LmEngine};
+use crate::engine::lm::{DeviceChoice, LmConfig, LmEngine, TpPrefill};
 use crate::engine::{
     CONTROL_VECTOR_KWARG, Engine, GenerateRequest, Prompt, SamplingParams, TokenEvent,
 };
@@ -309,6 +309,20 @@ async fn mtp_keeps_the_steered_text() {
 /// cached per setting on both.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_ranks_give_one_executors_steered_text() {
+    two_ranks(TpPrefill::Rows).await;
+}
+
+/// The same with the prompts' experts whole on one rank each (`--tp-prefill experts`): vectors,
+/// drafts and the prefix cache need nothing of their own.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_ranks_with_whole_experts_give_the_same_text() {
+    use crate::model::core::whole_experts::RAN;
+    let ran = RAN.load(std::sync::atomic::Ordering::Relaxed);
+    two_ranks(TpPrefill::Experts).await;
+    assert!(RAN.load(std::sync::atomic::Ordering::Relaxed) > ran);
+}
+
+async fn two_ranks(prefill: TpPrefill) {
     let dir = tempfile::tempdir().unwrap();
     let (model, head) = (dir.path().join("m.gguf"), dir.path().join("mtp.gguf"));
     tiny::write_with_mtp(&model, &head, 13, 4096).unwrap();
@@ -322,6 +336,9 @@ async fn two_ranks_give_one_executors_steered_text() {
                 o.scale = 0.2;
             }
             cfg.tp = tp;
+            if tp == 2 {
+                cfg.tp_prefill = prefill;
+            }
             cfg.max_seqs = 4;
             if mtp {
                 cfg.spec = SpecConfig {
