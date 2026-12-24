@@ -36,12 +36,15 @@ pub const SPECIAL: &[(&str, Show)] = &[
     ("spec-draft-vocab-list", Show::File),
     ("tp-moe-ep-place", Show::File),
     ("conv-disk", Show::Folder),
+    ("graph-fuse-cache", Show::Folder),
     ("node-peer", Show::Address),
     ("tp-peers", Show::Ranks),
 ];
 
 /// Never shown, and nobody needs to be told: keys, addresses, names and looks.
 pub const SILENT: &[&str] = &[
+    "graph-fuse-check",
+    "graph-fuse-skip",
     "host",
     "port",
     "tls-cert",
@@ -175,6 +178,8 @@ pub const CHANGES_OUTPUT: &[(&str, &[&str])] = &[
 
 /// Switches, numbers and choices: nothing private fits in them, and the value is checked too.
 pub const PLAIN: &[&str] = &[
+    "graph-fuse",
+    "graph-fuse-unchecked",
     "no-mmproj",
     "device",
     "ctx-size",

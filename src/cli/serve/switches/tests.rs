@@ -302,10 +302,23 @@ fn flags_set_their_switches() {
         "--kv-vmm",
         "--kv-vmm-keep",
         "32768",
+        "--graph-fuse",
+        "--graph-fuse-cache",
+        "kernels",
+        "--graph-fuse-unchecked",
+        "--graph-fuse-check",
+        "4",
+        "--graph-fuse-skip",
+        "norm,glu",
     ]);
     assert_eq!(
         s,
         Switches {
+            graph_fuse: Some(true),
+            graph_fuse_cache: Some("kernels".into()),
+            graph_fuse_unchecked: Some(true),
+            graph_fuse_check: Some(4),
+            graph_fuse_skip: vec!["norm".into(), "glu".into()],
             gated_norm: Some(true),
             moe_combine: Some(true),
             stable_fusions: Some(true),

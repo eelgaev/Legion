@@ -30,6 +30,7 @@ pub(crate) mod f16_weight;
 pub(crate) mod fold_floor;
 pub(crate) mod fused;
 pub(crate) mod gate_q8;
+pub mod graph_fuse;
 pub use gate_q8::{set_gate_norm, set_gate_q8};
 pub(crate) mod gdn;
 pub use fused::{set_delta_prep, set_gated_norm, set_moe_combine, set_router_join, set_shexp_gate};

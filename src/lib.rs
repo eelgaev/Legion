@@ -19,6 +19,7 @@ pub mod model;
 pub mod model_file;
 pub mod node;
 pub mod ptx;
+pub mod ptx_cache;
 pub mod residency;
 pub mod safetensors;
 pub mod server;

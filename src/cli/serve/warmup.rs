@@ -223,6 +223,84 @@ pub(super) async fn users(engine: &dyn Engine, n: usize) -> usize {
     done
 }
 
+/// Tokens of the reply [`graph_fuse_check`] compares.
+const REPLY_TOKENS: u32 = 160;
+
+/// One user's long greedy reply: every token, its log probability's bits and those of the 20
+/// most likely tokens.
+async fn reply(engine: &dyn Engine) -> anyhow::Result<Vec<(String, u32, Vec<(String, u32)>)>> {
+    let model = engine.models().first().map(|m| m.id.clone());
+    let model = model.context("the engine serves no model")?;
+    let mut req = request_for(&model, 1, REPLY_TOKENS);
+    req.prompt = Prompt::Text("The history of the city begins with a small harbour, and".into());
+    req.sampling.logprobs = Some(20);
+    let mut stream = engine.generate(req)?;
+    let mut out = vec![];
+    while let Some(event) = stream.next().await {
+        match event {
+            TokenEvent::Logprobs(l) => out.extend(l.into_iter().map(|t| {
+                let top = t.top.into_iter().map(|(s, p)| (s, p.to_bits())).collect();
+                (t.token, t.logprob.to_bits(), top)
+            })),
+            TokenEvent::Error(e) => anyhow::bail!("the check's reply failed: {e}"),
+            TokenEvent::Finished { .. } => break,
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// `--graph-fuse-check`: every batch size up to `n` users, their steps compared with the plain
+/// graph's as they run ([`legion::ggml::twin`]), and the verdict.
+pub(super) async fn graph_fuse_check(engine: &dyn Engine, n: usize) -> anyhow::Result<()> {
+    staggered(engine, n).await;
+    self::users(engine, n).await;
+    // The recorded launches as a client gets them: one long reply from the compiler's kernels,
+    // then the same from the same graphs as built.
+    // (One before them that is not compared: with prefix caching, a prompt sent again starts from
+    // the cells of the last time, in other steps than the first time. The two that count both do.)
+    reply(engine).await?;
+    let ours = reply(engine).await;
+    legion::ggml::twin::run_as_built(true);
+    let plain = reply(engine).await;
+    legion::ggml::twin::run_as_built(false);
+    let o = legion::ggml::twin::outcome();
+    for why in &o.unchecked {
+        tracing::warn!("graph fuse check: not compared: {why}");
+    }
+    if !o.different.is_empty() {
+        anyhow::bail!(
+            "graph fuse check: BITS DIFFER from the plain graph's: {}. Serve this model without \
+             --graph-fuse",
+            o.different.join("; ")
+        );
+    }
+    let (ours, plain) = (ours?, plain?);
+    if o.checked > 0 && o.as_built == 0 {
+        anyhow::bail!("graph fuse check: the plain graph's reply did not run as built");
+    }
+    if let Some(at) = (0..plain.len().max(ours.len())).find(|&i| plain.get(i) != ours.get(i)) {
+        anyhow::bail!(
+            "graph fuse check: a long reply DIFFERS from the plain graph's at token {at}: {:?} \
+             instead of {:?}. Serve this model without --graph-fuse",
+            ours.get(at),
+            plain.get(at)
+        );
+    }
+    if o.checked == 0 {
+        tracing::info!("graph fuse check: nothing was fused, so nothing to compare");
+    } else {
+        tracing::info!(
+            "graph fuse check: {} steps, each run directly and recorded, and a reply of {} tokens \
+             compared with the plain graph, all bits equal ({})",
+            o.checked,
+            plain.len(),
+            o.kinds.join(", ")
+        );
+    }
+    Ok(())
+}
+
 /// [`staggered`]'s output tokens for user `i` of `n`: the earlier ones keep decoding while the
 /// later ones arrive (about one step each, up to 3 tokens a step with speculation).
 pub(super) fn staggered_tokens(i: usize, n: usize) -> u32 {

@@ -44,6 +44,8 @@ pub struct Context {
     pub(super) shared_casts: RefCell<Vec<SharedCast>>,
     /// [`Context::shared_node`]'s nodes: (source, key, node).
     pub(super) shared_nodes: RefCell<Vec<SharedNode>>,
+    /// Contexts of tensors a rewrite added to this one's graph ([`super::post_alloc::Relaid::keep`]).
+    added: RefCell<Vec<Context>>,
     /// The metadata memory, when it came from [`META_POOL`] (ggml's own otherwise); it goes back
     /// there after `ggml_free`.
     meta: Option<MetaBuffer>,
@@ -202,6 +204,7 @@ impl Context {
             mappings: RefCell::new(Vec::new()),
             shared_casts: RefCell::new(Vec::new()),
             shared_nodes: RefCell::new(Vec::new()),
+            added: RefCell::new(Vec::new()),
             _not_sync: PhantomData,
         }
     }
@@ -511,6 +514,9 @@ impl Context {
             return Err(GgmlError::GraphAlreadyAllocated);
         }
         let ok = allocator.alloc(graph);
+        self.added
+            .borrow_mut()
+            .extend(allocator.added.take().map(|c| *c));
         let buffer = allocator.buft.name();
         let buft = allocator.buft;
         *slot = Some(Alloc::Own(allocator));
@@ -544,6 +550,7 @@ impl Context {
         let a = allocator.lock().unwrap_or_else(|e| e.into_inner());
         let before = a.buffer_size();
         let ok = a.alloc(graph);
+        self.added.borrow_mut().extend(a.added.take().map(|c| *c));
         // The allocator plans one buffer (id 0) and only reallocates it to grow: a buffer
         // the same size did not move. (Were ggml to grow it by adding a chunk instead, the
         // size would grow too, and the earlier graphs would be dropped needlessly, not kept
@@ -1813,6 +1820,8 @@ pub struct ComputeAllocator {
     fresh: bool,
     /// A relayout taken on every graph (tests); `None`: `post_alloc`'s, on CUDA graphs.
     relayout: Option<super::post_alloc::Relayout>,
+    /// What the last rewrite added, for the graph's context to take.
+    added: std::cell::Cell<Option<Box<Context>>>,
     /// A plan failed since [`Context::alloc_graph_shared`] last said the buffer moved: ggml
     /// frees the buffer it could not grow, so the next plan allocates another, which may be
     /// no bigger than the old one.
@@ -2203,6 +2212,7 @@ impl ComputeAllocator {
             buft,
             fresh: FRESH_PLANS.load(std::sync::atomic::Ordering::Relaxed),
             relayout: None,
+            added: std::cell::Cell::new(None),
             moved: std::cell::Cell::new(false),
             failed: std::cell::Cell::new(false),
             shadow: None,
@@ -2304,6 +2314,9 @@ impl ComputeAllocator {
                         self.out_of_step();
                         ok = self.plan(raw, true);
                     }
+                }
+                if rewritten {
+                    self.added.set(relaid.keep().map(Box::new));
                 }
             } else if unbacked {
                 // Not rewritten: it runs as built, planned here as the shadow planned it (from
@@ -2498,6 +2511,7 @@ impl ComputeAllocator {
             buft: BufferType(NonNull::new(over).expect("a padded buffer type")),
             fresh: FRESH_PLANS.load(std::sync::atomic::Ordering::Relaxed),
             relayout: None,
+            added: std::cell::Cell::new(None),
             moved: std::cell::Cell::new(false),
             failed: std::cell::Cell::new(false),
             shadow: None,

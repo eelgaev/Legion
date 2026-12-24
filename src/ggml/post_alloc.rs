@@ -126,6 +126,10 @@ pub trait Relaid {
     fn as_built(&self) -> bool {
         false
     }
+    /// The context of tensors the rewrite added, if any, to live as long as the graph's.
+    fn keep(self: Box<Self>) -> Option<super::Context> {
+        None
+    }
 }
 
 static RELAYOUT: OnceLock<Relayout> = OnceLock::new();

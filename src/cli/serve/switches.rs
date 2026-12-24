@@ -812,6 +812,35 @@ pub(in crate::cli) struct SwitchArgs {
     /// comparisons.
     #[arg(long, help_heading = HEADING)]
     no_tp_moe_ep_skip: bool,
+    /// CUDA, decode steps of up to 8 tokens: the graph compiler (#1446). It finds ops of the
+    /// model's graph that can run together and makes one kernel of them, written as PTX and
+    /// compiled by the GPU's driver, with the plain graph's output bits. A startup line says
+    /// what it fused and what it left alone. Compute capability 7.5 (Turing) takes matmuls
+    /// of Q8_0, Q4_K and Q6_K weights and the small ops between them, newer GPUs the small ops;
+    /// measured on a GTX 1660 Ti only. A V100 is refused until its tests have passed there. Not with --tp, --no-stage-graphs or on graphs that route
+    /// experts: the plain graph runs there. Off by default.
+    #[arg(long, help_heading = HEADING)]
+    graph_fuse: bool,
+    /// With --graph-fuse: keep its compiled kernels here, so the next start loads them without
+    /// compiling. The default is the unit's CacheDirectory= under systemd, else
+    /// ~/.cache/legion/kernels, else (root without a home directory) /var/cache/legion/kernels.
+    /// The directory must be the server's user's alone; at most 64 MiB, the longest unused go.
+    #[arg(long, value_name = "DIR", requires = "graph_fuse", help_heading = HEADING)]
+    graph_fuse_cache: Option<std::path::PathBuf>,
+    /// With --graph-fuse: also on a V100, where its output bits are not checked yet
+    /// (development).
+    #[arg(long, requires = "graph_fuse", hide = true, help_heading = HEADING)]
+    graph_fuse_unchecked: bool,
+    /// With --graph-fuse: check a model before serving it. Runs 1 to --max-seqs users at start,
+    /// computes the first N steps of every kind both ways, with the compiler and as the plain
+    /// graph, and compares every bit of the results and caches. The server stops with an error
+    /// if one differs, else logs what it checked and serves (N slow steps for each new kind).
+    #[arg(long, value_name = "N", requires = "graph_fuse", help_heading = HEADING)]
+    pub(super) graph_fuse_check: Option<usize>,
+    /// With --graph-fuse: leave these groups to ggml, by the names the log gives them, comma
+    /// separated (development: finds the group whose bits differ).
+    #[arg(long, value_delimiter = ',', requires = "graph_fuse", hide = true, help_heading = HEADING)]
+    graph_fuse_skip: Vec<String>,
     /// CUDA, compute capability 8.0+ (GB10, Ampere and newer; ignored with a note elsewhere):
     /// the paged attention of groups of 2-16 tokens per sequence (speculative verify steps, MTP
     /// or DFlash, at 1-4 users; short prompt chunks) split over the key blocks as one-token
@@ -2184,6 +2213,11 @@ impl SwitchArgs {
             moe_pad_skip_layout_only: self.moe_pad_skip_layout_only.then_some(true),
             moe_pad_skip: self.no_moe_pad_skip.then_some(false),
             tp_moe_ep_skip: self.no_tp_moe_ep_skip.then_some(false),
+            graph_fuse: self.graph_fuse.then_some(true),
+            graph_fuse_cache: self.graph_fuse_cache.clone(),
+            graph_fuse_unchecked: self.graph_fuse_unchecked.then_some(true),
+            graph_fuse_skip: self.graph_fuse_skip.clone(),
+            graph_fuse_check: self.graph_fuse_check,
             paged_verify_split: self.paged_verify_split.then_some(true),
             paged_verify_split_keys: self.paged_verify_split_keys,
             paged_verify_split_wmma: self.paged_verify_split_wmma.then_some(true),

@@ -27,6 +27,7 @@ pub(crate) mod pool_room;
 pub mod post_alloc;
 mod rows_at;
 pub mod stage_graph;
+pub mod twin;
 mod uma_memory;
 mod unbacked;
 
@@ -79,6 +80,7 @@ pub mod types {
     pub const Q8_0: ffi::ggml_type = ffi::ggml_type_GGML_TYPE_Q8_0;
     pub const Q4_0: ffi::ggml_type = ffi::ggml_type_GGML_TYPE_Q4_0;
     pub const Q4_K: ffi::ggml_type = ffi::ggml_type_GGML_TYPE_Q4_K;
+    pub const Q5_0: ffi::ggml_type = ffi::ggml_type_GGML_TYPE_Q5_0;
     pub const Q5_K: ffi::ggml_type = ffi::ggml_type_GGML_TYPE_Q5_K;
     pub const Q6_K: ffi::ggml_type = ffi::ggml_type_GGML_TYPE_Q6_K;
     pub const Q5_1: ffi::ggml_type = ffi::ggml_type_GGML_TYPE_Q5_1;

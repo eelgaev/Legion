@@ -105,6 +105,32 @@ mod sys {
             module: *mut c_void,
             name: *const c_char,
         ) -> CUresult;
+        pub fn cuDriverGetVersion(v: *mut c_int) -> CUresult;
+        pub fn cuCtxGetDevice(dev: *mut c_int) -> CUresult;
+        pub fn cuDeviceGetAttribute(v: *mut c_int, attribute: c_int, dev: c_int) -> CUresult;
+        pub fn cuLinkCreate_v2(
+            n_options: c_uint,
+            options: *mut c_uint,
+            values: *mut *mut c_void,
+            state: *mut *mut c_void,
+        ) -> CUresult;
+        #[allow(clippy::too_many_arguments)]
+        pub fn cuLinkAddData_v2(
+            state: *mut c_void,
+            kind: c_int,
+            data: *mut c_void,
+            size: usize,
+            name: *const c_char,
+            n_options: c_uint,
+            options: *mut c_uint,
+            values: *mut *mut c_void,
+        ) -> CUresult;
+        pub fn cuLinkComplete(
+            state: *mut c_void,
+            cubin: *mut *mut c_void,
+            size: *mut usize,
+        ) -> CUresult;
+        pub fn cuLinkDestroy(state: *mut c_void) -> CUresult;
         #[allow(clippy::too_many_arguments)]
         pub fn cuLaunchKernel(
             f: *mut c_void,
@@ -168,7 +194,7 @@ pub fn function(m: &'static Module, entry: &'static str) -> Result<Function, Str
     {
         Some(i) => i,
         None => {
-            let handle = load(m)?;
+            let handle = stored(m)?;
             loaded.push(Loaded {
                 ctx: ctx as usize,
                 module: m.name,
@@ -195,6 +221,110 @@ pub fn function(m: &'static Module, entry: &'static str) -> Result<Function, Str
     }
     l.functions.push((entry, Function(f)));
     Ok(Function(f))
+}
+
+/// Loads `m` through Legion's store of compiled kernels ([`crate::ptx_cache`]) when it has one,
+/// else straight from its text.
+#[cfg(feature = "cuda")]
+fn stored(m: &Module) -> Result<usize, String> {
+    let Some(target) = target() else {
+        return load(m);
+    };
+    match crate::ptx_cache::image(m.text, &target, || link(m)) {
+        None => load(m),
+        Some(Err(e)) => Err(e),
+        Some(Ok(cubin)) => {
+            let mut module = std::ptr::null_mut();
+            // SAFETY: a whole cubin the driver made for this GPU; the driver copies it.
+            let r = unsafe {
+                sys::cuModuleLoadDataEx(
+                    &mut module,
+                    cubin.as_ptr().cast(),
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if r == 0 {
+                return Ok(module as usize);
+            }
+            tracing::warn!(
+                "ptx {}: a stored kernel does not load: {}",
+                m.name,
+                cu_error(r)
+            );
+            crate::ptx_cache::forget(m.text, &target);
+            load(m)
+        }
+    }
+}
+
+/// What a kernel compiled in the current context depends on.
+#[cfg(feature = "cuda")]
+fn target() -> Option<crate::ptx_cache::Target> {
+    // cuda.h: CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, _MINOR.
+    const CC: [std::ffi::c_int; 2] = [75, 76];
+    let (mut dev, mut driver, mut cc) = (0, 0, [0; 2]);
+    // SAFETY: queries of the current context's device into plain integers.
+    let ok = unsafe {
+        sys::cuCtxGetDevice(&mut dev) == 0
+            && sys::cuDriverGetVersion(&mut driver) == 0
+            && (0..2).all(|i| sys::cuDeviceGetAttribute(&mut cc[i], CC[i], dev) == 0)
+    };
+    ok.then(|| crate::ptx_cache::Target {
+        cc: 10 * cc[0] + cc[1],
+        driver,
+        options: "default".into(),
+    })
+}
+
+/// Compiles `m` for the current context's GPU to a cubin, with the driver's linker.
+#[cfg(feature = "cuda")]
+fn link(m: &Module) -> Result<Vec<u8>, String> {
+    const CU_JIT_INPUT_PTX: std::ffi::c_int = 1;
+    const LOG: usize = 16 * 1024;
+    let mut text = m.text.as_bytes().to_vec();
+    text.push(0);
+    let mut log = vec![0u8; LOG];
+    let mut options = [
+        sys::CU_JIT_ERROR_LOG_BUFFER,
+        sys::CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES,
+    ];
+    let mut values = [log.as_mut_ptr().cast::<c_void>(), LOG as *mut c_void];
+    let mut state = std::ptr::null_mut();
+    let (mut cubin, mut size) = (std::ptr::null_mut(), 0usize);
+    // SAFETY: the driver's linker as cuda.h documents it: the options and the log outlive the
+    // state, the text is NUL-terminated and copied, and the cubin belongs to the state, so it
+    // is copied out before the state goes.
+    unsafe {
+        let mut r = sys::cuLinkCreate_v2(2, options.as_mut_ptr(), values.as_mut_ptr(), &mut state);
+        if r != 0 {
+            return Err(format!("ptx {}: cuLinkCreate: {}", m.name, cu_error(r)));
+        }
+        r = sys::cuLinkAddData_v2(
+            state,
+            CU_JIT_INPUT_PTX,
+            text.as_mut_ptr().cast(),
+            text.len(),
+            c"kernel".as_ptr(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        if r == 0 {
+            r = sys::cuLinkComplete(state, &mut cubin, &mut size);
+        }
+        let out = match r {
+            0 => Ok(std::slice::from_raw_parts(cubin.cast::<u8>(), size).to_vec()),
+            r => {
+                let n = log.iter().position(|&c| c == 0).unwrap_or(LOG);
+                let log = String::from_utf8_lossy(&log[..n]).trim().to_string();
+                Err(format!("ptx {}: {}; log: {log}", m.name, cu_error(r)))
+            }
+        };
+        sys::cuLinkDestroy(state);
+        out
+    }
 }
 
 /// JIT-compiles `m` in the current context; the JIT's error log in the error.
