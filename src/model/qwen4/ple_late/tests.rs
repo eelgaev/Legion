@@ -30,6 +30,7 @@ fn direct_table(dir: &std::path::Path, n_rows: u64, cache: u64) -> (LookupTable,
         node: None,
         unified: false,
         fault_ahead: false,
+        refill: true,
     };
     (LookupTable::open(file, &opts, None).unwrap(), rows)
 }

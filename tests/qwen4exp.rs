@@ -738,6 +738,7 @@ fn ngram_table_tiers_change_nothing() {
             node: topo.as_ref().map(|t| t.nodes[0].id),
             unified: false,
             fault_ahead: false,
+            refill: true,
         };
         model.set_ngram_table(LookupTable::open_parts(file.clone(), &opts, topo.as_ref()).unwrap());
         for round in 0..2 {

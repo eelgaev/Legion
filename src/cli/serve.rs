@@ -748,6 +748,11 @@ pub(super) struct ModelArgs {
     /// direct`. The same rows. Off by default: not measured yet.
     #[arg(long)]
     pub ngram_fault_ahead: bool,
+    /// The n-gram table in RAM but not locked: once the model is loaded, its pages that the kernel
+    /// reclaimed meanwhile are read again and all of them mapped (seconds, where memory allows), so
+    /// that steps do not read rows from the disk. This leaves that out. The same rows either way.
+    #[arg(long)]
+    pub no_ngram_refill: bool,
     /// `--ngram-ram <N>G` (kept for old command lines).
     #[arg(long, env = "LEGION_NGRAM_RAM_GIB", hide = true)]
     pub ngram_ram_gib: Option<f64>,
@@ -1154,6 +1159,7 @@ impl ModelArgs {
             node: None,
             unified: false,
             fault_ahead: self.ngram_fault_ahead,
+            refill: !self.no_ngram_refill,
         })
     }
 

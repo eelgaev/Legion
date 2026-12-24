@@ -68,6 +68,7 @@ fn every_tier_returns_the_rows_of_the_file() {
                 node: None,
                 unified: false,
                 fault_ahead: false,
+                refill: true,
             },
             None,
         )
@@ -116,6 +117,7 @@ fn prefetched_rows_come_from_the_cache() {
             node: None,
             unified: false,
             fault_ahead: false,
+            refill: true,
         },
         None,
     )
@@ -152,6 +154,7 @@ fn settled_prefetches_are_cached_and_next_ones_stay_out() {
             node: None,
             unified: false,
             fault_ahead: false,
+            refill: true,
         },
         None,
     )
@@ -195,6 +198,7 @@ fn rows_prefetched_next_wait_for_the_issue_after() {
             node: None,
             unified: false,
             fault_ahead: false,
+            refill: true,
         },
         None,
     )
@@ -306,6 +310,7 @@ fn auto_reads_direct_where_the_gpu_shares_the_memory() {
             node: None,
             unified: true,
             fault_ahead: false,
+            refill: true,
         },
         None,
     )
@@ -346,6 +351,7 @@ fn small_batches_through_aio_return_the_rows_of_the_file() {
                 node: None,
                 unified: false,
                 fault_ahead: false,
+                refill: true,
             },
             None,
         )
@@ -415,6 +421,7 @@ fn aio_batches_collect_on_any_thread() {
             node: None,
             unified: false,
             fault_ahead: false,
+            refill: true,
         },
         None,
     )
@@ -492,6 +499,7 @@ fn a_table_in_parts_returns_the_rows_of_each_part() {
                 node: None,
                 unified: false,
                 fault_ahead: false,
+                refill: true,
             },
             None,
         )
@@ -592,6 +600,7 @@ fn a_table_over_several_files_returns_the_rows_of_each_part() {
         node: None,
         unified: false,
         fault_ahead: false,
+        refill: true,
     };
     for (io, cache, aio_max) in [
         (TableIo::Mmap, None, 0),
@@ -1067,6 +1076,7 @@ fn hot_set_on_a_multi_part_table_with_hashed_rows() {
             node: None,
             unified: false,
             fault_ahead: false,
+            refill: true,
         };
         let t = LookupTable::open_parts(parts.clone(), &opts, None).unwrap();
         assert_eq!(t.choice().io, TableIo::Direct);
@@ -1342,5 +1352,46 @@ fn fault_ahead_gives_the_same_rows() {
         )
         .unwrap();
         assert_eq!(t.fetch(&ids).unwrap(), want, "fault_ahead {fault_ahead}");
+    }
+}
+
+/// What is dropped of a model file never holds a page of the table.
+#[test]
+fn others_leave_the_tables_pages() {
+    let p = PAGE;
+    assert_eq!(others(10 * p, vec![]), [(0, 10 * p)]);
+    assert_eq!(
+        others(10 * p + 7, vec![(2 * p + 5, 4 * p + 1), (6 * p, 7 * p)]),
+        [(0, 2 * p), (5 * p, 6 * p), (7 * p, 10 * p + 7)]
+    );
+    assert_eq!(others(3 * p, vec![(0, 3 * p)]), []);
+    assert_eq!(others(3 * p + 9, vec![(p, 3 * p + 9)]), [(0, p)]);
+}
+
+/// A refilled ram-tier table gives the same rows; a mapped or direct one has nothing to refill.
+#[test]
+fn refill_keeps_the_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let (file, rows) = table(dir.path(), 4_000);
+    let rb = file.row_bytes;
+    for io in [TableIo::Ram, TableIo::Mmap] {
+        let opts = TableOptions {
+            io,
+            ..Default::default()
+        };
+        let t = LookupTable::open(file.clone(), &opts, None).unwrap();
+        t.release_others(&file.path);
+        let r = t.refill(|t| t.release_others(&file.path));
+        assert_eq!(
+            r.is_some(),
+            io == TableIo::Ram && !t.choice().locked,
+            "{io:?}"
+        );
+        let ids = [0u32, 3_999, 17, 2_048];
+        let want: Vec<u8> = ids
+            .iter()
+            .flat_map(|&r| rows[r as usize * rb..][..rb].to_vec())
+            .collect();
+        assert_eq!(t.fetch(&ids).unwrap(), want, "{io:?}");
     }
 }

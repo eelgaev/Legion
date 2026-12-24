@@ -8650,6 +8650,28 @@ impl LmEngine {
             },
         );
 
+        // Every rank has its weights (a pair's second one too): nothing pushes the table out now.
+        if cfg.ngram.refill
+            && let Some(table) = exec.model().ngram_table()
+            && let Some(r) = table.refill(|t| {
+                if let Some(c) = gguf.checkpoint() {
+                    c.release_pages();
+                }
+                gguf.shard_paths().for_each(|p| t.release_others(p));
+            })
+        {
+            let gib = |b: Option<u64>| b.map(|b| b as f64 / (1u64 << 30) as f64);
+            tracing::info!(
+                missing_gib = ?gib(r.missing_before),
+                missing_after_gib = ?gib(r.missing_after),
+                checkpoint_cache_dropped = r.released,
+                too_little_memory = r.skipped,
+                seconds = r.seconds,
+                "n-gram table not locked: its reclaimed pages read again after the load \
+                 (--no-ngram-refill: not)"
+            );
+        }
+
         let (submit, rx) = std::sync::mpsc::channel();
         let arrived = Arc::new(arrivals::Arrivals::default());
         let warming = Arc::new(AtomicBool::new(false));

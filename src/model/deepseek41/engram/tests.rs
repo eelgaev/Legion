@@ -42,6 +42,7 @@ fn modes() -> Vec<TableOptions> {
         node: None,
         unified: false,
         fault_ahead: false,
+        refill: true,
     };
     vec![
         opts(TableIo::Mmap, None, 0),
@@ -241,6 +242,7 @@ fn a_prefetched_chunk_reads_its_rows_from_the_cache() {
         node: None,
         unified: false,
         fault_ahead: false,
+        refill: true,
     };
     let m = without_tables(&g, &b, open(&g, &opts));
     let prompt: Vec<u32> = (0..20).map(|i| (i * 37 + 11) % 250).collect();
