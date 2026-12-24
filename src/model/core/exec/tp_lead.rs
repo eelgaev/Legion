@@ -137,9 +137,8 @@ enum LeadComm {
 }
 
 impl LeadComm {
-    /// Two GPUs of this process without peer access.
-    fn is_far_pair(&self) -> bool {
-        matches!(self, Self::Pair(s) if s.over_host())
+    fn is_pair(&self) -> bool {
+        matches!(self, Self::Pair(_))
     }
 
     fn error(&self) -> Option<String> {
@@ -741,12 +740,12 @@ impl Executor {
     /// asked ([`Executor::set_hidden_on_device`] without [`Executor::set_hidden_on_device_from`],
     /// a decode or verify step's), every rank alike: with `--tp-draft-split`, where every
     /// rank's share of the drafter takes them in ([`draft_device_rows`], #1133), and on a pair
-    /// of GPUs without peer access, where Flash-Next's drafter sits on rank 0's and reads them there
-    /// (#1467). Over machines and on NVLink pairs without the split they are read back, as before.
+    /// of GPUs, where the drafter sits on rank 0's and reads them there (#1467). Over machines
+    /// without the split they are read back, as before.
     pub(super) fn tp_keeps_draft_rows(&self) -> bool {
         self.hidden_on_device.is_some()
             && self.hidden_dev_from.is_none()
-            && (self.tp.as_ref()).is_some_and(|l| l.draft_split || l.comm.is_far_pair())
+            && (self.tp.as_ref()).is_some_and(|l| l.draft_split || l.comm.is_pair())
             && draft_device_rows()
     }
 
