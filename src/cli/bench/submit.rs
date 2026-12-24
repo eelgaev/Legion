@@ -136,8 +136,12 @@ pub async fn run(run: Run, args: SubmitArgs) -> anyhow::Result<()> {
         ctx_size: setup.ctx_size as usize,
         latest: Arc::new(Mutex::new((setup.clone(), setup.pcie_now.clone()))),
     };
-    // The first request after a start is slower; it does not count.
-    m.once(Set::Prose, 1, 256, 256, u64::MAX, true).await?;
+    // The first request after a start is slower; it does not count. If it fails, the rows say why.
+    let (prompt, reply) = warm_up(&rows, m.run.gen_tokens);
+    let first = m.once(Set::Prose, 1, prompt, reply, u64::MAX, true);
+    if let Err(e) = first.await {
+        eprintln!("note: the warm-up failed: {e:#}");
+    }
     for set in sets {
         for &(users, prompt) in &rows {
             match m.row(*set, users, prompt).await {
@@ -269,6 +273,12 @@ fn plan(
         }
     }
     (rows, out)
+}
+
+/// The warm-up's prompt and reply: short, and no longer than the shortest row, which fits.
+fn warm_up(rows: &[(usize, usize)], reply: usize) -> (usize, usize) {
+    let prompt = rows.iter().map(|r| r.1).min().unwrap_or(256);
+    (prompt.min(256), reply.min(256))
 }
 
 /// What the person should know before sending the result in.

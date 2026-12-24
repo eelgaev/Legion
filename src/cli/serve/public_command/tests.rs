@@ -101,7 +101,35 @@ fn plain_options_keep_their_values_and_order() {
          --hfmodel nvidia/Qwen3.8-Flash-Next-NVFP4"
     );
     // `--fp8-act a8` is the default, so it changes nothing.
-    assert_eq!(p.changes_output, ["--dense-fp8", "--nvfp4-a4 prefill"]);
+    let want = [
+        "--dense-fp8",
+        "--nvfp4-a4 prefill",
+        "--compute-headroom 1.5GiB",
+    ];
+    assert_eq!(p.changes_output, want);
+}
+
+#[test]
+fn what_the_help_says_moves_replies_is_marked() {
+    let p = of_line(&[
+        "--long-micro-even",
+        "--long-micro-taper",
+        "512",
+        "--max-batch-tokens",
+        "4608",
+        "--tp-overlap",
+        "off",
+        "--spec",
+        "mtp",
+    ]);
+    let want = [
+        "--long-micro-even",
+        "--long-micro-taper 512",
+        "--max-batch-tokens 4608",
+    ];
+    assert_eq!(p.changes_output, want);
+    let p = of_line(&["--long-micro-taper", "0"]);
+    assert!(p.changes_output.is_empty(), "{:?}", p.changes_output);
 }
 
 #[test]
@@ -180,6 +208,8 @@ fn every_option_is_on_a_list() {
     );
     let gone: Vec<_> = unique.difference(&have).collect();
     assert!(gone.is_empty(), "no longer options, remove them: {gone:?}");
+    let marked: BTreeSet<&str> = CHANGES_OUTPUT.iter().map(|c| c.0).collect();
+    assert_eq!(marked.len(), CHANGES_OUTPUT.len(), "marked twice");
     for (name, _) in CHANGES_OUTPUT {
         assert!(unique.contains(*name) && !SILENT.contains(name), "{name}");
     }

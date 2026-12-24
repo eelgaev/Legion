@@ -161,6 +161,19 @@ fn rows_the_server_cannot_take_are_left_out() {
     assert_eq!((rows.len(), out.len()), (6, 0));
 }
 
+/// A server with a small context takes the warm-up if it takes a row.
+#[test]
+fn the_warm_up_fits_where_a_row_fits() {
+    let small = Setup {
+        ctx_size: 192,
+        ..Default::default()
+    };
+    let (rows, _) = plan(&[1], &[64, 512], 128, &small);
+    assert_eq!(rows, [(1, 64)]);
+    assert_eq!(warm_up(&rows, 128), (64, 128));
+    assert_eq!(warm_up(&[(1, 8192), (4, 512)], 1000), (256, 256));
+}
+
 fn setup() -> Setup {
     Setup {
         model: Weights {

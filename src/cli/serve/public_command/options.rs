@@ -65,9 +65,9 @@ pub const SILENT: &[&str] = &[
     "default-max-tokens",
 ];
 
-/// Options that change the numbers (other precision, kernels that round in another order), so greedy
-/// replies can differ slightly from the default's, with the values that do not. Options that only
-/// cut steps or drafts differently are not here: their numbers are the default's.
+/// Options whose help says that greedy replies can differ from the default's (other precision, sums
+/// in another order, other step sizes), with the values that change nothing. Options that only
+/// change what is drafted are not here: the full model checks every draft.
 pub const CHANGES_OUTPUT: &[(&str, &[&str])] = &[
     ("weights-fp16", &["off"]),
     ("weights-fp16-gates", &[]),
@@ -117,6 +117,53 @@ pub const CHANGES_OUTPUT: &[(&str, &[&str])] = &[
     ("hopper-attn", &[]),
     ("fp8-sliced-k", &[]),
     ("head-rope-fused", &[]),
+    ("cpu-expert-share", &["0"]),
+    ("prefill-keep-cache", &["0"]),
+    ("split-last-extra", &["0"]),
+    ("tp-overlap", &["off"]),
+    ("glm-parallel-decode", &[]),
+    ("pair-tp", &[]),
+    ("glm-expert-split", &["contiguous"]),
+    ("glm-expert-shares", &[]),
+    ("glm-pair-balance", &[]),
+    ("glm-cross-balance", &[]),
+    ("glm-pair-split", &[]),
+    ("max-batch-tokens", &[]),
+    ("compute-headroom", &[]),
+    ("auto-recover-memory", &[]),
+    ("prefill-slots", &[]),
+    ("prompt-step-grid", &["0"]),
+    ("prompt-fold-min", &[]),
+    ("long-micro-even", &[]),
+    ("long-micro-taper", &["0"]),
+    ("admit-gather-ms", &["0"]),
+    ("moe-combine", &[]),
+    ("no-stable-fusions", &[]),
+    ("gdn-mma", &[]),
+    ("kv-append", &[]),
+    ("q8-group", &[]),
+    ("dense-mv-wide-chain", &[]),
+    ("fp8-small-batch-gemv", &[]),
+    ("nvfp4-wide-mv", &[]),
+    ("nvfp4-expert-mv-max", &[]),
+    ("nvfp4-expert-mv-split", &["step"]),
+    ("moe-pad-remap-tiered", &[]),
+    ("moe-pad-skip-tiered", &[]),
+    ("paged-verify-split", &[]),
+    ("shexp-gate", &[]),
+    ("decode-fuse", &[]),
+    ("moe-pair-out", &[]),
+    ("expert-mv-vram", &["0"]),
+    ("expert-mv-link-ctas", &[]),
+    ("expert-mv-device", &[]),
+    ("expert-mv-q4k-units", &[]),
+    ("qsa-scores-tc", &[]),
+    ("qsa-scores-mma", &[]),
+    ("hc-fuse", &[]),
+    ("hc-mix-rebuild-bf16", &[]),
+    ("hc-inject-mv", &[]),
+    ("hc-norm-fma", &[]),
+    ("glm-decode-mv", &[]),
 ];
 
 /// Switches, numbers and choices: nothing private fits in them, and the value is checked too.
