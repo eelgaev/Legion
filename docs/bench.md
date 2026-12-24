@@ -102,7 +102,9 @@ legion bench --submit --concurrency 1,2 --prompt-tokens 8192,131072    # your ow
 - **What it asks:** the model's Hugging Face name if the server can't tell, the memory's type and
   speed if nothing on the machine says, the cooling, a title and a description. Enter skips all but the
   name. Answers about the machine are kept in `~/.config/legion/machine.toml`, per server, and shown when they are used again. Without a terminal it
-  asks nothing: use `--hf-name`, `--title` and `--description`.
+  asks nothing: use `--hf-name`, `--drafter-hf-name`, `--title` and `--description`.
+- **Names:** the server only knows the name of weights it finds in the Hugging Face cache. For a drafter in a
+  folder of its own, give `--drafter-hf-name ORG/NAME`; `drafter_link` stays empty then, paste it in by hand.
 
 | Field | Meaning |
 |---|---|

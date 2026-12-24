@@ -5,7 +5,7 @@ use legion::server::setup::Weights;
 use super::*;
 
 fn file(setup: &Setup) -> Submission {
-    super::super::draft(setup, None, None, None).unwrap()
+    super::super::draft(setup, None, None, None, None).unwrap()
 }
 
 fn setup() -> Setup {

@@ -211,7 +211,8 @@ memory at load: 75.2 GiB without the flags, 73.1 with `--dense-fp8`, 76.4 with b
 output; the numbers above are from before). The n-gram table is read from
 rank 0's SSD, and that SSD reads at about half its speed after a few seconds without a read. A new prompt then waits
 longer for its rows. With the two flags Legion reads one 4 KiB page whenever nothing was read for 20 ms, for an hour
-after the last request. Only rank 0 needs them: rank 1 gets its rows from rank 0 and reads nothing, with or without.
+after the last request. Only rank 0 needs them: rank 1 gets its rows from rank 0. It reads the table itself only if
+that connection fails.
 
 Six new prompts of 6.6K to 8.2K tokens (docs, Rust and Python; 2026-12-24, the fast DFlash 2 command with
 `--max-batch-tokens 8704 --warmup-prompt 26112 --hc-bf16 --nvfp4-expert-rows-bf16`), two starts each way in turn, mean tok/s:

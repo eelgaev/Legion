@@ -193,7 +193,7 @@ fn setup() -> Setup {
 #[test]
 fn titles_say_model_and_machine() {
     let name = || Some("unsloth/Qwen3.8-Flash-Next-GGUF".to_string());
-    let mut f = draft(&setup(), name(), None, None).unwrap();
+    let mut f = draft(&setup(), name(), None, None, None).unwrap();
     assert_eq!(
         default_title(&f),
         "Qwen3.8-Flash-Next UD-Q4_K_XL on RTX 4090"
@@ -214,12 +214,34 @@ fn a_link_belongs_to_the_repo_the_server_named() {
     s.model.name = "unsloth/A-GGUF".into();
     s.model.link = "https://huggingface.co/unsloth/A-GGUF/blob/0/a.gguf".into();
     let link = |name: Option<&str>| {
-        let f = draft(&s, name.map(String::from), None, None).unwrap();
+        let f = draft(&s, name.map(String::from), None, None, None).unwrap();
         (f.model, f.weights_link)
     };
     assert_eq!(link(None), (s.model.name.clone(), s.model.link.clone()));
     assert_eq!(link(Some("other/A")), ("other/A".into(), String::new()));
-    assert!(draft(&s, Some("no-name".into()), None, None).is_err());
+    assert!(draft(&s, Some("no-name".into()), None, None, None).is_err());
+}
+
+#[test]
+fn the_drafters_name_can_be_given() {
+    let mut s = setup();
+    let named = |s: &Setup, name: &str| draft(s, None, Some(name.into()), None, None);
+    s.drafter = None;
+    let e = named(&s, "org/D").unwrap_err();
+    assert!(e.to_string().contains("no drafter"), "{e}");
+    let link = "https://huggingface.co/org/D/blob/0/d.safetensors";
+    s.drafter = Some(Weights {
+        name: "org/D".into(),
+        link: link.into(),
+        ..Default::default()
+    });
+    let both = |f: Submission| (f.drafter.unwrap(), f.drafter_link.unwrap());
+    let same = both(named(&s, "org/D").unwrap());
+    assert_eq!(same, ("org/D".into(), link.into()));
+    let other = both(named(&s, "org/E").unwrap());
+    assert_eq!(other, ("org/E".into(), String::new()));
+    let e = named(&s, "no-name").unwrap_err();
+    assert!(e.to_string().contains("--drafter-hf-name"), "{e}");
 }
 
 #[test]
@@ -288,7 +310,7 @@ fn the_file_goes_to_benchmarks_in_a_checkout() {
 
 #[test]
 fn the_last_words_say_that_nothing_was_sent() {
-    let f = draft(&setup(), Some("a/b".into()), None, None).unwrap();
+    let f = draft(&setup(), Some("a/b".into()), None, None, None).unwrap();
     let text = goodbye(&f, Path::new("x.toml"), "rtx-4090/x.toml");
     assert!(text.contains("Nothing was sent anywhere"));
     assert!(

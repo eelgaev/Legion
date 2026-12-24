@@ -65,6 +65,9 @@ pub struct SubmitArgs {
     /// The model's name on Hugging Face, if the server can't tell.
     #[arg(long, value_name = "ORG/NAME", requires = "submit")]
     hf_name: Option<String>,
+    /// The drafter's name on Hugging Face, if the server can't tell.
+    #[arg(long, value_name = "ORG/NAME", requires = "submit")]
+    drafter_hf_name: Option<String>,
     /// Title of the result, one line [default: the model and the machine].
     #[arg(long, value_name = "TEXT", requires = "submit")]
     title: Option<String>,
@@ -120,7 +123,13 @@ pub async fn run(run: Run, args: SubmitArgs) -> anyhow::Result<()> {
     warnings(&setup).iter().for_each(|w| eprintln!("note: {w}"));
 
     // Everything is asked before the long part, so nobody has to wait for a question.
-    let mut file = draft(&setup, args.hf_name, args.title, args.description)?;
+    let mut file = draft(
+        &setup,
+        args.hf_name,
+        args.drafter_hf_name,
+        args.title,
+        args.description,
+    )?;
     ask::missing(&mut file, &setup, &run.url)?;
     submission::check(&file).map_err(anyhow::Error::msg)?;
 
@@ -317,15 +326,32 @@ fn warnings(setup: &Setup) -> Vec<String> {
 fn draft(
     setup: &Setup,
     hf_name: Option<String>,
+    drafter_hf_name: Option<String>,
     title: Option<String>,
     description: Option<String>,
 ) -> anyhow::Result<Submission> {
-    if let Some(n) = hf_name.as_ref().filter(|n| !submission::is_hf_name(n)) {
-        bail!("--hf-name {n:?} is no Hugging Face name (org/name)");
+    for (flag, name) in [
+        ("--hf-name", &hf_name),
+        ("--drafter-hf-name", &drafter_hf_name),
+    ] {
+        if let Some(n) = name.as_ref().filter(|n| !submission::is_hf_name(n)) {
+            bail!("{flag} {n:?} is no Hugging Face name (org/name)");
+        }
+    }
+    if drafter_hf_name.is_some() && setup.drafter.is_none() {
+        bail!("--drafter-hf-name: this server has no drafter of its own");
     }
     let model = hf_name.unwrap_or_else(|| setup.model.name.clone());
     let date = save::rfc3339_utc(SystemTime::now());
-    let drafter = |f: fn(&Weights) -> &String| setup.drafter.as_ref().map(|d| f(d).clone());
+    // As the model's below: a name given by hand drops a link to another repo.
+    let drafter = setup.drafter.clone().map(|mut d| {
+        if let Some(n) = drafter_hf_name.filter(|n| *n != d.name) {
+            d.name = n;
+            d.link.clear();
+        }
+        d
+    });
+    let drafter = |f: fn(&Weights) -> &String| drafter.as_ref().map(|d| f(d).clone());
     let mut file = Submission {
         format: submission::FORMAT,
         title: String::new(),
