@@ -26,6 +26,7 @@
 //! is advanced by the kept tokens only ([`Executor::commit`]).
 
 mod adaptive;
+mod arrivals;
 mod auto_recover;
 mod bandwidth;
 mod captures;
@@ -2766,9 +2767,8 @@ pub struct LmEngine {
     board: Arc<super::slot_board::SlotBoard>,
     /// `None` only while dropping.
     submit: Option<std::sync::mpsc::Sender<Job>>,
-    /// Set before each submit; the worker clears it before it takes the submitted jobs in
-    /// (`--pipeline-auto`'s steps end early on it).
-    arrived: Arc<AtomicBool>,
+    /// Requests sent and taken in (`--pipeline-auto`'s steps end early when one waits).
+    arrived: Arc<arrivals::Arrivals>,
     worker: Option<std::thread::JoinHandle<()>>,
     load_report: report::LoadReport,
     /// `--pipeline-mtp-split`'s measurements, shared with the worker (#765).
@@ -8621,7 +8621,7 @@ impl LmEngine {
         );
 
         let (submit, rx) = std::sync::mpsc::channel();
-        let arrived = Arc::new(AtomicBool::new(false));
+        let arrived = Arc::new(arrivals::Arrivals::default());
         let warming = Arc::new(AtomicBool::new(false));
         let refits_cache = refit.is_some();
         let refit_go = Arc::new(AtomicBool::new(false));
@@ -8754,7 +8754,12 @@ impl LmEngine {
         let mut pipe_auto = 0;
         if resident {
             let free: Vec<usize> = (layout.stages.iter())
-                .map(|(d, _)| d.map_or(0, |d| d.memory().0))
+                .map(|(d, _)| {
+                    d.map_or(0, |d| {
+                        let kept = reserve_on(d.kind(), cfg.keep_vram_free);
+                        d.memory().0.saturating_sub(kept)
+                    })
+                })
                 .collect();
             let (ctx, graphs) = (cfg.ctx_size, exec.prompt_graphs());
             let mut measure = |tokens: usize| {
@@ -9462,8 +9467,6 @@ impl LmEngine {
         }
         let queued = QueueSlot(self.queued.clone());
         let (out, rx) = mpsc::unbounded_channel();
-        // Before the job is sent: set after, a lone prompt's own arrival could end its first step.
-        self.arrived.store(true, Ordering::Release);
         self.submit
             .as_ref()
             .ok_or_else(|| {
@@ -9496,6 +9499,7 @@ impl LmEngine {
             .map_err(|_| {
                 Refused::Failed(EngineError::Internal("the model worker stopped".into()))
             })?;
+        self.arrived.sent();
         Ok(Box::pin(UnboundedReceiverStream::new(rx)))
     }
 }
@@ -9753,8 +9757,8 @@ struct Worker {
     pipeline_prompt: usize,
     /// The largest micro-chunk `--pipeline-auto` takes ([`pipe_auto::cap`]; 0: off).
     pipe_auto: usize,
-    /// A request was submitted since the worker last took them in ([`LmEngine::arrived`]).
-    arrived: Arc<AtomicBool>,
+    /// [`LmEngine::arrived`].
+    arrived: Arc<arrivals::Arrivals>,
     /// `--deterministic`: no step's size depends on when requests arrive.
     steady_steps: bool,
     /// Decoding groups in flight over the stages ([`LmConfig::pipeline_groups`]; below 2:
@@ -10042,6 +10046,11 @@ impl Drop for Worker {
 
 impl Worker {
     fn run(mut self, rx: std::sync::mpsc::Receiver<Job>) {
+        use arrivals::Take as _;
+        let rx = arrivals::Counted {
+            rx,
+            arrivals: self.arrived.clone(),
+        };
         let tokenizer = self.tokenizer.clone();
         let mut waiting: WaitQueue<Waiting<'_>> = WaitQueue::new(self.scheduling);
         let queue = |waiting: &mut WaitQueue<Waiting<'_>>, job: Job| {
@@ -10147,8 +10156,6 @@ impl Worker {
                 }
             }
             let mut at = Instant::now();
-            // Before the queue is read: a job sent meanwhile sets it again.
-            self.arrived.store(false, Ordering::Release);
             loop {
                 match rx.try_recv() {
                     Ok(job) if self.gather.is_some() => held.push(job),
@@ -10425,7 +10432,7 @@ impl Worker {
     /// an idle engine keeps its VRAM in the cache rather than several GiB free per GPU.
     fn recv_idle(
         &mut self,
-        rx: &std::sync::mpsc::Receiver<Job>,
+        rx: &impl arrivals::Take<Job>,
     ) -> Result<Job, std::sync::mpsc::RecvError> {
         let idle_since = Instant::now();
         // `--auto-recover-memory`: prompt steps cut down after running out of memory go back
@@ -12592,7 +12599,8 @@ impl Worker {
         }
         self.clock.lap(host_time::Phase::Pack, &mut at);
         if plan.stops {
-            self.exec.set_prompt_stop(self.arrived.clone());
+            let (sent, taken) = self.arrived.watch();
+            self.exec.set_prompt_stop(sent, taken);
         }
         let t_step = Instant::now();
         let out = self.exec.step(&groups).map_err(|e| e.to_string());

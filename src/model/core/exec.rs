@@ -916,7 +916,7 @@ pub struct Executor {
     /// See [`Self::set_prompt_floor`].
     prompt_floor: Vec<usize>,
     /// See [`Self::set_prompt_stop`].
-    prompt_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    prompt_stop: Option<(std::sync::Arc<std::sync::atomic::AtomicU64>, u64)>,
     /// See [`Self::take_prompt_ran`].
     prompt_ran: Option<usize>,
     /// See [`Self::set_pipeline_riders`].
@@ -3780,11 +3780,15 @@ impl Executor {
     }
 
     /// The next step, if it is one prompt chunk pipelined in rounds over this machine's stages,
-    /// may end early (#1467): once `stop` is set, the first stage starts no further micro-chunk
+    /// may end early (#1467): once `count` passes `seen`, the first stage starts no further micro-chunk
     /// and the ones under way finish, as if the chunk had ended there. [`Self::take_prompt_ran`]
     /// then says how much of it ran. Only the next step reads it.
-    pub fn set_prompt_stop(&mut self, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
-        self.prompt_stop = Some(stop);
+    pub fn set_prompt_stop(
+        &mut self,
+        count: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        seen: u64,
+    ) {
+        self.prompt_stop = Some((count, seen));
     }
 
     /// Whether [`Self::set_prompt_stop`] can act: not in dataflow steps, which have no rounds.
@@ -4277,8 +4281,11 @@ impl Executor {
         }
         // The micro-chunks to run: all of them, unless the step ends early.
         let mut run = n_micro;
-        let stopped =
-            || (stop.as_ref()).is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed));
+        let stopped = || {
+            (stop.as_ref()).is_some_and(|(count, seen)| {
+                count.load(std::sync::atomic::Ordering::Acquire) > *seen
+            })
+        };
         for round in 0..n_rounds {
             if round >= n_rounds {
                 break;

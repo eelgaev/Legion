@@ -116,7 +116,7 @@ fn a_stopped_prompt_step_resumes_with_the_same_bits() {
     use crate::ggml::Backend;
     use crate::model::core::{Executor, Group, Logits, Model, SeqInput};
     use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::AtomicU64;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tiny.gguf");
     crate::model::qwen4::tiny::write(&path, None, 5).unwrap();
@@ -139,12 +139,12 @@ fn a_stopped_prompt_step_resumes_with_the_same_bits() {
         let blocks: Vec<u32> = (0..8).collect();
         if let Some(on) = stop {
             assert!(exec.prompt_steps_stop());
-            let flag = Arc::new(AtomicBool::new(on == Ok(true)));
-            exec.set_prompt_stop(flag.clone());
+            let flag = Arc::new(AtomicU64::new(u64::from(on == Ok(true))));
+            exec.set_prompt_stop(flag.clone(), 0);
             if let Err(us) = on {
                 std::thread::spawn(move || {
                     std::thread::sleep(std::time::Duration::from_micros(us));
-                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    flag.store(1, std::sync::atomic::Ordering::Release);
                 });
             }
         }
