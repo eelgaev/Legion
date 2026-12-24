@@ -5789,6 +5789,16 @@ impl LmEngine {
             );
         }
         let mut gguf = GgufFile::open_with(&cfg.model_path, &hf_options(&cfg))?;
+        if cfg.control_vector.is_some()
+            && cfg.tp_net.is_some()
+            && gguf.architecture().as_deref() == Some("glm5-next")
+        {
+            return Err(LoadError::Device(
+                "--control-vector with --tp-rank is not tested for GLM-5.3-Flash yet: run it on \
+                 one GPU or with --gpus"
+                    .into(),
+            ));
+        }
         // `/v1/models`' meta (#1395): the whole checkpoint's, before a rank takes its share.
         let mut model_meta = ModelMeta::from_gguf(&gguf, &cfg.model_path, None);
         // `--control-vector-override`: in the weights, before anything plans or cuts them.
