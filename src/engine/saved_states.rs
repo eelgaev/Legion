@@ -88,15 +88,22 @@ pub enum Kind {
 /// Slots for [`Kind::Step`] beside `--prefix-cache-states`.
 pub const STEP_SLOTS: usize = 2;
 
-/// Prompt positions before this are not worth a [`Kind::Step`] save: reading so little again is
-/// quick.
+/// Positions less than this past where the prompt resumed (0: read from its start) are not worth
+/// a [`Kind::Step`] save: reading so little again is quick, and the small steps of an edited
+/// end would push out the states farther back, which the next edit may need.
 const STEP_SAVE_MIN: usize = 2048;
 
 /// Whether the state is saved where a prompt step of `ran` tokens just ended, after `n_past` of
-/// `prompt_len` tokens: at whole blocks, and near the prompt's end (its rest fits in
+/// `prompt_len` tokens, the first `resumed` of them from the cache: at whole blocks, and near the prompt's end (its rest fits in
 /// [`STEP_SLOTS`] more steps like this one), where an edited prompt leaves the cached one.
-pub fn step_save_due(n_past: usize, prompt_len: usize, ran: usize, block: usize) -> bool {
-    (STEP_SAVE_MIN..prompt_len).contains(&n_past)
+pub fn step_save_due(
+    n_past: usize,
+    prompt_len: usize,
+    resumed: usize,
+    ran: usize,
+    block: usize,
+) -> bool {
+    (resumed + STEP_SAVE_MIN..prompt_len).contains(&n_past)
         && n_past.is_multiple_of(block)
         && prompt_len - n_past <= STEP_SLOTS * ran
 }
@@ -110,10 +117,15 @@ const INSIDE_SAVE_GAP: usize = 256;
 
 /// Which of `starts`, the positions where the micro-chunks of a prompt's last step start
 /// (ascending), to save the state at: the last [`STEP_SLOTS`] at whole blocks, not too close to
-/// either end of the prompt.
-pub fn inside_saves(starts: &[usize], prompt_len: usize, block: usize) -> Vec<usize> {
+/// the prompt's end or to where it resumed (`resumed`).
+pub fn inside_saves(
+    starts: &[usize],
+    prompt_len: usize,
+    resumed: usize,
+    block: usize,
+) -> Vec<usize> {
     let mut points: Vec<usize> = (starts.iter().copied())
-        .filter(|&p| p >= STEP_SAVE_MIN && p + INSIDE_SAVE_GAP <= prompt_len)
+        .filter(|&p| p >= resumed + STEP_SAVE_MIN && p + INSIDE_SAVE_GAP <= prompt_len)
         .filter(|p| p.is_multiple_of(block))
         .collect();
     points.drain(..points.len().saturating_sub(STEP_SLOTS));

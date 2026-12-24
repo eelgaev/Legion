@@ -13399,7 +13399,13 @@ impl Worker {
             // Where one of a long prompt's last steps ends anyway: the prompt sent again with
             // its end edited resumes there (#1434).
             if self.radix.is_some()
-                && step_save_due(seq.n_past, seq.prompt.len(), len, KV_BLOCK)
+                && step_save_due(
+                    seq.n_past,
+                    seq.prompt.len(),
+                    seq.active.cached as usize,
+                    len,
+                    KV_BLOCK,
+                )
                 && let Some(s) =
                     (self.saved).store(&seq.cache_key()[..seq.n_past], SaveKind::Step, None)
             {

@@ -225,23 +225,34 @@ fn a_reply_whose_prompt_is_saved_goes_before_any_chats_last_state() {
 
 #[test]
 fn step_ends_near_a_long_prompts_end_are_saved() {
-    let due = |at, ran| step_save_due(at, 54_750, ran, 64);
+    let due = |at, ran| step_save_due(at, 54_750, 0, ran, 64);
     assert!(due(53_248, 4096) && due(49_152, 4096));
     assert!(!due(45_056, 4096), "more than two steps before the end");
     assert!(!due(53_250, 4096), "inside a block");
     assert!(!due(54_750, 1502), "the prompt's end has its own save");
-    assert!(!step_save_due(1024, 1500, 1024, 64), "little to read again");
+    assert!(
+        !step_save_due(1024, 1500, 0, 1024, 64),
+        "little to read again"
+    );
+    // An edited end read from 28,672 in small steps leaves the older states their slots.
+    for at in (28_672 + 512..30_642).step_by(512) {
+        assert!(!step_save_due(at, 30_642, 28_672, 512, 64), "{at}");
+    }
+    assert!(step_save_due(28_672, 30_642, 24_576, 4096, 64));
 }
 
 #[test]
 fn the_last_micro_chunk_starts_worth_it_are_saved() {
     let starts: Vec<usize> = (1..12).map(|k| k * 4096).collect();
-    assert_eq!(inside_saves(&starts, 45_200, 64), [36_864, 40_960]);
-    assert_eq!(inside_saves(&starts, 45_506, 64), [40_960, 45_056]);
-    assert_eq!(inside_saves(&[1024, 2048], 3072, 64), [2048]);
+    assert_eq!(inside_saves(&starts, 45_200, 0, 64), [36_864, 40_960]);
+    assert_eq!(inside_saves(&starts, 45_506, 0, 64), [40_960, 45_056]);
+    assert_eq!(inside_saves(&[1024, 2048], 3072, 0, 64), [2048]);
     // Inside a block (the prompt resumed inside one), or a prompt in one graph.
-    assert!(inside_saves(&[4106, 8202], 12_000, 64).is_empty());
-    assert!(inside_saves(&[], 12_000, 64).is_empty());
+    assert!(inside_saves(&[4106, 8202], 12_000, 10, 64).is_empty());
+    assert!(inside_saves(&[], 12_000, 0, 64).is_empty());
+    // Resumed at 28,672: too little past it.
+    let small: Vec<usize> = (1..4).map(|k| 28_672 + k * 512).collect();
+    assert!(inside_saves(&small, 30_642, 28_672, 64).is_empty());
 }
 
 #[test]

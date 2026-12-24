@@ -163,7 +163,9 @@ impl Worker {
         {
             return;
         }
-        let points = saved_states::inside_saves(&self.exec.copy_points(groups), len, KV_BLOCK);
+        let starts = self.exec.copy_points(groups);
+        let resumed = seq.active.cached as usize;
+        let points = saved_states::inside_saves(&starts, len, resumed, KV_BLOCK);
         let before = asked.len();
         for at in points {
             let kept = &seq.cache_key()[..at];
