@@ -334,8 +334,10 @@ pub(super) fn start(
         super::DeviceChoice::Cuda => t.transport,
     };
     let data = std::mem::take(&mut mesh.data);
+    let local = (data.iter().flatten()).find_map(|s| Some(s.local_addr().ok()?.ip()));
     let comm =
         tp_net::Comm::with_rails(t.rank, data, t.timeout, transport, t.rails).map_err(device)?;
+    tp_net::set_network(comm.in_use(), local);
     comm.set_collectives(t.wire, t.seq_par);
     comm.set_overlap(t.overlap);
     // Rank 0's draft model taps its steps (every rank's with `--tp-draft-split`): the same

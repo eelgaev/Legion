@@ -1,0 +1,57 @@
+# MADE UP for tests and the page's design: nobody measured these numbers.
+format = 1
+title = "Made up: Qwen3.5-4B Q8_0 on GTX 1660 Ti"
+description = "An old PC: the slot is PCIe 3.0."
+date = 2026-12-24
+model = "unsloth/Qwen3.5-4B-GGUF"
+model_file = "Qwen3.5-4B-Q8_0.gguf"
+weights_link = "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/blob/0000000000000000000000000000000000000003/Qwen3.5-4B-Q8_0.gguf"
+command = "legion serve --model Qwen3.5-4B-Q8_0.gguf --max-seqs 4"
+changes_output = []
+
+[machine]
+name = "GTX 1660 Ti"
+machines = 1
+gpu = "NVIDIA GeForce GTX 1660 Ti"
+gpus = 1
+gpus_used = 1
+vram_gb = 6
+memory = "separate"
+power_w = 120
+cpu = "Intel Core i7-3770"
+sockets = 1
+cores = 4
+smt = 2
+smt_max = 2
+ram_gb = 16
+ram_type = "DDR3"
+
+[machine.gpu_link]
+gpu_to_cpu = "pcie"
+pcie_gen = 3
+pcie_lanes = 8
+pcie_gen_max = 3
+pcie_lanes_max = 8
+addressing = "none"
+
+[software]
+legion = "a49f607b"
+distro = "Ubuntu 24.04"
+kernel = "6.8.0"
+arch = "x86_64"
+container = false
+driver = "580.95.05"
+cuda_driver = "13.0"
+cuda_build = "12.4"
+
+[[result]]
+prompts = "v1-prose"
+users = 4
+prompt = 512
+reply = 256
+read_tok_s = 910
+write_tok_s = 71.3
+first_token_s = 2.25
+cached_tokens = 0
+failed = 0
+runs = 3

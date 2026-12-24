@@ -5756,21 +5756,57 @@ impl Executor {
                     // Rows below `min_tokens` whose candidate is a stop token pick again.
                     if let Some(logits) = inputs.logits {
                         let width = logits.ne()[0] as usize;
+                        let per = o.argmax.len() / o.rows.len().max(1);
+                        let stop: Vec<usize> = (self.stop_tokens.iter())
+                            .filter_map(|&s| Some(s.checked_sub(off)? as usize))
+                            .collect();
+                        // The slices all these rows read, in one go (#1456).
+                        let wanted: Vec<(usize, usize)> = if slices {
+                            (super::head_split::masked_rows(group).iter().enumerate())
+                                .filter(|&(r, m)| *m && self.stop_tokens.contains(&cols[r]))
+                                .flat_map(|(r, _)| {
+                                    let best = &o.argmax[r * per..(r + 1) * per];
+                                    let row = r * width;
+                                    crate::model::cluster_select::stop_slices(best, width, &stop)
+                                        .into_iter()
+                                        .map(move |(first, n)| (row + first, n))
+                                })
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        let bytes = wanted.iter().map(|w| w.1 * 4).sum::<usize>();
+                        let mut read = (wanted.len() > 1)
+                            .then(|| {
+                                let room = bytes.max(BOUNCE_MIN_BYTES);
+                                let via = bounce_for(bounce_small, backend, room)?;
+                                backend.f32_ranges(logits, via, &wanted)
+                            })
+                            .flatten()
+                            .map(|v| {
+                                wanted
+                                    .iter()
+                                    .copied()
+                                    .zip(v)
+                                    .collect::<std::collections::VecDeque<_>>()
+                            });
                         for (r, masked) in super::head_split::masked_rows(group).iter().enumerate()
                         {
                             if *masked && self.stop_tokens.contains(&cols[r]) {
                                 if slices {
                                     // Only the slices a stop token won are read back: a
                                     // share of rare tokens has one in nearly every row (#1456).
-                                    let per = o.argmax.len() / o.rows.len();
-                                    let stop: Vec<usize> = (self.stop_tokens.iter())
-                                        .filter_map(|&s| Some(s.checked_sub(off)? as usize))
-                                        .collect();
                                     let (c, v) = crate::model::cluster_select::join_best_without(
                                         &o.argmax[r * per..(r + 1) * per],
                                         width,
                                         &stop,
-                                        |first, n| logits.f32_range(r * width + first, n),
+                                        |first, n| {
+                                            let at = (r * width + first, n);
+                                            match read.as_mut().and_then(|q| q.pop_front()) {
+                                                Some((w, v)) if w == at => v,
+                                                _ => logits.f32_range(at.0, n),
+                                            }
+                                        },
                                     );
                                     let c = if c == u32::MAX { c } else { c + off };
                                     (cols[r], vals[r]) = (c, v);

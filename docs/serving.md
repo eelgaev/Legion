@@ -104,7 +104,7 @@ Supported devices: `cpu` or `cuda`.
 | `--control-vector`, `--control-vector-layers`, `--control-vector-mode`, `--control-vector-default` | - | off | Steer replies with a control vector file (requests opt in). See [Control vectors](#control-vectors). |
 | `--control-vector-override` | - | off | Apply the control vector to the weights at load instead: no cost per step, always on. See [In the weights](#in-the-weights---control-vector-override). |
 | `--api-key` | `LEGION_API_KEY` | - | Require this API key (`Authorization: Bearer <key>` or `x-api-key: <key>`) on every route except GET /health. |
-| `--admin-key` | `LEGION_ADMIN_KEY` | - | Require this admin key on the admin routes (`/v1/stats`, `/v1/stats/stream`, `/v1/logs/stream`: `legion top` and the web UI's Dashboard). Repeatable; an admin key also works on the chat routes, an `--api-key` gets 403 on the admin routes. Without it the admin routes answer callers on this machine only (not through a reverse proxy that sends `Forwarded`, `X-Forwarded-For` or `X-Real-IP`). See [dashboard.md](dashboard.md#access). |
+| `--admin-key` | `LEGION_ADMIN_KEY` | - | Require this admin key on the admin routes (`/v1/stats`, `/v1/stats/stream`, `/v1/logs/stream`: `legion top` and the web UI's Dashboard; `/v1/setup`: `legion bench --submit`). Repeatable; an admin key also works on the chat routes, an `--api-key` gets 403 on the admin routes. Without it the admin routes answer callers on this machine only (not through a reverse proxy that sends `Forwarded`, `X-Forwarded-For` or `X-Real-IP`). See [dashboard.md](dashboard.md#access). |
 | `--cors` | - | - | Allow this origin in CORS responses, e.g. `http://localhost:3000`. |
 | `--no-webui` | - | `false` | Do not serve the built-in web UI at `/`. |
 | `--max-request-mb` | - | `64` | Refuse request bodies larger than this many megabytes. |
@@ -771,6 +771,7 @@ applied where blocks write and switched per request as in XeStrata.
 | `POST` | `/v1/responses` | Anthropic-compatible responses |
 | `GET` | `/v1/stats` | The live dashboard's snapshot (JSON, [dashboard.md](dashboard.md)); admin route (`--admin-key`, or local callers only) |
 | `GET` | `/v1/stats/stream` | The snapshot as server-sent events (`?interval_ms=` 100-5000, default 250) |
+| `GET` | `/v1/setup` | The machine, versions and cleaned command for a benchmark file ([bench.md](bench.md#send-in-a-result)); admin route |
 | `GET` | `/v1/logs/stream` | The last 2,000 log lines and new ones as server-sent events (`?level=`) |
 
 ## Clients

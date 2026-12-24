@@ -34,6 +34,8 @@ mod adaptive_settings;
 mod device;
 mod draft_settings;
 mod pipe_split;
+pub(super) mod public_command;
+mod setup_facts;
 mod switches;
 mod tui;
 mod warmup;
@@ -2610,6 +2612,22 @@ pub async fn run(
     let mut dash_layout = legion::dashboard::snapshot::Header::default();
     let mut dash_path: Option<String> = None;
     let mut dash_spec: (&'static str, u32) = ("none", 0);
+    // What `/v1/setup` tells a benchmark (#1470).
+    let mut given = setup_facts::Given {
+        model: None,
+        drafter: e.spec_draft.clone(),
+        drafting: e.spec != SpecArg::None,
+        numa: e.numa.to_string(),
+        machines: match e.model.node_rank {
+            Some(_) => 2,
+            None => e.model.tp_peers.len().max(1) as u32,
+        },
+        conv_disk: e.conv_disk.clone(),
+        max_seqs: max_seqs_arg,
+        replicas: 1,
+        tp: e.model.tp as u32,
+    };
+    let mut setup = None;
     let kind = e.engine.unwrap_or(if e.model.is_named() {
         EngineKind::Model
     } else {
@@ -2663,6 +2681,8 @@ pub async fn run(
             anyhow::ensure!(e.model.ctx_size != Some(0), "--ctx-size must be at least 1");
             anyhow::ensure!(e.max_seqs > 0, "--max-seqs must be at least 1");
             let replicas = e.model.replicas()?;
+            given.model = Some(model_path.clone());
+            given.replicas = replicas as u32;
             let moe_ep_place = match &e.model.tp_moe_ep_place {
                 Some(p) => Some(Arc::new(
                     legion::tp_net::ep_place::Placement::load(p)
@@ -2930,6 +2950,7 @@ pub async fn run(
                 vec![pipe_split::load(cfg).await?]
             };
             dash_layout = tui::layout(engines[0].load_report());
+            setup = Some(given.clone().facts(Some(engines[0].load_report())));
             if interactive {
                 let engine = &engines[0];
                 let model = engine
@@ -3044,6 +3065,7 @@ pub async fn run(
         .map(Duration::from_secs);
     let _status = statusline::start(engine.clone(), live_status, stats_interval);
     let state = AppState::with_config(engine, server_config);
+    let _ = (state.setup).set(setup.unwrap_or_else(|| given.facts(None)));
     if let Some(peers) = dash_tp_peers {
         state.stats.set_tp_peers(peers);
     }

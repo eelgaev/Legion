@@ -9,6 +9,7 @@ pub mod disk;
 pub mod gpu;
 pub mod host_core;
 pub mod host_mem;
+pub mod machine;
 pub mod mem_limit;
 pub mod numa;
 pub mod numa_bind;

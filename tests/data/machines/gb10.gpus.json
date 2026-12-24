@@ -1,0 +1,15 @@
+[
+ {
+  "name": "NVIDIA GB10",
+  "used": true,
+  "unified": true,
+  "c2c": true,
+  "pcie": {
+   "gen": 1,
+   "lanes": 1,
+   "gen_max": 1,
+   "lanes_max": 16
+  },
+  "addressing": "ats"
+ }
+]
