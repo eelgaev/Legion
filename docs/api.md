@@ -159,8 +159,8 @@ With `prompt_logprobs: k` the choice carries `prompt_logprobs`: for each of the 
 `prompt_logprobs_last` tokens (the first prompt token is never scored) its position, token id, log probability
 given the prompt before it, and the `k` most likely `[token id, log probability]` pairs at that position. Use it
 for perplexity and KL-divergence checks (teacher-forced: the prompt is the reference text). The rows come from
-the same prompt steps that serve the request (same chunks and kernels). The logits are computed 64 positions at
-a time and only the scores are kept; should the GPU have no memory left even for that, this request fails with an
+the same prompt steps that serve the request (same chunks and kernels). The logits are computed 64 or 128 positions
+at a time and only the scores are kept; should the GPU have no memory left even for that, this request fails with an
 error that says so and the others go on. Positions served from the prefix cache ran no step and have no entry.
 
 ```json

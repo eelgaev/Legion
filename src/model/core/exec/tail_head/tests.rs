@@ -8,13 +8,22 @@ use crate::model::nemochonk::tiny;
 
 #[test]
 fn rungs_keep_the_bits_first() {
-    let r = rungs(500, Head::Volta, true);
+    let volta = |k| Head::Volta {
+        rows: volta_rows(k),
+    };
+    let r = rungs(500, volta(3072), true);
     // V100: 64 rows or more a piece (cuBLAS), the F16 copy cut by vocabulary rows; kept graphs,
     // then unified memory give the room before the kernel changes.
     assert_eq!((r[0].rows, r[0].vocab), (64, VOCAB_PIECE));
     assert!(!r[0].drop_kept && r[1].drop_kept && r[2].spill);
     assert!(r[..3].iter().all(|r| r.rows == 64));
     assert!(r[3..].iter().all(|r| r.rows == ALIKE_MIN && r.vocab == 0));
+    // Gemma 4 31B's rows are longer: 128 at a time.
+    assert!(
+        rungs(500, volta(5376), true)[..3]
+            .iter()
+            .all(|r| r.rows == 128)
+    );
     // MMQ tiles run whole: any piece past the matvecs.
     let r = rungs(500, Head::Alike, false);
     let rows: Vec<_> = r.iter().map(|r| r.rows).collect();
@@ -304,7 +313,12 @@ fn cuda_head_bits(k: usize) {
         out
     };
     let whole = run(0, n, v);
-    let head = if volta { Head::Volta } else { Head::Alike };
+    let head = match volta {
+        true => Head::Volta {
+            rows: volta_rows(k),
+        },
+        false => Head::Alike,
+    };
     let best = rungs(n, head, false)[0];
     let vocab = if best.vocab > 0 { best.vocab } else { v };
     for (first, _) in pieces(n, best.rows) {

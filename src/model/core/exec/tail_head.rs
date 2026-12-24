@@ -10,7 +10,7 @@
 //!
 //! From [`TAIL_PIECE`] output rows on, a step's graph now ends in the tail's head input
 //! (`[n_embd, rows]`, 6 MiB for that chunk), which goes to the host. After the step the head
-//! runs over [`TAIL_PIECE`] of those rows at a time, on a V100 over [`VOCAB_PIECE`] vocabulary rows at
+//! runs over [`TAIL_PIECE`] of those rows at a time (or [`volta_rows`]), on a V100 over [`VOCAB_PIECE`] vocabulary rows at
 //! a time too, in a buffer that lives until the step returns, and each row of logits goes to the
 //! reader the engine set ([`Executor::set_tail_use`]), which keeps the scores, not the row.
 //!
@@ -77,10 +77,10 @@ enum Head {
     /// run whole on a CTA ([`ggml_unsplit`]), one sum over the weight's blocks in order.
     Alike,
     /// The same on a V100, where [`TAIL_PIECE`] rows or more go through cuBLAS over an F16 copy of
-    /// the weight and fewer through MMQ. Pieces of just [`TAIL_PIECE`] rows by [`VOCAB_PIECE`]
-    /// rows of the weight have the bits of 64 to 512 rows by the whole weight; other sizes do
-    /// not all (cuBLAS changes kernels: 128 rows by 8,192 differ in the last bits).
-    Volta,
+    /// the weight and fewer through MMQ. cuBLAS changes kernels, and with them the last bits, with
+    /// the shape: pieces of exactly `rows` rows ([`volta_rows`]) by [`VOCAB_PIECE`] rows of the
+    /// weight have the bits of 96 to 512 rows by the whole weight.
+    Volta { rows: usize },
     /// They may: cuBLAS or a kernel of Legion's chosen by the number of rows, an
     /// architecture's own head.
     Other,
@@ -105,6 +105,15 @@ const ALIKE_MIN: usize = 16;
 /// Vocabulary rows of a [`Head::Volta`] head at a time: their F16 copy takes 48 MiB of
 /// ggml-cuda's pool at 3,072 values a row, as much as a prompt step's own widest matrices.
 const VOCAB_PIECE: usize = 8192;
+
+/// Rows of a [`Head::Volta`] piece of a head of `k` values a row: 64, but 128 past 4,096 values,
+/// where cuBLAS runs 64 on another kernel. Compared bit for bit with 512 rows by the whole of
+/// Q8_0 heads of 1,024 to 6,144 values and 131,072 to 262,144 rows. (At 5,376 by 262,144, Gemma 4
+/// 31B's, the whole weight takes that other kernel up to 95 rows: such short tails differ from
+/// it in the last bits.)
+fn volta_rows(k: usize) -> usize {
+    if k > 4096 { 128 } else { 64 }
+}
 
 /// The ways to run a head over `n` rows, best first. `spill`: the stage has unified memory to
 /// spill into.
@@ -135,10 +144,10 @@ fn rungs(n: usize, head: Head, spill: bool) -> Vec<Rung> {
             v.extend(halves(TAIL_PIECE, ALIKE_MIN).map(|r| vram(r, 0, true)));
             v.extend(spilled(ALIKE_MIN, 0));
         }
-        Head::Volta => {
-            v.push(vram(TAIL_PIECE, VOCAB_PIECE, false));
-            v.push(vram(TAIL_PIECE, VOCAB_PIECE, true));
-            v.extend(spilled(TAIL_PIECE, VOCAB_PIECE));
+        Head::Volta { rows } => {
+            v.push(vram(rows, VOCAB_PIECE, false));
+            v.push(vram(rows, VOCAB_PIECE, true));
+            v.extend(spilled(rows, VOCAB_PIECE));
             // MMQ's logits: a little apart from the others', better than none.
             v.push(vram(ALIKE_MIN, 0, true));
             v.extend(spilled(ALIKE_MIN, 0));
@@ -279,7 +288,8 @@ impl Executor {
             return (Head::Other, volta);
         };
         if volta {
-            return (Head::Volta, true);
+            let rows = volta_rows(w.ne()[0] as usize);
+            return (Head::Volta { rows }, true);
         }
         let rows = (w.ne()[1] as u64 / backend.n_devices() as u64).next_multiple_of(128) as i64;
         let sms = per_device::sm_count(dev) as i64;
