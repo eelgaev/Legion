@@ -540,14 +540,20 @@ pub(crate) fn mtp_window_check(
 /// qwen35 / qwen35moe drafting with their MTP head on an integrated GPU draft up to 8 too: the
 /// verify step of the dense Qwen3.8-27B reads its 21 GB whatever its rows, so deep drafts are
 /// cheap there (GB10, k=4 -> 8: code 37.2 -> 44.6, recall 45.1 -> 73.2 tok/s, prose flat).
+///
+/// qwen4exp's MTP head on two GPUs without peer access (`far_pair`, `--tp 2`) drafts up to 4: on two
+/// L40S 166.3 tok/s for one user, against 162.0 at 2 and 161.2 at 6 (medians of three starts, #1467).
 pub(crate) fn default_spec_k(
     arch: &str,
     arch_default: Option<usize>,
     integrated: bool,
     mtp: bool,
+    far_pair: bool,
 ) -> usize {
     if integrated && (arch == "qwen4exp" || (mtp && matches!(arch, "qwen35" | "qwen35moe"))) {
         8
+    } else if far_pair && mtp && arch == "qwen4exp" {
+        4
     } else {
         arch_default.unwrap_or(4)
     }
@@ -6253,6 +6259,7 @@ impl LmEngine {
                 model.hp.arch.default_spec_k(),
                 integrated,
                 cfg.spec.kind == crate::spec::SpecKind::Mtp,
+                cfg.tp_pair.as_ref().is_some_and(|p| p.sum.over_host()),
             );
         }
         // A DSpark drafter of DeepSeek-V4.1-Flash drafts a fixed depth below its gate (#1408):
