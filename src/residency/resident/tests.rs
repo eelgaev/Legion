@@ -18,3 +18,19 @@ fn faults_in_and_locks_a_file_mapping() {
     assert_eq!(&map[..], &data[..]);
     assert!(make_resident(&[], None).locked);
 }
+
+/// Populating a mapping leaves none of its pages missing and its bytes as they were.
+#[test]
+fn populate_maps_every_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.bin");
+    let data: Vec<u8> = (0..5 * PAGE + 77).map(|i| (i * 13) as u8).collect();
+    std::fs::write(&path, &data).unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    // SAFETY: a private file of this test, not modified while mapped.
+    let map = unsafe { memmap2::Mmap::map(&file).unwrap() };
+    populate(&map[PAGE + 5..], &[]);
+    assert!(missing(&map[PAGE + 5..]).is_none_or(|b| b == 0));
+    assert_eq!(&map[..], &data[..]);
+    populate(&[], &[]);
+}

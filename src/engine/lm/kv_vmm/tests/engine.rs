@@ -174,6 +174,28 @@ fn two_ranks(model: &Path, keep: Option<usize>) -> LmConfig {
     }
 }
 
+/// `cfg` with `--spec mtp` and a control vector, both of the tiny model's files in `dir`.
+fn with_mtp_and_vector(cfg: LmConfig, dir: &Path) -> LmConfig {
+    LmConfig {
+        control_vector: Some(cvec::Options {
+            path: tiny::control_vector(dir, 1),
+            scale: 0.2,
+            layers: None,
+            mode: None,
+            default_on: true,
+            override_weights: false,
+        }),
+        spec: SpecConfig {
+            kind: SpecKind::Mtp,
+            draft: Some(dir.join("mtp.gguf")),
+            k: 2,
+            fixed: true,
+            ..Default::default()
+        },
+        ..cfg
+    }
+}
+
 /// #1472: under `--tp 2` both ranks move the long chat to the tail, so someone else's short
 /// request leaves it cached, and five more do; each turn gives a full read's bits, plain and
 /// with a control vector and `--spec mtp`. A rank that moved nothing would read NaNs.
@@ -182,26 +204,11 @@ async fn two_ranks_move_a_long_chat_together() {
     let dir = tempfile::tempdir().unwrap();
     let (model, head) = (dir.path().join("m.gguf"), dir.path().join("mtp.gguf"));
     tiny::write_with_mtp(&model, &head, 5, 4096).unwrap();
-    let vector = tiny::control_vector(dir.path(), 1);
     for full in [false, true] {
         let load = |keep| {
             let mut cfg = two_ranks(&model, keep);
             if full {
-                cfg.control_vector = Some(cvec::Options {
-                    path: vector.clone(),
-                    scale: 0.2,
-                    layers: None,
-                    mode: None,
-                    default_on: true,
-                    override_weights: false,
-                });
-                cfg.spec = SpecConfig {
-                    kind: SpecKind::Mtp,
-                    draft: Some(head.clone()),
-                    k: 2,
-                    fixed: true,
-                    ..Default::default()
-                };
+                cfg = with_mtp_and_vector(cfg, dir.path());
             }
             LmEngine::load(cfg).unwrap()
         };
@@ -261,21 +268,72 @@ async fn a_move_that_fails_on_one_rank_moves_nothing() {
 }
 
 /// #1434 under `--tp 2` (#1472): the partly filled last block is copied on both ranks, so the last
-/// message can be edited again and again.
+/// message can be edited again and again, plain and with a control vector and `--spec mtp`.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_ranks_copy_an_edited_chats_last_block() {
     let dir = tempfile::tempdir().unwrap();
-    let model = dir.path().join("m.gguf");
-    tiny::write(&model, 5, 4096).unwrap();
-    let e = LmEngine::load(two_ranks(&model, None)).unwrap();
-    let chat = text('a', 300);
-    ask(&e, &chat, 1).await;
-    for message in [" And then?", " And before?"] {
-        let next = format!("{chat}{message}");
-        let (got, cached) = ask(&e, &next, 24).await;
-        assert_eq!(cached, 300, "{message}");
-        let fresh = LmEngine::load(two_ranks(&model, None)).unwrap();
-        assert_eq!(got, ask(&fresh, &next, 24).await.0, "{message}");
+    let (model, head) = (dir.path().join("m.gguf"), dir.path().join("mtp.gguf"));
+    tiny::write_with_mtp(&model, &head, 5, 4096).unwrap();
+    for full in [false, true] {
+        let load = || {
+            let mut cfg = two_ranks(&model, None);
+            if full {
+                cfg = with_mtp_and_vector(cfg, dir.path());
+            }
+            LmEngine::load(cfg).unwrap()
+        };
+        let e = load();
+        let chat = text('a', 300);
+        ask(&e, &chat, 1).await;
+        for message in [" And then?", " And before?"] {
+            let next = format!("{chat}{message}");
+            let (got, cached) = ask(&e, &next, 24).await;
+            assert_eq!(cached, 300, "vector and MTP {full}: {message}");
+            let cold = ask(&load(), &next, 24).await.0;
+            assert_eq!(got, cold, "vector and MTP {full}: {message}");
+        }
+    }
+}
+
+/// #1434 under `--tp 2`: both ranks save their states where a long prompt's last steps end, so
+/// an edit near the end resumes there with a full read's bits, plain and with a control vector
+/// and `--spec mtp`; so does one farther back, at the step end before.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_ranks_resume_an_edited_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let (model, head) = (dir.path().join("m.gguf"), dir.path().join("mtp.gguf"));
+    tiny::write_with_mtp(&model, &head, 5, 4096).unwrap();
+    for full in [false, true] {
+        let load = |states| {
+            let mut cfg = LmConfig {
+                tp: 2,
+                prefix_cache_states: states,
+                max_batch_tokens: 1024,
+                prefill_chunk: 1024,
+                ..config(&model, 4096, None)
+            };
+            if full {
+                cfg = with_mtp_and_vector(cfg, dir.path());
+            }
+            LmEngine::load(cfg).unwrap()
+        };
+        let (e, plain) = (load(8), load(0));
+        let doc = text('a', 3300);
+        let first = format!("{doc} What does it say about the colour of the sky, and why?");
+        let (got, cached) = ask(&e, &first, 8).await;
+        assert_eq!(cached, 0);
+        let cold = ask(&plain, &first, 8).await.0;
+        assert_eq!(got, cold, "vector and MTP {full}: saving moves no bit");
+        let edited = format!("{doc} And what about the sea?");
+        let (got, cached) = ask(&e, &edited, 24).await;
+        assert_eq!(cached, 3072, "vector and MTP {full}: the last step end");
+        let cold = ask(&plain, &edited, 24).await.0;
+        assert_eq!(got, cold, "vector and MTP {full}: edited end");
+        let earlier = format!("{} or not? {}", &doc[..2700], &doc[2710..]);
+        let (got, cached) = ask(&e, &earlier, 24).await;
+        assert_eq!(cached, 2048, "vector and MTP {full}: the step end before");
+        let cold = ask(&plain, &earlier, 24).await.0;
+        assert_eq!(got, cold, "vector and MTP {full}: edited earlier");
     }
 }
 

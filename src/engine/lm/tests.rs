@@ -23,14 +23,24 @@ fn the_load_drops_its_page_cache_on_integrated_gpus_only() {
 
 #[test]
 fn qwen4exp_drafts_up_to_eight_on_integrated_gpus() {
-    assert_eq!(default_spec_k("qwen4exp", Some(2), true, true), 8);
-    assert_eq!(default_spec_k("qwen4exp", Some(2), false, true), 2);
-    assert_eq!(default_spec_k("gemma4", Some(8), true, true), 8);
-    assert_eq!(default_spec_k("qwen35", None, true, false), 4);
-    assert_eq!(default_spec_k("qwen35", None, false, true), 4);
+    assert_eq!(default_spec_k("qwen4exp", Some(2), true, true, false), 8);
+    assert_eq!(default_spec_k("qwen4exp", Some(2), false, true, false), 2);
+    assert_eq!(default_spec_k("gemma4", Some(8), true, true, false), 8);
+    assert_eq!(default_spec_k("qwen35", None, true, false, false), 4);
+    assert_eq!(default_spec_k("qwen35", None, false, true, false), 4);
     // qwen35's own MTP head on an integrated GPU.
-    assert_eq!(default_spec_k("qwen35", None, true, true), 8);
-    assert_eq!(default_spec_k("qwen35moe", None, true, true), 8);
+    assert_eq!(default_spec_k("qwen35", None, true, true, false), 8);
+    assert_eq!(default_spec_k("qwen35moe", None, true, true, false), 8);
+}
+
+/// #1467: only the MTP head, only qwen4exp, and only a pair that sums through host memory.
+#[test]
+fn qwen4exps_head_drafts_four_on_a_pair_without_peer_access() {
+    let k = |arch, own, mtp, far| default_spec_k(arch, own, false, mtp, far);
+    assert_eq!(k("qwen4exp", Some(2), true, true), 4);
+    assert_eq!(k("qwen4exp", Some(2), true, false), 2);
+    assert_eq!(k("qwen4exp", Some(2), false, true), 2);
+    assert_eq!(k("gemma4", Some(8), true, true), 8);
 }
 
 #[test]

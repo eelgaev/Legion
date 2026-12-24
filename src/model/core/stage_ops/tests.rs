@@ -169,3 +169,12 @@ fn verify_matmuls_follow_the_small_step_mark() {
         assert!(!listed(name, false), "{name}");
     }
 }
+
+/// With `--hc-fp8` every mixer of a small step runs on this op, and the MTP head's experts on the
+/// other: a capture holds them (#1467).
+#[test]
+fn fp8_mixers_and_the_heads_experts_do_not_cut_a_capture() {
+    for name in ["hc_fp8_mix", "fp8_block_mmid"] {
+        assert!(listed(name, true) && listed(name, false), "{name}");
+    }
+}

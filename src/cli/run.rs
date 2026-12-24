@@ -84,10 +84,12 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
         hc_inject_f32: m.hc_inject_f32,
     };
     cfg.nvfp4_a4 = m.nvfp4_a4;
-    cfg.dense_fp8 = m.dense_fp8;
-    cfg.dense_fp8_prompt = m.dense_fp8_prompt;
-    cfg.head_fp8 = m.head_fp8;
-    cfg.hc_fp8 = m.hc_fp8;
+    [
+        cfg.dense_fp8,
+        cfg.dense_fp8_prompt,
+        cfg.head_fp8,
+        cfg.hc_fp8,
+    ] = m.fp8_copies();
     cfg.dense_nvfp4 = m.dense_nvfp4;
     cfg.glm_hc_f32 = m.glm_hc_f32;
     cfg.attention = m.attention;
@@ -115,7 +117,7 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
     cfg.qsa_topk_unfused = m.qsa_topk_unfused;
     cfg.glm_prune = m.glm_prune()?;
     cfg.glm_loop = m.glm_loop;
-    cfg.switches = m.switches.switches();
+    cfg.switches = m.flag_switches();
     cfg.max_seqs = 1;
     let engine = tokio::task::spawn_blocking(move || LmEngine::load(cfg)).await??;
     let model = engine

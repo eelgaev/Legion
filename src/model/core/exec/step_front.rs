@@ -76,6 +76,14 @@ impl Front {
         }
     }
 
+    /// The parts of the lap that starts here are marked too ([`crate::model::core::step_marks`]), when
+    /// logging.
+    pub(super) fn parts(&self) {
+        if self.at.is_some() {
+            crate::model::core::step_marks::start();
+        }
+    }
+
     /// The first stage is launched: logs the laps (once).
     pub(super) fn done(&mut self) {
         let Some(start) = self.start.take() else {
@@ -96,6 +104,18 @@ impl Front {
             laps = ?self.laps,
             "step front us"
         );
+        for m in crate::model::core::step_marks::take().unwrap_or_default() {
+            tracing::debug!(
+                part = m.name,
+                us = m.us,
+                cpu_us = m.cpu_us,
+                minor_faults = m.minor_faults,
+                major_faults = m.major_faults,
+                blocked = m.blocked,
+                preempted = m.preempted,
+                "step fill part"
+            );
+        }
     }
 }
 
