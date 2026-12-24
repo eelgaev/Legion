@@ -541,14 +541,20 @@ pub(crate) fn mtp_window_check(
 /// qwen35 / qwen35moe drafting with their MTP head on an integrated GPU draft up to 8 too: the
 /// verify step of the dense Qwen3.8-27B reads its 21 GB whatever its rows, so deep drafts are
 /// cheap there (GB10, k=4 -> 8: code 37.2 -> 44.6, recall 45.1 -> 73.2 tok/s, prose flat).
+///
+/// qwen4exp's MTP head on two GPUs without peer access (`far_pair`, `--tp 2`) drafts up to 4: on two
+/// L40S 166.3 tok/s for one user, against 162.0 at 2 and 161.2 at 6 (medians of three starts, #1467).
 pub(crate) fn default_spec_k(
     arch: &str,
     arch_default: Option<usize>,
     integrated: bool,
     mtp: bool,
+    far_pair: bool,
 ) -> usize {
     if integrated && (arch == "qwen4exp" || (mtp && matches!(arch, "qwen35" | "qwen35moe"))) {
         8
+    } else if far_pair && mtp && arch == "qwen4exp" {
+        4
     } else {
         arch_default.unwrap_or(4)
     }
@@ -6276,6 +6282,7 @@ impl LmEngine {
                 model.hp.arch.default_spec_k(),
                 integrated,
                 cfg.spec.kind == crate::spec::SpecKind::Mtp,
+                cfg.tp_pair.as_ref().is_some_and(|p| p.sum.over_host()),
             );
         }
         // A DSpark drafter of DeepSeek-V4.1-Flash drafts a fixed depth below its gate (#1408):
@@ -6844,7 +6851,9 @@ impl LmEngine {
                     list: dflash_list.take(),
                     conv: cfg.draft_vocab_conv,
                 };
-                // The drafter sits on the first GPU of a pair, beside half of the target (#1467).
+                // The drafter sits on the first GPU of a pair, beside half of the target (#1467): its
+                // embeddings' VRAM goes to the target (NemoChonk with DFlash 2 on two V100s: 1,576
+                // cached experts there instead of 1,067, decode 5-7% faster).
                 let embd_host = cfg.tp_pair.is_some()
                     && !integrated
                     && target.gpu
@@ -7401,6 +7410,27 @@ impl LmEngine {
                 native_ctx,
                 types,
             )?;
+        }
+        // `--tp-per-gpu`: the pools of both ranks the same size, the smaller one (#1475).
+        let mut pair_tier = false;
+        if let Some(p) = &cfg.tp_pair {
+            let host = host_tokens.div_ceil(KV_BLOCK);
+            let mine = tp_pair::pool::Size {
+                device: n_blocks,
+                host,
+            };
+            let (size, agreed) = p.pool.agree(p.rank, mine);
+            pair_tier = agreed.tier;
+            if size != mine {
+                tracing::info!(
+                    rank = p.rank,
+                    kv_tokens = agreed.total * KV_BLOCK,
+                    alone = (n_blocks + host) * KV_BLOCK,
+                    "KV pool: as large as the other GPU's"
+                );
+                n_blocks = size.device;
+                host_tokens = size.host * KV_BLOCK;
+            }
         }
         // `--tp-per-gpu` (#1131) and `--tp` over a meta device (the head mirrored, #1159): each
         // GPU holds the whole LM head, which a step of 64+ rows on a V100 runs as cuBLAS over
@@ -8234,6 +8264,8 @@ impl LmEngine {
             let mut long = long;
             if let Some(tokens) = kv_keep {
                 let plain = hbm_blocks == n_blocks
+                    // Both ranks of a pair lend their tails or neither.
+                    && !pair_tier
                     && exec.kv_slot_blocks() == 0
                     && layout.node.is_none()
                     && (tp_start.is_none() || cfg.tp_pair.is_some())
@@ -8594,6 +8626,12 @@ impl LmEngine {
                 share.split
             );
             exec.set_remote(remote);
+        }
+        if let Some(tokens) = cfg.kv_lend_dry
+            && kv_lend.is_none()
+        {
+            let keep = crate::residency::kv_vmm::keep_blocks(tokens, KV_BLOCK, n_blocks);
+            kv_lend = kv_vmm::KvLend::dry(&exec, keep, n_blocks);
         }
         // Tensor parallelism over machines (#619): the ranks above 0 run rank 0's steps from
         // here on; rank 0 connects to them, and every rank keeps the fewest KV blocks.
@@ -9142,12 +9180,6 @@ impl LmEngine {
             );
             cfg.prompt_first_cell = first_cell;
         }
-        if let Some(tokens) = cfg.kv_lend_dry
-            && kv_lend.is_none()
-        {
-            let keep = crate::residency::kv_vmm::keep_blocks(tokens, KV_BLOCK, n_blocks);
-            kv_lend = kv_vmm::KvLend::dry(&exec, keep, n_blocks);
-        }
         let worker = Worker {
             exec,
             tokenizer: tokenizer.clone(),
@@ -9378,6 +9410,17 @@ impl LmEngine {
             .and_then(|p| p.upgrade())
             .expect("a pair");
         sum.fail_step.store(true, Ordering::Release);
+    }
+
+    /// Rank `rank` of a pair fails its next KV block copy.
+    #[cfg(test)]
+    pub(crate) fn fail_next_copy(&self, rank: usize) {
+        let sum = self
+            .pair
+            .as_ref()
+            .and_then(|p| p.upgrade())
+            .expect("a pair");
+        sum.fail_copy[rank].store(true, Ordering::Release);
     }
 
     /// `--pipeline-mtp-split` (#765): what the decoding groups' rounds measured so far and the
@@ -12277,7 +12320,9 @@ impl Worker {
     /// those chats there too, off the kept blocks, as far as the tail's free blocks and the
     /// host `budget` go. A long chat fills the kept blocks before it reaches the tail; left
     /// there, the next short request evicted all of it for a few blocks, and the chat's next turn
-    /// read everything again (#1451). Resuming it maps the tail either way. Not under the
+    /// read everything again (#1451). Under `--tp 2` every rank copies the blocks (#1472); when one
+    /// cannot, the chat stays where it is on all of them, and the copies made are on free blocks
+    /// that the shrink after this takes back. Resuming it maps the tail either way. Not under the
     /// bounded host tier, which maps the tail rather than evict.
     fn kv_move_to_tail(&mut self, keep: u32, budget: usize) {
         let (Some(radix), Some(lend)) = (&mut self.radix, &self.kv_lend) else {

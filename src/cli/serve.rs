@@ -1991,7 +1991,8 @@ struct EngineArgs {
     #[arg(long, value_enum, default_value_t = SpecArg::None)]
     spec: SpecArg,
     /// Model engine: max draft tokens per sequence and step (with `--spec`; default: 2 for
-    /// qwen4exp, 8 on an integrated GPU such as the GB10; 8 for qwen35 MTP on an integrated GPU;
+    /// qwen4exp, 8 on an integrated GPU such as the GB10, 4 for its MTP head with --tp 2 over two
+    /// GPUs without peer access; 8 for qwen35 MTP on an integrated GPU;
     /// 8 for Gemma 4; 4 for other models).
     #[arg(long)]
     spec_k: Option<usize>,

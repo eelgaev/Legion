@@ -9,8 +9,9 @@
 
 use std::sync::{Arc, Mutex};
 
+pub(super) mod pool;
+
 use super::{DeviceChoice, LmConfig, LmEngine, LoadError};
-use crate::ggml::BufferType;
 use crate::model::core::pair::sum::{PairSum, SLOT_BYTES};
 use crate::model::core::{Attention, Executor};
 use crate::node::local::{LocalLink, LocalServe, local_link};
@@ -30,10 +31,18 @@ pub struct TpPairRank {
     pub group: u64,
     /// `--tp-prefill experts`: where each rank's halves of the experts are.
     pub(super) halves: Halves,
+    /// Where the ranks agree on their KV pools' size.
+    pub(super) pool: pool::PoolSize,
     ends: Arc<Mutex<Ends>>,
     /// The n-gram table both ranks read, once one of them has opened it.
     pub(super) table: Arc<Mutex<Option<SharedTable>>>,
 }
+
+/// A lookup table in host memory and what the load says of it: one copy serves both ranks.
+pub(super) type SharedTable = (
+    Arc<crate::residency::lookup_table::LookupTable>,
+    super::report::NgramPlacement,
+);
 
 /// Where each rank's halves of the routed experts are, told by each once it has loaded
 /// (`--tp-prefill experts`, [`crate::residency::whole`]). They stay there as long as steps run: the
@@ -61,12 +70,6 @@ impl Halves {
         Ok(())
     }
 }
-
-/// A lookup table in host memory and what the load says of it: one copy serves both ranks.
-pub(super) type SharedTable = (
-    Arc<crate::residency::lookup_table::LookupTable>,
-    super::report::NgramPlacement,
-);
 
 /// The two ends of the ranks' control link, until each rank's load takes its own.
 #[derive(Default)]
@@ -104,6 +107,7 @@ impl TpPairRank {
             rank1: None,
         }));
         let halves = Halves::default();
+        let pool = pool::PoolSize::default();
         let group = super::host_tier::new_group();
         let table = Arc::new(Mutex::new(None));
         [0, 1].map(|rank| Self {
@@ -112,6 +116,7 @@ impl TpPairRank {
             sum: sum.clone(),
             group,
             halves: halves.clone(),
+            pool: pool.clone(),
             ends: ends.clone(),
             table: table.clone(),
         })
@@ -369,10 +374,13 @@ pub(super) fn load(cfg: LmConfig) -> Result<LmEngine, LoadError> {
     );
     let rank0 = cfg0.tp_pair.clone().expect("rank 0");
     let guard = AbortOnPanic(rank0.sum.clone());
+    let _loading = rank0.pool.loading(0);
+    let loading1 = rank0.pool.loading(1);
     let rank1 = std::thread::Builder::new()
         .name("legion-tp-rank1".into())
         .spawn(move || {
             let guard = guard;
+            let _loading = loading1;
             // Returns once rank 0 stops (or rank 1 cannot load: rank 0's load then fails at
             // its hello).
             if let Err(e) = LmEngine::load(cfg1) {
