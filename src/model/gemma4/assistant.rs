@@ -210,7 +210,7 @@ impl Model {
          -> Result<(Tensor<'a>, Tensor<'a>), ModelError> {
             let w = self.aw(name)?;
             if meta_ops::takes_norm_add(t, w, res) && meta_ops::takes_norm_add_norm(t, s, w2) {
-                return Ok(meta_ops::norm_add_norm(ctx, t, w, res, s, w2, eps));
+                return Ok(meta_ops::norm_add_norm(ctx, t, w, res, s, w2, (eps, eps)));
             }
             let r = ctx.add(ctx.mul(ctx.rms_norm(t, eps), w), res);
             let r = s.map_or(r, |s| ctx.mul(r, s));

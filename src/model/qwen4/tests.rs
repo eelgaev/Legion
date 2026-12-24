@@ -218,6 +218,30 @@ fn step_pools_listed_pads_many_sequences_coarser() {
     }
 }
 
+/// The shapes a full batch's verify steps go through over 256 tokens a sequence at 1-6 drafts (#1467):
+/// many more than the 32 graphs kept at 64 pools, a few at 64 steps.
+#[test]
+fn a_full_batch_settles_on_a_few_listings_at_64_steps() {
+    let tokens = [0u32; 7];
+    let shapes = |n_seqs: usize, steps: usize| {
+        let mut seen = std::collections::HashSet::new();
+        for n_tok in 2..=7 {
+            for n_past in 200..456 {
+                let g = pool_group(&tokens[..n_tok], n_seqs, n_past);
+                seen.insert((n_tok, step_pools_listed(&g, 4, steps)));
+            }
+        }
+        seen.len()
+    };
+    assert!(shapes(16, 0) > 3 * 32, "{}", shapes(16, 0));
+    assert!(shapes(16, 64) <= 12, "{}", shapes(16, 64));
+    assert!(
+        shapes(4, 64) <= 12 && shapes(4, 0) >= 24,
+        "{}",
+        shapes(4, 64)
+    );
+}
+
 /// One sequence's decode and verify steps list whole paddings (#1467), so their shape lasts; prompt
 /// chunks and several sequences list what they did.
 #[test]
