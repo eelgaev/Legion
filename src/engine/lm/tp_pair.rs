@@ -300,11 +300,15 @@ pub(super) fn load(cfg: LmConfig) -> Result<LmEngine, LoadError> {
     let rank1 = std::thread::Builder::new()
         .name("legion-tp-rank1".into())
         .spawn(move || {
-            let _guard = guard;
+            let guard = guard;
             // Returns once rank 0 stops (or rank 1 cannot load: rank 0's load then fails at
             // its hello).
             if let Err(e) = LmEngine::load(cfg1) {
-                tracing::warn!(error = %e, "--tp-per-gpu: rank 1 stopped");
+                if !guard.0.failed() && e.to_string().ends_with(super::tp_node::LEAD_STOPPED) {
+                    tracing::info!("--tp-per-gpu: rank 1 stopped with rank 0");
+                } else {
+                    tracing::warn!(error = %e, "--tp-per-gpu: rank 1 stopped");
+                }
             }
         })
         .map_err(err)?;

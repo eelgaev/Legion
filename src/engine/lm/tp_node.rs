@@ -181,6 +181,9 @@ impl Start {
     }
 }
 
+/// How [`follow`]'s answer ends on a pair's rank 1 when the server stops.
+pub(super) const LEAD_STOPPED: &str = "rank 0 stopped";
+
 fn device(e: impl std::fmt::Display) -> LoadError {
     LoadError::Device(format!("tensor parallelism over machines: {e}"))
 }
@@ -676,7 +679,7 @@ pub(super) fn follow(
                 }
                 answer.unwrap_or_else(Reply::Error)
             });
-            return device(format!("--tp-per-gpu: rank {rank}: rank 0 stopped"));
+            return device(format!("--tp-per-gpu: rank {rank}: {LEAD_STOPPED}"));
         }
     };
     let Some(mut control) = control else {
