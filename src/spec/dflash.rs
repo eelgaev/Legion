@@ -156,6 +156,10 @@ pub struct DflashOptions {
     /// set by the engine on one integrated GPU (#1373), where the head is the biggest read of a
     /// draft pass; else `auto` means `model`.
     pub auto_q4_head: bool,
+    /// The copy of the target's token embeddings stays in pinned host memory, where a pass reads
+    /// its tokens' rows (1.27 GB of VRAM on Flash-Next, #1467). Only for a target with an output
+    /// head of its own: a tied one reads every row of it.
+    pub embd_host: bool,
     /// DFlash 2: the batched draft pass attends every sequence in one flash attention per
     /// layer, over caches that share one pool (`--spec-draft-batched-attn`).
     pub batched_attn: bool,
@@ -233,6 +237,7 @@ impl Default for DflashOptions {
             one_pass: false,
             tp: None,
             reserve_caches: false,
+            embd_host: false,
         }
     }
 }
@@ -471,6 +476,9 @@ impl DflashDrafter {
         backend.set_threads(target.threads.clamp(1, 8));
         backend.set_use_ref(target.use_ref);
         let buft = backend.buffer_type();
+        let embd_buft = (opts.embd_host.then(|| backend.device().host_buffer_type()))
+            .flatten()
+            .unwrap_or(buft);
         if opts.weights == crate::spec::DraftWeights::Q4 && matches!(source, Source::Gguf(_)) {
             tracing::warn!(
                 "--spec-draft-weights q4 applies to Hugging Face checkpoints: the GGUF drafter \
@@ -523,7 +531,7 @@ impl DflashDrafter {
                         // An NVFP4 table's per-tensor scale.
                         ("token_embd.scale", "target.token_embd.scale"),
                     ],
-                    buft,
+                    embd_buft,
                 )?);
             }
             let pick = match list {
@@ -542,17 +550,22 @@ impl DflashDrafter {
                 conv = opts.draft_conv;
             }
         } else if !own("token_embd.weight") || !own("output.weight") {
-            store.extend(load_from_gguf(
-                &target.model,
-                &[
-                    ("token_embd.weight", "target.token_embd.weight"),
-                    ("token_embd.scale", "target.token_embd.scale"),
-                    ("output.weight", "target.output.weight"),
-                    // An NVFP4 head's per-tensor scale.
-                    ("output.scale", "target.output.scale"),
-                ],
-                buft,
-            )?);
+            let embeddings = [
+                ("token_embd.weight", "target.token_embd.weight"),
+                ("token_embd.scale", "target.token_embd.scale"),
+            ];
+            let head = [
+                ("output.weight", "target.output.weight"),
+                // An NVFP4 head's per-tensor scale.
+                ("output.scale", "target.output.scale"),
+            ];
+            if opts.embd_host {
+                store.extend(load_from_gguf(&target.model, &embeddings, embd_buft)?);
+                store.extend(load_from_gguf(&target.model, &head, buft)?);
+            } else {
+                let both = [embeddings, head].concat();
+                store.extend(load_from_gguf(&target.model, &both, buft)?);
+            }
         }
         // DFlash 2's selector codebooks stay on the host.
         let codebooks = match &cfg.v2 {

@@ -43,6 +43,13 @@ pub(crate) const PURE: &[&str] = &[
     "hc_inject_mv",
     // A Basalt pack's one-token mixer from its FP8 rows (#1392): two kernels on the stream.
     "hc_pack8",
+    // The mixer of decode and verify steps on its FP8 copies (`--hc-fp8`, #1375): two kernels, the
+    // step's token count picking them. Left out (until #1467), each of a Flash-Next step's 97
+    // mixers cut its capture: ~98 small captures a step, and each new verify shape
+    // instantiated all of them.
+    "hc_fp8_mix",
+    // The MTP head's block-scaled FP8 experts: one kernel, its grid from the node's shape.
+    "fp8_block_mmid",
     // One-token Q8_0 mixer matvecs on a GB10 (#1228): one kernel each, picked by the node's
     // shapes and parameters. Left out, each cut a decode step's capture (C=1 3% slower).
     "hc_mv1_down",

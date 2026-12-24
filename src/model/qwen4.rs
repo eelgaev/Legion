@@ -599,6 +599,26 @@ pub(crate) fn step_pools_listed(g: &Group<'_>, kpool: usize, steps: usize) -> us
     (real + 1).div_ceil(pad).max(1) * pad
 }
 
+/// Pools one sequence's decode and verify steps list a multiple of ([`set_one_seq_pool_pad`]); 0: as
+/// [`step_pools_listed`].
+static ONE_SEQ_POOL_PAD: AtomicUsize = AtomicUsize::new(0);
+
+/// Pads the pools that decode and verify steps of one sequence list to a multiple of `pools` in graphs
+/// built from now on (#1467; 0: off), so that their graphs last longer as the context grows. The
+/// padding is masked ([`step_pools_listed`]): the same bits.
+pub fn set_one_seq_pool_pad(pools: usize) {
+    ONE_SEQ_POOL_PAD.store(pools, Ordering::Relaxed);
+}
+
+/// `listed` pools of `g` padded to a multiple of `pad` where `g` is one sequence's decode or verify step.
+pub(crate) fn one_seq_pools(g: &Group<'_>, listed: usize, pad: usize) -> usize {
+    let one = g.seqs.len() == 1 && (g.verify || g.seqs[0].tokens.len() == 1);
+    if pad == 0 || listed == 0 || !one {
+        return listed;
+    }
+    listed.next_multiple_of(pad)
+}
+
 /// [`Qwen4Params::group_depth`] for passes of `pass_r` positions: the passes of `pass_r` the
 /// prompt attention of `g` needs at its deepest position (at least 1), 0 for a group of at most
 /// [`qsa_attn::DECODE_TOKENS`] tokens (decode and verify kernels) or with the passes off.
@@ -2210,9 +2230,21 @@ impl Model {
         out
     }
 
-    /// Layer `il`'s weights of `names` that the checkpoint has.
+    /// Layer `il`'s weights of `names` that the checkpoint has, each as a small step's kernels read
+    /// it: a mixer's FP8 copy (`--hc-fp8`) and the router's BF16 one in place of the weight, which
+    /// nothing reads then (#1467).
     fn read_ahead_named(&self, il: usize, names: &[&str]) -> Vec<Tensor<'_>> {
-        names.iter().filter_map(|n| self.lw(il, n).ok()).collect()
+        let read = |n: &&str| {
+            let w = self.lw(il, n).ok()?;
+            if let Some((codes, _)) = self.mixer_twin(&format!("blk.{il}.{n}")) {
+                return Some(codes);
+            }
+            if *n == "ffn_gate_inp.weight" {
+                return Some(self.router_bf16(il, w).unwrap_or(w));
+            }
+            Some(w)
+        };
+        names.iter().filter_map(read).collect()
     }
 
     /// Layer `il`'s attention mixer and input projections (the read-ahead's next-layer part).
@@ -2499,8 +2531,11 @@ impl Model {
 
     /// Reads the per-layer n-gram table's rows through `table` (opened on
     /// [`Self::ngram_table_info`]) instead of the weights' host memory.
-    pub fn set_ngram_table(&mut self, table: crate::residency::lookup_table::LookupTable) {
-        self.ngram = Some(std::sync::Arc::new(table));
+    pub fn set_ngram_table(
+        &mut self,
+        table: impl Into<std::sync::Arc<crate::residency::lookup_table::LookupTable>>,
+    ) {
+        self.ngram = Some(table.into());
     }
 
     /// [`Self::ngram_table`], shared: tensor parallelism's rows connection reads it for the
@@ -3516,8 +3551,9 @@ impl Arch for Qwen4Params {
 
     fn group_pools(&self, g: &Group<'_>) -> (usize, usize) {
         let kpool = self.qsa.as_ref().map_or(0, |q| q.kpool);
+        let listed = step_pools_listed(g, kpool, STEP_POOL_STEPS.load(Ordering::Relaxed));
         (
-            step_pools_listed(g, kpool, STEP_POOL_STEPS.load(Ordering::Relaxed)),
+            one_seq_pools(g, listed, ONE_SEQ_POOL_PAD.load(Ordering::Relaxed)),
             step_pools_new(g, kpool),
         )
     }

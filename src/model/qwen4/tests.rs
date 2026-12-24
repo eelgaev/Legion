@@ -218,6 +218,31 @@ fn step_pools_listed_pads_many_sequences_coarser() {
     }
 }
 
+/// One sequence's decode and verify steps list whole paddings (#1467), so their shape lasts; prompt
+/// chunks and several sequences list what they did.
+#[test]
+fn one_seq_pools_pads_a_lone_sequences_steps() {
+    let (one, seven, chunk) = ([0u32; 1], [0u32; 7], [0u32; 600]);
+    for n_past in [0, 250, 8_000, 8_180, 8_300] {
+        let listed = |g: &Group<'_>| pools_listed(g, 4);
+        let mut decode = pool_group(&one, 1, n_past);
+        decode.verify = false;
+        let verify = pool_group(&seven, 1, n_past);
+        for g in [&decode, &verify] {
+            let n = one_seq_pools(g, listed(g), 2048);
+            assert!(n >= listed(g) && n.is_multiple_of(2048), "{n_past}: {n}");
+            assert_eq!(one_seq_pools(g, listed(g), 0), listed(g));
+        }
+        let mut prompt = pool_group(&chunk, 1, n_past);
+        prompt.verify = false;
+        let two = pool_group(&seven, 2, n_past);
+        for g in [&prompt, &two] {
+            assert_eq!(one_seq_pools(g, listed(g), 2048), listed(g));
+        }
+    }
+    assert_eq!(one_seq_pools(&pool_group(&one, 1, 9), 0, 2048), 0);
+}
+
 /// #836: a verify group of more than kpool tokens a sequence computes a fixed number of pool
 /// keys (its shape-only bound, at least what it completes), whatever its positions; other
 /// groups as [`pools_new`].
