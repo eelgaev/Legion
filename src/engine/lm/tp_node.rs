@@ -490,6 +490,7 @@ pub(super) fn lead(
     exec: &mut Executor,
     start: Start,
     n_blocks: usize,
+    kv: Option<&KvLend>,
 ) -> Result<RankHellos, LoadError> {
     let n_layer = exec.model().hp.n_layer;
     // Every rank's rings must hold rank 0's whole-image steps (#1217).
@@ -559,13 +560,11 @@ pub(super) fn lead(
                 return Err(device("--tp-per-gpu: rank 0 has no link"));
             };
             // Rank 1 answers once it has loaded (its load error is logged on its thread).
-            hello(
-                link.call(crate::node::tp_hello(
-                    2, 1, n_layer, n_blocks, image_step, dense,
-                )),
-                1,
-                &mut blocks,
-            )?;
+            let mut req = crate::node::tp_hello(2, 1, n_layer, n_blocks, image_step, dense);
+            if let Request::TpHello { lend, .. } = &mut req {
+                *lend = kv.map(KvLend::shape);
+            }
+            hello(link.call(req), 1, &mut blocks)?;
             exec.set_tp_lead(TpLead::pair(link, sum, rank1));
             2
         }
@@ -651,8 +650,22 @@ pub(super) fn follow(
                     &mut drafter,
                     &mut kv,
                 );
-                handle(&mut exec, req, mine, state, &ring_bufts, &Sums::Pair(&sum))
-                    .unwrap_or_else(Reply::Error)
+                // Rank 0 handles these errors and goes on: this rank changed nothing, or undoes
+                // it with rank 0. After any other its states or sums no longer match rank 0's.
+                let handled = matches!(
+                    &req,
+                    Request::TpKvGrow { .. }
+                        | Request::TpKvShrink { .. }
+                        | Request::EnableRingSaves { .. }
+                );
+                let answer = handle(&mut exec, req, mine, state, &ring_bufts, &Sums::Pair(&sum));
+                if let Err(e) = &answer
+                    && !handled
+                {
+                    tracing::error!(rank, error = %e, "tensor parallelism: this rank failed");
+                    sum.abort(format!("rank {rank}: {e}"));
+                }
+                answer.unwrap_or_else(Reply::Error)
             });
             return device(format!("--tp-per-gpu: rank {rank}: rank 0 stopped"));
         }
@@ -841,6 +854,25 @@ fn groups_of<'a>(
     from_wire_with(wire, |id| media.get(id))
 }
 
+/// Whether both ranks lent the same tail of their KV pools ([`KvLend::shape`]) or none did: each
+/// decides at its own load, and rank 0 alone hands out the blocks. One it takes for mapped
+/// would be a GPU fault here.
+fn check_lend(
+    rank0: Option<(usize, bool)>,
+    mine: Option<(usize, bool)>,
+    same_size: bool,
+) -> Result<(), String> {
+    if rank0 != mine {
+        return Err(KV_TAIL_DIFFERS.into());
+    }
+    if mine.is_some() && !same_size {
+        return Err(KV_TAIL_BLOCKS.into());
+    }
+    Ok(())
+}
+
+const KV_TAIL_DIFFERS: &str = "the ranks lend different tails of their KV pools to the expert \
+     cache (one GPU has less memory free?): --no-kv-vmm";
 const KV_TAIL_BLOCKS: &str = "the ranks' KV pools have different sizes, which the pool's tail \
      lent to the expert cache does not allow: --no-kv-vmm, or a smaller --kv-cache-tokens";
 const NO_KV_TAIL: &str = "rank 0 lends its KV pool's tail to the expert cache, this rank does not";
@@ -974,6 +1006,7 @@ fn handle(
             n_blocks,
             image_step,
             dense,
+            lend,
         } => {
             // With rank 0 and the other ranks, before anything else (#1133): rank 0 sent every
             // rank its hello first.
@@ -986,9 +1019,8 @@ fn handle(
             crate::node::check_tp_image_step(exec.kv_ring(), window, image_step as usize)?;
             exec.set_image_step(image_step as usize);
             let n = (*blocks).min(n_blocks as usize);
-            if kv.is_some() && n_blocks as usize != *blocks {
-                return Err(KV_TAIL_BLOCKS.into());
-            }
+            let same_size = n_blocks as usize == *blocks;
+            check_lend(lend, kv.as_ref().map(KvLend::shape), same_size)?;
             if n < *blocks {
                 exec.resize_kv(n).map_err(|e| e.to_string())?;
                 *blocks = n;

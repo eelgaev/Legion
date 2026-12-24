@@ -428,6 +428,13 @@ pub trait Engine: Send + Sync + 'static {
         None
     }
 
+    /// Why the engine can serve nothing any more until the process starts again (`--tp 2`: one of
+    /// the two GPUs failed); `None` while it can. The server then ends
+    /// ([`crate::server::serve`]).
+    fn stopped(&self) -> Option<String> {
+        None
+    }
+
     /// Validate/compile a format before generation, so HTTP errors retain their field name.
     fn check_response_format(
         &self,
