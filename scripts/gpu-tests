@@ -528,9 +528,11 @@ def main():
 
     top = target / "gpu-tests"
     top.mkdir(parents=True, exist_ok=True)
-    # A folder for each run: another may be going on other GPUs. The last ten stay.
+    # A folder for each run: another may be going on other GPUs. The last ten stay, and those of
+    # runs that are still going.
     for old in sorted(top.glob("run-*"))[:-9]:
-        shutil.rmtree(str(old), ignore_errors=True)
+        if not Path("/proc", old.name.rsplit("-", 1)[1]).exists():
+            shutil.rmtree(str(old), ignore_errors=True)
     logs = top / f"run-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
     logs.mkdir()
     notes = top / "last.json"  # what each test took here last time
