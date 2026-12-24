@@ -5,7 +5,7 @@ use crate::engine::tool_parser::{ToolParser, inkling, muse};
 use crate::gguf::{GgufFile, GgufWriter, Value};
 
 /// A byte-level vocabulary: `special` control tokens first, then plain ones.
-fn tokenizer(special: &[&str], plain: &[&str], pre: &str) -> Tokenizer {
+pub(super) fn tokenizer(special: &[&str], plain: &[&str], pre: &str) -> Tokenizer {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vocab.gguf");
     let tokens: Vec<&str> = special.iter().chain(plain).copied().collect();
@@ -40,7 +40,7 @@ fn id(tok: &Tokenizer, t: &str) -> u32 {
     tok.token_id(t).unwrap_or_else(|| panic!("no token {t:?}"))
 }
 
-fn text(tok: &Tokenizer, ids: &[u32]) -> String {
+pub(super) fn text(tok: &Tokenizer, ids: &[u32]) -> String {
     let bytes: Vec<u8> = ids
         .iter()
         .flat_map(|&t| tok.token_to_piece(t).to_vec())
@@ -412,7 +412,7 @@ fn the_effort_goes_to_the_templates_switch_or_becomes_a_budget() {
     let tpl = |src: &str| crate::chat_template::ChatTemplate::new(src, "", "").unwrap();
     assert_eq!(
         switch_of(&tpl("{% if enable_thinking %}<think>{% endif %}")),
-        Switch::Native
+        Switch::Native { turns_off: true }
     );
     assert!(matches!(
         switch_of(&tpl("{{ enable_thinking }}{{ reasoning_effort }}")),
@@ -473,7 +473,7 @@ fn render_effort(
         let on = !matches!(e, "none" | "minimal" | "off");
         kwargs.insert("enable_thinking".into(), on.into());
     }
-    effort_kwargs(&mut kwargs, effort.map(Into::into), switch)?;
+    effort_kwargs(&mut kwargs, effort.map(Into::into), false, switch)?;
     Ok(render_kwargs(tpl, &kwargs))
 }
 
@@ -617,7 +617,7 @@ fn templates_with_enable_thinking_only_get_no_effort() {
     for (name, bos, eos) in [("qwen3", "", "<|im_end|>"), ("gemma4", "<bos>", "<eos>")] {
         let (tpl, _) = fixture(name, bos, eos);
         let switch = switch_of(&tpl);
-        assert_eq!(switch, Switch::Native, "{name}");
+        assert_eq!(switch, Switch::Native { turns_off: true }, "{name}");
         // Every effort is only `enable_thinking`, as before.
         for effort in ["none", "minimal", "low", "medium", "high", "xhigh", "max"] {
             let mut thinking = Kwargs::new();
@@ -676,15 +676,15 @@ fn muse_takes_the_effort_as_its_strength() {
     .unwrap();
     let switch = switch_of(&tpl);
     let mut kwargs = Kwargs::new();
-    effort_kwargs(&mut kwargs, Some("medium".into()), &switch).unwrap();
+    effort_kwargs(&mut kwargs, Some("medium".into()), false, &switch).unwrap();
     assert_eq!(kwargs["reasoning_strength"], "medium");
     assert_eq!(kwargs["reasoning_effort"], "medium");
     let mut kwargs = Kwargs::new();
     kwargs.insert("reasoning_strength".into(), "low".into());
-    effort_kwargs(&mut kwargs, Some("high".into()), &switch).unwrap();
+    effort_kwargs(&mut kwargs, Some("high".into()), false, &switch).unwrap();
     assert_eq!(kwargs["reasoning_strength"], "low");
     let mut kwargs = Kwargs::new();
-    effort_kwargs(&mut kwargs, None, &switch).unwrap();
+    effort_kwargs(&mut kwargs, None, false, &switch).unwrap();
     assert!(kwargs.is_empty());
 }
 

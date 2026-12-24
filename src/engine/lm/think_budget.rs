@@ -108,6 +108,14 @@ impl Marks {
         (self.open, self.close)
     }
 
+    /// Whether what the budget writes ends in whitespace (Qwen's `\n\n` after `</think>`),
+    /// which would start the answer.
+    pub(super) fn ends_in_space(&self, tok: &Tokenizer) -> bool {
+        (self.inject.last()).is_some_and(|&t| {
+            (tok.token_to_piece(t).last()).is_some_and(|b| b.is_ascii_whitespace())
+        })
+    }
+
     /// The tokens the budget writes.
     #[cfg(test)]
     pub(super) fn inject(&self) -> &[u32] {
@@ -313,8 +321,8 @@ pub(super) enum Switch {
     /// NemoChonk, Muse Glimmer, Inkling-2, DeepSeek-V4.1.
     Template(Box<Caps>),
     /// It reads only `enable_thinking` (Qwen3.x, Gemma 4): the effort is the request's
-    /// `thinking`, on or off.
-    Native,
+    /// `thinking`, on or off. `turns_off`: `false` does change the prompt.
+    Native { turns_off: bool },
     /// None: the effort becomes a budget ([`effort_budget`]).
     None,
 }
@@ -324,8 +332,20 @@ impl Switch {
     pub(super) fn of(caps: Option<&Caps>) -> Self {
         match caps {
             Some(c) if c.supports_reasoning_effort => Self::Template(Box::new(c.clone())),
-            Some(c) if c.effort.reads_enable_thinking => Self::Native,
+            Some(c) if c.effort.reads_enable_thinking => Self::Native {
+                turns_off: c.effort.turns_off,
+            },
             _ => Self::None,
+        }
+    }
+
+    /// Whether the template has an off of its own. Without one, a request that says no
+    /// thinking ([`crate::engine::OFF_KWARG`]) gets a budget of 0.
+    pub(super) fn turns_off(&self) -> bool {
+        match self {
+            Self::Template(caps) => caps.effort.turns_off,
+            Self::Native { turns_off } => *turns_off,
+            Self::None => false,
         }
     }
 }
@@ -337,15 +357,29 @@ impl Switch {
 /// ([`crate::chat_template::caps::Effort::none_value`]); an effort the template raises on is an error, the
 /// request's 400. Other switches get nothing here: `enable_thinking` is the request's
 /// `thinking`, and a template without a switch gets a budget ([`effort_budget`]).
+///
+/// `off`: the request says no thinking ([`crate::engine::OFF_KWARG`]), however it said it, so an
+/// effort level sent beside it does not count: `enable_thinking: false` is enough for a template
+/// that switches on it, any other gets what `none` sends.
 pub(super) fn effort_kwargs(
     kwargs: &mut serde_json::Map<String, serde_json::Value>,
     effort: Option<serde_json::Value>,
+    off: bool,
     switch: &Switch,
 ) -> Result<(), String> {
-    let (Switch::Template(caps), Some(effort)) = (switch, effort) else {
+    let Switch::Template(caps) = switch else {
         return Ok(());
     };
     let e = &caps.effort;
+    let says_none = |v: &serde_json::Value| matches!(v.as_str(), Some("none" | "off"));
+    let effort = match effort {
+        effort if !off || effort.as_ref().is_some_and(says_none) => effort,
+        _ if e.switches => None,
+        _ => Some("none".into()),
+    };
+    let Some(effort) = effort else {
+        return Ok(());
+    };
     // The variables the template reads that the client's kwargs did not set.
     let keys: Vec<&str> = [
         (e.reads_effort, "reasoning_effort"),
@@ -387,8 +421,14 @@ pub(super) fn reasoning(switch: &Switch, caps: Option<&Caps>, marks: bool) -> Re
         name: name.into(),
         supported,
         maps_to: maps_to.map(Into::into),
+        by_engine: false,
     };
-    let off = |supported: bool| leaf("off", supported, None);
+    // The template's off, else the engine's where a budget can end the reasoning.
+    let by_engine = marks && !switch.turns_off();
+    let off = EffortLevel {
+        by_engine,
+        ..leaf("off", by_engine || switch.turns_off(), None)
+    };
     match switch {
         Switch::Template(caps) => {
             let e = &caps.effort;
@@ -403,7 +443,7 @@ pub(super) fn reasoning(switch: &Switch, caps: Option<&Caps>, marks: bool) -> Re
                     levels.push(of(extra));
                 }
             }
-            levels.push(off(e.turns_off));
+            levels.push(off);
             Reasoning {
                 thinking: marks,
                 effort: !caps.reasoning_effort_levels.is_empty(),
@@ -412,10 +452,10 @@ pub(super) fn reasoning(switch: &Switch, caps: Option<&Caps>, marks: bool) -> Re
             }
         }
         // Every level is only thinking on.
-        Switch::Native => {
+        Switch::Native { .. } => {
             let e = caps.map(|c| &c.effort);
             let mut levels: Vec<_> = LEVELS.into_iter().map(|l| leaf(l, false, None)).collect();
-            levels.push(off(e.is_some_and(|e| e.turns_off)));
+            levels.push(off);
             Reasoning {
                 thinking: marks,
                 effort: false,
@@ -435,7 +475,7 @@ pub(super) fn reasoning(switch: &Switch, caps: Option<&Caps>, marks: bool) -> Re
                 })
                 .collect();
             levels.push(leaf("minimal", true, None));
-            levels.push(off(true));
+            levels.push(off);
             Reasoning {
                 thinking: true,
                 effort: true,
@@ -460,5 +500,7 @@ pub(super) fn effort_budget(effort: &str) -> Option<u32> {
     }
 }
 
+#[cfg(test)]
+mod off_tests;
 #[cfg(test)]
 mod tests;

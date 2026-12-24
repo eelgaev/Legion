@@ -503,6 +503,9 @@ pub struct Model {
     /// Per drafting sequence, the head also scores this many of the tokens its conversation
     /// used that [`Self::draft_ids`] lacks (`--spec-draft-vocab-conv`, #1394; 0: none).
     draft_conv: usize,
+    /// The layers a draft model reads and whether as the mean of their residual streams
+    /// ([`Self::set_draft_taps`]; hyper-connection models): empty, none.
+    draft_taps: (Vec<usize>, bool),
     /// Where the per-layer n-gram table's rows come from when it is read through a store
     /// ([`crate::residency::lookup_table`]: RAM, page cache or direct SSD reads); `None`: from
     /// the weights' own host memory.
@@ -1864,6 +1867,7 @@ impl Model {
             draft_head: None,
             draft_ids: None,
             draft_conv: 0,
+            draft_taps: (Vec::new(), false),
             ngram: None,
             ple_late: Default::default(),
             ple_ahead: Default::default(),
@@ -1923,6 +1927,7 @@ impl Model {
             draft_head: None,
             draft_ids: None,
             draft_conv: 0,
+            draft_taps: (Vec::new(), false),
             ngram: None,
             ple_late: Default::default(),
             ple_ahead: Default::default(),
@@ -2085,6 +2090,11 @@ impl Model {
         }
     }
 
+    /// This model's rank (0 or 1) in a pair of GPUs ([`Self::set_tp_pair`]); `None` without.
+    pub(crate) fn tp_rank(&self) -> Option<usize> {
+        self.tp_pair.as_ref().map(|(_, rank)| *rank)
+    }
+
     /// Whether this model is one rank's share and sums its partial outputs
     /// ([`Self::set_tp_comm`], [`Self::set_tp_pair`]).
     pub(crate) fn tp_active(&self) -> bool {
@@ -2210,6 +2220,26 @@ impl Model {
     /// (`Executor::set_mtp_conv`).
     pub fn set_draft_conv(&mut self, n: usize) {
         self.draft_conv = n;
+    }
+
+    /// A draft model captures `layers` ([`Executor::capture_hidden`]): with `stream_mean` the
+    /// mean over the residual streams of each layer's completed output, otherwise the
+    /// architecture's own read (qwen4exp: the next layer's block input). Every rank of
+    /// `--tp-rank` must set the same, also one that captures nothing: a tap of the last layer
+    /// makes that layer run on every row, and under `--tp-seq-par` each rank holds only its
+    /// tokens' streams, which all of them gather.
+    pub fn set_draft_taps(&mut self, layers: Vec<usize>, stream_mean: bool) {
+        self.draft_taps = (layers, stream_mean);
+    }
+
+    /// The layers of [`Self::set_draft_taps`].
+    pub(crate) fn draft_taps(&self) -> &[usize] {
+        &self.draft_taps.0
+    }
+
+    /// Whether a draft model reads layer `il` as its streams' mean ([`Self::set_draft_taps`]).
+    pub(crate) fn mean_tap(&self, il: usize) -> bool {
+        self.draft_taps.1 && self.draft_taps.0.contains(&il)
     }
 
     /// The rows per sequence set by [`Self::set_draft_conv`], once the head drafts over a copy
@@ -2371,10 +2401,26 @@ impl Model {
     }
 
     /// Which steps read the dense projections' FP8 copies (`--dense-fp8`, [`dense_twins`]): 0
-    /// none, 1 decode and verify steps, 3 prompt steps too. The ranks of tensor parallelism
-    /// over machines check that they agree (#1183).
+    /// none, 1 decode and verify steps, 3 prompt steps too.
     pub fn dense_fp8_mode(&self) -> u32 {
         self.dense_twins.mode()
+    }
+
+    /// The FP8 copies this rank's steps read: [`Self::dense_fp8_mode`], 4 more with the mixers'
+    /// (`--hc-fp8`) and 8 with the output head's (`--head-fp8`). The ranks of tensor parallelism
+    /// over machines check that they agree (#1183).
+    pub fn fp8_copies(&self) -> u32 {
+        let has = |name: &str| {
+            let (codes, _) = crate::hf::dense_fp8::copy_names(name);
+            self.weights.get(&codes).is_some()
+        };
+        let mixers = if has("output_hc_up.weight") { 4 } else { 0 };
+        let head = if has(crate::hf::dense_fp8::HEAD) {
+            8
+        } else {
+            0
+        };
+        self.dense_fp8_mode() | mixers | head
     }
 
     /// `--head-fp8` (#1375): the output head's FP8 copy (I8 codes `[k, n_vocab]`, F32 row
@@ -4381,7 +4427,7 @@ impl Model {
                     let half = shape.first().map_or(0, |g| g.head_half);
                     // `--head-fp8` (#1375): the head's FP8 copy in the steps that read the
                     // dense projections' copies.
-                    let twin = if half == 0 && head == crate::hf::dense_fp8::HEAD {
+                    let twin = if head == crate::hf::dense_fp8::HEAD {
                         self.head_twin()
                     } else {
                         None
@@ -4392,9 +4438,18 @@ impl Model {
                         // among them.
                         _ if half != 0 => {
                             let (off, rows) = head_split::range(w.ne()[1] as usize, half);
-                            let nb1 = w.nb()[1];
-                            let part = ctx.view_2d(w, [w.ne()[0], rows as i64], nb1, off * nb1);
-                            let logits = self.linear.mul_mat(ctx, head, part, None, None, x)?;
+                            let part = |w: Tensor<'a>| {
+                                let nb1 = w.nb()[1];
+                                ctx.view_2d(w, [w.ne()[0], rows as i64], nb1, off * nb1)
+                            };
+                            let logits = match twin {
+                                Some((codes, scale)) => {
+                                    let scale =
+                                        ctx.view_2d(scale, [rows as i64, 1], rows * 4, off * 4);
+                                    crate::model::fp8::mul_mat(ctx, part(codes), x, Some(scale))
+                                }
+                                None => self.linear.mul_mat(ctx, head, part(w), None, None, x)?,
+                            };
                             let logits = arch.logits(ctx, logits);
                             let best = crate::model::cluster_select::argmax_best(ctx, logits);
                             (logits, best)
@@ -4856,14 +4911,17 @@ impl Model {
             // value heads fill the GPU (#1375: Qwen3.8-Flash-Next's 48 on a GB10's 48 SMs, GDN
             // per 8K prompt 206 -> 162 ms). Not where a `--dense-fp8-prompt` GEMM reads qkv or
             // the norm (the qkv GEMM's conv epilogue and the norm's FP8 codes are the unfolded
-            // nodes').
+            // nodes'), except on a tensor parallel rank: it gets neither of those two (the
+            // epilogue is not for its GEMMs, and its few heads run the value slices, which make
+            // no norm), and its heads leave SMs idle for `gdn_pipe` (#1456).
             if let Some(w) = gn_w
                 && conv_norm
                 && nt == n
                 && ns == 1
                 && sh.captures.is_empty()
-                && !self.twin_prompt_reads(il, "attn_qkv.weight", h)
-                && !self.twin_prompt_reads(il, "ssm_out.weight", qkv)
+                && (self.tp_on()
+                    || !self.twin_prompt_reads(il, "attn_qkv.weight", h)
+                        && !self.twin_prompt_reads(il, "ssm_out.weight", qkv))
             {
                 let es = qkv.element_size();
                 let row = qkv_dim as usize * es;

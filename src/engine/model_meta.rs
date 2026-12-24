@@ -48,6 +48,9 @@ pub struct ControlVector {
     pub default: String,
     /// The first and last layer it applies to.
     pub layers: [usize; 2],
+    /// It is part of the weights (`--control-vector-override`): no request can turn it off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fixed: bool,
 }
 
 /// What a model's reasoning takes (#1421), from its chat format and its template's probe.
@@ -72,6 +75,8 @@ pub struct EffortLevel {
     pub supported: bool,
     /// It renders like this other level.
     pub maps_to: Option<String>,
+    /// `off` on a template without one: the engine closes the reasoning as soon as it opens.
+    pub by_engine: bool,
 }
 
 impl ModelMeta {

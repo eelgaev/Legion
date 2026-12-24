@@ -13,6 +13,12 @@ fn steady(m: &mut DepthModel, rows: usize, ms: f64) {
     m.record_step(rows, ms);
 }
 
+/// A block drafter's model without the first widths it times in each context ([`BLOCK_FIRST`]).
+fn past_first(mut m: DepthModel) -> DepthModel {
+    m.times_first = false;
+    m
+}
+
 #[test]
 fn unmeasured_rows_are_interpolated_or_held() {
     let mut m = DepthModel::new(false);
@@ -105,7 +111,7 @@ fn a_head_that_takes_in_pays_a_pass_at_depth_zero() {
 
 #[test]
 fn a_block_drafter_pays_one_pass_at_every_depth() {
-    let mut m = DepthModel::block();
+    let mut m = past_first(DepthModel::block());
     for r in 1..=8 {
         steady(&mut m, r, 80.0 + r as f64);
     }
@@ -115,6 +121,17 @@ fn a_block_drafter_pays_one_pass_at_every_depth() {
         let want = geometric_gain(0.7, k) as f64 / (80.0 + (1 + k) as f64 + 12.0);
         assert!((t - want).abs() < 1e-9, "k {k}: {t} vs {want}");
     }
+    // A round that drafts nothing only takes in, once one was timed.
+    m.record_take_in(1, 2.0);
+    let idle = m.throughput(&geo(0.7, 7), 0).unwrap();
+    assert!((idle - 1.0 / 83.0).abs() < 1e-9, "{idle}");
+    // Also where it takes longer than a pass.
+    let mut dear = past_first(DepthModel::block());
+    steady(&mut dear, 1, 80.0);
+    dear.record_passes(1, 1, 8.0);
+    dear.record_take_in(1, 15.0);
+    let idle = dear.throughput(&geo(0.7, 7), 0).unwrap();
+    assert!((idle - 1.0 / 95.0).abs() < 1e-9, "{idle}");
     // A flat verify step: as deep as allowed, where a head paying per draft stays shallower.
     let mut per_pass = DepthModel::new(true);
     for r in 1..=8 {
@@ -128,7 +145,7 @@ fn a_block_drafter_pays_one_pass_at_every_depth() {
 
 #[test]
 fn a_holding_block_drafter_pays_no_pass_at_depth_zero() {
-    let mut m = DepthModel::block_holding();
+    let mut m = past_first(DepthModel::block_holding());
     for r in 1..=8 {
         m.record_step(r, 80.0 + r as f64);
     }
@@ -735,7 +752,7 @@ fn run_then_switch(m: &mut DepthModel) {
 
 #[test]
 fn a_block_drafter_prices_a_shape_from_its_steady_steps() {
-    let mut m = DepthModel::block();
+    let mut m = past_first(DepthModel::block());
     run_then_switch(&mut m);
     assert!((m.step_ms(8).unwrap() - 36.8).abs() < 1e-9);
     assert!((m.switch_ms(8) - 3.2).abs() < 1e-9);
@@ -767,7 +784,7 @@ fn a_block_drafter_climbs_past_dear_switch_steps() {
     // One sequence whose chain holds deep: depth 7 pays at its steady price (36.8 ms against
     // 36.0 at depth 6), even with its switch cost, but not at the 40 ms its probes took.
     let gains = geo(0.9, 7);
-    let mut m = DepthModel::block();
+    let mut m = past_first(DepthModel::block());
     run_then_switch(&mut m);
     for _ in 0..40 {
         m.record_step(7, 36.0);
@@ -783,7 +800,7 @@ fn a_block_drafter_climbs_past_dear_switch_steps() {
 /// At depth 6 (7 rows, 36 ms steady) with depth 3 (4 rows, 32.5 ms steady) slightly better by
 /// its steady price; with `switch` its first step after another shape took 8 ms more.
 fn shallow_cheaper(switch: bool) -> (DepthModel, Vec<Vec<f32>>) {
-    let mut m = DepthModel::block();
+    let mut m = past_first(DepthModel::block());
     for _ in 0..4 {
         m.record_step(4, 32.5);
     }
@@ -820,7 +837,7 @@ fn a_block_drafters_probe_runs_two_steps() {
     // A flat verify step: the policy settles at 7, and its probes (6, every PROBE_EVERY
     // choices) run twice, the second a steady step of the probed shape.
     let price = |k: usize| 80.0 + (1 + k) as f64;
-    let mut m = DepthModel::block();
+    let mut m = past_first(DepthModel::block());
     for r in 1..=8 {
         steady(&mut m, r, 80.0 + r as f64);
     }
@@ -853,7 +870,7 @@ fn a_block_drafters_probe_runs_two_steps() {
 #[test]
 fn a_block_drafter_climbs_on_a_smaller_margin_than_it_drops() {
     let at = |cur: usize| {
-        let mut m = DepthModel::block();
+        let mut m = past_first(DepthModel::block());
         steady(&mut m, 7, 36.0);
         steady(&mut m, 8, 36.0);
         m.record_passes(1, 1, 4.7);
@@ -1518,13 +1535,13 @@ fn chance_bins_follow_basalt_edges_and_start_at_the_stated_chance() {
 
 #[test]
 fn block_window_takes_everything_before_any_step() {
-    let m = DepthModel::block();
+    let m = past_first(DepthModel::block());
     assert_eq!(m.block_window(&[0.1, 0.1, 0.1]), 3);
 }
 
 #[test]
 fn block_window_verifies_sure_drafts_whole_and_cuts_unsure_ones() {
-    let mut m = DepthModel::block();
+    let mut m = past_first(DepthModel::block());
     // A step costs 30 ms plus 1 ms a row.
     for rows in [1, 2, 4, 8, 16] {
         steady(&mut m, rows, 29.0 + rows as f64);
@@ -1542,7 +1559,7 @@ fn block_window_verifies_sure_drafts_whole_and_cuts_unsure_ones() {
 
 #[test]
 fn block_window_follows_measured_acceptance() {
-    let mut m = DepthModel::block();
+    let mut m = past_first(DepthModel::block());
     for rows in [1, 2, 4, 8, 16] {
         steady(&mut m, rows, 29.0 + rows as f64);
     }
@@ -1580,7 +1597,7 @@ fn window_price_interpolates_extends_and_scales_trusted_counts() {
 
 #[test]
 fn block_window_does_not_price_a_count_at_its_graph_building_step() {
-    let mut m = DepthModel::block();
+    let mut m = past_first(DepthModel::block());
     // A run of 2-row and 8-row steps; 3- to 7-row ones stepped once each, dear (their graphs
     // were built then).
     lone_steady(&mut m, 2, 20.0);
@@ -1599,7 +1616,7 @@ fn block_window_does_not_price_a_count_at_its_graph_building_step() {
 
 #[test]
 fn block_window_probes_a_count_not_measured_yet() {
-    let mut m = DepthModel::block();
+    let mut m = past_first(DepthModel::block());
     // Rows so dear that no draft pays, on the line of 1 and 3 rows...
     lone_steady(&mut m, 1, 10.0);
     lone_steady(&mut m, 3, 40.0);
@@ -1613,7 +1630,7 @@ fn block_window_probes_a_count_not_measured_yet() {
 
 #[test]
 fn block_window_probes_a_count_only_another_context_measured() {
-    let mut m = DepthModel::block();
+    let mut m = past_first(DepthModel::block());
     // A short context stepped 2 rows; the active one only 1 and 3, where 2 rows are a guess.
     m.set_context(500);
     lone_steady(&mut m, 2, 25.0);
@@ -1628,7 +1645,7 @@ fn block_window_probes_a_count_only_another_context_measured() {
 
 #[test]
 fn block_window_prices_rows_from_lone_steps_only() {
-    let mut m = DepthModel::block();
+    let mut m = past_first(DepthModel::block());
     // One sequence: 2 rows 20 ms, 8 rows 26 ms; sure drafts are verified whole.
     lone_steady(&mut m, 2, 20.0);
     lone_steady(&mut m, 8, 26.0);
@@ -1656,7 +1673,7 @@ fn lone_steady(m: &mut DepthModel, rows: usize, ms: f64) {
 
 #[test]
 fn block_chances_skip_drafts_after_an_accepted_stop() {
-    let mut m = DepthModel::block();
+    let mut m = past_first(DepthModel::block());
     for rows in [1, 2, 4, 8, 16] {
         steady(&mut m, rows, 29.0 + rows as f64);
     }
@@ -1667,4 +1684,251 @@ fn block_chances_skip_drafts_after_an_accepted_stop() {
         m.record_drafts_judged(3, 3, 2, &[0.92, 0.92, 0.92], 2);
     }
     assert!(m.block_window(&stated) >= before);
+}
+
+/// Runs `steps` rounds of one sequence under a block policy: `cost(rows)` ms a verify step,
+/// round `i`'s chain accepted through `accept[(7 i + i / 10) % len]` drafts at most. Returns the widths.
+fn rounds(
+    m: &mut DepthModel,
+    seq: &mut AdaptiveState,
+    steps: usize,
+    accept: &[usize],
+    cost: impl Fn(usize) -> f64,
+) -> Vec<usize> {
+    (0..steps)
+        .map(|i| {
+            let gains = vec![(0..=15).map(|k| seq.gain(k)).collect()];
+            let k = m.choose(&gains, 15);
+            m.record_step(1 + k, cost(1 + k));
+            m.record_passes(1, 1, 8.0);
+            let ok = accept[(i * 7 + i / 10) % accept.len()].min(k);
+            seq.record_chain(k, k, ok);
+            m.record_drafts(k, k, &[], ok);
+            k
+        })
+        .collect()
+}
+
+/// #1436: a short chat whose drafts mostly hold takes the width up; the next chat, at ~9.5K
+/// tokens (another context bucket), keeps about two tokens a round. On V100s, where every row
+/// costs, the width drops to what pays. The new bucket had timed no narrower step, so each was
+/// priced as dear as the widest one it had, and the width crept down a probe at a time: 12.2 on
+/// average here, 27 tok/s for 43.
+#[test]
+fn a_block_drafter_narrows_in_a_new_context_where_rows_cost() {
+    let mut m = past_first(DepthModel::block_holding());
+    let short = |rows: usize| 26.0 + 2.6 * (rows - 1) as f64;
+    let ok = [15, 8, 15, 4];
+    let wide = rounds(&mut m, &mut AdaptiveState::default(), 150, &ok, short);
+    assert!(*wide.last().unwrap() >= 12, "{wide:?}");
+    m.set_context(9_500);
+    let long = |rows: usize| 30.0 + 4.6 * (rows - 1) as f64;
+    let ok = [0, 2, 1, 0, 5, 1, 3, 0, 1, 2];
+    let picks = rounds(&mut m, &mut AdaptiveState::default(), 160, &ok, long);
+    let mean = picks.iter().sum::<usize>() as f64 / 160.0;
+    assert!(mean < 4.5, "mean width {mean}: {picks:?}");
+}
+
+/// The same two chats where a step costs about the same at any width (a GB10): the block stays
+/// whole.
+#[test]
+fn a_block_drafter_stays_wide_in_a_new_context_where_rows_are_free() {
+    let mut m = past_first(DepthModel::block_holding());
+    let short = |rows: usize| 70.0 + 0.3 * (rows - 1) as f64;
+    rounds(&mut m, &mut AdaptiveState::default(), 120, &[15], short);
+    m.set_context(9_500);
+    let long = |rows: usize| 74.0 + 0.3 * (rows - 1) as f64;
+    let picks = rounds(
+        &mut m,
+        &mut AdaptiveState::default(),
+        100,
+        &[2, 15, 4, 9],
+        long,
+    );
+    let mean = picks[10..].iter().sum::<usize>() as f64 / 90.0;
+    assert!(mean > 13.0, "mean width {mean}: {picks:?}");
+}
+
+#[test]
+fn a_block_drafters_untimed_widths_follow_another_contexts_row_cost() {
+    let mut m = past_first(DepthModel::block());
+    steady(&mut m, 2, 30.0);
+    steady(&mut m, 6, 50.0);
+    steady(&mut m, 16, 100.0);
+    m.set_context(9_500);
+    steady(&mut m, 16, 120.0);
+    assert_eq!(m.step_ms(16), Some(120.0));
+    assert_eq!(m.step_ms(2), Some(36.0));
+    // Between two rows the other context timed, and below all of them: held there.
+    assert_eq!(m.step_ms(4), Some(48.0));
+    assert_eq!(m.step_ms(1), Some(120.0));
+    // A MTP head keeps the nearest measured price.
+    let mut head = DepthModel::new(false);
+    steady(&mut head, 2, 30.0);
+    steady(&mut head, 4, 50.0);
+    head.set_context(9_500);
+    steady(&mut head, 4, 60.0);
+    assert_eq!(head.step_ms(2), Some(60.0));
+}
+
+/// #1437's second ~10K-token chat on two V100s: 0.73 drafts accepted a round where a plain step
+/// takes 20 ms, a 3-row one 26.5 and a pass 9.7. Not drafting is the fastest, and the policy
+/// finds it from the first rounds, which time a step and a take-in without drafts.
+#[test]
+fn a_block_drafter_stops_where_a_pass_does_not_pay() {
+    let cost = |rows: usize| {
+        if rows == 1 {
+            20.0
+        } else {
+            21.0 + 1.8 * rows as f64
+        }
+    };
+    let idle_of_200 = |take: f64| {
+        let mut m = DepthModel::block();
+        let mut seq = AdaptiveState::default();
+        let ok = [0, 1, 0, 2, 0, 1, 1, 0, 0, 1];
+        let (mut idle, steps) = (0, 300);
+        for i in 0..steps {
+            let gains = vec![(0..=15).map(|k| seq.gain(k)).collect()];
+            let k = m.choose(&gains, 15);
+            m.record_step(1 + k, cost(1 + k));
+            if k == 0 {
+                m.record_take_in(1, take);
+            } else {
+                m.record_passes(1, 1, 9.7);
+            }
+            let accepted = ok[i % ok.len()].min(k);
+            seq.record_chain(k, k, accepted);
+            m.record_drafts(k, k, &[], accepted);
+            idle += usize::from(k == 0 && i >= 100);
+        }
+        idle
+    };
+    let idle = idle_of_200(1.5);
+    assert!(idle > 120, "{idle} of 200");
+    // A take-in as dear as a pass: drafting wins again.
+    let idle = idle_of_200(9.7);
+    assert!(idle < 80, "{idle} of 200");
+}
+
+/// Each context's first rounds time the two cheapest shapes twice each, then the policy goes on
+/// from the depth it had.
+#[test]
+fn a_block_drafter_times_the_narrowest_widths_first() {
+    let mut m = DepthModel::block();
+    let cost = |rows: usize| 18.0 + 3.0 * rows as f64;
+    let mut seq = AdaptiveState::default();
+    let picks = rounds(&mut m, &mut seq, 6, &[2], cost);
+    assert_eq!(picks[..5], [0, 0, 1, 1, FIRST_DEPTH]);
+    m.set_context(9_500);
+    let picks = rounds(&mut m, &mut seq, 6, &[2], cost);
+    assert_eq!(picks[..4], [0, 0, 1, 1]);
+    assert!(picks[4] >= 1, "{picks:?}");
+    // Once per context.
+    m.set_context(100);
+    assert!(rounds(&mut m, &mut seq, 1, &[2], cost)[0] > 0);
+    // A MTP head starts at its first depth.
+    assert_eq!(DepthModel::new(true).choose(&geo(0.7, 4), 4), FIRST_DEPTH);
+}
+
+/// #1436 on two V100s without the split verify attention: at ~10K tokens a plain step takes 28 ms
+/// and a 2-row one 72, where a short chat's take 27 and 31. A chat that keeps 0.73 drafts a round
+/// stops drafting there.
+#[test]
+fn a_block_drafter_stops_in_a_context_where_any_draft_is_dear() {
+    let mut m = DepthModel::block_holding();
+    let short = |rows: usize| 24.0 + 3.5 * rows as f64;
+    rounds(
+        &mut m,
+        &mut AdaptiveState::default(),
+        150,
+        &[15, 8, 15, 4],
+        short,
+    );
+    m.set_context(9_900);
+    let long = |rows: usize| match rows {
+        1 => 28.0,
+        r => 68.0 + 2.2 * r as f64,
+    };
+    let ok = [0, 1, 0, 2, 0, 1, 1, 0, 0, 2];
+    let picks = rounds(&mut m, &mut AdaptiveState::default(), 160, &ok, long);
+    let idle = picks[40..].iter().filter(|&&k| k == 0).count();
+    assert!(idle > 80, "{idle} of 120: {picks:?}");
+}
+
+/// A probe left over from a shorter context does not run before the longer one's first depths.
+#[test]
+fn a_new_contexts_first_depths_go_before_an_old_probe() {
+    let mut m = DepthModel::block();
+    let cost = |rows: usize| 18.0 + 3.0 * rows as f64;
+    let mut seq = AdaptiveState::default();
+    rounds(&mut m, &mut seq, 20, &[2], cost);
+    m.retime = Some((5, 6, true));
+    m.set_context(9_500);
+    let picks = rounds(&mut m, &mut seq, 4, &[2], cost);
+    assert_eq!(picks, [0, 0, 1, 1]);
+    // Within a context it still runs first.
+    m.retime = Some((5, 6, true));
+    m.set_context(9_600);
+    assert_eq!(m.choose(&geo(0.7, 15), 15), 5);
+}
+
+/// Rounds that do not run the depth chosen (a grammar, a caller's own depth) leave a context's
+/// first depths for one that does.
+#[test]
+fn rounds_that_do_not_run_the_choice_keep_the_first_depths() {
+    let mut m = DepthModel::block();
+    m.set_runs_choice(false);
+    for _ in 0..8 {
+        m.choose(&geo(0.7, 15), 15);
+        steady(&mut m, 1, 20.0);
+    }
+    m.set_runs_choice(true);
+    let cost = |rows: usize| 18.0 + 3.0 * rows as f64;
+    m.retime = None;
+    let picks = rounds(&mut m, &mut AdaptiveState::default(), 4, &[2], cost);
+    assert_eq!(picks, [0, 0, 1, 1]);
+}
+
+/// A context's first depths count once a step of their shape was timed: a round whose step took in
+/// a prompt too, or whose drafter made no draft, is tried again.
+#[test]
+fn a_first_depth_counts_once_its_shape_is_timed() {
+    let mut m = DepthModel::block();
+    let gains = geo(0.7, 15);
+    let mut round = |rows: Option<usize>| {
+        let k = m.choose(&gains, 15);
+        if let Some(rows) = rows {
+            m.record_step(rows, 20.0);
+        }
+        k
+    };
+    // Plain steps beside a prompt's chunk are not timed.
+    assert_eq!([round(None), round(None), round(None)], [0, 0, 0]);
+    assert_eq!([round(Some(1)), round(Some(1))], [0, 0]);
+    // No draft made: a 1-row step.
+    assert_eq!([round(Some(1)), round(Some(1))], [1, 1]);
+    assert_eq!([round(Some(2)), round(Some(2))], [1, 1]);
+    assert_eq!(round(Some(1)), FIRST_DEPTH);
+}
+
+/// A drafter that never drafts does not hold a context at its first depths, nor does a prompt
+/// that overlaps every step.
+#[test]
+fn a_context_gives_up_on_its_first_depths() {
+    for rows in [Some(1), None] {
+        let mut m = DepthModel::block();
+        let gains = geo(0.7, 15);
+        let picks: Vec<usize> = (0..=BLOCK_FIRST_TRIES)
+            .map(|_| {
+                let k = m.choose(&gains, 15);
+                if let Some(rows) = rows {
+                    m.record_step(rows, 20.0);
+                }
+                k
+            })
+            .collect();
+        assert!(picks[..BLOCK_FIRST_TRIES].iter().all(|&k| k <= 1));
+        assert_eq!(picks[BLOCK_FIRST_TRIES], FIRST_DEPTH, "{picks:?}");
+    }
 }

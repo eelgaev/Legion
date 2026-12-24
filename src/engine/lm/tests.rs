@@ -2087,34 +2087,18 @@ fn dense_fp8_runs_over_machines_not_one_machines_tp() {
         ..base()
     };
     assert!(check_dense_fp8(&net).is_ok());
-    // `--head-fp8` (#1375): one machine only.
-    assert!(
-        check_dense_fp8(&LmConfig {
-            head_fp8: true,
-            ..base()
-        })
-        .is_ok()
-    );
-    let e = check_dense_fp8(&LmConfig {
-        head_fp8: true,
-        ..net.clone()
-    })
-    .unwrap_err();
-    assert!(e.contains("--head-fp8"), "{e}");
-    // `--hc-fp8` (#1375): one machine only too.
-    assert!(
-        check_dense_fp8(&LmConfig {
-            hc_fp8: true,
-            ..base()
-        })
-        .is_ok()
-    );
-    let e = check_dense_fp8(&LmConfig {
-        hc_fp8: true,
-        ..net
-    })
-    .unwrap_err();
-    assert!(e.contains("--hc-fp8"), "{e}");
+    // `--head-fp8` and `--hc-fp8` (#1375): on one machine and, every rank with the whole head
+    // and mixers, on several (#1418).
+    for cfg in [base(), net] {
+        assert!(
+            check_dense_fp8(&LmConfig {
+                head_fp8: true,
+                hc_fp8: true,
+                ..cfg
+            })
+            .is_ok()
+        );
+    }
     let e = check_dense_fp8(&LmConfig { tp: 2, ..base() }).unwrap_err();
     assert!(e.contains("--tp"), "{e}");
     // Without the flag nothing is checked.

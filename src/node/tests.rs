@@ -112,6 +112,21 @@ fn requests_round_trip() {
             spans: vec![],
             rows: vec![],
         },
+        Request::TpExperts(ExpertsOp::Lend {
+            tokens: 40_000,
+            longest: 33_000,
+            lean: true,
+        }),
+        Request::TpExperts(ExpertsOp::LendRest),
+        Request::TpExperts(ExpertsOp::ShortLend(true)),
+        Request::TpExperts(ExpertsOp::Restore),
+        Request::TpExperts(ExpertsOp::StepUnlent),
+        Request::TpExperts(ExpertsOp::Refill),
+        Request::TpKvGrow { reserve: 3 << 30 },
+        Request::TpKvShrink {
+            held: vec![128, 129, 4000],
+        },
+        Request::TpKvShrink { held: vec![] },
         Request::TpMediaDrop { ids: vec![7, 2] },
         Request::TpMediaDrop { ids: vec![] },
         Request::TpMtpChain {
@@ -264,10 +279,10 @@ fn tp_hello_checks_the_build_ranks_and_model() {
 /// Every rank reads the `--dense-fp8` copies in the same steps as rank 0 (#1183), or none.
 #[test]
 fn tp_hello_checks_the_ranks_agree_on_dense_fp8() {
-    for m in [0, 1, 3] {
+    for m in [0, 1, 3, 5, 7, 15] {
         assert!(check_tp_dense(m, m).is_ok());
     }
-    for (theirs, mine) in [(0, 1), (1, 0), (1, 3), (3, 1), (3, 0)] {
+    for (theirs, mine) in [(0, 1), (1, 0), (1, 3), (3, 1), (3, 0), (7, 3), (15, 7)] {
         let e = check_tp_dense(theirs, mine).unwrap_err();
         assert!(e.contains("--dense-fp8-prompt"), "{e}");
     }
@@ -278,6 +293,8 @@ fn tp_hello_checks_the_ranks_agree_on_dense_fp8() {
         ),
         "{e}"
     );
+    let e = check_tp_dense(1, 5).unwrap_err();
+    assert!(e.contains("this rank with --dense-fp8 --hc-fp8:"), "{e}");
 }
 
 /// A rank takes rank 0's whole-image steps (#1217) only when its rings hold them: rings sized

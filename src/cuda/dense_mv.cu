@@ -46,6 +46,7 @@
 
 #include "device_cache.cuh"
 #include "hc_lo_act.cuh"
+#include "launch_pdl.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -236,7 +237,7 @@ int launch_mmf(const legion_dense_mv & p, cudaStream_t s) {
         tiles += p.rows[i] / R;
     }
     if constexpr (S == 1) {
-        mmf<NTB, NTA, D, F, 1, WB, W8><<<(unsigned) tiles, dim3(32, nw), mmf_smem<NTB, NTA>(nw), s>>>(p);
+        launch_pdl(mmf<NTB, NTA, D, F, 1, WB, W8>, dim3((unsigned) tiles), dim3(32, nw), (int) mmf_smem<NTB, NTA>(nw), s, p);
     } else {
         static_assert(!F && !WB, "clusters for BF16 weights only");
         legion_dense_mv q = p;

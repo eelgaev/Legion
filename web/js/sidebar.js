@@ -81,7 +81,7 @@ async function openFromHash() {
   const conv = id && (await store.getConversation(id));
   state.convId = conv ? conv.id : null;
   state.messages = conv ? await store.getMessages(conv.id) : [];
-  emit("conversation", { id: state.convId, messages: state.messages });
+  emit("conversation", { id: state.convId, messages: state.messages, controlVector: conv?.controlVector });
   render();
 }
 

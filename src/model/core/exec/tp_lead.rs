@@ -144,6 +144,14 @@ impl LeadComm {
         }
     }
 
+    /// After a failed step here: the other rank of a pair may still run it, and must not take
+    /// this rank's next step for the rest of it ([`PairSum::abort`]).
+    fn abort_pair(&self, e: &ModelError) {
+        if let Self::Pair(s) = self {
+            s.abort(format!("rank 0: {e}"));
+        }
+    }
+
     /// The network communicator, which `--tp-profile` reads.
     fn net(&self) -> Option<&CommHandle> {
         match self {
@@ -469,7 +477,11 @@ impl Executor {
         // ranks (`--tp-head-split`).
         let split = self.head_split
             && self.tp.as_ref().is_some_and(|l| l.links.len() == 1)
-            && head_split::fits(groups, crate::ggml::model_bytes::DECODE_MAX_TOKENS)
+            && head_split::fits(
+                groups,
+                crate::ggml::model_bytes::DECODE_MAX_TOKENS,
+                !self.model.hp.arch.argmax_first_of_ties(),
+            )
             && head_split::rows(groups) <= self.model.hp.arch.head_split_max_rows();
         // The MTP head's take-in's rows left on the device ([`Executor::step`]).
         let rows_dev = match (self.hidden_on_device, self.hidden_dev_from) {
@@ -677,6 +689,17 @@ impl Executor {
             let laps = self.step_laps.take();
             lead.profile.record(&comm, t0.elapsed(), send, laps);
         }
+        #[cfg(test)]
+        let out = match &lead.comm {
+            LeadComm::Pair(s) if s.fail_step.load(std::sync::atomic::Ordering::Acquire) => {
+                Err(err("a step failed by the test".into()))
+            }
+            _ => out,
+        };
+        if let Err(e) = &out {
+            lead.comm.abort_pair(e);
+            return out;
+        }
         lead.failed()?;
         out
     }
@@ -732,6 +755,37 @@ impl Executor {
     pub(super) fn tp_mirror_states(&mut self, req: impl FnOnce() -> Request) {
         if let Some(lead) = self.tp.as_mut() {
             lead.mirror(&req());
+        }
+    }
+
+    /// The other ranks' mirror of a change to the expert cache's state, queued before this rank
+    /// makes it: each rank's cache holds its share of the experts (#1439), and a step's graphs
+    /// must be the same kind on every rank.
+    pub(super) fn tp_mirror_experts(&mut self, op: crate::node::ExpertsOp) {
+        if let Some(lead) = self.tp.as_mut() {
+            lead.mirror(&Request::TpExperts(op));
+        }
+    }
+
+    /// Before this rank maps the KV pool's lent tail (`--kv-vmm-keep`): the other ranks map
+    /// theirs, waited for, since the next step writes blocks there. An error: one could not (and
+    /// mapped none of it); nothing without other ranks.
+    pub fn tp_kv_grow(&mut self, reserve: usize) -> Result<(), String> {
+        self.tp_call_all(&Request::TpKvGrow {
+            reserve: reserve as u64,
+        })
+    }
+
+    /// Before this rank gives that tail back: the other ranks do, their pieces with blocks
+    /// `held` kept in host memory.
+    pub fn tp_kv_shrink(&mut self, held: Vec<u32>) -> Result<(), String> {
+        self.tp_call_all(&Request::TpKvShrink { held })
+    }
+
+    fn tp_call_all(&mut self, req: &Request) -> Result<(), String> {
+        match self.tp.as_mut() {
+            Some(lead) => lead.call(req).map(|_| ()).map_err(|e| e.to_string()),
+            None => Ok(()),
         }
     }
 

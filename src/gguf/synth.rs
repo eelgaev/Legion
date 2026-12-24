@@ -121,6 +121,37 @@ impl GgufFile {
         })
     }
 
+    /// Replaces the tensors named in `changed` by ones of their info (type and size) made by their
+    /// recipe, in memory: the file stays as it is. Every other tensor and the metadata stay.
+    pub fn replace_tensors(&mut self, changed: Vec<(TensorInfo, Recipe)>) -> Result<(), GgufError> {
+        if self.synth.is_none() {
+            let tensors = self.tensors();
+            self.synth = Some(Box::new(Synthetic {
+                files: self.shard_paths().map(|p| p.to_path_buf()).collect(),
+                by_name: (tensors.iter().enumerate())
+                    .map(|(i, t)| (t.name.clone(), i))
+                    .collect(),
+                tensors,
+                recipes: HashMap::new(),
+                stacks: HashMap::new(),
+                checkpoint: None,
+            }));
+        }
+        let s = self.synth.as_mut().expect("made above");
+        for (info, recipe) in changed {
+            let Some(&i) = s.by_name.get(&info.name) else {
+                return Err(GgufError::Unsupported(
+                    info.name,
+                    "a changed tensor that is not in the model",
+                ));
+            };
+            s.stacks.remove(&info.name);
+            s.recipes.insert(info.name.clone(), recipe);
+            s.tensors[i] = info;
+        }
+        Ok(())
+    }
+
     /// Records the safetensors checkpoint this synthetic model's recipes read through.
     pub fn set_checkpoint(&mut self, checkpoint: Option<Arc<Checkpoint>>) {
         if let Some(s) = self.synth.as_mut() {

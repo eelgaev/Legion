@@ -318,7 +318,8 @@ pub(super) struct ModelArgs {
     /// head's bytes per step (Qwen4-35B-A3B: ~0.5 of its ~0.95 GiB). The BF16 head stays
     /// loaded for everything else that reads it (MTP and DFlash drafting, the 4-bit draft
     /// head), so the copy takes ~0.5 GiB more memory. Faster decode; moves the decoded text.
-    /// Not with --tp-rank or a model split over machines. Other models ignore it.
+    /// With --tp-rank every rank must pass it, and with --tp-head-split each reads its half of
+    /// the copy. Not with a model split over machines. Other models ignore it.
     #[arg(long, requires = "dense_fp8", conflicts_with = "dense_nvfp4")]
     pub head_fp8: bool,
     /// With --dense-fp8, Qwen3.8-Flash-Next and Qwen4-35B-A3B safetensors checkpoints only: FP8
@@ -327,8 +328,8 @@ pub(super) struct ModelArgs {
     /// verify, a few users) multiply in a few-token mixer op instead of the BF16 matrices. Half
     /// the mixers' bytes per step (Qwen4-35B-A3B: ~0.32 of ~0.64 GiB). The BF16 matrices stay
     /// loaded for the prompt steps, so the copies take ~0.32 GiB more memory. Faster decode;
-    /// moves the decoded text. Not with --tp-rank or a model split over machines. Other models
-    /// ignore it.
+    /// moves the decoded text. With --tp-rank every rank must pass it. Not with a model split
+    /// over machines. Other models ignore it.
     #[arg(long, requires = "dense_fp8", conflicts_with = "dense_nvfp4")]
     pub hc_fp8: bool,
     /// GLM-5.3-Flash safetensors checkpoints: widen the hyper-connection mixers' rows (hc_attn_fn,
@@ -922,8 +923,8 @@ pub(super) struct ModelArgs {
     /// share's best token per row (by value, then the device argmax's tie order), rank 1
     /// answers the step with its candidates and rank 0 keeps the better one: the same pick as
     /// the whole head's. The head reads its whole weight every step (1.27 GB on
-    /// Qwen3.8-Flash-Next), so each rank reads half of it. Steps with sampled rows, log probabilities or picks below
-    /// min_tokens keep the whole head on rank 0. Off (default): rank 0 computes the head.
+    /// Qwen3.8-Flash-Next), so each rank reads half of it. Steps with sampled rows or log probabilities
+    /// keep the whole head on rank 0. Off (default): rank 0 computes the head.
     #[arg(long)]
     pub tp_head_split: bool,
     /// With --tp-rank and --spec dflash (a Hugging Face drafter checkpoint): split the
@@ -1175,9 +1176,28 @@ impl ModelArgs {
     /// Whether graphs run as stage graphs (`--stage-graphs`, on by default since #849): not
     /// turned off with `--no-stage-graphs`, and on one GPU per model part. Tensor parallelism's
     /// meta backend runs ggml's graphs itself (they would run without CUDA graphs at all), and
-    /// the spinning exchanges must not wait behind a capture.
+    /// the spinning exchanges must not wait behind a capture. The two ranks of a NemoChonk model
+    /// ([`Self::pair_graphs`]) have them: each GPU runs an executor of its own, and a sum of
+    /// theirs only waits for work the other GPU has queued already.
     pub(super) fn stage_graphs(&self) -> bool {
-        self.switches.stage_graphs() && self.tp <= 1 && !self.glm_parallel_decode && !self.pair_tp
+        self.switches.stage_graphs()
+            && (self.tp <= 1 || self.pair_graphs())
+            && !self.glm_parallel_decode
+            && !self.pair_tp
+    }
+
+    /// Whether `--tp 2` runs the model as two ranks with stage graphs: NemoChonk (#1439). The
+    /// other architectures' ranks keep ggml's own CUDA graphs, as before.
+    fn pair_graphs(&self) -> bool {
+        self.tp == 2
+            && self
+                .resolve_model()
+                .ok()
+                .filter(|p| p.is_file())
+                .and_then(|p| legion::gguf::GgufFile::open(p).ok())
+                .is_some_and(|g| {
+                    g.architecture().as_deref() == Some(legion::model::nemochonk::ARCH)
+                })
     }
 
     /// The switches `legion serve` applies: the flags' ([`switches::SwitchArgs::switches`]),
@@ -2121,6 +2141,11 @@ impl EngineArgs {
             "--spec-draft-lm-head needs --spec dflash|mtp"
         );
         anyhow::ensure!(
+            self.draft_settings.spec_draft_taps == legion::spec::DraftTaps::Auto
+                || kind == SpecKind::Dflash,
+            "--spec-draft-taps needs --spec dflash"
+        );
+        anyhow::ensure!(
             !self.draft_settings.spec_draft_batched_attn || kind == SpecKind::Dflash,
             "--spec-draft-batched-attn needs --spec dflash"
         );
@@ -2177,6 +2202,7 @@ impl EngineArgs {
                 .map_or(0, |w| w as usize),
             draft_weights: self.draft_settings.spec_draft_weights,
             draft_lm_head: self.draft_settings.spec_draft_lm_head,
+            draft_taps: self.draft_settings.spec_draft_taps,
             draft_batched_attn: self.draft_settings.spec_draft_batched_attn,
             draft_hold_take_ins: self.draft_settings.spec_draft_hold_take_ins,
             draft_one_pass: self.draft_settings.spec_draft_one_pass,
@@ -2659,6 +2685,7 @@ pub async fn run(
                 conv_hydrate_budget: e.conv_disk_hydrate_budget,
                 conv_hydrate_tasks: e.conv_disk_hydrate_tasks,
                 conv_hydrate_fan: e.conv_disk_hydrate_fan,
+                kv_lend_dry: None,
                 prefix_cache_states,
                 prefix_cache_interval: e.prefix_cache_interval,
                 ring_checkpoints: e.ring_checkpoints,

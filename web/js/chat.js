@@ -14,9 +14,11 @@
 import { streamChat } from "./api.js";
 import { imagesRow, requestMessage, takeAttachments } from "./attach.js";
 import { emit, on } from "./bus.js";
+import { strengthOf, useControlVector } from "./cvec.js";
 import { initMarkdown, setMarkdown, streamInto } from "./markdown.js";
 import { replyNotice } from "./finish.js";
-import { customBody, getSettings, requestOptions, systemMessage } from "./settings.js";
+import { requestBody } from "./request.js";
+import { getSettings } from "./settings.js";
 import { computeStats, formatStats, thinkingLabel } from "./stats.js";
 import { state } from "./state.js";
 import * as store from "./store.js";
@@ -188,6 +190,7 @@ async function streamReply(reply, el, answer) {
   let error = null; // the message of a failed request or stream
   let stopped = false;
   let maxTokens = null;
+  let vectorStrength = 0; // the control vector strength this reply is written with, 0: off
   const startMs = performance.now();
   let firstTokenMs = null;
   controller = new AbortController();
@@ -195,17 +198,16 @@ async function streamReply(reply, el, answer) {
   emit("busy", { busy: true });
   try {
     const index = state.messages.indexOf(reply);
-    const settings = getSettings();
-    const body = {
+    const vector = useControlVector();
+    const body = requestBody({
       model: state.model,
+      thinking: thinkingToggle.checked,
+      vector,
+      settings: getSettings(),
       // requestMessage rebuilds the content array for messages with stored images (attach.js)
       messages: await Promise.all(state.messages.slice(0, index).map(requestMessage)),
-      reasoning_effort: thinkingToggle.checked ? "high" : "none",
-      ...requestOptions(settings), // sampling from the settings dialog; invalid values are omitted
-      ...customBody(settings), // custom JSON merges last, so it wins over everything
-    };
-    const system = systemMessage(settings); // the system prompt is not stored in the conversation
-    if (system) body.messages.unshift(system);
+    });
+    vectorStrength = strengthOf(body.control_vector, vector?.cap); // custom JSON may have set it
     maxTokens = body.max_completion_tokens ?? body.max_tokens ?? null;
     for await (const chunk of streamChat(body, controller.signal)) {
       if (chunk.error) {
@@ -247,7 +249,7 @@ async function streamReply(reply, el, answer) {
     reply.notice = replyNotice({ finish, error, stopped, hasAnswer, limit });
     if (kept && reply.notice) el.insertBefore(noticeLine(reply.notice), el.querySelector(".actions"));
     if (usage) {
-      reply.stats = computeStats(usage, startMs, firstTokenMs, performance.now(), timings);
+      reply.stats = computeStats(usage, startMs, firstTokenMs, performance.now(), timings, vectorStrength);
       if (reply.stats) el.insertBefore(statsLine(reply.stats), el.querySelector(".actions"));
     }
     scroll(); // keep the notice, the stats line and the actions in view

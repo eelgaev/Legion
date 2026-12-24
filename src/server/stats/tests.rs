@@ -218,6 +218,14 @@ fn a_gb10_memory_gauge_uses_the_spec_peak_and_gpm() {
 }
 
 #[test]
+fn a_gpu_carries_the_samplers_clock() {
+    let mut g = ac922_v100(0);
+    g.totals.seconds = 12.3;
+    let snaps = gpu_snaps(&[g], &EngineStats::default(), &Header::default());
+    assert_eq!(snaps[0].sampled_s, Some(12.3));
+}
+
+#[test]
 fn a_unified_parts_nvml_memory_utilization_is_not_reported() {
     let mut g = gb10(None);
     g.mem_util_pct = Some(0.0);

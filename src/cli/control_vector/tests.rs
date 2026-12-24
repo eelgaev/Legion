@@ -49,4 +49,16 @@ fn a_served_vector_is_off_unless_told_otherwise() {
     ]);
     assert_eq!((o.layers, o.mode), (Some((8, 31)), Some(Mode::Project)));
     assert!(parse(&["--control-vector-layers", "8-31"]).is_err());
+    assert!(!o.override_weights);
+    // In the weights: always on, so no default to choose.
+    let o = with(&["--control-vector-override"]);
+    assert!(o.override_weights && o.default_on);
+    assert_eq!(o.scale, 0.5);
+    assert!(parse(&["--control-vector-override"]).is_err());
+    let both = [
+        "--control-vector-override",
+        "--control-vector-default",
+        "off",
+    ];
+    assert!(parse(&[&file[..], &both].concat()).is_err());
 }
