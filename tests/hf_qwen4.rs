@@ -162,6 +162,12 @@ struct Ckpt {
 /// The MTP experts' scale blocks (128 x 128 in the real checkpoint).
 const MTP_BLOCK: usize = 32;
 
+/// The scale tile along an axis of `n` of the MTP head's experts: of 128 for 384 expert rows, whose
+/// halves then end inside a tile, as Flash-Next's 640 do.
+fn mtp_tile<const FF: usize>(n: usize) -> usize {
+    if FF == 384 && n == FF { 128 } else { MTP_BLOCK }
+}
+
 /// The checkpoint's tensors; the MTP head's routed experts block-scaled FP8 (`fp8_mtp`), else
 /// the same values dequantized, F32.
 fn tensors<const FF: usize>(fp8_mtp: bool) -> Ckpt {
@@ -472,7 +478,8 @@ fn tensors<const FF: usize>(fp8_mtp: bool) -> Ckpt {
         ] {
             let x = format!("{m}experts.{e}.{n}");
             let q = e4m3_values(rows * k, next());
-            let (mb, kb) = (rows / MTP_BLOCK, k / MTP_BLOCK);
+            let (tr, tk) = (mtp_tile::<FF>(rows), mtp_tile::<FF>(k));
+            let (mb, kb) = (rows / tr, k / tk);
             let s: Vec<f32> = rand_bytes(mb * kb, next())
                 .iter()
                 .map(|b| 2f32.powi(-3 - (b % 3) as i32))
@@ -499,7 +506,7 @@ fn tensors<const FF: usize>(fp8_mtp: bool) -> Ckpt {
                     .enumerate()
                     .flat_map(|(i, &b)| {
                         let (r, c) = (i / k, i % k);
-                        let v = e4m3_to_f32(b) * s[(r / MTP_BLOCK) * kb + c / MTP_BLOCK];
+                        let v = e4m3_to_f32(b) * s[(r / tr) * kb + c / tk];
                         v.to_le_bytes()
                     })
                     .collect();
