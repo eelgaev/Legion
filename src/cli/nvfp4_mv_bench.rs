@@ -27,6 +27,12 @@ pub struct Nvfp4MvBenchArgs {
     /// Also time a pure read of the same experts' bytes (no math): the ceiling of the stream.
     #[arg(long)]
     probe: bool,
+    /// The experts' width: gate and up `[k, m]`, down `[m, k]` (a rank of two holds 320).
+    #[arg(long, default_value_t = Config::default().m)]
+    m: usize,
+    /// Without the weights' L2 prefetch on compute capability 8.9.
+    #[arg(long)]
+    no_ada_prefetch: bool,
     /// Only these variants, comma separated (the reference chain always runs).
     #[arg(long, value_delimiter = ',')]
     variants: Vec<String>,
@@ -138,6 +144,7 @@ pub fn run(args: Nvfp4MvBenchArgs) -> anyhow::Result<()> {
     if !args.dense.is_empty() || !args.dense_glu.is_empty() {
         return run_dense(&args);
     }
+    legion::model::nvfp4_mm::set_ada_prefetch(!args.no_ada_prefetch);
     let mut gpu = legion::ggml::backend_by_name("CUDA0")?;
     let defaults = Config::default();
     let routing = match &args.routing {
@@ -153,6 +160,7 @@ pub fn run(args: Nvfp4MvBenchArgs) -> anyhow::Result<()> {
         layers: args.layers,
         copies: args.copies,
         probe: args.probe,
+        m: args.m,
         only: args.variants,
         routing,
         ..defaults

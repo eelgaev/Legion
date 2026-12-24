@@ -1806,13 +1806,14 @@ pub fn grouped_gemm_xpf(k: i64, n_expert: i64, mi: i32, nt: i32, glu: bool) -> i
     }
 }
 
-/// `legion_nvfp4_mm::xpf`'s bit of the GEMMs' weight prefetch into L2 on Ada (8.9), whose kernels
-/// have none otherwise: `cp.async.bulk.prefetch` starts at sm_90 (#1467). Never set elsewhere.
+/// `legion_nvfp4_mm::xpf`'s bit of the weight prefetches into L2 on Ada (8.9), the GEMMs' and the
+/// matvecs', whose kernels have none otherwise: `cp.async.bulk.prefetch` starts at sm_90 (#1467). Never set elsewhere.
 pub const XPF_ADA: i32 = 1 << 16;
 
 static ADA_PREFETCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
-/// Whether the routed experts' prompt GEMMs prefetch each weight row into L2 a few blocks ahead of
+/// Whether the matvecs of decode steps prefetch their weights as from sm_90 on, and the routed
+/// experts' prompt GEMMs each weight row into L2 a few blocks ahead of
 /// its copies on Ada ([`XPF_ADA`]). L2 hints only: the same bits either way. On by default (`legion
 /// serve --no-nvfp4-ada-prefetch` turns it off): on an L40S Qwen3.8-Flash-Next's gate/up take
 /// 0.47-0.57x the time and down 0.78-0.81x where 2,048-4,096 tokens use all 512 experts (`legion
@@ -2079,7 +2080,7 @@ mod cuda {
             }
             _ => 0,
         });
-        if matches!(kernel, Kernel::Gemm { .. }) && !p.plan.is_null() {
+        if !matches!(kernel, Kernel::Gemm { .. }) || !p.plan.is_null() {
             p.xpf = ada_xpf(p.xpf);
         }
         p.wst = forced_wst().unwrap_or(match kernel {
@@ -2452,6 +2453,7 @@ mod cuda {
         let tile = if p.w2.is_null() { 16 * g.rtw } else { 8 };
         let rows = (tile * g.rpt) as i64;
         p.tiles_m = ((p.m + rows - 1) / rows) as i32;
+        p.xpf = ada_xpf(p.xpf);
         // SAFETY: parameters checked by the callers; the node's stream.
         match unsafe { legion_nvfp4_mvg_launch(p, nt, g.rtw, g.rpt, g.sb, g.pft, stream) } {
             0 => Ok(()),

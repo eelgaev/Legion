@@ -1353,12 +1353,31 @@ __global__ void __launch_bounds__(KW * 32) nvfp4_mvs(const legion_nvfp4_mm p) {
             const uintptr_t a16 = a & ~(uintptr_t) 15;
 #if __CUDA_ARCH__ >= 900
             asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;\n" ::"l"(a16), "r"((uint32_t) ((e - a16 + 15) & ~(uintptr_t) 15)));
+#elif __CUDA_ARCH__ == 890
+            // No bulk prefetch on Ada: a 128-byte line at a time (as nvfp4_gemm's, #1467).
+            if (p.xpf & XPF_ADA) {
+                for (uintptr_t l = a16 & ~(uintptr_t) 127; l < e; l += 128) {
+                    asm volatile("prefetch.global.L2 [%0];" ::"l"(l));
+                }
+            }
 #endif
         }
     };
     // PFT: row tile `tile` of the CTA, whole (IGLU: its gate rows by thread 0, its up rows by
     // thread 1).
     auto prefetch_tile = [&](int tile) {
+#if __CUDA_ARCH__ == 890
+        // A line a thread (IGLU: half of them the gate's, half the up's).
+        if (PFT > 0 && tile < ntile && (p.xpf & XPF_ADA)) {
+            const int half = IGLU ? THREADS / 2 : THREADS;
+            const int64_t mt = m0 + (int64_t) tile * OUT_ROWS;
+            const uintptr_t a = (uintptr_t) ((threadIdx.x >= half ? w2 : w) + mt * p.w_ld);
+            const uintptr_t e = a + (uintptr_t) (min((int64_t) OUT_ROWS, p.m - mt) * p.w_ld);
+            for (uintptr_t l = (a & ~(uintptr_t) 127) + threadIdx.x % half * 128; l < e; l += half * 128) {
+                asm volatile("prefetch.global.L2 [%0];" ::"l"(l));
+            }
+        }
+#endif
         if (PFT > 0 && tile < ntile && threadIdx.x < (IGLU ? 2 : 1)) {
             const int64_t mt = m0 + (int64_t) tile * OUT_ROWS;
             const int64_t rows = min((int64_t) OUT_ROWS, p.m - mt);
