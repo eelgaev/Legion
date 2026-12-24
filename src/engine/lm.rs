@@ -8136,7 +8136,7 @@ impl LmEngine {
                 let tier = exec.model().host_tier().is_some() && layout.stages.len() == 1;
                 // #37: one GPU with every expert in host memory reads a prompt in one step.
                 // The same pass-sized step sizes the slots its lends keep; a longer prompt's
-                // lend keeps none (`ResidencyConfig::lend_spread_upto`), as before.
+                // lend keeps fewer (`ResidencyConfig::lend_more`), or none.
                 // `LEGION_DEBUG_WHOLE_KEEP=0` lends every slot for every long prompt, as before
                 // (A/B runs; the output is the same either way).
                 let whole = tier_whole
@@ -8157,11 +8157,46 @@ impl LmEngine {
                     } else {
                         cfg.long_prompts.micro
                     };
+                    let long = exec
+                        .measure_prompt_step(tokens, cfg.ctx_size.saturating_sub(tokens))
+                        .map_err(err(format!("a {tokens}-token long prompt step")))?;
                     if whole {
                         cfg.residency.lend_spread_upto = tokens;
+                        // #1430: what a longer prompt's bigger step takes beyond that one, so
+                        // its lend keeps the slots that leave it room too. Only where the
+                        // biggest step is bounded (ggml's `mul_mat_id` cap) and so measured
+                        // itself: elsewhere such a lend keeps none. Always the biggest step:
+                        // a prompt that joins while the cache is lent can fill it.
+                        let l = &cfg.long_prompts;
+                        let most = l.alone_tokens.max(l.batch_tokens).max(cfg.max_batch_tokens);
+                        let to = l.lent_budget(most);
+                        // Several prompts share a step, so a shorter context bounds nothing.
+                        let bounded =
+                            to > tokens && to <= cfg.ctx_size.min(3 * ssd_tier::HOST_TIER_PASS);
+                        if bounded && cfg.tp_pair.is_none() {
+                            match exec.measure_prompt_step(to, cfg.ctx_size - to) {
+                                Ok(big) => {
+                                    // A lent step's graph stages its experts: ~8% more
+                                    // than the unlent one measured here.
+                                    let bytes =
+                                        (big[0] + big[0] / 12).saturating_sub(long[0]) as u64;
+                                    tracing::info!(
+                                        tokens,
+                                        to,
+                                        more_mib = bytes >> 20,
+                                        "a longer prompt's bigger step, for the slots its lend keeps"
+                                    );
+                                    cfg.residency.lend_more = Some(bytes);
+                                }
+                                Err(e) => tracing::warn!(
+                                    error = %e,
+                                    to,
+                                    "cannot measure a longer prompt's step: its lend keeps no slots"
+                                ),
+                            }
+                        }
                     }
-                    exec.measure_prompt_step(tokens, cfg.ctx_size.saturating_sub(tokens))
-                        .map_err(err(format!("a {tokens}-token long prompt step")))?
+                    long
                 } else {
                     Vec::new()
                 };

@@ -1359,6 +1359,7 @@ impl ModelArgs {
             lend_repack: self.prefill_keep_repack,
             lend_need: Vec::new(),
             lend_spread_upto: usize::MAX,
+            lend_more: None,
             route_gate: 0,
             stage_below: None,
             nvfp4_cache: self.nvfp4_cache,

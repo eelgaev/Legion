@@ -384,7 +384,8 @@ pub struct ResidencyConfig {
     /// the expert ids (decode's swaps put them there), fill them with a window of consecutive
     /// experts instead (`--prefill-keep-repack`), so the prompt's staging copies are a few
     /// runs a layer, not one per gap (#778: after 3 chats, ~120 runs a layer and 0.3-1.3 s
-    /// more host time per stage at 123K). The same bytes are read, so the same outputs.
+    /// more host time per stage at 123K). The same bytes are read, so the same outputs. Not for a
+    /// lend past [`Self::lend_spread_upto`]: its kept slots stay the experts decode uses most.
     pub lend_repack: usize,
     /// Per staging GPU (CUDA0, CUDA1, ...): the VRAM a lend must free beside its staging
     /// buffers, for a long prompt's steps. Without a [`Self::lend_keep`], every staging layer
@@ -394,10 +395,15 @@ pub struct ResidencyConfig {
     pub lend_need: Vec<u64>,
     /// With the automatic keep ([`Self::lend_need`]): the longest prompt (tokens still to
     /// read) whose one step fits beside the kept slots (#37: one GPU with every expert in host
-    /// memory, measured at load). A lend for a longer one keeps nothing and lends every slot
-    /// whole, as without a keep: its one big step needs the room. The engine sets it;
-    /// `usize::MAX`: every lend keeps.
+    /// memory, measured at load). A lend for a longer one keeps what [`Self::lend_more`] leaves,
+    /// else nothing, and lends every slot whole, as without a keep: its one big step needs the
+    /// room. The engine sets it; `usize::MAX`: every lend keeps.
     pub lend_spread_upto: usize,
+    /// For a prompt past [`Self::lend_spread_upto`]: the VRAM the biggest lent step takes beyond
+    /// [`Self::lend_need`], which layers lending their kept slots too make room for, while the
+    /// others keep theirs (#1430). The engine measures it at load; `None`: such a prompt's lend
+    /// keeps nothing.
+    pub lend_more: Option<u64>,
     /// Routing-gated staging ([`route_gate`], #37): prompt steps of up to this many tokens copy
     /// only the uncached experts their tokens route to. The engine sets it (one GPU with every
     /// routed expert in host memory); 0: every staged step copies every uncached expert.
@@ -511,6 +517,7 @@ impl Default for ResidencyConfig {
             lend_repack: 40960,
             lend_need: Vec::new(),
             lend_spread_upto: usize::MAX,
+            lend_more: None,
             route_gate: 0,
             stage_below: None,
             nvfp4_cache: false,

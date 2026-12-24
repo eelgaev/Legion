@@ -1234,6 +1234,9 @@ pub struct ExpertResidency {
     /// [`ResidencyConfig::lend_spread_upto`].
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     lend_spread_upto: usize,
+    /// [`ResidencyConfig::lend_more`].
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    lend_more: Option<u64>,
     /// [`ResidencyConfig::route_gate`].
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     route_gate: usize,
@@ -2761,6 +2764,7 @@ impl ExpertResidency {
             stage_reuse: cfg.stage_reuse,
             lend_repack: cfg.lend_repack,
             lend_spread_upto: cfg.lend_spread_upto,
+            lend_more: cfg.lend_more,
             route_gate: cfg.route_gate,
             stage_min: cfg.stage_min_tokens as i64,
             short_lend: false,
@@ -4798,9 +4802,12 @@ impl ExpertResidency {
     /// [`ResidencyConfig::lend_spread_upto`]), the longest with `longest`: kept slots are
     /// re-packed ([`ResidencyConfig::lend_repack`]) only for a prompt of at least that many.
     pub fn lend_for(&mut self, tokens: usize, longest: usize) -> Result<(), String> {
+        // Not past `lend_spread_upto`: the kept slots stay decode's hottest experts (#1430).
         #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
-        let repack_kept =
-            self.lend_repack > 0 && longest >= self.lend_repack && self.whole_peer.is_none();
+        let repack_kept = self.lend_repack > 0
+            && longest >= self.lend_repack
+            && tokens <= self.lend_spread_upto
+            && self.whole_peer.is_none();
         // #1369: [`Self::set_lean_lend`] holds for this lend only.
         #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
         let lean = std::mem::take(&mut self.lean_next);
@@ -4859,9 +4866,17 @@ impl ExpertResidency {
                 .map(|il| self.stages_entry(il))
                 .collect();
             // `lend_spread_upto` (#37): a prompt whose one step outgrows what the kept slots
-            // leave lends every slot whole, as without a keep.
+            // leave lends some layers' kept slots too (`lend_more`, #1430), or every slot whole,
+            // as without a keep.
             let keeps = self.layers.iter().flatten().any(|l| l.keep.is_some());
-            let spread = keeps && tokens <= self.lend_spread_upto;
+            let fits = keeps && tokens <= self.lend_spread_upto;
+            // With staging buffers sized for every expert only: others grow with a layer that
+            // lends its kept slots too, which `lend_more` does not count.
+            let sized = whole_takes_staging(self.stage_reuse, self.lend_spread_upto);
+            let also = (self.lend_more)
+                .filter(|_| keeps && !fits && sized)
+                .and_then(|more| self.lent_whole(&staging, &staged, more));
+            let spread = fits || also.is_some();
             let mut budget: Vec<u64> = self
                 .devices
                 .iter()
@@ -4901,7 +4916,13 @@ impl ExpertResidency {
                 // which leaves the whole slot part unmapped - a kept slot's rows would read a
                 // hole and fault. It lends whole, which
                 // empties its table and points every expert at the staging mirror.
-                if l.keep.is_some() && (l.backed || l.tail_lent) && staged[il] && !l.scaled() {
+                let whole = also.as_ref().is_some_and(|w| w[il]);
+                if l.keep.is_some()
+                    && (l.backed || l.tail_lent)
+                    && staged[il]
+                    && !l.scaled()
+                    && !whole
+                {
                     mode[il] = Lend::Tail;
                 }
             }
@@ -4936,7 +4957,7 @@ impl ExpertResidency {
             // Nor made by such a whole lend: its buffers would hold the kept slots' heads,
             // which a lend that keeps them cannot stage into (it takes the kept staging of
             // the last lend that kept instead, `adopt` below).
-            let reuse = self.stage_reuse && kept == 0 && (spread || !keeps);
+            let reuse = self.stage_reuse && kept == 0 && (fits || !keeps);
             // #37: with a keep and longer prompts that lend whole, every lend packs its staged
             // experts into buffers sized for all of them ([`whole_takes_staging`]): a whole
             // lend then takes the kept staging made of the slot tails as it is (with its
@@ -5173,6 +5194,28 @@ impl ExpertResidency {
         }
         self.audit_lend_tables("post-lend")?;
         Ok(())
+    }
+
+    /// The layers that lend their kept slots too ([`super::policy::layers_lent_whole`]) so that
+    /// each staging device's lend frees `more` bytes beyond its tails; `None`: a device's kept
+    /// slots are not enough.
+    #[cfg(feature = "cuda")]
+    fn lent_whole(&self, staging: &[bool], staged: &[bool], more: u64) -> Option<Vec<bool>> {
+        let mut whole = vec![false; self.layers.len()];
+        for d in (0..self.devices.len()).filter(|&d| staging[d]) {
+            let kept: Vec<Option<u64>> = (self.layers.iter().zip(staged))
+                .map(|(l, &staged)| {
+                    let l = l.as_ref().filter(|l| l.dev == d && staged && !l.scaled())?;
+                    let keep = l.keep.filter(|&k| k > 0 && (l.backed || l.tail_lent))?;
+                    Some((0..3).map(|k| (keep * l.expert_bytes[k]) as u64).sum())
+                })
+                .collect();
+            let mine = super::policy::layers_lent_whole(&kept, more)?;
+            for (w, m) in whole.iter_mut().zip(mine) {
+                *w |= m;
+            }
+        }
+        Some(whole)
     }
 
     /// Takes the slots back after [`Self::lend`]: a thread per device frees its staged ranges

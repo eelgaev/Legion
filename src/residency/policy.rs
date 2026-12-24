@@ -932,6 +932,25 @@ pub fn layers_left_for(lent: &[Option<u64>], need: u64) -> Vec<bool> {
     left
 }
 
+/// The least [`layers_lent_whole`] frees beyond what it is asked for.
+pub const LEND_MORE_MARGIN: u64 = 128 << 20;
+
+/// Which layers lend their kept slots too so that a lend frees `more` bytes beyond its tails:
+/// `kept[i]`, the bytes of layer `i`'s kept slots (`None`: it keeps none), from the last layer
+/// down. `None` when all of them are not enough: then the lend keeps nothing.
+///
+/// Frees [`LEND_MORE_MARGIN`] or the biggest layer's kept slots on top, whichever is more:
+/// `more` is an estimate (a step measured before the cache is lent), and without a margin the
+/// 24,576-token step of a 61K prompt fell 2 to 32 MiB short in 3 of 3 starts and spilled into
+/// host memory (Qwen4-35B-A3B, 24 GB of an L40S). Layers are lent whole, so only a margin of at
+/// least one layer always frees more than the estimate alone would.
+pub fn layers_lent_whole(kept: &[Option<u64>], more: u64) -> Option<Vec<bool>> {
+    let sum = kept.iter().flatten().sum::<u64>();
+    let biggest = kept.iter().flatten().copied().max().unwrap_or(0);
+    let need = more + biggest.max(LEND_MORE_MARGIN);
+    (sum > need).then(|| layers_left_for(kept, need))
+}
+
 /// [`layers_left_for`] for the bounded host tier, where a slot without VRAM costs a copy over
 /// PCIe per routed token: the candidates whose lent slots held the least routing heat
 /// (`heat[i]`) go first, the later layer of two equal ones before the earlier.

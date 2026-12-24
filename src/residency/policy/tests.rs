@@ -821,6 +821,40 @@ fn layers_left_coldest_takes_the_candidates_of_least_heat_until_the_need() {
     );
 }
 
+/// #1430: the last layers lend their kept slots too until those free the bytes and the margin;
+/// when all of them do not, the lend keeps nothing.
+#[test]
+fn layers_lent_whole_leaves_the_first_layers_their_slots() {
+    let mib = |n: u64| n << 20;
+    let kept = [Some(mib(100)), None, Some(mib(100)), Some(mib(50))];
+    // 128 MiB of margin, more than the biggest layer.
+    let last = Some(vec![false, false, true, true]);
+    assert_eq!(layers_lent_whole(&kept, 0), last);
+    assert_eq!(layers_lent_whole(&kept, mib(22)), last);
+    assert_eq!(layers_lent_whole(&kept, mib(122)), None);
+    assert_eq!(layers_lent_whole(&[None, None], 1), None);
+}
+
+/// #1430: whatever the bytes asked for, at least one layer more goes than they take, so a step a
+/// little bigger than its estimate does not spill into host memory.
+#[test]
+fn layers_lent_whole_frees_a_layer_more_than_asked() {
+    // Layers of 325 MiB on average, sized by their heat.
+    let kept: Vec<Option<u64>> = (0..41).map(|i| Some((305 + i) << 20)).collect();
+    let freed = |lent: &[bool]| -> u64 {
+        (kept.iter().zip(lent))
+            .filter(|(_, l)| **l)
+            .filter_map(|(k, _)| *k)
+            .sum()
+    };
+    for more in (0..8_000).step_by(37).map(|n: u64| n << 20) {
+        let bare = freed(&layers_left_for(&kept, more));
+        let lent = freed(&layers_lent_whole(&kept, more).unwrap());
+        assert!(lent >= bare + (305 << 20), "{more}: {lent} against {bare}");
+        assert!(lent >= more + LEND_MORE_MARGIN);
+    }
+}
+
 #[test]
 fn layers_left_for_takes_the_last_candidates_until_the_need() {
     let lent = [Some(100), None, Some(100), Some(50), None, Some(60)];
