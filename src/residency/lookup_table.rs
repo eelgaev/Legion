@@ -298,6 +298,10 @@ pub struct TableOptions {
     /// The GPU shares this memory (GB10): its KV cache and compute buffers are allocated after
     /// the table opens, out of the same RAM, so `auto` never takes the table whole.
     pub unified: bool,
+    /// A mapped table that is not locked: a small batch asks the kernel for all its pages before
+    /// it copies the first row ([`FAULT_AHEAD_MAX`]), so pages that were reclaimed are read at
+    /// once instead of one fault after the other (`--ngram-fault-ahead`, #1467).
+    pub fault_ahead: bool,
 }
 
 impl Default for TableOptions {
@@ -311,6 +315,7 @@ impl Default for TableOptions {
             keep_awake_ms: 0,
             node: None,
             unified: false,
+            fault_ahead: false,
         }
     }
 }
@@ -339,6 +344,10 @@ const GATHER_ROWS_PER_THREAD: usize = 64;
 /// 256 rows took ~1.1 ms to start, pin and join, with the GPU waiting for the rows (#1375),
 /// against ~20 us for the copies.
 const GATHER_ROWS_PER_THREAD_LOCKED: usize = 4096;
+
+/// Most rows of a batch that asks for its pages ahead ([`TableOptions::fault_ahead`]): a verify
+/// step of 16 sequences and 8 tokens, 16 rows a token. One `madvise` a row.
+const FAULT_AHEAD_MAX: usize = 2048;
 
 /// Threads [`LookupTable::collect`] copies `rows` mapped rows on: one for a few, at most
 /// [`GATHER_THREADS`]; `locked` when the ram tier locked the table (no page faults).
@@ -416,6 +425,8 @@ pub struct LookupTable {
     tier: Tier,
     choice: TableChoice,
     cpus: Vec<u32>,
+    /// [`TableOptions::fault_ahead`].
+    fault_ahead: bool,
     /// [`Self::prefetch`]es not yet taken into the direct tier's cache.
     prefetched: Mutex<Vec<Ticket>>,
     /// [`Self::prefetch_next`]es that the next [`Self::issue`] leaves for the one after.
@@ -669,6 +680,7 @@ impl LookupTable {
             tier,
             choice,
             cpus,
+            fault_ahead: opts.fault_ahead,
             prefetched: Mutex::new(Vec::new()),
             next: Mutex::new(Vec::new()),
         })
@@ -880,7 +892,18 @@ impl LookupTable {
                 let mut out = vec![0u8; t.rows.len() * rb];
                 // Rows not resident (mmap) are page faults: several threads wait on them at
                 // once; for a few rows, or rows locked in RAM, starting threads costs more.
-                let threads = gather_threads(t.rows.len(), self.choice.locked);
+                let ahead =
+                    self.fault_ahead && !self.choice.locked && t.rows.len() <= FAULT_AHEAD_MAX;
+                if ahead {
+                    for &r in &t.rows {
+                        let (f, at) = parts.at(r);
+                        let (map, base) = &maps[f];
+                        // A hint: a failed one leaves the row to its page fault.
+                        let _ =
+                            map.advise_range(memmap2::Advice::WillNeed, (at - base) as usize, rb);
+                    }
+                }
+                let threads = gather_threads(t.rows.len(), self.choice.locked || ahead);
                 let per = t.rows.len().div_ceil(threads).max(1);
                 let cpus = self.cpus.as_slice();
                 let copy = |rows: &[u32], out: &mut [u8]| {

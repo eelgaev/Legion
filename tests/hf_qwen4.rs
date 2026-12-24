@@ -916,6 +916,7 @@ fn nvfp4_qwen4_runs_the_same_with_any_shard_order() {
             keep_awake_ms: 0,
             node: None,
             unified: false,
+            fault_ahead: false,
         };
         model.set_ngram_table(LookupTable::open(file.clone(), &opts, None).unwrap());
         let got = model.prompt_logits_all(&mut backend, PROMPT).unwrap();
@@ -981,6 +982,7 @@ fn nvfp4_qwen4_runs_the_same_with_the_shards_over_two_files() {
             keep_awake_ms: 0,
             node: None,
             unified: false,
+            fault_ahead: false,
         };
         model.set_ngram_table(LookupTable::open_parts(parts.clone(), &opts, None).unwrap());
         let got = model.prompt_logits_all(&mut backend, PROMPT).unwrap();
@@ -1354,6 +1356,7 @@ fn real_checkpoint_matches_the_gguf() {
         keep_awake_ms: 0,
         node: None,
         unified: false,
+        fault_ahead: false,
     };
     let open = |g: &GgufFile| {
         LookupTable::open_parts(Model::ngram_table_info(g).unwrap(), &opts, None).unwrap()
@@ -1480,6 +1483,7 @@ fn gpu_logits(g: &GgufFile, prompts: &[Vec<u32>]) -> Vec<Vec<f32>> {
         keep_awake_ms: 0,
         node: None,
         unified: true,
+        fault_ahead: false,
     };
     model.set_ngram_table(
         LookupTable::open_parts(Model::ngram_table_info(g).unwrap(), &opts, None).unwrap(),

@@ -67,6 +67,7 @@ fn every_tier_returns_the_rows_of_the_file() {
                 keep_awake_ms: 0,
                 node: None,
                 unified: false,
+                fault_ahead: false,
             },
             None,
         )
@@ -114,6 +115,7 @@ fn prefetched_rows_come_from_the_cache() {
             keep_awake_ms: 0,
             node: None,
             unified: false,
+            fault_ahead: false,
         },
         None,
     )
@@ -149,6 +151,7 @@ fn settled_prefetches_are_cached_and_next_ones_stay_out() {
             keep_awake_ms: 0,
             node: None,
             unified: false,
+            fault_ahead: false,
         },
         None,
     )
@@ -191,6 +194,7 @@ fn rows_prefetched_next_wait_for_the_issue_after() {
             keep_awake_ms: 0,
             node: None,
             unified: false,
+            fault_ahead: false,
         },
         None,
     )
@@ -301,6 +305,7 @@ fn auto_reads_direct_where_the_gpu_shares_the_memory() {
             keep_awake_ms: 0,
             node: None,
             unified: true,
+            fault_ahead: false,
         },
         None,
     )
@@ -340,6 +345,7 @@ fn small_batches_through_aio_return_the_rows_of_the_file() {
                 keep_awake_ms: 0,
                 node: None,
                 unified: false,
+                fault_ahead: false,
             },
             None,
         )
@@ -408,6 +414,7 @@ fn aio_batches_collect_on_any_thread() {
             keep_awake_ms: 0,
             node: None,
             unified: false,
+            fault_ahead: false,
         },
         None,
     )
@@ -484,6 +491,7 @@ fn a_table_in_parts_returns_the_rows_of_each_part() {
                 keep_awake_ms: 0,
                 node: None,
                 unified: false,
+                fault_ahead: false,
             },
             None,
         )
@@ -583,6 +591,7 @@ fn a_table_over_several_files_returns_the_rows_of_each_part() {
         keep_awake_ms: 0,
         node: None,
         unified: false,
+        fault_ahead: false,
     };
     for (io, cache, aio_max) in [
         (TableIo::Mmap, None, 0),
@@ -1057,6 +1066,7 @@ fn hot_set_on_a_multi_part_table_with_hashed_rows() {
             keep_awake_ms: 0,
             node: None,
             unified: false,
+            fault_ahead: false,
         };
         let t = LookupTable::open_parts(parts.clone(), &opts, None).unwrap();
         assert_eq!(t.choice().io, TableIo::Direct);
@@ -1303,4 +1313,34 @@ fn locked_tables_gather_decode_rows_on_the_calling_thread() {
     assert_eq!(gather_threads(8192, true), 2);
     assert_eq!(gather_threads(1 << 20, true), GATHER_THREADS);
     assert_eq!(gather_threads(0, true), 1);
+}
+
+/// `--ngram-fault-ahead` only hints: a mapped table gives the same rows, the last one of the table
+/// (its range ends inside a page) and repeated ones included.
+#[test]
+fn fault_ahead_gives_the_same_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let (file, rows) = table(dir.path(), 5_000);
+    let rb = file.row_bytes;
+    let ids: Vec<u32> = (0..112)
+        .map(|i| (i * 997) % 5_000)
+        .chain([4_999, 0, 0])
+        .collect();
+    let want: Vec<u8> = ids
+        .iter()
+        .flat_map(|&r| rows[r as usize * rb..][..rb].to_vec())
+        .collect();
+    for fault_ahead in [false, true] {
+        let t = LookupTable::open(
+            file.clone(),
+            &TableOptions {
+                io: TableIo::Mmap,
+                fault_ahead,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(t.fetch(&ids).unwrap(), want, "fault_ahead {fault_ahead}");
+    }
 }

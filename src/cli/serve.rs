@@ -741,6 +741,13 @@ pub(super) struct ModelArgs {
     /// once do not push out rows read again. The same rows either way: outputs do not change.
     #[arg(long, value_name = "auto|all|SIZE", value_parser = lookup_table::parse_ram_budget)]
     pub ngram_ram: Option<RamBudget>,
+    /// The n-gram table in RAM but not locked (the load report says so: RLIMIT_MEMLOCK too low) or
+    /// `--ngram-io mmap`: a decode or verify step asks the kernel for all its rows' pages at once
+    /// before it copies them, so pages reclaimed under memory pressure come back in parallel
+    /// instead of one by one with the GPU idle. No effect on a locked table or with `--ngram-io
+    /// direct`. The same rows. Off by default: not measured yet.
+    #[arg(long)]
+    pub ngram_fault_ahead: bool,
     /// `--ngram-ram <N>G` (kept for old command lines).
     #[arg(long, env = "LEGION_NGRAM_RAM_GIB", hide = true)]
     pub ngram_ram_gib: Option<f64>,
@@ -1146,6 +1153,7 @@ impl ModelArgs {
             keep_awake_ms: self.ngram_keep_awake_ms,
             node: None,
             unified: false,
+            fault_ahead: self.ngram_fault_ahead,
         })
     }
 
