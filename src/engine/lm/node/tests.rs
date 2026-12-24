@@ -5,6 +5,7 @@ fn each_tensor_loads_on_one_rank() {
     let n = 8;
     for (name, r0, r1) in [
         ("token_embd.weight", true, false),
+        ("token_embd.scale", true, false),
         ("rope_freqs.weight", true, true),
         ("output_norm.weight", false, true),
         ("output.weight", false, true),
@@ -26,6 +27,7 @@ fn a_drafting_mtp_head_loads_on_rank_1() {
     for (name, r0, r1) in [
         // The head reads the embeddings of the tokens it drafts from: a copy on rank 1.
         ("token_embd.weight", true, true),
+        ("token_embd.scale", true, true),
         ("rope_freqs.weight", true, true),
         ("output.weight", false, true),
         ("blk.2.attn_q.weight", true, false),

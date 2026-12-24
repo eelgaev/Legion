@@ -67,8 +67,9 @@ pub(super) fn embd_on_host(n_stages: usize, tier: bool, untied: bool, keep: bool
 }
 
 /// Tensors outside the layers that layers of any stage read: in memory every GPU reads when
-/// there are several stages.
-const SHARED: &[&str] = &["token_embd.weight", "rope_freqs.weight"];
+/// there are several stages. (`token_embd.scale`: an NVFP4 table's own scale, which the first
+/// stage applies.)
+pub(super) const SHARED: &[&str] = &["token_embd.weight", "token_embd.scale", "rope_freqs.weight"];
 
 /// The bytes of a `--spec-draft` head's tensors (`head`) stage `stage`'s device holds, by
 /// where the head's load puts them (`stage_of`: [`Layout::mtp_device_stage`], #1394).

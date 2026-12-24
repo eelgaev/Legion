@@ -5321,9 +5321,7 @@ fn load_report(
                 Some(node) => add_host(&mut host, known_node(node), HostUse::ExpertArena, bytes),
                 None => add_host(&mut host, None, HostUse::MappedExperts, bytes),
             }
-        } else if layout.shared_host.is_some()
-            && matches!(name, "token_embd.weight" | "rope_freqs.weight")
-        {
+        } else if layout.shared_host.is_some() && layout::SHARED.contains(&name) {
             add_host(&mut host, None, HostUse::SharedWeights, bytes);
         } else {
             add_host(&mut host, None, HostUse::HostWeights, bytes);

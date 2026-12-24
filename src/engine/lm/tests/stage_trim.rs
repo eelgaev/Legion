@@ -304,6 +304,17 @@ fn a_gemma_assistants_blocks_go_to_the_last_stage() {
     assert_ne!(l.stage_bytes([&mtp])[0], 0);
 }
 
+/// The scale of an NVFP4 embedding table (Meta's Muse checkpoint) goes where the table goes: to
+/// the host memory every GPU reads. It went to the last stage's GPU, where the first stage's
+/// multiplication read it: an illegal access (Xid 31) on two L40S.
+#[test]
+fn the_embedding_tables_scale_goes_with_the_table() {
+    let two = layout(&[0..2, 2..4], ExpertMode::Device);
+    for name in ["token_embd.weight", "token_embd.scale"] {
+        assert_eq!(two.device_stage(name), None, "{name}");
+    }
+}
+
 /// On two GPUs the assistant's blocks are in the last GPU's memory, not the first's (an AC922,
 /// 2x V100).
 #[cfg(feature = "cuda")]

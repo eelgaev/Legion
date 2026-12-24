@@ -40,15 +40,15 @@ fn layer_of(name: &str) -> Option<usize> {
 }
 
 /// Whether rank `rank` of a split at `split` loads tensor `name`: a layer's tensors on the
-/// rank running it, the token embeddings on rank 0, the RoPE factors on both, the rest (the
-/// output norm and head) on rank 1. The layers past the last (an MTP head's) go to rank 1 when
-/// the head drafts (`mtp`), with a copy of the token embeddings, which the head reads for the
-/// tokens it drafts from; else nowhere.
+/// rank running it, the token embeddings (and an NVFP4 table's scale) on rank 0, the RoPE
+/// factors on both, the rest (the output norm and head) on rank 1. The layers past the last (an
+/// MTP head's) go to rank 1 when the head drafts (`mtp`), with a copy of the token embeddings,
+/// which the head reads for the tokens it drafts from; else nowhere.
 pub(super) fn owns(rank: usize, split: usize, n_layer: usize, mtp: bool, name: &str) -> bool {
     match layer_of(name) {
         Some(il) if il >= n_layer => mtp && rank == 1,
         Some(il) => (il < split) == (rank == 0),
-        None if name == "token_embd.weight" => rank == 0 || mtp,
+        None if matches!(name, "token_embd.weight" | "token_embd.scale") => rank == 0 || mtp,
         None if name == "rope_freqs.weight" => true,
         None => rank == 1,
     }
