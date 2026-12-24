@@ -11,15 +11,21 @@ use super::{Reply, Request};
 /// loop usually comes within this, and a blocked thread takes longer to wake.
 const SPIN: Duration = Duration::from_micros(200);
 
-/// Receives from `rx`, polling for up to [`SPIN`] before blocking. `None`: the other end is gone.
-fn recv<T>(rx: &mpsc::Receiver<T>) -> Option<T> {
+/// Receives from `rx`, polling for up to [`SPIN`] before blocking. `None`: the other end is gone,
+/// or nothing came before `until`.
+fn recv<T>(rx: &mpsc::Receiver<T>, until: Option<Instant>) -> Option<T> {
     let t0 = Instant::now();
     loop {
         match rx.try_recv() {
             Ok(v) => return Some(v),
             Err(mpsc::TryRecvError::Disconnected) => return None,
             Err(mpsc::TryRecvError::Empty) if t0.elapsed() < SPIN => std::hint::spin_loop(),
-            Err(mpsc::TryRecvError::Empty) => return rx.recv().ok(),
+            Err(mpsc::TryRecvError::Empty) => {
+                return match until {
+                    Some(t) => rx.recv_timeout(t.saturating_duration_since(t0)).ok(),
+                    None => rx.recv().ok(),
+                };
+            }
         }
     }
 }
@@ -67,22 +73,23 @@ impl LocalLink {
     /// Reads every reply still owed and returns the last one; an error reply (of any of them)
     /// is the error.
     pub fn wait(&mut self) -> Result<Reply, String> {
-        self.drain(0)?
+        self.drain(0, None)?
             .ok_or_else(|| "no request to wait for".into())
     }
 
     /// Reads the replies owed but the last `left` (the requests sent last, which the rank may
     /// still run): nothing when no more are owed. An error reply among them is the error.
     pub fn wait_older(&mut self, left: usize) -> Result<(), String> {
-        self.drain(left).map(|_| ())
+        self.drain(left, None).map(|_| ())
     }
 
-    /// Reads the replies owed until `left` are, and returns the last one read.
-    fn drain(&mut self, left: usize) -> Result<Option<Reply>, String> {
+    /// Reads the replies owed until `left` are, and returns the last one read. One that does not
+    /// come before `until` is an error, and stays owed.
+    fn drain(&mut self, left: usize, until: Option<Instant>) -> Result<Option<Reply>, String> {
         let mut last = None;
         let mut err = None;
         while self.pending > left {
-            let r = recv(&self.rx).ok_or("the rank stopped")?;
+            let r = recv(&self.rx, until).ok_or("the rank stopped, or does not answer")?;
             self.pending -= 1;
             match r {
                 Reply::Error(e) => err = err.or(Some(e)),
@@ -101,6 +108,14 @@ impl LocalLink {
         self.wait()
     }
 
+    /// [`Self::call`] that waits at most `limit` for the replies. After an error [`Self::owed`]
+    /// says whether the rank answered: 0, it did, with an error.
+    pub fn call_within(&mut self, req: Request, limit: Duration) -> Result<Reply, String> {
+        self.send(req)?;
+        self.drain(0, Some(Instant::now() + limit))?
+            .ok_or_else(|| "no request to wait for".into())
+    }
+
     /// Replies still owed.
     pub fn owed(&self) -> usize {
         self.pending
@@ -110,7 +125,7 @@ impl LocalLink {
 impl LocalServe {
     /// Answers the requests with `handle`, in order, until the leading end drops.
     pub fn serve(self, handle: &mut impl FnMut(Request) -> Reply) {
-        while let Some(req) = recv(&self.rx) {
+        while let Some(req) = recv(&self.rx, None) {
             if self.tx.send(handle(req)).is_err() {
                 return;
             }

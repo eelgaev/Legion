@@ -12,7 +12,9 @@ use crate::engine::lm::{DeviceChoice, LmConfig, LmEngine};
 use crate::engine::{
     Engine, GenerateRequest, Prompt, SamplingParams, TokenEvent, TokenLogprob, TokenStream,
 };
+use crate::model::core::cvec;
 use crate::model::nemochonk::tiny;
+use crate::spec::{SpecConfig, SpecKind};
 
 /// An engine with a KV pool of one `ctx`-token context, `keep` tokens of it kept (all: no lend).
 fn engine(model: &Path, ctx: usize, keep: Option<usize>) -> LmEngine {
@@ -162,6 +164,119 @@ async fn five_other_requests_leave_a_chat_its_state() {
     assert_eq!(cached, 256, "the chat's full blocks");
     let (cold, _) = ask(&engine(&model, 4096, None), &next, 24).await;
     assert_eq!(got, cold);
+}
+
+/// `--tp 2`, a tail lent on both ranks (all of `ctx` kept with `keep` none).
+fn two_ranks(model: &Path, keep: Option<usize>) -> LmConfig {
+    LmConfig {
+        tp: 2,
+        ..config(model, 2048, keep)
+    }
+}
+
+/// #1472: under `--tp 2` both ranks move the long chat to the tail, so someone else's short
+/// request leaves it cached, and five more do; each turn gives a full read's bits, plain and
+/// with a control vector and `--spec mtp`. A rank that moved nothing would read NaNs.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_ranks_move_a_long_chat_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let (model, head) = (dir.path().join("m.gguf"), dir.path().join("mtp.gguf"));
+    tiny::write_with_mtp(&model, &head, 5, 4096).unwrap();
+    let vector = tiny::control_vector(dir.path(), 1);
+    for full in [false, true] {
+        let load = |keep| {
+            let mut cfg = two_ranks(&model, keep);
+            if full {
+                cfg.control_vector = Some(cvec::Options {
+                    path: vector.clone(),
+                    scale: 0.2,
+                    layers: None,
+                    mode: None,
+                    default_on: true,
+                    override_weights: false,
+                });
+                cfg.spec = SpecConfig {
+                    kind: SpecKind::Mtp,
+                    draft: Some(head.clone()),
+                    k: 2,
+                    fixed: true,
+                    ..Default::default()
+                };
+            }
+            LmEngine::load(cfg).unwrap()
+        };
+        let e = load(Some(512));
+        let chat = text('a', 840);
+        ask(&e, &chat, 8).await;
+        assert_eq!(ask(&e, &text('b', 100), 8).await.1, 0);
+        let second = format!("{chat} And then?");
+        let (got, cached) = ask(&e, &second, 24).await;
+        assert_eq!(cached, 832, "vector and MTP {full}: the chat's full blocks");
+        let (cold, none) = ask(&load(None), &second, 24).await;
+        assert_eq!(none, 0);
+        assert_eq!(got, cold, "vector and MTP {full}: turn 2");
+        for tag in 'c'..='g' {
+            ask(&e, &text(tag, 100), 8).await;
+        }
+        let third = format!("{second} And after that?");
+        let (got, cached) = ask(&e, &third, 24).await;
+        assert!(cached >= 832, "vector and MTP {full}: turn 3, {cached}");
+        assert_eq!(
+            got,
+            ask(&load(None), &third, 24).await.0,
+            "vector and MTP {full}: turn 3"
+        );
+    }
+}
+
+/// #1472: a move that fails on either rank is none: the chat is read again, with a full read's
+/// bits, the pair goes on, and the next move works.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_that_fails_on_one_rank_moves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("m.gguf");
+    tiny::write(&model, 5, 4096).unwrap();
+    let chat = text('a', 840);
+    let second = format!("{chat} And then?");
+    let third = format!("{second} And after that?");
+    let plain = LmEngine::load(two_ranks(&model, None)).unwrap();
+    let cold2 = ask(&plain, &second, 24).await.0;
+    drop(plain);
+    let plain = LmEngine::load(two_ranks(&model, None)).unwrap();
+    let cold3 = ask(&plain, &third, 24).await.0;
+    for rank in [0, 1] {
+        let e = LmEngine::load(two_ranks(&model, Some(512))).unwrap();
+        e.fail_next_copy(rank);
+        ask(&e, &chat, 8).await;
+        ask(&e, &text('b', 100), 8).await;
+        let (got, cached) = ask(&e, &second, 24).await;
+        assert_eq!(cached, 0, "rank {rank}: the chat was not moved");
+        assert_eq!(got, cold2, "rank {rank}");
+        ask(&e, &text('c', 100), 8).await;
+        let (got, cached) = ask(&e, &third, 24).await;
+        assert!(cached >= 832, "rank {rank}: moved after turn 2, {cached}");
+        assert_eq!(got, cold3, "rank {rank}");
+        assert!(e.stopped().is_none(), "rank {rank}: the pair goes on");
+    }
+}
+
+/// #1434 under `--tp 2` (#1472): the partly filled last block is copied on both ranks, so the last
+/// message can be edited again and again.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_ranks_copy_an_edited_chats_last_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("m.gguf");
+    tiny::write(&model, 5, 4096).unwrap();
+    let e = LmEngine::load(two_ranks(&model, None)).unwrap();
+    let chat = text('a', 300);
+    ask(&e, &chat, 1).await;
+    for message in [" And then?", " And before?"] {
+        let next = format!("{chat}{message}");
+        let (got, cached) = ask(&e, &next, 24).await;
+        assert_eq!(cached, 300, "{message}");
+        let fresh = LmEngine::load(two_ranks(&model, None)).unwrap();
+        assert_eq!(got, ask(&fresh, &next, 24).await.0, "{message}");
+    }
 }
 
 /// #1434: a long prompt sent again with its last part edited reads one step again, not all of

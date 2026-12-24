@@ -3,13 +3,15 @@
 //! The same blocks, the same reads and writes: a layout for a later lend of a pool's unused
 //! tail to the expert cache.
 
+use std::time::{Duration, Instant};
+
 use super::{LoadError, cuda_index, layout};
 use crate::engine::saved_states::SavedStates;
 use crate::ggml::BufferType;
 use crate::kv::radix::RadixCache;
 use crate::kv::{BlockId, BlockPool};
 use crate::model::core::{Executor, KV_BLOCK};
-use crate::residency::kv_vmm::{held_pieces, lend_range};
+use crate::residency::kv_vmm::{UnmapTimes, held_pieces, lend_range};
 
 #[cfg(test)]
 mod tests;
@@ -221,11 +223,14 @@ pub(super) fn host_cap(budget: usize, lends: usize) -> usize {
 /// is lent to the VRAM expert cache until the sequences hold more than this together.
 pub(super) const KEEP_TIER: usize = 8192;
 
+/// A return of the tail that takes this long logs where the time went ([`KvLend::shrink`]).
+const SLOW_SHRINK: Duration = Duration::from_secs(1);
+
 /// How long the bounded host tier's mapped tail waits, after the last decoding sequence on
 /// it, while a cached chat still holds a block of it, before it is lent again: the next turn
 /// of a long chat maps nothing (mapping it again lends and restores the whole expert cache,
 /// most of a second before the first token).
-pub(super) const TIER_HOLD: std::time::Duration = std::time::Duration::from_secs(300);
+pub(super) const TIER_HOLD: Duration = Duration::from_secs(300);
 
 /// Whether the KV pool's tail is lent to the expert cache with no flag for the bounded host
 /// tier (`tier`: this load has one): `--kv-vmm` / `--no-kv-vmm` not given (`asked`), the VRAM
@@ -245,7 +250,7 @@ pub(super) fn tier_default(
 /// Whether the bounded host tier's mapped tail stays mapped though no decoding sequence
 /// holds a block of it: a cached chat does (`in_use`) and one decoded on it less than
 /// [`TIER_HOLD`] ago (`idle`). Nothing cached on it: it is lent again at once.
-pub(super) fn tier_holds(tier: bool, in_use: bool, idle: std::time::Duration) -> bool {
+pub(super) fn tier_holds(tier: bool, in_use: bool, idle: Duration) -> bool {
     tier && in_use && idle < TIER_HOLD
 }
 
@@ -509,7 +514,7 @@ impl KvLend {
                 .collect(),
             dry: None,
         };
-        let (bytes, tails) = lend
+        let (bytes, tails, _) = lend
             .unmap(exec, None)
             .map_err(|e| LoadError::Device(format!("--kv-vmm-keep: {e}")))?;
         if bytes.iter().sum::<usize>() == 0 {
@@ -597,15 +602,15 @@ impl KvLend {
     }
 
     /// Unmaps every stage's blocks past `keep`, keeping `host`'s pieces in host memory. Per
-    /// stage: the VRAM bytes given back; per tensor: its lent pieces.
+    /// stage: the VRAM bytes given back; per tensor: its lent pieces; and where the time went.
     fn unmap(
         &mut self,
         exec: &Executor,
         host: Option<&HostPlan>,
-    ) -> Result<(Vec<usize>, Vec<Tail>), String> {
+    ) -> Result<(Vec<usize>, Vec<Tail>, UnmapTimes), String> {
         if self.dry.is_some() {
             self.dry_unmap(exec, host);
-            return Ok((Vec::new(), Vec::new()));
+            return Ok((Vec::new(), Vec::new(), UnmapTimes::default()));
         }
         // Even if a piece fails: the next grow maps whatever is unmapped, and the block pool
         // hands out nothing past `keep` until then.
@@ -615,6 +620,7 @@ impl KvLend {
             s.2 = 0;
         }
         let mut tails = Vec::new();
+        let mut times = UnmapTimes::default();
         let mut k = 0;
         let mut bytes = Vec::new();
         for tensors in exec.kv_block_tensors() {
@@ -625,7 +631,9 @@ impl KvLend {
                 let keep = host
                     .and_then(|h| h.offsets.get(k))
                     .map_or(&[][..], |o| &o[..]);
-                let pieces = unmap(t, from, to, keep, host_cap(self.host_budget, self.lends))?;
+                let (pieces, took) =
+                    unmap(t, from, to, keep, host_cap(self.host_budget, self.lends))?;
+                times.add(&took);
                 sum += pieces.iter().map(|p| p.1).sum::<usize>();
                 tails.push(Tail { row, pieces });
                 k += 1;
@@ -634,7 +642,7 @@ impl KvLend {
         }
         self.grown = false;
         self.leave = self.leave_now();
-        Ok((bytes, tails))
+        Ok((bytes, tails, times))
     }
 
     /// Maps the blocks past `keep` again: zeroed, or with the bytes a shrink kept in host
@@ -753,8 +761,27 @@ impl KvLend {
         exec: &mut Executor,
         host: Option<&HostPlan>,
     ) -> Result<usize, String> {
+        let t = Instant::now();
         exec.quiesce().map_err(|e| e.to_string())?;
-        let (bytes, _) = self.unmap(exec, host)?;
+        let quiesce = t.elapsed();
+        let (bytes, _, times) = self.unmap(exec, host)?;
+        if t.elapsed() >= SLOW_SHRINK {
+            let ms = |d: Duration| d.as_secs_f64() * 1e3;
+            tracing::info!(
+                devices = ?self.stages.iter().filter_map(|s| s.0).collect::<Vec<_>>(),
+                ms = ms(t.elapsed()),
+                steps_ms = ms(quiesce),
+                gpu_ms = ms(times.gpu),
+                pin_ms = ms(times.pin),
+                pinned_mib = times.pinned >> 20,
+                copy_ms = ms(times.copy),
+                map_ms = ms(times.map),
+                "a slow return of the KV pools' tail: the time went to the last steps and their \
+                 expert cache work (steps_ms), to what the GPU still had queued (gpu_ms), to \
+                 pinning new host memory (pin_ms), to copying the chats there (copy_ms) and to \
+                 changing the mappings (map_ms)"
+            );
+        }
         self.host_held = host.map_or(0, |h| h.bytes);
         Ok(bytes.iter().sum())
     }
@@ -767,7 +794,7 @@ fn unmap(
     to: usize,
     host: &[usize],
     budget: usize,
-) -> Result<Vec<(usize, usize)>, String> {
+) -> Result<(Vec<(usize, usize)>, UnmapTimes), String> {
     crate::residency::cuda::kv_vmm_unmap(t, from, to, host, budget)
 }
 
@@ -778,8 +805,8 @@ fn unmap(
     _: usize,
     _: &[usize],
     _: usize,
-) -> Result<Vec<(usize, usize)>, String> {
-    Ok(Vec::new())
+) -> Result<(Vec<(usize, usize)>, UnmapTimes), String> {
+    Ok(Default::default())
 }
 
 #[cfg(feature = "cuda")]

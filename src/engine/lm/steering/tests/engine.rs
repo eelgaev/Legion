@@ -11,29 +11,9 @@ use crate::engine::lm::{DeviceChoice, LmConfig, LmEngine, TpPrefill};
 use crate::engine::{
     CONTROL_VECTOR_KWARG, Engine, GenerateRequest, Prompt, SamplingParams, TokenEvent,
 };
-use crate::ggml::types;
-use crate::gguf::{GgufWriter, Value};
 use crate::model::core::cvec::{self, Options};
-use crate::model::nemochonk::tiny;
+use crate::model::nemochonk::tiny::{self, control_vector as vector};
 use crate::spec::{SpecConfig, SpecKind};
-
-/// A direction for every layer, `seed`'s, added at twice a sub-layer's usual size.
-fn vector(dir: &Path, seed: usize) -> PathBuf {
-    let mut w = GgufWriter::new();
-    w.set("general.architecture", &Value::String(cvec::ARCH.into()))
-        .unwrap();
-    for il in 0..tiny::MIXERS.len() {
-        let v: Vec<u8> = (0..tiny::E as usize)
-            .map(|i| (((i + il + 1) * (seed * 37 + 11)) % 101) as f32 / 50.0 - 1.0)
-            .flat_map(f32::to_le_bytes)
-            .collect();
-        w.add_tensor(&format!("direction.{il}"), types::F32, &[tiny::E], &v)
-            .unwrap();
-    }
-    let path = dir.join(format!("v{seed}.gguf"));
-    w.write(&path).unwrap();
-    path
-}
 
 fn config(model: &Path, vector: Option<PathBuf>) -> LmConfig {
     LmConfig {

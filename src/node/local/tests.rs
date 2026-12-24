@@ -95,3 +95,32 @@ fn a_stopped_rank_is_an_error() {
     assert!(link.send(Request::ClearSlot { slot: 0 }).is_err());
     assert!(link.wait().is_err());
 }
+
+#[test]
+fn a_rank_that_does_not_answer_is_waited_for_only_so_long() {
+    let (mut link, serve) = local_link();
+    let (go, wait) = mpsc::channel::<()>();
+    let rank = std::thread::spawn(move || {
+        serve.serve(&mut |req| match req {
+            Request::ClearSlot { slot: 0 } => Reply::Done,
+            Request::ClearSlot { slot: 1 } => Reply::Error("slot 1".into()),
+            _ => {
+                let _ = wait.recv();
+                Reply::Done
+            }
+        })
+    });
+    let long = Duration::from_secs(60);
+    let clear = |slot| Request::ClearSlot { slot };
+    assert_eq!(link.call_within(clear(0), long).unwrap(), Reply::Done);
+    // It answered, with an error: nothing is owed.
+    assert_eq!(link.call_within(clear(1), long).unwrap_err(), "slot 1");
+    assert_eq!(link.owed(), 0);
+    // It does not answer: its reply stays owed.
+    let short = Duration::from_millis(20);
+    assert!(link.call_within(clear(2), short).is_err());
+    assert_eq!(link.owed(), 1);
+    drop(go);
+    drop(link);
+    rank.join().unwrap();
+}

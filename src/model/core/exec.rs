@@ -1945,19 +1945,26 @@ impl Executor {
     }
 
     /// Copies KV block `from` over block `to` for each pair, in every stage's pool and the MTP
-    /// head's own, once nothing queued runs any more. No block may be in two pairs. False
-    /// (nothing copied) where another process or rank holds part of the pools, or with a host tier.
+    /// head's own, once nothing queued runs any more. No block may be in two pairs. With tensor
+    /// parallelism the other ranks copy theirs first ([`Self::tp_kv_copy`]). False (nothing
+    /// copied) where another process holds some of the layers, or with a host tier. An error: some
+    /// rank may have copied nothing or a part, so `from` stays the one to read on all of them.
     pub fn copy_kv_blocks(&mut self, pairs: &[(u32, u32)]) -> Result<bool, ModelError> {
         let tiered = self.kv_tiers.iter().any(Option::is_some);
-        if self.remote.is_some() || self.tp.is_some() || tiered {
+        if self.remote.is_some() || tiered {
             return Ok(false);
         }
+        self.tp_kv_copy(pairs)?;
         self.quiesce()?;
+        let mut all = true;
         for s in &mut self.stages {
-            s.kv.copy_blocks(&mut s.backend, pairs)?;
+            all &= s.kv.copy_blocks(&mut s.backend, pairs)?;
         }
         if let (Some(m), Some(last)) = (&self.mtp_kv, self.stages.last_mut()) {
-            m.copy_blocks(&mut last.backend, pairs)?;
+            all &= m.copy_blocks(&mut last.backend, pairs)?;
+        }
+        if !all {
+            return Err(ModelError::Node("a KV pool cannot copy its blocks".into()));
         }
         for s in &mut self.stages {
             s.backend.synchronize();
