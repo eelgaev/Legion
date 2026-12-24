@@ -1570,7 +1570,53 @@ impl DepthModel {
         } else {
             self.since_up + 1
         };
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            self.log_choice(gains, k_max, cur, best, k, &scores);
+        }
         k
+    }
+
+    /// Measurement only (#1456): one line per choice with what it was made from. Per depth: the
+    /// expected tokens of the batch, the price of its verify step and how often that row count was
+    /// timed (all steps / steady ones) in this context bucket, and the score.
+    fn log_choice(
+        &self,
+        gains: &[Vec<f32>],
+        k_max: usize,
+        cur: usize,
+        best: usize,
+        k: usize,
+        scores: &[f64],
+    ) {
+        let b = gains.len();
+        let costs = &self.buckets[self.active];
+        let n = |m: &[Mean], r: usize| m.get(r).map_or(0, |m| m.n);
+        let depths: Vec<String> = (0..=k_max)
+            .map(|d| {
+                let rows = b * (1 + d);
+                let tokens: f64 = gains.iter().map(|g| g[d] as f64).sum();
+                format!(
+                    "{d}:{:.2}tok/{:.1}ms/n{}s{}/sw{:.1}/{:.4}",
+                    tokens / b as f64,
+                    self.verify_ms(b, d).unwrap_or(-1.0),
+                    n(&costs.step, rows),
+                    n(&costs.steady, rows),
+                    self.switch_ms(rows),
+                    scores[d],
+                )
+            })
+            .collect();
+        tracing::debug!(
+            users = b,
+            cur,
+            best,
+            k,
+            bucket = self.active,
+            choices = self.choices,
+            pass_ms = self.pass_ms(b).unwrap_or(-1.0),
+            depths = %depths.join(" "),
+            "draft depth choice"
+        );
     }
 
     /// A probe slot's depth where it would probe `probe`, below `best` ([`PROBE_BACKOFF`]):
