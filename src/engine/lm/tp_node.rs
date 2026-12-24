@@ -231,7 +231,8 @@ pub(super) fn check_config(cfg: &LmConfig) -> Result<(), LoadError> {
             && !(cfg.spec.kind == crate::spec::SpecKind::Dflash
                 && drafts_on_rank0(cfg)
                 && (super::tp_pair::is_arch(cfg, &dflash)
-                    || super::tp_pair::flash_next_checkpoint(&cfg.model_path)))
+                    || super::tp_pair::flash_next_checkpoint(&cfg.model_path)
+                    || super::tp_pair::muse_checkpoint(&cfg.model_path)))
         {
             return no(
                 "speculative decoding other than --spec mtp (NemoChonk, Flash-Next: \
@@ -454,7 +455,9 @@ pub(super) fn splits_drafter(cfg: &LmConfig) -> bool {
         && match (&cfg.tp_net, &cfg.tp_pair) {
             (Some(t), _) => t.draft_split,
             (None, pair) => {
-                pair.is_some() && super::tp_pair::is_arch(cfg, &[crate::model::muse::ARCH])
+                pair.is_some()
+                    && (super::tp_pair::is_arch(cfg, &[crate::model::muse::ARCH])
+                        || super::tp_pair::muse_checkpoint(&cfg.model_path))
             }
         }
 }

@@ -176,8 +176,8 @@ pub(super) fn check(cfg: &LmConfig) -> Result<(), LoadError> {
 
 /// Whether `cfg` runs as two ranks without `--tp-per-gpu` asked for: `--tp 2` on a GGUF of an
 /// architecture the meta device does not split, dense `qwen35` (Qwen3.8-27B, #1163), `nemochonk`
-/// (#1439), `qwen4exp` (Qwen4-35B-A3B, #1443) and Muse Glimmer (#1437), or on a Qwen3.8-Flash-Next safetensors checkpoint
-/// (#1467).
+/// (#1439), `qwen4exp` (Qwen4-35B-A3B, #1443) and Muse Glimmer (#1437), or on a safetensors
+/// checkpoint of Qwen3.8-Flash-Next (#1467) or Muse Glimmer.
 pub(super) fn implied(cfg: &LmConfig) -> bool {
     cfg.tp == 2
         && cfg.tp_pair.is_none()
@@ -190,7 +190,8 @@ pub(super) fn implied(cfg: &LmConfig) -> bool {
                 "qwen4exp",
                 crate::model::muse::ARCH,
             ],
-        ) || flash_next_checkpoint(&cfg.model_path))
+        ) || flash_next_checkpoint(&cfg.model_path)
+            || muse_checkpoint(&cfg.model_path))
 }
 
 /// Whether `path` is a safetensors checkpoint of Qwen3.8-Flash-Next (`qwen4exp`).
@@ -198,6 +199,13 @@ pub fn flash_next_checkpoint(path: &std::path::Path) -> bool {
     path.join("config.json").is_file()
         && crate::gguf::GgufFile::open(path)
             .is_ok_and(|g| g.architecture().as_deref() == Some("qwen4exp"))
+}
+
+/// Whether `path` is a safetensors checkpoint of Muse Glimmer (Meta's NVFP4 package).
+pub fn muse_checkpoint(path: &std::path::Path) -> bool {
+    path.join("config.json").is_file()
+        && crate::gguf::GgufFile::open(path)
+            .is_ok_and(|g| g.architecture().as_deref() == Some(crate::model::muse::ARCH))
 }
 
 /// Why `cfg`'s `--tp` cannot run its model: more than two GPUs of an architecture that sums
@@ -208,7 +216,7 @@ pub(super) fn pair_only_refused(cfg: &LmConfig) -> Option<String> {
         "NemoChonk"
     } else if of("qwen4exp") {
         "qwen4exp (Qwen4-35B-A3B)"
-    } else if of(crate::model::muse::ARCH) {
+    } else if of(crate::model::muse::ARCH) || cfg.tp > 2 && muse_checkpoint(&cfg.model_path) {
         "Muse Glimmer"
     } else {
         return None;
