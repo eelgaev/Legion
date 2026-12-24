@@ -194,3 +194,121 @@ fn threads_meet_at_the_same_sum() {
     });
     assert!(!sum.failed());
 }
+
+/// A launch that failed counts for nothing and stops the pair: the other thread, which got to
+/// the same sums already, neither waits nor goes on as if they had been queued.
+#[test]
+fn a_failed_launch_never_counts_as_sent() {
+    let cpu = Backend::cpu().unwrap().buffer_type();
+    let sum = PairSum::new([cpu, cpu], cpu, 32).unwrap();
+    let ctx = Context::new(8, 0);
+    let node = all_reduce(&ctx, &sum, 0, ctx.new_tensor(types::F32, &[4]));
+    sum.arrived[1].store(1, Ordering::Release);
+    sum.queued[1].store(3, Ordering::Release);
+    // SAFETY: a node of a live sum; nothing is launched.
+    unsafe {
+        (MEETING.before)(&*node.raw(), 3).unwrap();
+        assert!((MEETING.after)(&*node.raw(), 3, false).is_err());
+    }
+    assert!(sum.failed());
+    assert_eq!(sum.queued[0].load(Ordering::Acquire), 0);
+    // Rank 0 did reach sum 1, but nobody passes a sum once the pair gave up.
+    assert!(sum.meet(&sum.arrived, 1, 1).is_err());
+}
+
+/// The CPU twin of the kernel's rule: what the other rank never sent is not added.
+#[test]
+fn a_slot_that_was_never_sent_is_not_added() {
+    let cpu = Backend::cpu().unwrap().buffer_type();
+    let sum = PairSum::new([cpu, cpu], cpu, 64).unwrap();
+    // SAFETY: rank 0's inbox, host memory of two slots; no rank runs yet.
+    unsafe { std::ptr::write_bytes(sum.slot_of(0, 0) as *mut u8, 0x40, 2 * 64) };
+    sum.abort("test");
+    let out = rank(&sum, 0, 7, &noise((E * 7) as usize, 1), 1);
+    assert_eq!(out, vec![vec![0.0; (E * 7) as usize]]);
+}
+
+/// The same of the kernel, alone on one GPU.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn the_kernel_does_not_add_a_slot_that_was_never_sent() {
+    let mut b = crate::ggml::backend_by_name("CUDA0").unwrap();
+    let gpu = b.buffer_type();
+    let host = b.device().host_buffer_type().unwrap();
+    let sum = PairSum::new([gpu; 2], host, 32).unwrap();
+    let c = Context::new(8, 0);
+    let x = c.new_tensor(types::F32, &[4]);
+    let y = all_reduce(&c, &sum, 0, x);
+    c.alloc_tensors(gpu).unwrap();
+    x.set_f32(&[1.0; 4]);
+    y.set_f32(&[2.0; 4]);
+    sum.abort("test");
+    // SAFETY: both inboxes on this GPU; nobody sends to rank 0.
+    unsafe { launch(&*y.raw(), b.cuda_launch_stream().unwrap()).unwrap() };
+    b.synchronize();
+    assert_eq!(y.to_f32(), [0.0; 4]);
+}
+
+/// The three exchanges between two GPUs, with a step's shapes (8,192 tokens of 2,048 values, and an
+/// odd number): the exact sums and columns on both, and the time of each.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs two GPUs"]
+fn two_gpus_exchange_shares() {
+    crate::model::core::pair::link::enable_peers(&[(0, 1)]).unwrap();
+    let gpu = |i: usize| crate::ggml::backend_by_name(&format!("CUDA{i}")).unwrap();
+    let host = gpu(0).device().host_buffer_type().unwrap();
+    const ROW: i64 = 2048;
+    for (n, cut) in [(8192i64, 4096usize), (611, 305), (8192, 5001)] {
+        let inboxes = [0, 1].map(|i| gpu(i).buffer_type());
+        let sum = PairSum::new(inboxes, host, SLOT_BYTES).unwrap();
+        let part = |r: usize| noise((ROW * n) as usize, 31 + r as u64);
+        let run = |me: usize| {
+            let mut backend = gpu(me);
+            let inputs = Context::new(4, 0);
+            let x = inputs.new_tensor(types::F32, &[ROW, n]);
+            inputs.alloc_tensors(backend.buffer_type()).unwrap();
+            x.set_f32(&part(me));
+            let ctx = Context::new(16, 16);
+            let whole = all_reduce(&ctx, &sum, me, x).as_output();
+            let mine = reduce_scatter(&ctx, &sum, me, x, cut).as_output();
+            let all = all_gather(&ctx, &sum, me, mine, n, cut).as_output();
+            let graphs = [whole, mine, all].map(|t| {
+                let mut g = ctx.new_graph(16);
+                g.expand(t);
+                g
+            });
+            // One graph's allocation holds all three nodes.
+            let mut every = ctx.new_graph(16);
+            every.expand(whole);
+            every.expand(all);
+            ctx.alloc_graph(&every, ComputeAllocator::new(backend.buffer_type()))
+                .unwrap();
+            let mut ms = [0.0; 3];
+            for (g, ms) in graphs.iter().zip(&mut ms) {
+                backend.compute(g).unwrap();
+                let t0 = Instant::now();
+                for _ in 0..20 {
+                    backend.compute(g).unwrap();
+                }
+                *ms = t0.elapsed().as_secs_f64() * 50.0;
+            }
+            (bits(&whole.to_f32()), bits(&all.to_f32()), ms)
+        };
+        let (a, b) = std::thread::scope(|s| {
+            let h = s.spawn(|| run(1));
+            (run(0), h.join().unwrap())
+        });
+        assert!(!sum.failed(), "{:?}", sum.error());
+        println!(
+            "{n} columns cut at {cut}: sum, scatter, scatter + gather {:.3?} ms",
+            a.2
+        );
+        let want: Vec<f32> = part(0).iter().zip(&part(1)).map(|(a, b)| a + b).collect();
+        for r in [&a, &b] {
+            assert!(r.0 == bits(&want), "the sum of {n}");
+            assert!(r.1 == bits(&want), "the shares of {n} cut at {cut}");
+        }
+    }
+}

@@ -121,6 +121,9 @@ pub enum Request {
         image_step: u32,
         dense: u32,
         cvec: u64,
+        /// The tail of rank 0's KV pool lent to its expert cache (blocks kept, mapped in parts),
+        /// for the other rank of a GPU pair; not sent over the network, where no rank lends one.
+        lend: Option<(usize, bool)>,
     },
     /// The same step as rank 0's, with the executor settings that cut a step into passes
     /// (each pass's all-reduces must line up on every rank): the micro-chunk and its taper,
@@ -638,6 +641,7 @@ impl Request {
                 image_step,
                 dense,
                 cvec,
+                lend: _,
             } => {
                 for v in [version, n_ranks, rank, n_layer, n_blocks, image_step, dense] {
                     put_u32(&mut head, v);
@@ -827,6 +831,7 @@ impl Request {
                 image_step: r.u32()?,
                 dense: r.u32()?,
                 cvec: r.u64()?,
+                lend: None,
             },
             K_TP_STEP => Request::TpStep {
                 groups: get_groups(&mut r)?,
@@ -1441,6 +1446,7 @@ pub fn tp_hello(
         image_step: image_step as u32,
         dense,
         cvec,
+        lend: None,
     }
 }
 

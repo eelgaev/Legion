@@ -282,6 +282,31 @@ fn cuda_gdn_scan_is_ggml() {
     }
 }
 
+/// Every shape of the kernel gives ggml-cuda's bits on a 7.x GPU; with the time of each for one GPU's
+/// 32 value heads of Qwen4-35B-A3B and for a rank's 16 (`--tp 2`).
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_gdn_scan_shapes() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let mut gpu = device_by_kind(DeviceKind::Gpu)
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    for c in [(16, 8, 8192, 1), (32, 16, 3072, 1), (16, 8, 611, 2)] {
+        for variant in 0..=8 {
+            VARIANT.store(variant, Ordering::Relaxed);
+            let (op, reference, op_ms, ref_ms) = case(&mut gpu, c, 10);
+            println!("gdn_scan {c:?} shape {variant}: {op_ms:.3} ms, ggml {ref_ms:.3} ms");
+            let differ = (op.iter().zip(&reference))
+                .filter(|(x, y)| x.to_bits() != y.to_bits())
+                .count();
+            assert_eq!(differ, 0, "{c:?} shape {variant}");
+        }
+    }
+    VARIANT.store(0, Ordering::Relaxed);
+}
+
 #[test]
 fn each_gpu_of_a_mixed_box_answers_for_itself() {
     use crate::hw::per_device::test_cc;

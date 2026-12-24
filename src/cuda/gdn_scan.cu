@@ -44,6 +44,7 @@ struct legion_gdn_scan {
     int64_t sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3;
     int32_t H, n_tokens, n_seqs, n_qk, rq3;
     float scale;
+    int32_t variant;    // the kernel's shape (0: the default), for timing them
 };
 
 // 0, or -1 for shapes it does not take, or a CUDA error. Heads of 128 (the caller checks).
@@ -277,5 +278,16 @@ extern "C" int legion_gdn_scan_launch(const legion_gdn_scan * p, void * stream) 
     // tokens unrolled, at most 168 registers so 3 blocks fit an SM and 48 heads' 192 blocks run
     // in one wave (with 16-token chunks the kernel needs 248 registers, 2 blocks an SM, and two
     // waves there); one column per group or 2-warp blocks measured slower.
-    return launch<2, 4, 8, 4, 3>(*p, (cudaStream_t) stream);
+    const cudaStream_t st = (cudaStream_t) stream;
+    switch (p->variant) {
+        case 1: return launch<1, 4, 8, 4, 3>(*p, st);
+        case 2: return launch<1, 4, 8, 4, 2>(*p, st);
+        case 3: return launch<2, 2, 8, 4, 6>(*p, st);
+        case 4: return launch<2, 2, 8, 4, 4>(*p, st);
+        case 5: return launch<1, 2, 8, 4, 6>(*p, st);
+        case 6: return launch<1, 4, 16, 4, 2>(*p, st);
+        case 7: return launch<2, 4, 16, 4, 2>(*p, st);
+        case 8: return launch<1, 4, 8, 8, 2>(*p, st);
+        default: return launch<2, 4, 8, 4, 3>(*p, st);
+    }
 }

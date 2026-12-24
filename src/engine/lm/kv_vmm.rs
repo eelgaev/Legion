@@ -569,6 +569,12 @@ impl KvLend {
             .collect()
     }
 
+    /// What two ranks that lend the same tail have in common: the blocks kept, and whether a grow
+    /// may map part of the rest.
+    pub(super) fn shape(&self) -> (usize, bool) {
+        (self.keep, self.partial)
+    }
+
     /// Whether every block of the pools has memory behind it (no grow maps more).
     pub(super) fn full(&self) -> bool {
         self.grown && self.mapped >= self.n_blocks
