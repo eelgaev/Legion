@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::engine::lm::{DeviceChoice, LmConfig, LmEngine, TpPrefill};
 use crate::engine::{
-    CONTROL_VECTOR_KWARG, Engine, GenerateRequest, Prompt, SamplingParams, TokenEvent,
+    CONTROL_VECTOR_KWARG, Engine, GenerateRequest, Prompt, SamplingParams, TokenEvent, TokenLogprob,
 };
 use crate::model::core::cvec::{self, Options};
 use crate::model::nemochonk::tiny::{
@@ -304,6 +304,41 @@ async fn two_ranks_with_whole_experts_give_the_same_text() {
     assert!(RAN.load(std::sync::atomic::Ordering::Relaxed) > ran);
 }
 
+/// A reply's tokens with their most likely alternatives.
+async fn scored(e: &LmEngine, prompt: &str, ask: Json) -> Vec<TokenLogprob> {
+    let mut r = request(prompt, ask);
+    r.sampling.logprobs = Some(5);
+    let mut s = e.generate(r).unwrap();
+    let mut out = Vec::new();
+    loop {
+        match s.next().await.expect("a finish") {
+            TokenEvent::Logprobs(l) => out.extend(l),
+            TokenEvent::Finished { .. } => return out,
+            TokenEvent::Error(e) => panic!("{e}"),
+            _ => {}
+        }
+    }
+}
+
+/// `b` is `a` up to rounding: the same log probabilities within `tol` token by token, and where
+/// the texts part, two tokens nearly as likely as each other. (Two ranks add their halves in
+/// another order than one rank does, and this random model's best tokens are often that close.)
+fn same_but_for_ties(a: &[TokenLogprob], b: &[TokenLogprob], tol: f32, what: &str) {
+    assert!(!a.is_empty() && a.len() == b.len(), "{what}");
+    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+        let off = (x.logprob - y.logprob).abs();
+        assert!(off <= tol, "{what}, token {i}: {off} apart");
+        if x.bytes != y.bytes {
+            let near = |t: &TokenLogprob| t.top[0].1 - t.top[1].1;
+            assert!(
+                near(x) <= tol && near(y) <= tol,
+                "{what}, token {i}: no tie"
+            );
+            return;
+        }
+    }
+}
+
 /// The same for Qwen4.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_qwen4_ranks_give_one_executors_steered_text() {
@@ -312,17 +347,25 @@ async fn two_qwen4_ranks_give_one_executors_steered_text() {
     let (model, head) = (dir.path().join("m.gguf"), dir.path().join("mtp.gguf"));
     tiny::write_tp(&model, Some(&head), 3).unwrap();
     let v = vector_for(dir.path(), 1, tiny::E, tiny::N_LAYER);
-    check_two_ranks(&model, &head, v, TpPrefill::Rows).await;
+    check_two_ranks(&model, &head, v, TpPrefill::Rows, Some(0.01)).await;
 }
 
 async fn two_ranks(prefill: TpPrefill) {
     let dir = tempfile::tempdir().unwrap();
     let (model, head) = (dir.path().join("m.gguf"), dir.path().join("mtp.gguf"));
     tiny::write_with_mtp(&model, &head, 13, 4096).unwrap();
-    check_two_ranks(&model, &head, vector(dir.path(), 1), prefill).await;
+    check_two_ranks(&model, &head, vector(dir.path(), 1), prefill, None).await;
 }
 
-async fn check_two_ranks(model: &Path, head: &Path, v: PathBuf, prefill: TpPrefill) {
+/// `ties`: two ranks' text may part from one rank's where two tokens' log probabilities are this
+/// close ([`same_but_for_ties`]); `None`: the same text.
+async fn check_two_ranks(
+    model: &Path,
+    head: &Path,
+    v: PathBuf,
+    prefill: TpPrefill,
+    ties: Option<f32>,
+) {
     for (mtp, mode) in [(false, cvec::Mode::Add), (true, cvec::Mode::Project)] {
         let load = |tp: usize, steered: bool| {
             let mut cfg = config(model, steered.then(|| v.clone()));
@@ -356,23 +399,35 @@ async fn check_two_ranks(model: &Path, head: &Path, v: PathBuf, prefill: TpPrefi
             );
             [off, on, part]
         };
-        let one = texts(&load(1, true)).await;
+        let factors = [json!(false), json!(true), json!(-0.7)];
+        let e = load(1, true);
+        let one = texts(&e).await;
+        let mut one_scored = Vec::new();
+        for c in &factors {
+            one_scored.push(scored(&e, &p, c.clone()).await);
+        }
+        drop(e);
         let stock = load(2, false);
         let (plain, _) = ask(&stock, &p, Json::Null).await;
         drop(stock);
         let e = load(2, true);
         let two = texts(&e).await;
-        assert_eq!(one, two, "mtp {mtp}");
+        match ties {
+            None => assert_eq!(one, two, "mtp {mtp}"),
+            Some(tol) => {
+                for (want, c) in one_scored.iter().zip(&factors) {
+                    let got = scored(&e, &p, c.clone()).await;
+                    same_but_for_ties(want, &got, tol, &format!("mtp {mtp}, factor {c}"));
+                }
+            }
+        }
         assert_eq!(
             two[0], plain,
             "mtp {mtp}: off is the server without a vector"
         );
         assert!(two[0] != two[1] && two[1] != two[2], "mtp {mtp}: {two:?}");
         // Again, from each setting's own cached prefix; a new factor finds none.
-        for (c, want) in [json!(false), json!(true), json!(-0.7)]
-            .into_iter()
-            .zip(&two)
-        {
+        for (c, want) in factors.into_iter().zip(&two) {
             let (text, cached) = ask(&e, &p, c).await;
             assert_eq!(&text, want, "mtp {mtp}: resumed");
             assert!(cached > 0);
