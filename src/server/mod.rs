@@ -12,6 +12,7 @@ pub mod registry;
 mod response_format;
 mod routes;
 pub mod stats;
+mod stop;
 mod tls;
 
 use std::net::SocketAddr;
@@ -126,7 +127,17 @@ pub fn router(state: AppState) -> Router {
     middleware::apply(routes::router(&state).with_state(state.clone()), &state)
 }
 
+/// Serves until a signal, or until the engine stopped for good ([`Engine::stopped`]): an error
+/// then, so that the process ends with a status that has its supervisor start it again.
 pub async fn serve(addr: SocketAddr, state: AppState) -> anyhow::Result<()> {
+    let engine = state.engine.clone();
+    tokio::select! {
+        served = listen(addr, state) => served,
+        why = stop::stopped(engine) => Err(anyhow::anyhow!("the engine stopped: {why}")),
+    }
+}
+
+async fn listen(addr: SocketAddr, state: AppState) -> anyhow::Result<()> {
     if let Some(config) = state.config.tls.clone() {
         return tls::serve(addr, state, config).await;
     }

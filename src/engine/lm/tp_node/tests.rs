@@ -158,3 +158,55 @@ fn a_released_sequence_leaves_the_held_rounds() {
     release_held(&mut held, 2);
     assert!(held.is_empty());
 }
+
+#[test]
+fn ranks_that_lend_different_kv_tails_do_not_start() {
+    let tail = Some((4, false));
+    check_lend(tail, tail, true).unwrap();
+    // No tail lent: the ranks may still settle on the smaller pool.
+    check_lend(None, None, false).unwrap();
+    for (rank0, mine, same_size) in [
+        (None, tail, true),
+        (tail, None, true),
+        (tail, Some((2, false)), true),
+        (tail, Some((4, true)), true),
+        (tail, tail, false),
+    ] {
+        let e = check_lend(rank0, mine, same_size).unwrap_err();
+        assert!(e.contains("--no-kv-vmm"), "{e}");
+    }
+}
+
+/// Rank 1's error in anything rank 0 does not wait for (a mirrored change of the states) stops
+/// the pair: rank 0 may only log the answer. One it does handle leaves the pair running.
+#[test]
+fn an_error_on_rank_1_stops_the_pair() {
+    let cpu = crate::ggml::Backend::cpu().unwrap().buffer_type();
+    let sum = Arc::new(PairSum::new([cpu, cpu], cpu, 64).unwrap());
+    let (mut link, serve) = crate::node::local::local_link();
+    let rank1 = std::thread::spawn({
+        let sum = sum.clone();
+        move || {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("tiny.gguf");
+            crate::model::nemochonk::tiny::write(&path, 11, 8).unwrap();
+            let g = GgufFile::open(&path).unwrap();
+            let model = crate::model::core::Model::load(&g, |_| cpu).unwrap();
+            let backend = crate::ggml::Backend::cpu().unwrap();
+            let exec = Executor::new(model, backend, 4, 1, 0).unwrap();
+            let via = Via::Pair {
+                sum,
+                end: End::Serve(serve),
+            };
+            follow(exec, Start { rank: 1, via }, 4, vec![], None, None, 1);
+        }
+    });
+    let grow = Request::TpKvGrow { reserve: 0 };
+    assert!(link.call(grow).unwrap_err().contains("KV pool"));
+    assert!(!sum.failed());
+    // A change of a drafter this rank does not have.
+    assert!(link.call(Request::TpDraftRelease { seq: 1 }).is_err());
+    assert!(sum.failed());
+    drop(link);
+    rank1.join().unwrap();
+}
