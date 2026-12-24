@@ -57,9 +57,9 @@ pub struct Variant {
     /// [`super::L1_W`] / [`super::L1_X`] the weights / activations through L1): the same sums.
     /// -1: the default copies.
     pub l1: i32,
-    /// With L2 prefetches on Ada ([`super::set_ada_prefetch`]'s bits, #1467): the same sums; the
-    /// variant without them on other GPUs. 0: none.
-    pub ada: u8,
+    /// The default with its weights' L2 prefetch on Ada ([`super::set_ada_prefetch`], #1467; the
+    /// other variants run without it): the same sums, the default itself on other GPUs.
+    pub ada: bool,
 }
 
 /// The prefetch runs [`variants`] tries on each op's default GEMM.
@@ -94,15 +94,6 @@ pub fn exact_diag(diag: i32) -> bool {
     diag >= 128 && diag % 128 == 0
 }
 
-/// The Ada prefetches [`variants`] tries on each op's default GEMM ([`super::set_ada_prefetch`]).
-const ADAS: [u8; 5] = [
-    super::ADA_RUNS,
-    super::ADA_ROWS,
-    super::ADA_TILES,
-    super::ADA_ROWS | super::ADA_TILES,
-    super::ADA_RUNS | super::ADA_ROWS | super::ADA_TILES,
-];
-
 impl Variant {
     /// The op's default choice, the reference of the bit checks.
     pub fn is_default(&self) -> bool {
@@ -113,7 +104,7 @@ impl Variant {
             && self.diag == 0
             && self.pf == 0
             && self.l1 < 0
-            && self.ada == 0
+            && !self.ada
     }
 
     /// The kernel family this variant runs on at `per` pairs per expert.
@@ -130,24 +121,8 @@ impl Variant {
             Op::Glu => "glu",
             Op::Down => "down",
         };
-        if self.ada != 0 {
-            let what = [
-                (super::ADA_RUNS, "runs"),
-                (super::ADA_ROWS, "rows"),
-                (super::ADA_TILES, "tiles"),
-            ];
-            let mut name = op.to_string();
-            if let (Some((mi, nt)), Some(t)) = (self.tile, self.tune) {
-                name += &format!(" mi{mi} nt{nt} s{}c{}", t.stages, t.ctas);
-            }
-            if self.pf != 0 {
-                name += &format!(" pf{}", self.pf);
-            }
-            name += " ada";
-            for (_, w) in what.iter().filter(|w| self.ada & w.0 != 0) {
-                name += &format!("+{w}");
-            }
-            return name;
+        if self.ada {
+            return format!("{op} ada-pf");
         }
         if self.exact {
             return format!("{op} exact");
@@ -204,10 +179,10 @@ pub fn variants() -> Vec<Variant> {
         diag: 0,
         pf: 0,
         l1: -1,
-        ada: 0,
+        ada: false,
     };
-    let ada = |op, ada| Variant {
-        ada,
+    let ada = |op| Variant {
+        ada: true,
         ..v(op, None, None, Family::Default)
     };
     let with_pf = |op, pf| Variant {
@@ -232,21 +207,7 @@ pub fn variants() -> Vec<Variant> {
             out.push(v(Op::Glu, Some((2, nt)), tune(t), Family::Default));
         }
     }
-    // On Ada (#1467): a deeper pipeline and the prefetches together, and 64-token tiles where the
-    // default takes 128 (Marlin, Apache-2.0, runs its experts in 64-token tiles of four stages).
-    let ada_tile = |op, tile, t| Variant {
-        ada: super::ADA_ROWS | super::ADA_TILES,
-        ..v(op, Some(tile), tune(t), Family::Default)
-    };
-    out.extend(ADAS.map(|a| ada(Op::Glu, a)));
-    out.extend([32, 16].map(|pf| Variant {
-        pf,
-        ..ada(Op::Glu, super::ADA_RUNS)
-    }));
-    for t in [(3, 1), (4, 1), (2, 1), (2, 2)] {
-        out.push(ada_tile(Op::Glu, (2, 8), t));
-    }
-    out.push(ada_tile(Op::Glu, (2, 16), (3, 1)));
+    out.push(ada(Op::Glu));
     out.push(v(Op::Glu, None, None, Family::Gemm));
     out.push(v(Op::Glu, Some((2, 4)), tune((3, 1)), Family::Gemm));
     for nt in [1, 2, 4] {
@@ -256,11 +217,7 @@ pub fn variants() -> Vec<Variant> {
     out.extend(PFS.map(|p| with_pf(Op::Glu, p)));
     out.extend(L1S.map(|l| with_l1(Op::Glu, l)));
     out.push(v(Op::Down, None, None, Family::Default));
-    out.extend(ADAS.map(|a| ada(Op::Down, a)));
-    out.extend([32, 16].map(|pf| Variant {
-        pf,
-        ..ada(Op::Down, super::ADA_RUNS)
-    }));
+    out.push(ada(Op::Down));
     out.push(exact(Op::Down));
     out.extend(PFS.map(|p| with_pf(Op::Down, p)));
     out.extend(L1S.map(|l| with_l1(Op::Down, l)));
@@ -268,9 +225,6 @@ pub fn variants() -> Vec<Variant> {
         for t in TUNES {
             out.push(v(Op::Down, Some((mi, nt)), tune(t), Family::Default));
         }
-    }
-    for (tile, t) in [((1, 8), (4, 1)), ((2, 8), (4, 1)), ((2, 8), (2, 2))] {
-        out.push(ada_tile(Op::Down, tile, t));
     }
     out.push(v(Op::Down, None, None, Family::Gemm));
     for (mi, nt) in [(1, 2), (1, 4), (2, 4)] {
@@ -600,7 +554,7 @@ fn hash(bytes: &[u8]) -> u64 {
 
 fn force(v: Option<&Variant>) {
     force_grouped_tiles(None, None);
-    super::set_ada_prefetch(v.map_or(super::ADA_RUNS, |v| v.ada));
+    super::set_ada_prefetch(v.is_none_or(|v| v.ada));
     // A GEMM tile or tune, or the GEMM family: the GEMM at any size; the mv family: the mv
     // kernel at any size.
     let (mv_max, mv_nt) = match v {

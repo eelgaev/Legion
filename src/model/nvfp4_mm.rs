@@ -1810,73 +1810,26 @@ pub fn grouped_gemm_xpf(k: i64, n_expert: i64, mi: i32, nt: i32, glu: bool) -> i
 /// have none otherwise: `cp.async.bulk.prefetch` starts at sm_90 (#1467). Never set elsewhere.
 pub const XPF_ADA: i32 = 1 << 16;
 
-/// Where `xpf` holds how many token tiles ahead of their own the grouped GEMMs prefetch on Ada
-/// (11 bits), and what: [`XPF_ADA_ROWS`], [`XPF_ADA_TILES`].
-pub const XPF_ADA_AHEAD: i32 = 17;
-/// The activation rows of the token tile ahead.
-pub const XPF_ADA_ROWS: i32 = 1 << 28;
-/// The weights of the token tile ahead: each CTA its row tile of that expert, whole (one long run of
-/// DRAM).
-pub const XPF_ADA_TILES: i32 = 1 << 29;
+static ADA_PREFETCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
-/// [`set_ada_prefetch`]'s bits: each weight row a few blocks ahead of its copies ([`XPF_ADA`]).
-pub const ADA_RUNS: u8 = 1;
-/// See [`XPF_ADA_ROWS`].
-pub const ADA_ROWS: u8 = 2;
-/// See [`XPF_ADA_TILES`].
-pub const ADA_TILES: u8 = 4;
-
-static ADA_PREFETCH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(ADA_RUNS);
-
-/// What the routed experts' prompt GEMMs prefetch into L2 on Ada ([`ADA_RUNS`], [`ADA_ROWS`],
-/// [`ADA_TILES`]). L2 hints only: the same bits either way. [`ADA_RUNS`] by default (`legion serve
-/// --no-nvfp4-ada-prefetch` turns it off): on an L40S Qwen3.8-Flash-Next's gate/up take 0.47-0.56x the
-/// time and down 0.78-0.81x where 2,048-4,096 tokens use all 512 experts, 0.98-1.00x and 0.87-0.89x
-/// where they use 160 (`legion nvfp4-gemm-bench`, #1467). The others until measured only on
-/// request (`--nvfp4-ada-prefetch-rows`, `--nvfp4-ada-prefetch-tiles`).
-pub fn set_ada_prefetch(what: u8) {
-    ADA_PREFETCH.store(what, std::sync::atomic::Ordering::Relaxed);
+/// Whether the routed experts' prompt GEMMs prefetch each weight row into L2 a few blocks ahead of
+/// its copies on Ada ([`XPF_ADA`]). L2 hints only: the same bits either way. On by default (`legion
+/// serve --no-nvfp4-ada-prefetch` turns it off): on an L40S Qwen3.8-Flash-Next's gate/up take
+/// 0.47-0.57x the time and down 0.78-0.81x where 2,048-4,096 tokens use all 512 experts (`legion
+/// nvfp4-gemm-bench`), and prompts of 8K and 32K tokens read 5-7% faster (#1467). Prefetching the
+/// activation rows, or whole tiles of weights some tiles ahead, was slower.
+pub fn set_ada_prefetch(on: bool) {
+    ADA_PREFETCH.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Switches one of [`set_ada_prefetch`]'s bits.
-fn set_ada_bit(bit: u8, on: bool) {
-    use std::sync::atomic::Ordering::Relaxed;
-    if on {
-        ADA_PREFETCH.fetch_or(bit, Relaxed);
-    } else {
-        ADA_PREFETCH.fetch_and(!bit, Relaxed);
-    }
-}
-
-/// [`ADA_RUNS`] on or off.
-pub fn set_ada_prefetch_runs(on: bool) {
-    set_ada_bit(ADA_RUNS, on);
-}
-
-/// [`ADA_ROWS`] on or off.
-pub fn set_ada_prefetch_rows(on: bool) {
-    set_ada_bit(ADA_ROWS, on);
-}
-
-/// [`ADA_TILES`] on or off.
-pub fn set_ada_prefetch_tiles(on: bool) {
-    set_ada_bit(ADA_TILES, on);
-}
-
-/// `xpf` with the Ada bits of `on` ([`set_ada_prefetch`]) where the GPU's compute capability is
-/// 8.9. Ahead: one token tile past those the GPU holds at once (`ctas` CTAs, a token tile
-/// `tiles_m` of them), which the running CTAs do not read already.
+/// `xpf` with [`XPF_ADA`] where the prefetch is `on` and the GPU's compute capability is 8.9.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-pub(crate) fn with_ada(xpf: i32, on: u8, cc: Option<i32>, ctas: i64, tiles_m: i32) -> i32 {
-    if cc != Some(89) || on == 0 {
-        return xpf;
+pub(crate) fn with_ada(xpf: i32, on: bool, cc: Option<i32>) -> i32 {
+    if on && cc == Some(89) {
+        xpf | XPF_ADA
+    } else {
+        xpf
     }
-    let bit = |b: u8, v: i32| if on & b != 0 { v } else { 0 };
-    let ahead = (ctas / i64::from(tiles_m.max(1)) + 1).clamp(1, 2047) as i32;
-    xpf | bit(ADA_RUNS, XPF_ADA)
-        | bit(ADA_ROWS, XPF_ADA_ROWS)
-        | bit(ADA_TILES, XPF_ADA_TILES)
-        | bit(ADA_ROWS | ADA_TILES, ahead << XPF_ADA_AHEAD)
 }
 
 /// `legion_nvfp4_mm::wst` bit 0 (`EPI_WIDE`): the grouped down tile's outputs staged through
@@ -2100,14 +2053,9 @@ mod cuda {
     }
 
     /// [`super::with_ada`] for the stream's GPU.
-    fn ada_xpf(xpf: i32, tiles_m: i32, ctas: i32) -> i32 {
-        match super::ADA_PREFETCH.load(Ordering::Relaxed) {
-            0 => xpf,
-            on => {
-                let cc = crate::model::dense_mv::compute_capability();
-                super::with_ada(xpf, on, cc, sms() * i64::from(ctas.max(1)), tiles_m)
-            }
-        }
+    fn ada_xpf(xpf: i32) -> i32 {
+        let on = super::ADA_PREFETCH.load(Ordering::Relaxed);
+        super::with_ada(xpf, on, crate::model::dense_mv::compute_capability())
     }
 
     fn launch(p: &mut Params, kernel: Kernel, stream: *mut c_void) -> Result<(), String> {
@@ -2132,7 +2080,7 @@ mod cuda {
             _ => 0,
         });
         if matches!(kernel, Kernel::Gemm { .. }) && !p.plan.is_null() {
-            p.xpf = ada_xpf(p.xpf, p.tiles_m, tune.ctas);
+            p.xpf = ada_xpf(p.xpf);
         }
         p.wst = forced_wst().unwrap_or(match kernel {
             Kernel::Gemm { mi, nt } if !p.plan.is_null() => {
@@ -2710,7 +2658,7 @@ mod cuda {
         stream: *mut c_void,
     ) -> Result<(), String> {
         p.wst = forced_wst().unwrap_or_else(|| grouped_glu_wst(nt, tune));
-        p.xpf = ada_xpf(p.xpf, p.tiles_m, tune.ctas);
+        p.xpf = ada_xpf(p.xpf);
         let diag = match FORCED_DIAG.load(Ordering::Relaxed) as i32 {
             0 if forced_pf() != 0 => forced_pf(),
             0 if pf32() && matches!((nt, tune.code()), (16, 31) | (8, 31) | (8, 41)) => 2048,

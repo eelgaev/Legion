@@ -106,8 +106,8 @@ pub(in crate::cli) struct SwitchArgs {
     /// mixer weights (the NVFP4 checkpoints) and of gated DeltaNet models: the kernels chosen on
     /// a GB10 by default, instead of cuBLAS and ggml's: the mixers' up matmul and gated mix as
     /// one op that rebuilds the normed streams, and the DeltaNet's staged kernels. With it
-    /// --hc-bf16 also acts there. Off by default: not measured on Ada yet, and cuBLAS may sum
-    /// the mixers' up matmul in another order there, so greedy text can differ.
+    /// --hc-bf16 also acts there (faster prompts on an L40S). Off by default: cuBLAS may sum
+    /// the mixers' up matmul in another order, so greedy text can differ.
     #[arg(long, help_heading = HEADING)]
     ada_prompt_kernels: bool,
     /// CUDA, compute capability 8.9 (RTX 40, L40S), NVFP4 routed experts, prompt steps: the GEMMs
@@ -116,17 +116,6 @@ pub(in crate::cli) struct SwitchArgs {
     /// of 512 experts). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_nvfp4_ada_prefetch: bool,
-    /// Beside that prefetch, one of the routed experts' activation rows: each expert's rows a
-    /// little ahead of the tiles that read them. The same output. Off by default: not measured
-    /// yet.
-    #[arg(long, help_heading = HEADING)]
-    nvfp4_ada_prefetch_rows: bool,
-    /// Beside that prefetch, one of whole tiles: every tile of the expert GEMMs prefetches
-    /// the weights of a tile that runs soon, whole. An expert's rows are contiguous, so the memory
-    /// is read in long runs instead of 36 bytes of each row a step. The same output. Off by
-    /// default: not measured yet.
-    #[arg(long, help_heading = HEADING)]
-    nvfp4_ada_prefetch_tiles: bool,
     /// CUDA, gated DeltaNet layers in MTP verify and commit steps: ggml's gated_delta_net
     /// instead of Legion's op (the default: the same bits; the verify step skips the final
     /// states it never reads, the commit writes them in place instead of computing the rows and
@@ -2036,8 +2025,6 @@ impl SwitchArgs {
             gdn_pipe: self.no_gdn_pipe.then_some(false),
             ada_prompt: self.ada_prompt_kernels.then_some(true),
             nvfp4_ada_prefetch: self.no_nvfp4_ada_prefetch.then_some(false),
-            nvfp4_ada_prefetch_rows: self.nvfp4_ada_prefetch_rows.then_some(true),
-            nvfp4_ada_prefetch_tiles: self.nvfp4_ada_prefetch_tiles.then_some(true),
             gdn: self.gdn_ggml.then_some(false),
             gdn_decode: self.gdn_decode_ggml.then_some(false),
             gdn_replay_staged: self.gdn_replay_smem.then_some(true),
