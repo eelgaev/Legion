@@ -48,6 +48,9 @@ fn both_from<T: PartialEq + Send>(
         let share = crate::tp_net::shard::view(g, rank, 2).unwrap();
         let mut m = Model::load(&share, |_| buft).unwrap();
         m.set_tp_pair(Some((sum.clone(), rank)));
+        if g.architecture().as_deref() == Some("deepseek41") {
+            m.set_tp_moe_ep(rank, 2, None).unwrap(); // its shares hold whole experts
+        }
         m.set_control_vector(v).unwrap();
         if whole < usize::MAX {
             meet.join(&mut m, rank, whole);
