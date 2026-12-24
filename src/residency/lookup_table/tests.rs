@@ -1345,3 +1345,125 @@ fn refill_keeps_the_rows() {
         assert_eq!(t.fetch(&ids).unwrap(), want, "{io:?}");
     }
 }
+
+/// #1456: two ranks need a prompt chunk's rows at once, rank 0 for its own step and for the
+/// other rank's ask. They are read once: the ask waits for the read-ahead, also when rank 0's
+/// step waits for it already or the ask is not urgent, and a read-ahead leaves out the rows an
+/// ask's read brings already. The rows are the file's every time.
+#[test]
+fn a_chunks_rows_are_read_once_for_both_ranks() {
+    let base = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"));
+    std::fs::create_dir_all(&base).unwrap();
+    let dir = tempfile::tempdir_in(&base).unwrap();
+    let n_rows = 20_000u64;
+    let (file, rows) = table(dir.path(), n_rows);
+    let mut picks: Vec<u32> = (0..3000u32)
+        .map(|i| i.wrapping_mul(2_654_435_761) % n_rows as u32)
+        .collect();
+    picks.sort_unstable();
+    picks.dedup();
+    let expect = want(&rows, &picks);
+    let open = || {
+        let opts = TableOptions {
+            io: TableIo::Direct,
+            ram_cache_bytes: Some(16 << 20),
+            inflight: 8,
+            aio_max: 0,
+            ..TableOptions::default()
+        };
+        LookupTable::open(file.clone(), &opts, None).unwrap()
+    };
+    let once = {
+        let t = open();
+        assert!(t.fetch(&picks).unwrap() == expect);
+        t.stats().reads
+    };
+    assert!(once > 0);
+    // Both at once, whoever comes first.
+    for round in 0..20 {
+        let t = open();
+        t.prefetch(&picks);
+        std::thread::scope(|s| {
+            let ask = s.spawn(|| t.read_for_peer(&picks, true).unwrap());
+            assert!(t.fetch(&picks).unwrap() == expect, "round {round}");
+            assert!(ask.join().unwrap() == expect, "round {round}");
+        });
+        assert_eq!(t.stats().reads, once, "round {round}");
+        assert!(t.flying.lock().unwrap().is_empty());
+    }
+    // The step has taken the read-ahead and waits for it when the ask comes.
+    let t = open();
+    let Tier::Direct(d) = &t.tier else {
+        panic!("a direct table");
+    };
+    t.prefetch(&picks);
+    let ahead = t.flying.lock().unwrap()[0].clone();
+    let AheadState::Out(ticket) =
+        std::mem::replace(&mut *ahead.state.lock().unwrap(), AheadState::Taken)
+    else {
+        panic!("nobody took it yet");
+    };
+    std::thread::scope(|s| {
+        let ask = s.spawn(|| t.read_for_peer(&picks, true).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!ask.is_finished());
+        d.collect(ticket, t.row_bytes).unwrap();
+        t.landed(&ahead);
+        assert!(ask.join().unwrap() == expect);
+    });
+    assert_eq!(t.stats().reads, once);
+    // An ask that is not urgent, for the chunk after the next.
+    let t = open();
+    t.prefetch_next(&picks);
+    assert!(t.read_for_peer(&picks, false).unwrap() == expect);
+    assert!(t.fetch(&picks).unwrap() == expect);
+    assert_eq!(t.stats().reads, once);
+    // An ask's read is out when this rank reads ahead.
+    let t = open();
+    let ahead = Ahead::new(picks.clone(), AheadState::Taken);
+    t.flying.lock().unwrap().push(ahead.clone());
+    t.prefetch(&picks);
+    assert_eq!(t.stats().reads, 0);
+    t.landed(&ahead);
+    assert!(t.fetch(&picks).unwrap() == expect);
+    // Two thirds of the chunk cached already, the ask and this rank's read-ahead at once: the
+    // rest is read once, whoever comes first.
+    let (rest, cached): (Vec<u32>, Vec<u32>) = picks.iter().partition(|&&r| r % 3 == 0);
+    let apart = {
+        let t = open();
+        t.fetch(&cached).unwrap();
+        t.fetch(&rest).unwrap();
+        t.stats().reads
+    };
+    for round in 0..20 {
+        let t = open();
+        t.fetch(&cached).unwrap();
+        std::thread::scope(|s| {
+            let ask = s.spawn(|| t.read_for_peer(&picks, true).unwrap());
+            t.prefetch(&picks);
+            assert!(t.fetch(&picks).unwrap() == expect, "round {round}");
+            assert!(ask.join().unwrap() == expect, "round {round}");
+        });
+        assert_eq!(t.stats().reads, apart, "round {round}");
+    }
+    // The same with the ask's read surely out first.
+    let t = open();
+    t.fetch(&cached).unwrap();
+    let before = t.stats().reads;
+    let ahead = Ahead::new(picks.clone(), AheadState::Taken);
+    t.flying.lock().unwrap().push(ahead.clone());
+    t.prefetch(&picks);
+    assert_eq!(t.stats().reads, before);
+    t.landed(&ahead);
+    assert!(t.fetch(&picks).unwrap() == expect);
+    // Other text's read-ahead is not waited for.
+    let t = open();
+    let other: Vec<u32> = (0..n_rows as u32)
+        .filter(|r| picks.binary_search(r).is_err())
+        .collect();
+    let ahead = Ahead::new(other, AheadState::Taken);
+    t.flying.lock().unwrap().push(ahead);
+    assert!(t.read_for_peer(&picks, true).unwrap() == expect);
+}
