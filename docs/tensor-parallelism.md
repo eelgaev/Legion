@@ -61,7 +61,8 @@ slower than the layer split. [`--tp-prefill tokens`](#long-prompts---tp-prefill-
 | Prefill, 7.2K prompt | 1,310 tok/s | 1,288 tok/s |
 | Prefill, 242K prompt | 1,763 tok/s | 1,197 tok/s |
 
-Long prompts are slower with `--tp 2`: use the next section's argument, or keep the layer split for them.
+Long prompts are slower with `--tp 2`. `--tp-prefill` helps there: `experts` for NemoChonk, `tokens` for Qwen4-35B-A3B.
+The other one of the two stops at load with an error that names the right model.
 
 ### Long prompts: `--tp-prefill experts`
 
