@@ -144,7 +144,7 @@ pub fn run(args: Nvfp4MvBenchArgs) -> anyhow::Result<()> {
     if !args.dense.is_empty() || !args.dense_glu.is_empty() {
         return run_dense(&args);
     }
-    legion::model::nvfp4_mm::set_ada_prefetch(!args.no_ada_prefetch);
+    legion::model::nvfp4_mm::set_ada_mv_prefetch(!args.no_ada_prefetch);
     let mut gpu = legion::ggml::backend_by_name("CUDA0")?;
     let defaults = Config::default();
     let routing = match &args.routing {

@@ -47,6 +47,9 @@ pub struct Switches {
     /// The NVFP4 prompt GEMMs' weight prefetch into L2 on Ada
     /// ([`crate::model::nvfp4_mm::set_ada_prefetch`]).
     pub nvfp4_ada_prefetch: Option<bool>,
+    /// The same of the decode steps' matvecs ([`crate::model::nvfp4_mm::set_ada_mv_prefetch`];
+    /// off by default).
+    pub nvfp4_ada_mv_prefetch: Option<bool>,
     /// Gated DeltaNet verify and commit steps' delta rule as Legion's op
     /// ([`crate::model::core::set_gdn`]).
     pub gdn: Option<bool>,
@@ -201,7 +204,7 @@ pub struct Switches {
     /// ([`crate::model::fp8::set_sliced_k`]).
     pub fp8_sliced_k: Option<bool>,
     /// FP8 matmuls of 1-3 tokens that load a row's weights at once
-    /// ([`crate::model::fp8::set_gemv_ahead`]; by default on compute capability 8.9).
+    /// ([`crate::model::fp8::set_gemv_ahead`]; off by default).
     pub fp8_gemv_ahead: Option<bool>,
     /// The shared expert's prompt-step W8A8 gate / up GEMM storing its outputs 16 bytes a
     /// thread through shared memory ([`crate::model::fp8::set_glu_wide_store`]).
@@ -775,6 +778,10 @@ impl Switches {
         set(
             self.nvfp4_ada_prefetch,
             crate::model::nvfp4_mm::set_ada_prefetch,
+        );
+        set(
+            self.nvfp4_ada_mv_prefetch,
+            crate::model::nvfp4_mm::set_ada_mv_prefetch,
         );
         set(self.gdn, core::set_gdn);
         set(self.gdn_decode, core::set_gdn_decode);

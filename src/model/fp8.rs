@@ -19,7 +19,7 @@
 //! bits, subnormals, no infinities, `0x7f` / `0xff` NaN, largest finite 448.
 
 use crate::ggml::{Context, ExternalOp, Tensor, ffi, types};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 static FP8_MM: ExternalOp = ExternalOp {
     name: "fp8_mm",
@@ -109,29 +109,15 @@ pub fn mul_mat_with<'a>(
     mul_mat_small(ctx, w, x, wscale, small)
 }
 
-/// Whether matmuls of 1-3 tokens load their weights ahead: 0 by the GPU, 1 always, 2 never.
-static GEMV_AHEAD: AtomicU8 = AtomicU8::new(0);
+/// Whether matmuls of 1-3 tokens load their weights ahead ([`set_gemv_ahead`]).
+static GEMV_AHEAD: AtomicBool = AtomicBool::new(false);
 
-/// Forces whether W8A16 matmuls of 1-3 tokens load a whole row's weights before they use the first
-/// (`fp8_gemv_ahead`, #1467), from now on. The same bits. By default on compute capability 8.9 (RTX
-/// 40, L40S) only, whose small matmuls wait for memory more than they read.
+/// Runs W8A16 matmuls of 1-3 tokens on the kernel that loads a whole row's weights before it uses
+/// the first (`fp8_gemv_ahead`, #1467), from now on: the same bits. Off: on an L40S it took 2-62%
+/// longer than the plain kernel on every shape but the output head (2-7% less there), as that one
+/// already reads at ~730 GB/s (`legion fp8-gemv-bench`).
 pub fn set_gemv_ahead(on: bool) {
-    GEMV_AHEAD.store(if on { 1 } else { 2 }, Ordering::Relaxed);
-}
-
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-fn gemv_ahead() -> bool {
-    gemv_ahead_by(
-        GEMV_AHEAD.load(Ordering::Relaxed),
-        crate::model::dense_mv::compute_capability,
-    )
-}
-
-fn gemv_ahead_by(mode: u8, cc: impl FnOnce() -> Option<i32>) -> bool {
-    match mode {
-        0 => cc() == Some(89),
-        mode => mode == 1,
-    }
+    GEMV_AHEAD.store(on, Ordering::Relaxed);
 }
 
 /// The kernels that take a W8A16 matmul's small batches on GPUs with BF16 tensor cores
@@ -802,7 +788,7 @@ unsafe fn cuda_fp8_mm(
             wscale_stride: wscale_stride(dst, 2),
             gemv_max_n: crate::ggml::external_params(dst)[0] as i64,
             sliced_k: crate::ggml::external_params(dst)[1] as i64,
-            gemv_ahead: i64::from(gemv_ahead()),
+            gemv_ahead: i64::from(GEMV_AHEAD.load(Ordering::Relaxed)),
         }
     };
     // SAFETY: the node's device tensors, on `stream` or a stream of the same device.

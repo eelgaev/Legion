@@ -116,6 +116,11 @@ pub(in crate::cli) struct SwitchArgs {
     /// of 512 experts). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_nvfp4_ada_prefetch: bool,
+    /// CUDA, compute capability 8.9 (RTX 40, L40S), NVFP4 matvecs of decode and verify steps (9-32
+    /// tokens): prefetch their weights into L2 ahead of the copies, as from sm_90 on. The same
+    /// output. Off by default: not measured yet (`legion nvfp4-mv-bench`).
+    #[arg(long, help_heading = HEADING)]
+    nvfp4_ada_mv_prefetch: bool,
     /// CUDA, gated DeltaNet layers in MTP verify and commit steps: ggml's gated_delta_net
     /// instead of Legion's op (the default: the same bits; the verify step skips the final
     /// states it never reads, the commit writes them in place instead of computing the rows and
@@ -549,11 +554,8 @@ pub(in crate::cli) struct SwitchArgs {
     /// can differ from the default's where such steps occur. Off by default.
     #[arg(long, help_heading = HEADING)]
     fp8_sliced_k: bool,
-    /// CUDA, FP8 W8A16 matmuls of 1-3 tokens: the kernel that uses each piece of a weight row
-    /// before it loads the next, on compute capability 8.9 (RTX 40, L40S) too. By default these
-    /// load the whole row first there, with the same sums in the same order, so the same bits.
-    /// For comparisons.
-    #[arg(long, help_heading = HEADING)]
+    /// No effect: what it turned off is off (kept for command lines that have it).
+    #[arg(long, hide = true, help_heading = HEADING)]
     no_fp8_gemv_ahead: bool,
     /// CUDA, compute capability 8.9+, --dense-fp8-prompt: the shared expert's gate / up W8A8 GEMM
     /// of prompt steps stores its F32 outputs straight from the MMA fragments, 4 bytes a thread
@@ -2033,6 +2035,7 @@ impl SwitchArgs {
             gdn_pipe: self.no_gdn_pipe.then_some(false),
             ada_prompt: self.ada_prompt_kernels.then_some(true),
             nvfp4_ada_prefetch: self.no_nvfp4_ada_prefetch.then_some(false),
+            nvfp4_ada_mv_prefetch: self.nvfp4_ada_mv_prefetch.then_some(true),
             gdn: self.gdn_ggml.then_some(false),
             gdn_decode: self.gdn_decode_ggml.then_some(false),
             gdn_replay_staged: self.gdn_replay_smem.then_some(true),
