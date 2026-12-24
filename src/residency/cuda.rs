@@ -67,6 +67,7 @@ mod sys {
     pub const CU_DEVICE_ATTRIBUTE_READ_ONLY_HOST_REGISTER_SUPPORTED: c_uint = 113;
     pub const CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID: c_uint = 134;
     pub const CU_POINTER_ATTRIBUTE_MEMORY_TYPE: c_uint = 2;
+    pub const CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL: c_uint = 9;
     pub const CU_POINTER_ATTRIBUTE_RANGE_START_ADDR: c_uint = 11;
     pub const CU_POINTER_ATTRIBUTE_RANGE_SIZE: c_uint = 12;
     pub const CU_MEMHOSTREGISTER_PORTABLE: c_uint = 0x01;
@@ -170,6 +171,7 @@ mod sys {
         pub fn cudaGetDevice(d: *mut c_int) -> cudaError_t;
         pub fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> cudaError_t;
         pub fn cudaFree(p: *mut c_void) -> cudaError_t;
+        pub fn cudaHostAlloc(p: *mut *mut c_void, size: usize, flags: c_uint) -> cudaError_t;
         pub fn cudaDeviceSynchronize() -> cudaError_t;
         pub fn cudaMemcpy(
             dst: *mut c_void,
@@ -231,6 +233,7 @@ pub use swap_pace::{
     swap_pace_queue,
 };
 mod spill;
+mod step_maps;
 pub use spill::{
     is_lent_type, is_spill_type, lent_type, share_lent_steps, spill_devices, spill_type,
     spill_type_keeping,
@@ -1341,9 +1344,9 @@ fn span_of(ptr: usize) -> Option<(u64, u64, &'static str)> {
 /// A spill buffer is exactly `round_up(size)` bytes of virtual range whose tail is host NUMA pages
 /// (`super::spill`), so a copy planned against a buffer that is no longer there runs off the
 /// end of what is mapped: `cudaMemcpy` answers `invalid argument` for that, and a signal 11 when the
-/// address is off every range (the micro-8192 boot's death). The mapping itself is not the
-/// fault: every copy of a straddling or all-host range - default-kind, typed, peer, async,
-/// graph-captured - succeeds on this driver (measured on AC922, CUDA 12.4).
+/// address is off every range (the micro-8192 boot's death). #314 reported that copies of
+/// straddling and all-host ranges succeed (AC922, CUDA 12.4), but not between which GPUs, nor
+/// which one was current; [`step_maps`] does not count on it (#648).
 fn copy_spans(dst: usize, src: usize, bytes: usize) -> (String, bool) {
     let mut notes = Vec::with_capacity(2);
     let mut overrun = false;
@@ -1389,7 +1392,8 @@ fn copy_audit() -> bool {
 ///
 /// A device-to-device `cudaMemcpy` returns before the copy is done, on the legacy stream,
 /// which ggml's streams do not wait for: the copy is waited for here, before the caller
-/// reuses either range.
+/// reuses either range. A copy that touches a mapped step buffer goes in pieces
+/// ([`step_maps`]). A failed copy is an error naming both ranges, never tried another way.
 ///
 /// # Safety
 /// Both ranges must be live device memory that nothing else reads or writes meanwhile.
@@ -1406,18 +1410,29 @@ pub unsafe fn copy_now(dst: usize, src: usize, bytes: usize) -> Result<(), Strin
         }
     }
     // SAFETY: the caller's ranges; the legacy stream of the current device.
-    unsafe {
-        rt(
-            cudaMemcpy(
-                dst as *mut c_void,
-                src as *const c_void,
-                bytes,
-                CUDA_MEMCPY_DEFAULT,
-            ),
-            "cudaMemcpy",
-        )?;
-        rt(cudaStreamSynchronize(null_mut()), "cudaStreamSynchronize")
-    }
+    let r = unsafe {
+        step_maps::copy_now(dst, src, bytes).and_then(|done| {
+            if done {
+                return Ok(());
+            }
+            rt(
+                cudaMemcpy(
+                    dst as *mut c_void,
+                    src as *const c_void,
+                    bytes,
+                    CUDA_MEMCPY_DEFAULT,
+                ),
+                "cudaMemcpy",
+            )?;
+            rt(cudaStreamSynchronize(null_mut()), "cudaStreamSynchronize")
+        })
+    };
+    r.map_err(|e| named(e, dst, src, bytes))
+}
+
+/// The error `e` of a copy, with both its ranges ([`copy_spans`]).
+fn named(e: String, dst: usize, src: usize, bytes: usize) -> String {
+    format!("{e}: {bytes} bytes, {}", copy_spans(dst, src, bytes).0)
 }
 
 /// `(free, total)` VRAM of `device`, as the driver reports it, with the lent slots' VRAM
@@ -2321,6 +2336,7 @@ impl Copier {
                 ),
                 "cudaMemcpyAsync",
             )
+            .map_err(|e| named(e, dst, src, bytes))
         }
     }
 
@@ -2586,19 +2602,25 @@ pub unsafe fn copy_async(
     stream: *mut c_void,
 ) -> Result<(), String> {
     // SAFETY: the caller's ranges and stream.
-    unsafe {
+    let r = unsafe {
         rt(cudaSetDevice(device as c_int), "cudaSetDevice")?;
-        rt(
-            cudaMemcpyAsync(
-                dst as *mut c_void,
-                src as *const c_void,
-                bytes,
-                CUDA_MEMCPY_DEFAULT,
-                stream,
-            ),
-            "cudaMemcpyAsync",
-        )
-    }
+        step_maps::copy_async(dst, src, bytes, stream).and_then(|queued| {
+            if queued {
+                return Ok(());
+            }
+            rt(
+                cudaMemcpyAsync(
+                    dst as *mut c_void,
+                    src as *const c_void,
+                    bytes,
+                    CUDA_MEMCPY_DEFAULT,
+                    stream,
+                ),
+                "cudaMemcpyAsync",
+            )
+        })
+    };
+    r.map_err(|e| named(e, dst, src, bytes))
 }
 
 /// Zeroes `n` bytes at `ptr` on `stream`.

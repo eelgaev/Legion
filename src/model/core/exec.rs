@@ -630,6 +630,14 @@ fn spill_type(_: &Stage) -> Option<BufferType> {
     None
 }
 
+/// The spill type for `stage`'s long-prompt step buffers where the debug hook asks for it
+/// (`LEGION_DEBUG_SPILL_STEPS`, #648).
+fn forced_spill(stage: &Stage) -> Option<BufferType> {
+    let gpu = stage.backend.name().strip_prefix("CUDA")?.parse().ok()?;
+    crate::residency::step_copy::forced_host(gpu)?;
+    spill_type(stage)
+}
+
 /// [`spill_type`] of a stage's backend.
 #[cfg(feature = "cuda")]
 fn backend_spill_type(backend: &Backend) -> Option<BufferType> {
@@ -5156,9 +5164,9 @@ impl Executor {
                 .map(|i| stage.mixed.remove(i))
         };
         // While lent: the lent slots' VRAM where the lend left it for the step (#37).
-        let buft = lent
-            .then(|| lent_type(stage))
-            .flatten()
+        let forced = (lent && !decode).then(|| forced_spill(stage)).flatten();
+        let buft = forced
+            .or_else(|| lent.then(|| lent_type(stage)).flatten())
             .unwrap_or_else(|| stage.backend.buffer_type());
         let roomy = headroom::roomy(stage.backend.device().kind(), decode);
         let floor = match self.prompt_floor.get(s) {
@@ -5183,6 +5191,7 @@ impl Executor {
             (None, None) => Some(
                 old.and_then(|(_, g)| g.into_allocator())
                     .filter(|a| same_memory(a.base_type(), buft))
+                    .filter(|a| forced.is_none_or(|f| a.base_type() == f))
                     // #1194: a spilled buffer is not reused once its VRAM is free again.
                     .filter(|a| {
                         lent || a.base_type() == buft
@@ -5233,7 +5242,7 @@ impl Executor {
         // Out of memory with other graphs kept: once more without them (#430); then, where
         // there is unified memory, once more in a buffer that spills into host memory.
         let mut retry = true;
-        let mut spilled = false;
+        let mut spilled = forced.is_some();
         let size = graph_size(shape.len());
         let (ctx, parts) = loop {
             let ctx = Context::new(size, size);

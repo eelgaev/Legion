@@ -43,6 +43,7 @@ pub mod split;
 pub mod ssd_experts;
 #[cfg(feature = "cuda")]
 pub mod staging;
+pub mod step_copy;
 pub mod unified;
 pub mod whole;
 

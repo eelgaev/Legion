@@ -11,6 +11,7 @@
 use super::*;
 use crate::ggml::Device;
 use crate::residency::ring_plan;
+use crate::residency::step_copy::{Mapped, forced_host};
 
 /// VRAM a spill buffer leaves free: what the backend allocates while graphs compute (cuBLAS
 /// workspaces, ggml-cuda's pool), as the lent expert cache's steps keep free (`LENT_SCRATCH`).
@@ -135,8 +136,22 @@ unsafe extern "C" fn spill_alloc(
 ) -> ffi::ggml_backend_buffer_t {
     // SAFETY: the context is the registered SpillType.
     let t = unsafe { &*((*buft).context as *const SpillType) };
+    // Before the mapping, which grants these and maybe later ones.
+    let peers = lent_peers(t.device);
     match spill_map(t, size) {
-        Ok(b) => spill_wrap(buft, b),
+        Ok(b) => {
+            // A striped decode state is no step buffer: nothing hands it from GPU to GPU.
+            if b.parts.is_empty() {
+                super::step_maps::add(Mapped {
+                    base: b.va as usize,
+                    size: b.size,
+                    vram: b.size - b.host_bytes,
+                    device: b.device,
+                    peers,
+                });
+            }
+            spill_wrap(buft, b)
+        }
         Err(e) => {
             set_error(e);
             null_mut()
@@ -268,7 +283,11 @@ fn spill_map(t: &SpillType, size: usize) -> Result<Box<SpillBuffer>, String> {
     }
     let free = free_vram(t.device)?;
     let total = round_up(size.max(1), t.gran);
-    let vram_bytes = vram_part(total, free, t.keep, t.gran);
+    let mut vram_bytes = vram_part(total, free, t.keep, t.gran);
+    // The debug hook's host part, of step buffers only.
+    if let Some(host) = forced_host(t.device).filter(|_| t.keep == SPILL_KEEPS_FREE) {
+        vram_bytes = vram_bytes.min(total.saturating_sub(round_up(host, t.gran)));
+    }
     // A decode state that spills, allocated under a ring plan: its VRAM by ring.
     if t.keep != SPILL_KEEPS_FREE && vram_bytes < total {
         // SAFETY: ggml's static buffer type of a device index.
@@ -483,6 +502,7 @@ fn spill_wrap(
 
 unsafe extern "C" fn spill_free(buffer: ffi::ggml_backend_buffer_t) {
     let b = spill_ctx(buffer);
+    super::step_maps::remove(b.va as usize);
     // Its own device for the sync and the release, the caller's back after them.
     let on = OnDevice::new(b.device);
     // SAFETY: no kernel may still use the range.
