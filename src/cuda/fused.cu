@@ -2124,9 +2124,9 @@ int legion_hc_post_norm_launch(const legion_hc_post_norm * p, void * stream) {
         const bool all_generic = __atomic_load_n(&g_hc_generic, __ATOMIC_RELAXED) != 0;
         const int ps = t_hc_generic == 0 && !all_generic ? hc_reg_ps(p) : 0;
         if (ps == 10) {
-            hc_post_norm_v70_kernel<4, 4, 10, true, false, true><<<p->n_tok, HC_THREADS, 0, st>>>(*p);
+            launch_pdl(hc_post_norm_v70_kernel<4, 4, 10, true, false, true>, dim3(p->n_tok), dim3(HC_THREADS), 0, st, *p);
         } else if (ps == 8) {
-            hc_post_norm_v70_kernel<4, 4, 8, true, false, true><<<p->n_tok, HC_THREADS, 0, st>>>(*p);
+            launch_pdl(hc_post_norm_v70_kernel<4, 4, 8, true, false, true>, dim3(p->n_tok), dim3(HC_THREADS), 0, st, *p);
         } else {
             hc_post_norm_kernel<false><<<p->n_tok, HC_THREADS, 0, st>>>(*p);
         }

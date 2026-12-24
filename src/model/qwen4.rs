@@ -42,6 +42,7 @@ pub(crate) use hc_norm::{
 pub use hc_norm::{
     hc_fuse, set_fused_post_norm, set_generic_post_norm, set_hc_bf16, set_hc_fuse,
     set_hc_lazy_streams, set_moe_fold, set_norm_fma, set_streams_bf16, set_xn16, set_xn16_gpu,
+    set_xnb_from,
 };
 mod hc_up_mix;
 pub use hc_up_mix::bench as hc_up_mix_bench;

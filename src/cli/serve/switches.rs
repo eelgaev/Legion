@@ -1220,6 +1220,13 @@ pub(in crate::cli) struct SwitchArgs {
     /// bits either way. For comparisons.
     #[arg(long, help_heading = HEADING)]
     hc_xn_f32: bool,
+    /// qwen4exp with BF16 mixer weights (the NVFP4 checkpoints) on sm_80+ GPUs: steps of TOKENS tokens
+    /// or more (33-128, default 128) get the mixers' input as BF16 from the norm before them, instead
+    /// of a conversion of its own per mixer. Below 128 that takes in many users' verify steps. The same
+    /// output.
+    #[arg(long, help_heading = HEADING, value_name = "TOKENS",
+          value_parser = clap::value_parser!(u8).range(33..=128))]
+    hc_xn_bf16_from: Option<u8>,
     /// qwen4exp prompt steps of 256+ tokens on compute capability 12.x GPUs (GB10; no effect
     /// elsewhere): let
     /// ggml-cuda quantize the hyper-connection down matmul's input itself instead of the
@@ -2253,6 +2260,7 @@ impl SwitchArgs {
             tp_gather_widen: self.no_tp_gather_widen.then_some(false),
             hc_fuse: self.hc_fuse.then_some(true),
             hc_xn16: self.hc_xn_f32.then_some(false),
+            hc_xnb_from: self.hc_xn_bf16_from.map(i64::from),
             hc_quant: self.hc_quant_ggml.then_some(false),
             mmq_ids: self.expert_mmq.then_some(true),
             mmq_few: self.expert_mmq_few.then_some(true),

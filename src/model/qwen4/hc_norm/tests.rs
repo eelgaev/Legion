@@ -662,7 +662,7 @@ fn cuda_hc_post_norm_xnb_gives_ggmls_down_projection() {
     for (e, rank) in [(2560, 320), (2048, 256)] {
         for generic in [false, true] {
             force_generic_post_norm(generic);
-            for n in [XNB_MIN_TOKENS, 300, 2058, 4096] {
+            for n in [XNB_FROM_MIN, 56, 112, XNB_MIN_TOKENS, 300, 2058, 4096] {
                 let c = xnb_case(&mut gpu, e, 4, 4, n, rank);
                 assert!(c.plain == c.with, "{e}, {n} tokens: outputs moved");
                 assert!(c.xnb == bf16_bytes(&c.xn), "{e}, {n} tokens: xnb");
@@ -758,7 +758,7 @@ fn cuda_hc_norm_xnb_gives_ggmls_down_projection() {
         return;
     }
     for (e, rank) in [(2560, 320), (2048, 256)] {
-        for n in [XNB_MIN_TOKENS, 300, 2058, 4096] {
+        for n in [XNB_FROM_MIN, 56, 112, XNB_MIN_TOKENS, 300, 2058, 4096] {
             let c = norm_xnb_case(&mut gpu, e, 4, 4, n, rank);
             assert!(c.plain == c.with, "{e}, {n} tokens: outputs moved");
             assert!(c.xnb == bf16_bytes(&c.xn), "{e}, {n} tokens: xnb");

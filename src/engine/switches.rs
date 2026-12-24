@@ -446,6 +446,9 @@ pub struct Switches {
     /// qwen4exp's combine-and-norm also writing the normed streams as F16 for the mixer's down
     /// projection on a V100 ([`crate::model::qwen4::set_xn16`]).
     pub hc_xn16: Option<bool>,
+    /// The smallest step whose BF16 mixers get a BF16 xn from their norm
+    /// ([`crate::model::qwen4::set_xnb_from`]; 128 by default).
+    pub hc_xnb_from: Option<i64>,
     /// qwen4exp's fused combine-and-norm quantizing the down matmul's input for ggml's MMQ
     /// ([`crate::model::core::set_mmq_preq`]).
     pub hc_quant: Option<bool>,
@@ -1088,6 +1091,9 @@ impl Switches {
         );
         set(self.hc_fuse, qwen4::set_hc_fuse);
         set(self.hc_xn16, qwen4::set_xn16);
+        if let Some(n) = self.hc_xnb_from {
+            qwen4::set_xnb_from(n);
+        }
         set(self.hc_quant, core::set_mmq_preq);
         set(self.mmq_ids, core::set_mmq_ids);
         set(self.mmq_few, core::set_mmq_few);

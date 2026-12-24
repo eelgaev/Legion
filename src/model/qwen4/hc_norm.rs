@@ -1537,20 +1537,35 @@ pub(super) fn xn16_fits(down: Tensor<'_>, n: i64) -> bool {
 /// loads, [`set_xn16_gpu`]).
 static XNB_GPU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Smallest step [`xnb_fits`] takes: prompt chunks only, so decode and verify graphs (up to
-/// 16 sequences of 1 + 3 drafted tokens) stay as they were. ggml-cuda runs a BF16 weight's
+/// Smallest step [`xnb_fits`] takes by default: prompt chunks only, so decode and verify graphs (up
+/// to 16 sequences of 1 + 3 drafted tokens) stay as they were. ggml-cuda runs a BF16 weight's
 /// `mul_mat` of more than 16 columns on cuBLAS whether `xn` comes as F32 or BF16.
 pub(super) const XNB_MIN_TOKENS: i64 = 128;
 
+/// The smallest step [`set_xnb_from`] may give: past the FP8 mixers' largest
+/// ([`super::hc_fp8::MMA_MAX_TOKENS`]), whose op reads the F32 `xn`.
+pub const XNB_FROM_MIN: i64 = super::hc_fp8::MMA_MAX_TOKENS + 1;
+
+/// Smallest step [`xnb_fits`] takes in graphs built from now on.
+static XNB_FROM: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(XNB_MIN_TOKENS);
+
+/// Steps of `n` tokens and more (at least [`XNB_FROM_MIN`]) hand the BF16 mixers' down projection a
+/// BF16 `xn` (`legion serve --hc-xn-bf16-from`, #1456; [`XNB_MIN_TOKENS`] by default): many users'
+/// verify steps too, which otherwise convert `xn` in a pass of its own (12.5 us a mixer at 112 rows on
+/// a GB10). The same bits.
+pub fn set_xnb_from(n: i64) {
+    XNB_FROM.store(n.max(XNB_FROM_MIN), std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Whether a prompt step of `n` tokens hands `mul_mat(down, xn)` a BF16 `xn` from
-/// [`hc_post_norm`] (#469): switched on ([`set_xn16`]), at least [`XNB_MIN_TOKENS`] tokens and a
+/// [`hc_post_norm`] (#469): switched on ([`set_xn16`]), at least [`set_xnb_from`]'s tokens and a
 /// BF16 down weight (the NVFP4 checkpoints' mixers) in the memory of one sm_80+ GPU
 /// ([`xnb_gpu`]). ggml-cuda would round `xn` to BF16 as the op does (`__float2bfloat16`) and
 /// run the same cuBLAS GEMM on it, so the result has the same bits, minus the conversion pass.
 pub(super) fn xnb_fits(down: Tensor<'_>, n: i64) -> bool {
     XN16.load(std::sync::atomic::Ordering::Relaxed)
         && cfg!(feature = "cuda")
-        && n >= XNB_MIN_TOKENS
+        && n >= XNB_FROM.load(std::sync::atomic::Ordering::Relaxed)
         && down.ty() == types::BF16
         && down.is_contiguous()
         && down.ne()[2] == 1

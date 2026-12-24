@@ -552,6 +552,7 @@ pub const PLAIN: &[&str] = &[
     "no-tp-gather-widen",
     "hc-fuse",
     "hc-xn-f32",
+    "hc-xn-bf16-from",
     "hc-quant-ggml",
     "expert-mmq",
     "expert-mmq-few",
