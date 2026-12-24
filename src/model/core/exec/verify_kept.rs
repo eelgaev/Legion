@@ -85,7 +85,8 @@ pub(super) fn at_budget(verify: bool, bytes: usize, next: usize, budget: usize) 
 /// After a graph was kept: which kept verify graphs to drop (indices into `kept`, oldest first;
 /// `kept` lists `(is verify, buffer bytes)` oldest first) so that the verify graphs' buffers fit
 /// `budget` (0: no budget). The newest verify graph stays even alone over the budget (it was
-/// just built for the step about to run); prompt graphs are not counted.
+/// just built for the step about to run); prompt graphs are not counted. A graph in a shared buffer
+/// ([`super::verify_lane`]) holds no bytes of its own: dropping it frees nothing, so it stays.
 pub(super) fn over_budget(kept: &[(bool, usize)], budget: usize) -> Vec<usize> {
     if budget == 0 {
         return Vec::new();
@@ -96,6 +97,9 @@ pub(super) fn over_budget(kept: &[(bool, usize)], budget: usize) -> Vec<usize> {
     for &i in verify.iter().take(verify.len().saturating_sub(1)) {
         if total <= budget {
             break;
+        }
+        if kept[i].1 == 0 {
+            continue;
         }
         total -= kept[i].1;
         drop.push(i);
@@ -112,6 +116,11 @@ impl super::Executor {
         self.verify_budget = per_stage;
     }
 
+    /// The kept verify graphs share their compute buffers from now on ([`super::verify_lane`]).
+    pub fn set_verify_shared(&mut self, on: bool) {
+        self.verify_shared = on;
+    }
+
     /// Stage `s`'s kept verify graphs: how many, the bytes of their compute buffers, and the memory its
     /// device has free.
     pub fn verify_kept_memory(&self, s: usize) -> (usize, usize, usize) {
@@ -126,25 +135,44 @@ impl super::Executor {
 
     /// The bytes stage `s`'s kept verify graphs hold in their own compute buffers.
     pub fn verify_buffer_bytes(&self, s: usize) -> usize {
-        self.stages[s]
-            .mixed
-            .iter()
+        let st = &self.stages[s];
+        let own: usize = (st.mixed.iter())
             .filter(|(x, _)| is_verify(x))
-            .map(|(_, k)| k.allocator_size())
-            .sum()
+            .map(|(_, k)| st.graph_bytes(k))
+            .sum();
+        own + st.verify_lanes.bytes()
     }
 
     /// After stage `s` kept a mixed graph: drops its least recently run verify graphs while
-    /// the verify graphs' buffers pass `budget` ([`over_budget`]).
+    /// the verify graphs' buffers pass `budget` ([`over_budget`]). The shared buffers count too
+    /// ([`super::verify_lane`]): over it, the one the newest verify graph does not use goes first, with
+    /// its graphs; the graphs in buffers of their own get what is left.
     pub(super) fn fit_verify_budget(&mut self, s: usize, budget: usize) {
         let st = &mut self.stages[s];
+        let before = st.mixed.len();
+        let mut budget = budget;
+        if budget > 0 {
+            let own: usize = (st.mixed.iter())
+                .filter(|(x, _)| is_verify(x))
+                .map(|(_, k)| st.graph_bytes(k))
+                .sum();
+            let newest = (st.mixed.iter().rev()).find(|(x, _)| is_verify(x));
+            if let Some(class) = newest.map(|(x, _)| super::verify_lane::class(x))
+                && own + st.verify_lanes.bytes() > budget
+            {
+                st.verify_lanes.drop_class(1 - class, &mut st.mixed);
+            }
+            // At least 1: 0 is no limit.
+            budget = budget.saturating_sub(st.verify_lanes.bytes()).max(1);
+        }
+        let released = before - st.mixed.len();
         let kept: Vec<(bool, usize)> = st
             .mixed
             .iter()
-            .map(|(x, k)| (is_verify(x), k.allocator_size()))
+            .map(|(x, k)| (is_verify(x), st.graph_bytes(k)))
             .collect();
         let drop = over_budget(&kept, budget);
-        if drop.is_empty() {
+        if drop.is_empty() && released == 0 {
             return;
         }
         for &i in drop.iter().rev() {
@@ -154,7 +182,7 @@ impl super::Executor {
         if crate::ggml::stage_graph::stats::logging() {
             tracing::info!(
                 stage = s,
-                dropped = drop.len(),
+                dropped = drop.len() + released,
                 verify_mib,
                 budget_mib = budget >> 20,
                 "kept verify graphs over the verify budget: least recently run dropped \

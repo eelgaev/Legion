@@ -70,6 +70,7 @@ mod tp_lead;
 mod tp_media;
 mod verify_ahead;
 mod verify_kept;
+mod verify_lane;
 
 use early::{Early, EarlyProgress, round_active};
 use freeing::Freeing;
@@ -167,6 +168,8 @@ struct Stage {
     /// While a prompt graph is built beside the running one ([`prompt_ahead`]): the lane the
     /// running graph is in, which the build must not plan or grow.
     lane_running: Option<usize>,
+    /// The compute buffers the kept verify graphs share ([`verify_lane`]).
+    verify_lanes: verify_lane::VerifyLanes,
     backend: Backend,
 }
 
@@ -209,6 +212,7 @@ impl Stage {
             ready: Vec::new(),
             lanes: Vec::new(),
             lane_running: None,
+            verify_lanes: Default::default(),
             layers,
             backend,
         })
@@ -239,7 +243,7 @@ impl Stage {
     /// Bytes kept graph `g`'s compute buffer counts for: its allocator's, none for a graph in a
     /// lane (the lane counts once beside the graphs, [`Self::lanes_used_bytes`], #836).
     fn graph_bytes(&self, g: &KeptGraph) -> usize {
-        if self.lane_of(g).is_some() {
+        if self.lane_of(g).is_some() || self.verify_lanes.holds(g) {
             0
         } else {
             g.allocator_size()
@@ -251,7 +255,7 @@ impl Stage {
     fn kept_bytes(&self) -> usize {
         let graphs = || self.decode.iter().chain(&self.mixed);
         let own: usize = graphs().map(|(_, g)| self.graph_bytes(g)).sum();
-        own + self.lanes_used_bytes()
+        own + self.lanes_used_bytes() + self.verify_lanes.bytes()
     }
 
     /// Bytes of the lanes holding a kept graph, each once.
@@ -266,6 +270,7 @@ impl Stage {
     fn forget_graphs(&mut self) {
         self.decode.clear();
         self.mixed.clear();
+        self.verify_lanes.clear();
         self.piped.clear();
         self.piped_shared = None;
         self.commits.clear();
@@ -586,7 +591,9 @@ fn step_hopeless(stage: &Stage, ctx: &Context, bytes: usize, lent: bool, before:
     // What dropping the kept graphs frees: not a lane (#836), whose graphs share its buffer.
     let kept = (stage.decode.iter().chain(&stage.mixed))
         .map(|(_, g)| stage.graph_bytes(g))
-        .sum();
+        .sum::<usize>()
+        // The verify graphs' shared buffers go with them.
+        + stage.verify_lanes.bytes();
     let scratch = if lent && held <= before {
         LENT_SCRATCH
     } else {
@@ -1094,6 +1101,8 @@ pub struct Executor {
     compute_budget: Vec<usize>,
     /// See [`Self::set_verify_budget`].
     verify_budget: Vec<usize>,
+    /// The kept verify graphs share their compute buffers ([`verify_lane`]).
+    verify_shared: bool,
     /// The kept graphs the last expert-cache restore handed its slot thread to drop
     /// ([`Self::restore_experts`]), until they are gone.
     freeing: Freeing,
@@ -1374,6 +1383,7 @@ impl Executor {
             pipe_last: (Vec::new(), false),
             compute_budget: Vec::new(),
             verify_budget: Vec::new(),
+            verify_shared: false,
             freeing: Freeing::default(),
             spill_max_tokens: usize::MAX,
             step_partial: false,
@@ -2361,10 +2371,10 @@ impl Executor {
             st.decode
                 .iter()
                 .chain(&st.mixed)
-                .filter(|(_, k)| st.lane_of(k).is_none())
-                .map(|(_, k)| k.allocator_size())
+                .map(|(_, k)| st.graph_bytes(k))
                 .sum::<usize>()
                 + lanes
+                + st.verify_lanes.bytes()
         };
         let piped = st.piped_shared.as_ref().map_or(0, |a| {
             a.lock().unwrap_or_else(|e| e.into_inner()).buffer_size()
@@ -5039,6 +5049,15 @@ impl Executor {
         let (padded, passes) = (lent && !self.exact_steps, self.tier_passes);
         let verify_budget = self.verify_budget.get(s).copied().unwrap_or(0);
         let (spill_max_tokens, step_partial) = (self.spill_max_tokens, self.step_partial);
+        // A verify graph in the buffer its kind shares ([`verify_lane`]).
+        let share = self.verify_shared
+            && self.stages.len() == 1
+            && !lent
+            && !self.exact_steps
+            && !self.stages[s].backend.is_meta()
+            && verify_kept::kept() > 0
+            && verify_kept::is_verify(shape);
+        let mut vlane = share.then(|| verify_lane::class(shape));
         let stage = &mut self.stages[s];
         // A meta backend (tensor parallelism) re-initializes a kept graph whenever another ran
         // in between anyway, and its compute buffers sit next to a KV cache sized to what is
@@ -5096,7 +5115,7 @@ impl Executor {
                     .iter()
                     .zip(&kinds)
                     .filter(|(_, v)| **v)
-                    .map(|((_, k), _)| k.allocator_size())
+                    .map(|((_, k), _)| stage.graph_bytes(k))
                     .collect();
                 let next = sizes.last().copied().unwrap_or(0);
                 verify_kept::at_budget(verify, sizes.iter().sum(), next, verify_budget)
@@ -5121,7 +5140,14 @@ impl Executor {
                 }
                 note = Some(n);
             }
-            verify_kept::evict(&kinds, verify, mixed_kept, verify_kept)
+            // Sharing graphs keep their number apart for one and for several sequences.
+            let same_kind: Vec<bool> = match vlane {
+                Some(c) => (stage.mixed.iter().zip(&kinds))
+                    .map(|((x, _), &v)| v && verify_lane::class(x) == c)
+                    .collect(),
+                None => kinds.clone(),
+            };
+            verify_kept::evict(&same_kind, verify, mixed_kept, verify_kept)
                 .or_else(|| full.then(oldest_verify).flatten())
                 .map(|i| stage.mixed.remove(i))
         };
@@ -5148,6 +5174,7 @@ impl Executor {
             .then(|| stage.pick_lane())
             .flatten();
         let allocator = match (&shared, lane) {
+            _ if vlane.is_some() => None,
             (Some(_), _) | (None, Some(_)) => None,
             (None, None) => Some(
                 old.and_then(|(_, g)| g.into_allocator())
@@ -5217,6 +5244,26 @@ impl Executor {
                     stage.layers.clone(),
                 )?;
                 match (&shared, allocator.take()) {
+                    _ if vlane.is_some() => {
+                        let class = vlane.expect("checked");
+                        let (lanes, mixed) = (&mut stage.verify_lanes, &mut stage.mixed);
+                        let grow = !verify_ahead::building_ahead();
+                        match lanes.alloc(&ctx, &graph, buft, class, mixed, grow) {
+                            Ok(true) => {}
+                            // Its step builds it, with nothing running.
+                            Ok(false) => return Err(ModelError::BuildAheadGrows),
+                            // Out of memory: this one in a buffer of its own, as without sharing.
+                            Err(GgmlError::Alloc { .. }) => {
+                                lanes.drop_class(class, mixed);
+                                vlane = None;
+                                allocator = Some(headroom::step_allocator(
+                                    buft, padded, roomy, passes, floor,
+                                ));
+                                continue;
+                            }
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
                     (Some(shared), _) => {
                         if ctx.alloc_graph_shared(&graph, shared)? {
                             // The buffer moved: the kind's other kept graphs point into the old
@@ -5284,8 +5331,11 @@ impl Executor {
                             } else {
                                 &mut stage.mixed
                             };
-                            if !hopeless && !oldest.is_empty() {
-                                let (_, g) = oldest.remove(0);
+                            // Not one in a shared verify buffer, which has none to give.
+                            let lanes = &stage.verify_lanes;
+                            let own = oldest.iter().position(|(_, g)| !lanes.holds(g));
+                            if let Some(i) = own.filter(|_| !hopeless) {
+                                let (_, g) = oldest.remove(i);
                                 if let Some(a) = g.into_allocator() {
                                     // Its memory is freed for this step's kind of buffer.
                                     let a = if same_memory(a.base_type(), buft) {
@@ -5307,17 +5357,21 @@ impl Executor {
                                 }
                             }
                             let others = stage.decode.len() + stage.mixed.len();
-                            if !hopeless && retry && others > 0 {
+                            let shared_bytes = stage.verify_lanes.bytes();
+                            if !hopeless && retry && (others > 0 || shared_bytes > 0) {
                                 tracing::warn!(
                                     stage = s,
                                     tokens,
                                     need_mib = bytes >> 20,
                                     dropped = others,
+                                    shared_mib = shared_bytes >> 20,
                                     "out of memory for a step's compute buffer: the stage's \
                                      other kept graphs dropped, allocating again"
                                 );
                                 stage.decode.clear();
                                 stage.mixed.clear();
+                                // Freed now, but for one a running graph is in (built ahead).
+                                stage.verify_lanes.clear();
                                 retry = false;
                                 allocator = Some(headroom::step_allocator(
                                     buft, padded, roomy, passes, floor,
@@ -5767,6 +5821,7 @@ impl Executor {
         let shared = self.prompt_buffers_shared();
         for s in &mut self.stages {
             s.lanes.clear();
+            s.verify_lanes.clear();
         }
         if shared {
             self.keep_as_charged();
@@ -5951,7 +6006,7 @@ impl Executor {
                 .collect();
             let sizes: Vec<usize> = verify
                 .iter()
-                .map(|&i| st.mixed[i].1.allocator_size())
+                .map(|&i| st.graph_bytes(&st.mixed[i].1))
                 .collect();
             if let Some(k) = spare::pick(&sizes) {
                 st.spare = st.mixed.remove(verify[k]).1.into_allocator();
@@ -6175,6 +6230,7 @@ impl Executor {
             s.ready.clear();
             s.lanes.clear();
             s.lane_running = None;
+            s.verify_lanes.clear();
         }
         self.mixed_aside = 0;
         self.pair.forget_graphs();

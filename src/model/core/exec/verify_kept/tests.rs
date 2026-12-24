@@ -121,6 +121,22 @@ fn the_oldest_verify_graphs_go_past_the_budget() {
     assert_eq!(over_budget(&[(true, 500)], 100), Vec::<usize>::new());
 }
 
+/// Graphs in a shared buffer hold none of their own (#1467): those with one go, the others stay.
+#[test]
+fn graphs_without_a_buffer_of_their_own_are_not_dropped_for_the_budget() {
+    let kept = [
+        (true, 0),
+        (true, 100),
+        (false, 900),
+        (true, 0),
+        (true, 200),
+        (true, 0),
+    ];
+    assert_eq!(over_budget(&kept, 250), vec![1]);
+    assert_eq!(over_budget(&kept, 1), vec![1, 4]);
+    assert!(over_budget(&kept, 300).is_empty());
+}
+
 #[test]
 fn a_budget_bounds_a_growing_cycle_of_verify_shapes() {
     // Verify shapes cycling at C=16 (each graph 150 units) under a count of 32: the budget of

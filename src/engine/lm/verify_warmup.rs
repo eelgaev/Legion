@@ -22,6 +22,10 @@ mod tests;
 /// Pools one sequence's decode and verify steps list a multiple of (Flash-Next: 4 tokens a pool).
 pub(super) const POOL_PAD: usize = 2048;
 
+/// Steps the listing of several sequences' decode and verify steps is padded to last where the warmup
+/// is on ([`crate::model::qwen4::set_step_pool_steps`]).
+pub(super) const SEVERAL_PAD_STEPS: usize = 64;
+
 /// Verify graphs of the kept ones left for what the warmup does not run (several sequences).
 const SPARE_GRAPHS: usize = 4;
 

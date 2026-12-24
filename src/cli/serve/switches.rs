@@ -1901,6 +1901,13 @@ pub(in crate::cli) struct SwitchArgs {
     /// N verify buffers of device or unified memory per stage. The same kernels (the same bits).
     #[arg(long, help_heading = HEADING, value_name = "GRAPHS", value_parser = clap::value_parser!(u16).range(0..=256))]
     verify_kept_graphs: Option<u16>,
+    /// The kept verify graphs (--verify-kept-graphs) share one compute buffer for one user and one for
+    /// several, as only one of them runs at a time, instead of a buffer each; then as many are kept for
+    /// each of the two. The same output. For comparisons; default: on for --tp 2 over two GPUs without
+    /// peer access, off elsewhere.
+    #[arg(long, hide = true, value_name = "on|off", action = clap::ArgAction::Set,
+          value_parser = clap::builder::BoolishValueParser::new())]
+    verify_shared_buffer: Option<bool>,
     /// Qwen3.8-Flash-Next with --spec mtp or dflash and kept verify graphs: before taking requests,
     /// run verify steps of one sequence at every draft depth and at up to three context lengths (a
     /// short one, one past the sparse attention's top-k, one past 8K tokens), so that a chat does not
@@ -2359,6 +2366,7 @@ impl SwitchArgs {
             stage_graph_exec_steal_ms: self.stage_graph_exec_steal_ms.map(u64::from),
             mtp_kept_graphs: self.mtp_kept_graphs.map(usize::from),
             verify_kept_graphs: self.verify_kept_graphs.map(usize::from),
+            verify_shared_buffer: self.verify_shared_buffer,
             verify_warmup: self.verify_warmup,
             verify_kept_mib: self.verify_kept_mib.map(|m| m as usize),
             mtp_take_in_sort: self.no_mtp_take_in_sort.then_some(false),
