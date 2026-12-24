@@ -50,7 +50,7 @@ Examples:
   Four chats while a 16K prompt arrives every 10 seconds, for a minute:
     legion bench --workload mixed --duration 60
 
-  A result file for the benchmark page, with 1, 4 and 16 users and prompts of 512 and 8K tokens:
+  A result file for the benchmark page, 1, 4 and 16 users with prompts of 512 and 8K tokens:
     legion bench --submit
 
   The same with your own sizes:
