@@ -106,3 +106,88 @@ fn rows_gathered_ahead_change_no_bit() {
     let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
     assert_eq!(bits(&plain), bits(&ahead));
 }
+
+/// `Executor::set_prompt_stop` (#1467): a prompt step over two CPU stages that is told to stop runs
+/// its first micro-chunk only, says so and gives no logits; the rest as a next step then gives
+/// the bits of the whole step (the same micro-chunks). Not told, or told for a step before, it
+/// runs whole.
+#[test]
+fn a_stopped_prompt_step_resumes_with_the_same_bits() {
+    use crate::ggml::Backend;
+    use crate::model::core::{Executor, Group, Logits, Model, SeqInput};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicU64;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tiny.gguf");
+    crate::model::qwen4::tiny::write(&path, None, 5).unwrap();
+    let gguf = crate::gguf::GgufFile::open(&path).unwrap();
+    let prompt: Vec<u32> = (0..64u32).map(|i| 32 + (i * 13 + 7) % 90).collect();
+    // `stop`: told before the step (`Ok`), or that many microseconds into it.
+    let run = |stop: Option<Result<bool, u64>>| -> (Vec<f32>, Vec<usize>) {
+        let cpu = || {
+            let mut b = Backend::cpu().unwrap();
+            b.set_threads(2);
+            b.set_use_ref(true);
+            b
+        };
+        let (b0, b1) = (cpu(), cpu());
+        let host = b0.buffer_type();
+        let model = Model::load(&gguf, |_| host).unwrap();
+        let n = model.hp.n_layer;
+        let mut exec = Executor::new_staged(model, vec![(b0, 0..2), (b1, 2..n)], 8, 1, 0).unwrap();
+        exec.set_pipeline_micro(16);
+        let blocks: Vec<u32> = (0..8).collect();
+        if let Some(on) = stop {
+            assert!(exec.prompt_steps_stop());
+            let flag = Arc::new(AtomicU64::new(u64::from(on == Ok(true))));
+            exec.set_prompt_stop(flag.clone(), 0);
+            if let Err(us) = on {
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_micros(us));
+                    flag.store(1, std::sync::atomic::Ordering::Release);
+                });
+            }
+        }
+        let (mut rows, mut lens, mut n_past) = (Vec::new(), Vec::new(), 0);
+        while n_past < prompt.len() {
+            let out = exec
+                .step(&[Group {
+                    slot: 0,
+                    verify: false,
+                    seqs: vec![SeqInput {
+                        tokens: &prompt[n_past..],
+                        n_past,
+                        blocks: &blocks,
+                        ring: 0,
+                        logits: Logits::Last,
+                        media: None,
+                    }],
+                }])
+                .unwrap();
+            let ran = exec.take_prompt_ran();
+            // No logits from a step that ended early.
+            assert_eq!(out.rows.iter().flatten().count() == 0, ran.is_some());
+            rows.extend(out.rows.into_iter().flatten());
+            lens.push(ran.unwrap_or(prompt.len() - n_past));
+            n_past += lens[lens.len() - 1];
+        }
+        (rows, lens)
+    };
+    let (whole, lens) = run(None);
+    assert_eq!(lens, [64]);
+    assert!(!whole.is_empty() && whole.iter().all(|x| x.is_finite()));
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    let (idle, lens) = run(Some(Ok(false)));
+    assert_eq!(lens, [64]);
+    assert_eq!(bits(&whole), bits(&idle));
+    let (stopped, lens) = run(Some(Ok(true)));
+    assert_eq!(lens, [16, 48]);
+    assert_eq!(bits(&whole), bits(&stopped));
+    // Told at any moment of the step: it ends after some micro-chunk, and the token history the
+    // n-gram rows are hashed from is that of what ran.
+    for us in (0..40).map(|i| i * 250) {
+        let (late, lens) = run(Some(Err(us)));
+        assert!(lens.iter().all(|n| n % 16 == 0), "{lens:?}");
+        assert_eq!(bits(&whole), bits(&late), "{us} us: {lens:?}");
+    }
+}

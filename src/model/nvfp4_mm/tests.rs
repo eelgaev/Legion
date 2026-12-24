@@ -2183,3 +2183,14 @@ fn check_expert_counts() {
     assert!(check::expert_counts(2, 3).is_err());
     assert!(check::expert_counts(8, 0).is_err());
 }
+
+/// The Ada weight prefetch's bit: only on 8.9, and apart from the activation prefetch's.
+#[test]
+fn ada_prefetch_is_adas_only() {
+    for cc in [None, Some(70), Some(80), Some(90), Some(121)] {
+        assert_eq!(with_ada(DOWN_XPF, true, cc), DOWN_XPF, "{cc:?}");
+    }
+    assert_eq!(with_ada(DOWN_XPF, false, Some(89)), DOWN_XPF);
+    assert_eq!(with_ada(DOWN_XPF, true, Some(89)), DOWN_XPF | XPF_ADA);
+    assert_eq!(DOWN_XPF & XPF_ADA, 0);
+}

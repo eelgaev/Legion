@@ -26,6 +26,7 @@
 //! is advanced by the kept tokens only ([`Executor::commit`]).
 
 mod adaptive;
+mod arrivals;
 mod auto_recover;
 mod bandwidth;
 mod captures;
@@ -46,6 +47,7 @@ mod mtp_ngram;
 mod node;
 mod pair_tp;
 mod pipe;
+mod pipe_auto;
 pub mod pipe_split;
 mod plan;
 mod preempt;
@@ -2148,6 +2150,10 @@ pub struct LmConfig {
     /// per step rather than once per chunk (0: steps of a chunk). Each micro-chunk's graph is
     /// at most `pipeline_micro` tokens (with rings at most their step), whatever this is.
     pub pipeline_prompt: usize,
+    /// `--pipeline-auto` (#1467): with several stages that hold every routed expert, a prompt
+    /// prefilling alone takes steps of up to [`pipe_auto::STEP`] tokens in micro-chunks sized
+    /// by its length ([`pipe_auto::micro`]), instead of the two sizes above.
+    pub pipeline_auto: bool,
     /// The first layer of every stage after the first (empty: an even split by bytes over
     /// `gpus` stages). On the CPU it makes stages of their own backends, for tests.
     pub layer_split: Vec<usize>,
@@ -2658,6 +2664,7 @@ impl LmConfig {
             ring_step: None,
             pipeline_micro: PREFILL_CHUNK,
             pipeline_prompt: PIPELINE_PROMPT,
+            pipeline_auto: false,
             layer_split: Vec::new(),
             attention: Default::default(),
             moe_kernel: Default::default(),
@@ -2763,6 +2770,8 @@ pub struct LmEngine {
     board: Arc<super::slot_board::SlotBoard>,
     /// `None` only while dropping.
     submit: Option<std::sync::mpsc::Sender<Job>>,
+    /// Requests sent and taken in (`--pipeline-auto`'s steps end early when one waits).
+    arrived: Arc<arrivals::Arrivals>,
     worker: Option<std::thread::JoinHandle<()>>,
     /// `--tp 2` with one rank per GPU: what the ranks sum through, the worker's.
     pair: Option<std::sync::Weak<crate::model::core::pair::sum::PairSum>>,
@@ -8639,6 +8648,7 @@ impl LmEngine {
         );
 
         let (submit, rx) = std::sync::mpsc::channel();
+        let arrived = Arc::new(arrivals::Arrivals::default());
         let warming = Arc::new(AtomicBool::new(false));
         let refits_cache = refit.is_some();
         let refit_go = Arc::new(AtomicBool::new(false));
@@ -8762,6 +8772,56 @@ impl LmEngine {
             Vec::new()
         };
         let long_past = cfg.ctx_size.saturating_sub(long_micro).max(1);
+        // Prompts pipelined over several GPUs that hold every expert (#1467).
+        let resident = pipeline_prompt > 0
+            && layout.node.is_none()
+            && ring.is_none()
+            && layout.stages.iter().all(|(d, _)| d.is_some())
+            && exec.model().experts().is_none();
+        let mut pipe_auto = 0;
+        if resident {
+            let free: Vec<usize> = (layout.stages.iter())
+                .map(|(d, _)| {
+                    d.map_or(0, |d| {
+                        let kept = reserve_on(d.kind(), cfg.keep_vram_free);
+                        d.memory().0.saturating_sub(kept)
+                    })
+                })
+                .collect();
+            let (ctx, graphs) = (cfg.ctx_size, exec.prompt_graphs());
+            let mut measure = |tokens: usize| {
+                let tokens = tokens.min(ctx).max(1);
+                (exec.measure_prompt_step(tokens, ctx.saturating_sub(tokens)))
+                    .map_err(|e| tracing::warn!(error = %e, tokens, "prompt step not measured"))
+                    .ok()
+            };
+            // `--pipeline-auto`: the largest micro-chunk the memory left on each GPU holds.
+            let mut floor = None;
+            if cfg.pipeline_auto {
+                if let Some((tokens, bytes)) = pipe_auto::cap(&free, graphs, &mut measure) {
+                    pipe_auto = tokens;
+                    floor = Some(bytes);
+                }
+                tracing::info!(
+                    max_micro = pipe_auto,
+                    step = pipe_auto::STEP,
+                    "--pipeline-auto: micro-chunks sized by the prompt (0: no room, the default's)"
+                );
+            }
+            // Every kept prompt graph's buffer as big as the largest micro-chunk's, so that none
+            // is freed and allocated again while a GPU runs.
+            let floor =
+                floor.or_else(|| measure(micro).filter(|b| pipe_auto::fits(b, &free, graphs)));
+            if let Some(bytes) = floor {
+                tracing::debug!(?bytes, graphs, "prompt graphs' buffers: the least size");
+                exec.set_prompt_floor(bytes);
+            }
+        } else if cfg.pipeline_auto {
+            tracing::info!(
+                "--pipeline-auto: off (it needs several GPUs of this machine that hold every \
+                 expert, and no sliding-window rings)"
+            );
+        }
         // The bounded host tier (one GPU): the pass step measured at load, which caps a
         // lend's passes to the VRAM it left free.
         let tier_step = match (&measured_long[..], &layout.stages[..]) {
@@ -8867,7 +8927,7 @@ impl LmEngine {
                         let det = conv_tier::det_tag(
                             cfg.residency.deterministic,
                             &format!(
-                                "{} {} {} {} {} {} {} {} {:?}",
+                                "{} {} {} {} {} {} {} {} {:?}{}",
                                 cfg.max_batch_tokens.max(1),
                                 cfg.prefill_chunk.max(1),
                                 cfg.prompt_grid,
@@ -8877,6 +8937,11 @@ impl LmEngine {
                                 micro,
                                 pipeline_prompt,
                                 long_prompts,
+                                // Nothing without the flag: the blocks kept before stay valid.
+                                match pipe_auto {
+                                    0 => String::new(),
+                                    n => format!(" auto {n}"),
+                                },
                             ),
                         );
                         format!("{cells}{plan}{det}")
@@ -9072,6 +9137,9 @@ impl LmEngine {
             long: long_prompts,
             micro,
             pipeline_prompt,
+            pipe_auto,
+            arrived: arrived.clone(),
+            steady_steps: cfg.residency.deterministic,
             pipeline_groups,
             pipeline_min_group: cfg.pipeline_min_group.max(1),
             split_probe: split_probe.clone(),
@@ -9154,6 +9222,7 @@ impl LmEngine {
             stats,
             board,
             submit: Some(submit),
+            arrived,
             worker: Some(worker),
             pair: cfg.tp_pair.as_ref().map(|p| Arc::downgrade(&p.sum)),
             load_report,
@@ -9469,6 +9538,7 @@ impl LmEngine {
             .map_err(|_| {
                 Refused::Failed(EngineError::Internal("the model worker stopped".into()))
             })?;
+        self.arrived.sent();
         Ok(Box::pin(UnboundedReceiverStream::new(rx)))
     }
 }
@@ -9731,6 +9801,12 @@ struct Worker {
     /// Tokens per step of a prompt prefilling alone over several stages
     /// ([`LmConfig::pipeline_prompt`]; 0: off).
     pipeline_prompt: usize,
+    /// The largest micro-chunk `--pipeline-auto` takes ([`pipe_auto::cap`]; 0: off).
+    pipe_auto: usize,
+    /// [`LmEngine::arrived`].
+    arrived: Arc<arrivals::Arrivals>,
+    /// `--deterministic`: no step's size depends on when requests arrive.
+    steady_steps: bool,
     /// Decoding groups in flight over the stages ([`LmConfig::pipeline_groups`]; below 2:
     /// off).
     pipeline_groups: usize,
@@ -10016,6 +10092,11 @@ impl Drop for Worker {
 
 impl Worker {
     fn run(mut self, rx: std::sync::mpsc::Receiver<Job>) {
+        use arrivals::Take as _;
+        let rx = arrivals::Counted {
+            rx,
+            arrivals: self.arrived.clone(),
+        };
         let tokenizer = self.tokenizer.clone();
         let mut waiting: WaitQueue<Waiting<'_>> = WaitQueue::new(self.scheduling);
         let queue = |waiting: &mut WaitQueue<Waiting<'_>>, job: Job| {
@@ -10397,7 +10478,7 @@ impl Worker {
     /// an idle engine keeps its VRAM in the cache rather than several GiB free per GPU.
     fn recv_idle(
         &mut self,
-        rx: &std::sync::mpsc::Receiver<Job>,
+        rx: &impl arrivals::Take<Job>,
     ) -> Result<Job, std::sync::mpsc::RecvError> {
         let idle_since = Instant::now();
         // `--auto-recover-memory`: prompt steps cut down after running out of memory go back
@@ -12415,7 +12496,7 @@ impl Worker {
         let mut at = Instant::now();
         // Set below once the target's forward pass ran (an error before it never retries).
         self.last_prompt_step = 0;
-        let Some(plan) = self.plan_step(decoding, prefilling, batch)? else {
+        let Some(mut plan) = self.plan_step(decoding, prefilling, batch)? else {
             return Ok(());
         };
         let prompt_step = plan.chunks.iter().map(|c| c.1).max().unwrap_or(0);
@@ -12563,6 +12644,10 @@ impl Worker {
                 .set_hidden_on_device_from(spec::take_in_host_from(len));
         }
         self.clock.lap(host_time::Phase::Pack, &mut at);
+        if plan.stops {
+            let (sent, taken) = self.arrived.watch();
+            self.exec.set_prompt_stop(sent, taken);
+        }
         let t_step = Instant::now();
         let out = self.exec.step(&groups).map_err(|e| e.to_string());
         // `--auto-recover-memory`: only this pass failing runs again smaller; after it ran, an
@@ -12575,6 +12660,10 @@ impl Worker {
         drop(groups);
         drop(pad);
         drop(fed);
+        // Ended early for a request that arrived: the chunk is what ran of it.
+        if let (Some(ran), [(_, len)]) = (self.exec.take_prompt_ran(), &mut plan.chunks[..]) {
+            *len = ran;
+        }
         self.finish_step(plan, out, step_ms, decoding, prefilling, 0, batch)
     }
 
@@ -12964,6 +13053,28 @@ impl Worker {
         if alone {
             budget = budget.max(self.pipeline_prompt);
         }
+        // `--pipeline-auto` (#1467): the prompt in as few steps as it takes, its micro-chunks
+        // sized by what is left of it. Every other step has the sizes it has without.
+        let auto = alone && self.pipe_auto > 0;
+        let (mut auto_step, mut auto_stops) = (0, false);
+        if auto {
+            let left = prefilling[0].prompt.len() - prefilling[0].n_past;
+            // A request that arrives ends the step between two micro-chunks, unless something in
+            // it needs the whole chunk (states saved inside it, scored rows) or the steps must
+            // not depend on when requests arrive (`--deterministic`).
+            let s = &prefilling[0];
+            let end = s.n_past + left.min(pipe_auto::STEP);
+            auto_stops = !self.steady_steps
+                && self.exec.prompt_steps_stop()
+                && s.active.prompt_logprobs.is_none()
+                && s.saves.iter().all(|&(at, _)| at >= end);
+            auto_step = pipe_auto::step(left, auto_stops).max(1);
+            budget = budget.max(auto_step);
+            let micro = pipe_auto::micro(auto_step, self.exec.n_stages(), self.pipe_auto);
+            self.exec.set_pipeline_micro(self.capped(micro));
+        } else if self.pipe_auto > 0 && !self.lent {
+            self.exec.set_pipeline_micro(self.micro);
+        }
         // The gather attention path materializes `n_kv × chunk × n_head` scores, so its
         // chunks stay at --prefill-chunk; paged attention does not, and a bigger chunk reads
         // the weights (every routed expert, in a MoE) once for more tokens. Sparse attention
@@ -12973,7 +13084,11 @@ impl Worker {
         // expert cache: 3.0 s, pipelined 2.3 s). The micro-chunks are the chunks' graphs.
         let chunk = if alone && (self.exec.paged() || self.exec.steps_paged()) {
             // Micro-chunks of at most the ring step (see above).
-            self.pipeline_prompt
+            if auto {
+                auto_step
+            } else {
+                self.pipeline_prompt
+            }
         } else if self.exec.kv_ring().is_some() {
             // A step of a sequence must fit its rings (with the window before it).
             self.ring_step
@@ -13099,6 +13214,7 @@ impl Worker {
             0
         };
         Ok(Some(StepPlan {
+            stops: auto_stops,
             n_tok,
             verify,
             depths,
@@ -14126,6 +14242,8 @@ impl Worker {
 
 /// What [`Worker::plan_step`] decided for a step.
 struct StepPlan {
+    /// A request that arrives may end the step between two micro-chunks (`--pipeline-auto`).
+    stops: bool,
     /// Tokens each decoding sequence feeds: 1, or a verify step's `1 +` drafts and padding.
     n_tok: usize,
     verify: bool,

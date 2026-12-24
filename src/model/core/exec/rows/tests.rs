@@ -64,6 +64,32 @@ fn rows_of_another_width_fall_back() {
     assert_eq!(got, want);
 }
 
+/// A step that ended early (`DeferredRows::cut`) returns the rows of what ran, whether they were
+/// copied in place or not.
+#[test]
+fn a_step_cut_short_keeps_the_rows_that_ran() {
+    for deferred in [[true, true], [true, false], [false, false]] {
+        let mut d = DeferredRows::new(vec![4, 4, 3]);
+        let src: Vec<Vec<f32>> = (0..2).map(|k| rows(7, k, 12)).collect();
+        let mut hidden: Vec<Vec<(usize, Vec<f32>)>> = vec![Vec::new(); 3];
+        for k in 0..2 {
+            if deferred[k] {
+                d.start(k, 7, k % 2, src[k].as_ptr() as usize, src[k].len() * 4);
+                hidden[k].push((7, Vec::new()));
+            } else {
+                hidden[k].push((7, src[k].clone()));
+            }
+        }
+        hidden.truncate(2);
+        d.cut(2, &mut hidden);
+        d.join(None, &mut hidden);
+        let got = d
+            .assemble(7, &mut hidden)
+            .unwrap_or_else(|| hidden.iter().flat_map(|h| h[0].1.clone()).collect());
+        assert_eq!(got, src.concat(), "{deferred:?}");
+    }
+}
+
 #[test]
 fn nothing_deferred_or_another_layer() {
     let (got, want) = run(&[4, 4], &[3, 3], &[false, false]);
