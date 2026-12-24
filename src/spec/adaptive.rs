@@ -239,6 +239,7 @@ impl Default for SpecConfig {
             block_window: false,
             calm_depth: false,
             max_rows: 0,
+            max_rows_given: false,
             p_floor: 0.5,
             draft: None,
             token_drafter: None,

@@ -43,7 +43,8 @@ pub(super) struct DraftSettings {
     /// a draft pass reads instead (Qwen3.8-27B's FP8 head, 131,072 rows: 671 -> 377 MB;
     /// GLM-5.3-Flash Maya-S's Q6_K head at --spec-draft-vocab 65536: 212 -> 145 MiB, ~0.7 ms
     /// less a step on a GB10 but lower acceptance on some chats).
-    /// `auto` (default): `q4` for the qwen4exp MTP head on an integrated GPU (GB10) when the
+    /// `auto` (default): `q4` for the qwen4exp MTP head on an integrated GPU (GB10) or with --tp 2 on
+    /// two GPUs without peer access, when the
     /// target's head is 16- or 32-bit (Qwen3.8-Flash-Next-NVFP4's BF16 head), and for a DFlash
     /// drafter of a qwen4exp target borrowing such a head on one integrated GPU (Qwen4-35B-A3B
     /// NVFP4 with its DFlash 2 drafter on a GB10: chats +6-13%), else `model` (other targets'

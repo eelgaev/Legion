@@ -10,10 +10,18 @@ use crate::model::core::whole_experts::{RAN, tests::Meet};
 
 /// Directions for every layer of the tiny model: unit ones.
 fn vector(dir: &tempfile::TempDir, hp: &Hparams, mode: Mode) -> ControlVector {
-    let dirs: Vec<_> = (0..N_LAYER).map(|il| (il, 1, unit(il))).collect();
+    vector_for(dir, hp, mode, "nemochonk")
+}
+
+/// [`vector`] for a model of `arch`.
+fn vector_for(dir: &tempfile::TempDir, hp: &Hparams, mode: Mode, arch: &str) -> ControlVector {
+    let e = hp.n_embd as usize;
+    let dirs: Vec<_> = (0..hp.n_layer)
+        .map(|il| (il, 1, direction(e, il)))
+        .collect();
     let mut o = options(file(dir, &dirs, &[]));
     o.mode = Some(mode);
-    ControlVector::open(&o, hp, "nemochonk").unwrap()
+    ControlVector::open(&o, hp, arch).unwrap()
 }
 
 /// `f` of both ranks' shares of `g` with `v` loaded on each, which must agree to the bit.
@@ -40,6 +48,9 @@ fn both_from<T: PartialEq + Send>(
         let share = crate::tp_net::shard::view(g, rank, 2).unwrap();
         let mut m = Model::load(&share, |_| buft).unwrap();
         m.set_tp_pair(Some((sum.clone(), rank)));
+        if g.architecture().as_deref() == Some("deepseek41") {
+            m.set_tp_moe_ep(rank, 2, None).unwrap(); // its shares hold whole experts
+        }
         m.set_control_vector(v).unwrap();
         if whole < usize::MAX {
             meet.join(&mut m, rank, whole);
@@ -74,8 +85,44 @@ fn close(want: &[f32], got: &[f32], tol: f32, what: &str) {
 #[test]
 fn ranks_steer_the_summed_writes() {
     let dir = tempfile::tempdir().unwrap();
-    let g = tiny_gguf(&dir);
-    let hp = Hparams::from_gguf(&g).unwrap();
+    check_writes(&dir, &tiny_gguf(&dir), "nemochonk");
+}
+
+/// The same for Qwen4 (DeltaNet, sparse attention, hyper-connections, half of every expert).
+#[test]
+fn qwen4_ranks_steer_the_summed_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let g = tiny_qwen4(&dir);
+    check_writes(&dir, &g, "qwen4exp");
+}
+
+/// The same for DeepSeek V4.1.
+#[test]
+fn deepseek41_ranks_steer_the_summed_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ds.gguf");
+    crate::model::deepseek41::tiny::write(&path, 3).unwrap();
+    check_writes(&dir, &GgufFile::open(&path).unwrap(), "deepseek41");
+}
+
+/// The same for dense Qwen3.5, whose served steps steer after the residual sum instead.
+#[test]
+fn qwen35_ranks_steer_the_summed_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("q35.gguf");
+    crate::model::qwen35::tiny::write(&path, &Default::default()).unwrap();
+    check_writes(&dir, &GgufFile::open(&path).unwrap(), "qwen35");
+}
+
+fn tiny_qwen4(dir: &tempfile::TempDir) -> GgufFile {
+    let path = dir.path().join("q4.gguf");
+    crate::model::qwen4::tiny::write_tp(&path, None, 3).unwrap();
+    GgufFile::open(&path).unwrap()
+}
+
+fn check_writes(dir: &tempfile::TempDir, g: &GgufFile, arch: &str) {
+    let hp = Hparams::from_gguf(g).unwrap();
+    let e = hp.n_embd as usize;
     for n in [3u32, 20] {
         let toks: Vec<u32> = (0..n).map(|i| (i * 11 + 5) % 60).collect();
         let writes = |m: Model, c: f32| -> Vec<(String, Vec<f32>)> {
@@ -89,23 +136,66 @@ fn ranks_steer_the_summed_writes() {
                 .collect()
         };
         for mode in [Mode::Add, Mode::Project] {
-            let v = vector(&dir, &hp, mode);
-            let stock = both(&g, None, |m| writes(m, 0.0));
-            assert!(both(&g, Some(&v), |m| writes(m, 0.0)) == stock, "off");
-            let want = writes(whole(&g, &v), 1.0);
-            let got = both(&g, Some(&v), |m| writes(m, 1.0));
+            let v = vector_for(dir, &hp, mode, arch);
+            let stock = both(g, None, |m| writes(m, 0.0));
+            assert!(both(g, Some(&v), |m| writes(m, 0.0)) == stock, "off");
+            let want = writes(whole(g, &v), 1.0);
+            let got = both(g, Some(&v), |m| writes(m, 1.0));
             assert_eq!(want.len(), got.len());
             for ((name, w), (_, r)) in want.iter().zip(&got) {
-                close(w, r, 2e-3, &format!("{mode:?}, {n} tokens, {name}"));
+                close(w, r, 2e-3, &format!("{arch} {mode:?}, {n} tokens, {name}"));
                 if mode == Mode::Project && !name.starts_with("resid") {
-                    let u = unit(name.rsplit('-').next().unwrap().parse().unwrap());
-                    for h in r.as_chunks::<E>().0 {
+                    let u = direction(e, name.rsplit('-').next().unwrap().parse().unwrap());
+                    let size = r.iter().fold(1f32, |m, x| m.max(x.abs()));
+                    for h in r.chunks_exact(e) {
                         let along: f32 = h.iter().zip(&u).map(|(a, b)| a * b).sum();
-                        assert!(along.abs() < 1e-5, "{name}: {along}");
+                        assert!(along.abs() < 1e-5 * size, "{arch} {name}: {along}");
                     }
                 }
             }
         }
+    }
+}
+
+/// Muse Glimmer (#1437: its post norms come between the sum and the write): the writes, a batch of
+/// two factors and "off", as above.
+#[test]
+fn muse_ranks_steer_after_the_post_norm() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("muse.gguf");
+    crate::model::muse::tiny::write(&path, 5).unwrap();
+    let g = GgufFile::open(&path).unwrap();
+    let hp = Hparams::from_gguf(&g).unwrap();
+    assert_eq!(hp.n_embd as usize, E);
+    let toks: Vec<u32> = (0..20).map(|i| (i * 11 + 5) % 60).collect();
+    let writes = |m: Model, c: f32| -> Vec<(String, Vec<f32>)> {
+        let mut b = cpu();
+        let mut st = m.new_state(b.buffer_type(), 64).unwrap();
+        st.set_steer(c);
+        let w = m.prompt_writes(&mut b, &mut None, &mut st, &toks, 4);
+        w.unwrap().into_iter().map(|t| (t.name, t.data)).collect()
+    };
+    for mode in [Mode::Add, Mode::Project] {
+        let dirs: Vec<_> = (0..hp.n_layer).map(|il| (il, 1, unit(il))).collect();
+        let mut o = options(file(&dir, &dirs, &[]));
+        o.mode = Some(mode);
+        let v = ControlVector::open(&o, &hp, crate::model::muse::ARCH).unwrap();
+        let stock = both(&g, None, |m| writes(m, 0.0));
+        assert!(both(&g, Some(&v), |m| writes(m, 0.0)) == stock, "off");
+        let want = writes(whole(&g, &v), 1.0);
+        let got = both(&g, Some(&v), |m| writes(m, 1.0));
+        assert_eq!((want.len(), got.len()), (3 * hp.n_layer, 3 * hp.n_layer));
+        for ((name, w), (_, r)) in want.iter().zip(&got) {
+            close(w, r, 2e-3, &format!("{mode:?}, {name}"));
+            if mode == Mode::Project && !name.starts_with("resid") {
+                let u = unit(name.rsplit('-').next().unwrap().parse().unwrap());
+                for h in r.as_chunks::<E>().0 {
+                    let along: f32 = h.iter().zip(&u).map(|(a, b)| a * b).sum();
+                    assert!(along.abs() < 1e-5, "{name}: {along}");
+                }
+            }
+        }
+        each_factor(&g, &v, usize::MAX);
     }
 }
 
@@ -121,6 +211,19 @@ fn ranks_keep_each_sequences_factor() {
         each_factor(&g, &v, whole);
         let now = RAN.load(std::sync::atomic::Ordering::Relaxed);
         assert!(whole == usize::MAX || now > ran);
+    }
+}
+
+/// The same for Qwen4, and for dense Qwen3.5, which adds the residual to the sum.
+#[test]
+fn qwen_ranks_keep_each_sequences_factor() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("q35.gguf");
+    crate::model::qwen35::tiny::write(&path, &Default::default()).unwrap();
+    let dense = GgufFile::open(&path).unwrap();
+    for (g, arch) in [(tiny_qwen4(&dir), "qwen4exp"), (dense, "qwen35")] {
+        let v = vector_for(&dir, &Hparams::from_gguf(&g).unwrap(), Mode::Project, arch);
+        each_factor(&g, &v, usize::MAX);
     }
 }
 

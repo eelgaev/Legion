@@ -199,16 +199,21 @@ pub fn write(path: impl AsRef<Path>, seed: u64, top_k: u32) -> Result<(), GgufEr
 /// A control vector of its own in `dir`: a direction for every layer, `seed`'s, added at twice a
 /// sub-layer's usual size.
 pub fn control_vector(dir: &Path, seed: usize) -> PathBuf {
+    control_vector_for(dir, seed, E, MIXERS.len())
+}
+
+/// [`control_vector`] for `layers` layers of width `e`.
+pub fn control_vector_for(dir: &Path, seed: usize, e: i64, layers: usize) -> PathBuf {
     let mut w = GgufWriter::new();
     let arch = crate::model::core::cvec::ARCH;
     w.set("general.architecture", &Value::String(arch.into()))
         .unwrap();
-    for il in 0..MIXERS.len() {
-        let v: Vec<u8> = (0..E as usize)
+    for il in 0..layers {
+        let v: Vec<u8> = (0..e as usize)
             .map(|i| (((i + il + 1) * (seed * 37 + 11)) % 101) as f32 / 50.0 - 1.0)
             .flat_map(f32::to_le_bytes)
             .collect();
-        w.add_tensor(&format!("direction.{il}"), types::F32, &[E], &v)
+        w.add_tensor(&format!("direction.{il}"), types::F32, &[e], &v)
             .unwrap();
     }
     let path = dir.join(format!("v{seed}.gguf"));

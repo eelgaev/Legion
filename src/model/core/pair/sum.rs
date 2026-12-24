@@ -112,7 +112,8 @@ pub struct PairSum {
     err: usize,
     /// Per rank: the messages it has sent (pieces) through the CPU op; a GPU counts its own.
     sent: [AtomicU64; 2],
-    /// Per rank: the sums its thread has reached, and has queued (GPU sums).
+    /// Per rank: the sums its thread has reached (GPU sums), and has queued (the CPU op counts its
+    /// own here too, [`Self::all_reduces`]).
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     arrived: [AtomicU64; 2],
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
@@ -288,6 +289,11 @@ impl PairSum {
         })
     }
 
+    /// The sums rank `rank` has queued (on the CPU: run) so far.
+    pub fn all_reduces(&self, rank: usize) -> u64 {
+        self.queued[rank].load(Ordering::Acquire)
+    }
+
     fn err_word(&self) -> &AtomicU32 {
         // SAFETY: the start of the status tensor (`self._status`), which lives as long as self.
         unsafe { &*(self.err as *const AtomicU32) }
@@ -385,6 +391,7 @@ unsafe fn cpu_sum(dst: &ffi::ggml_tensor, ith: usize, _nth: usize) {
     unsafe {
         let (s, me) = node_of(dst);
         let other = 1 - me;
+        s.queued[me].fetch_add(1, Ordering::AcqRel);
         let x = (*dst.src[0]).data as *const u8;
         let out = dst.data as *mut u8;
         for (off, bytes) in s.pieces(ffi::ggml_nbytes(dst)) {

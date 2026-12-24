@@ -12,7 +12,9 @@ use crate::engine::{
     CONTROL_VECTOR_KWARG, Engine, GenerateRequest, Prompt, SamplingParams, TokenEvent,
 };
 use crate::model::core::cvec::{self, Options};
-use crate::model::nemochonk::tiny::{self, control_vector as vector};
+use crate::model::nemochonk::tiny::{
+    self, control_vector as vector, control_vector_for as vector_for,
+};
 use crate::spec::{SpecConfig, SpecKind};
 
 fn config(model: &Path, vector: Option<PathBuf>) -> LmConfig {
@@ -302,14 +304,30 @@ async fn two_ranks_with_whole_experts_give_the_same_text() {
     assert!(RAN.load(std::sync::atomic::Ordering::Relaxed) > ran);
 }
 
+/// The same for Qwen4. Of a model whose texts stay the same when every sub-layer is nudged by a
+/// rounding error (seed 3's do not: one rank with a factor of 1e-7 parts from itself as two ranks
+/// part from one, by 0.17 in log probability at the second token).
+#[tokio::test(flavor = "multi_thread")]
+async fn two_qwen4_ranks_give_one_executors_steered_text() {
+    use crate::model::qwen4::tiny;
+    let dir = tempfile::tempdir().unwrap();
+    let (model, head) = (dir.path().join("m.gguf"), dir.path().join("mtp.gguf"));
+    tiny::write_tp(&model, Some(&head), 5).unwrap();
+    let v = vector_for(dir.path(), 1, tiny::E, tiny::N_LAYER);
+    check_two_ranks(&model, &head, v, TpPrefill::Rows).await;
+}
+
 async fn two_ranks(prefill: TpPrefill) {
     let dir = tempfile::tempdir().unwrap();
     let (model, head) = (dir.path().join("m.gguf"), dir.path().join("mtp.gguf"));
     tiny::write_with_mtp(&model, &head, 13, 4096).unwrap();
-    let v = vector(dir.path(), 1);
+    check_two_ranks(&model, &head, vector(dir.path(), 1), prefill).await;
+}
+
+async fn check_two_ranks(model: &Path, head: &Path, v: PathBuf, prefill: TpPrefill) {
     for (mtp, mode) in [(false, cvec::Mode::Add), (true, cvec::Mode::Project)] {
         let load = |tp: usize, steered: bool| {
-            let mut cfg = config(&model, steered.then(|| v.clone()));
+            let mut cfg = config(model, steered.then(|| v.clone()));
             if let Some(o) = &mut cfg.control_vector {
                 o.mode = Some(mode);
                 // At full strength every steered reply is one token over and over.
@@ -323,7 +341,7 @@ async fn two_ranks(prefill: TpPrefill) {
             if mtp {
                 cfg.spec = SpecConfig {
                     kind: SpecKind::Mtp,
-                    draft: Some(head.clone()),
+                    draft: Some(head.to_path_buf()),
                     k: 2,
                     fixed: true,
                     ..Default::default()
