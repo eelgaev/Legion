@@ -1061,7 +1061,11 @@ impl Model {
         }
         // `--tp-overlap` (#560 r11): the mixers in two micro-batches, the sums' wire time
         // under them (`tp_overlap`).
-        let mut micro = self.glm_micro_split(ctx, sp, n_all, res);
+        // (Not in a steered step: the control vector comes between the sum and the mixer.)
+        let mut micro = match pass.steer {
+            None => self.glm_micro_split(ctx, sp, n_all, res),
+            Some(_) => None,
+        };
         let mut taps = Vec::with_capacity(capture.len());
         // A sublayer's input from every rank's share of the tokens, and its partial output
         // summed: over the ranks for every token, or with `sp` for this rank's share only.
@@ -1103,7 +1107,7 @@ impl Model {
             // Tensor parallelism over machines (#560, `tp_net::shard::glm5`): this rank's heads'
             // partial output, summed over the ranks.
             let out = sum(out);
-            let out = pass.sublayer_out(self, il, "attn", out);
+            let out = pass.sublayer_split(self, il, "attn", out, sp);
             res = ops::hc_post(ctx, out, None, res, &pre);
             tap.tap("hc_attn_post", il, res);
 
@@ -1117,7 +1121,7 @@ impl Model {
                 let out = self.glm_ffn(ctx, il, "", p.clamp_shexp[il], h)?;
                 let out = sum(out);
                 tap.tap("ffn_out", il, out);
-                let out = pass.sublayer_out(self, il, "ffn", out);
+                let out = pass.sublayer_split(self, il, "ffn", out, sp);
                 ops::hc_post(ctx, out, None, res, &pre)
             } else {
                 // Room for this layer's pieces: what is left once the rest of this layer and
@@ -1133,6 +1137,7 @@ impl Model {
                 if self.tp_on() {
                     // This rank's rows of the routed and the shared experts: one sum of both.
                     let ffn = sum(ops::add(ctx, moe, sh));
+                    let ffn = pass.sublayer_split(self, il, "ffn", ffn, sp);
                     ops::hc_post(ctx, ffn, None, res, &pre)
                 } else if pass.steers(self, il) || tap.last.is_some() {
                     let ffn = pass.sublayer_out(self, il, "ffn", ops::add(ctx, moe, sh));

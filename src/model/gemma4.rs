@@ -417,11 +417,6 @@ impl Arch for Gemma4Params {
         m.gemma4_fill_rows(inputs, groups);
     }
 
-    /// The assistant shares this type and never steers: its passes have no factors.
-    fn control_vectors(&self) -> bool {
-        true
-    }
-
     fn embed<'a>(&self, m: &'a Model, ctx: &'a Context, x: Tensor<'a>) -> Tensor<'a> {
         m.gemma4_embed(ctx, x)
     }
@@ -674,7 +669,7 @@ impl Model {
                         then: Then<'a>|
          -> Result<Option<(Tensor<'a>, Option<Tensor<'a>>)>, ModelError> {
             let w = self.lw(il, name)?;
-            if tap.on || tap.last.is_some() || !meta_ops::takes_norm_add(t, w, res) {
+            if tap.on || !meta_ops::takes_norm_add(t, w, res) {
                 return Ok(None);
             }
             Ok(Some(match then {
@@ -708,22 +703,17 @@ impl Model {
             let pre = (x, self.lw(il, "attn_norm.weight")?, eps);
             let o = self.gemma4_attention(pass, il, h, pre, pos)?;
             let moe = self.w(&format!("blk.{il}.ffn_gate_inp.weight")).is_ok();
-            // The dense FFN's pre-norm reads the new residual first (after the control vector, in
-            // a layer it steers).
-            let steers = pass.steers(self, il);
-            let then =
-                (!moe && !steers).then(|| self.lw(il, "ffn_norm.weight").ok().map(|w2| (None, w2)));
+            // The dense FFN's pre-norm reads the new residual first.
+            let then = (!moe).then(|| self.lw(il, "ffn_norm.weight").ok().map(|w2| (None, w2)));
             let (attn_out, ffn_h) =
                 match norm_add(o, il, "post_attention_norm.weight", x, then.flatten())? {
                     Some(t) => t,
                     None => {
                         let o = norm(o, il, "post_attention_norm.weight")?;
                         tap.tap("attn_post_norm", il, o);
-                        let o = pass.recorded(self, il, "attn", o);
                         (ctx.add(o, x), None)
                     }
                 };
-            let attn_out = pass.added(self, il, x, attn_out);
             tap.tap("attn_out", il, attn_out);
 
             let ffn = if moe {
@@ -759,7 +749,6 @@ impl Model {
                 }
                 _ => None,
             };
-            let then = then.filter(|_| !steers);
             let mut scaled = false;
             let mut cur = match norm_add(ffn, il, "post_ffw_norm.weight", attn_out, then)? {
                 Some((t, h)) => {
@@ -770,11 +759,9 @@ impl Model {
                 None => {
                     let ffn = norm(ffn, il, "post_ffw_norm.weight")?;
                     tap.tap("ffn_post_norm", il, ffn);
-                    let ffn = pass.recorded(self, il, "ffn", ffn);
                     ctx.add(ffn, attn_out)
                 }
             };
-            cur = pass.added(self, il, attn_out, cur);
 
             if let Some(pl) = per_layer {
                 // Per-layer embedding: gate the residual, scale by this layer's input, project
@@ -787,17 +774,12 @@ impl Model {
                 let t = self.lmm(ctx, il, "proj.weight", t)?;
                 let t = norm(t, il, "post_norm.weight")?;
                 tap.tap("per_layer_embd_out", il, t);
-                let t = match tap.last {
-                    Some(_) => pass.steered(self, il, t),
-                    None => t,
-                };
-                cur = pass.added(self, il, pe_in, ctx.add(pe_in, t));
+                cur = ctx.add(pe_in, t);
             }
             if let Some(s) = scale.filter(|_| !scaled) {
                 cur = ctx.mul(cur, s);
             }
             tap.tap("l_out", il, cur);
-            tap.resid(il, cur);
             x = cur;
             if capture.contains(&il) {
                 hidden.push((il, x));

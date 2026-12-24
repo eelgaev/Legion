@@ -1083,7 +1083,8 @@ impl Model {
                     Ok(_) => ctx.add(moe, self.ds41_shexp(ctx, il, h)?),
                     Err(_) => moe,
                 };
-                res = glm_ops::hc_post(ctx, self.tp_sum(ctx, ffn), None, res, &fm);
+                let ffn = pass.sublayer_out(self, il, "ffn", self.tp_sum(ctx, ffn));
+                res = glm_ops::hc_post(ctx, ffn, None, res, &fm);
             } else {
                 let sh = self.ds41_shexp(ctx, il, h)?;
                 tap.tap("ffn_shexp", il, sh);

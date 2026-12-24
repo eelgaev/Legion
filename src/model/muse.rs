@@ -181,11 +181,11 @@ impl Arch for MuseParams {
         same_as(self, other)
     }
 
-    /// No recurrent layers: a sequence is its KV cache.
     fn control_vectors(&self) -> bool {
         true
     }
 
+    /// No recurrent layers: a sequence is its KV cache.
     fn is_recurrent(&self, _hp: &Hparams, _il: usize) -> bool {
         false
     }

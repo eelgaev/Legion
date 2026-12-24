@@ -172,7 +172,13 @@ impl Arch for Qwen35 {
             && m.linear.residual_fusion(n);
         // Prompt steps under tensor parallelism over machines: the sums in two halves of the
         // tokens where a layer's FFN allows (#1133, the same bits).
-        let halves = if fuse { None } else { halves::comm(m, pass) };
+        // Not in a step the control vector steers: it comes between the sum and the norm.
+        let plain = pass.steer.is_none();
+        let halves = if fuse || !plain {
+            None
+        } else {
+            halves::comm(m, pass)
+        };
         // Under tensor parallelism over machines, the norm that reads a sum's output computed by
         // the sum's finish where it can (#1133, the same bits): layer `il`'s input norm by the
         // previous layer's FFN sum (`pre`), and a whole layer's post-attention norm.
@@ -180,7 +186,7 @@ impl Arch for Qwen35 {
         let mut pre: Option<crate::tp_net::Normed<'a>> = None;
         // The fold of layer `nl`'s input norm into the sum that makes `like`'s shape.
         let in_norm = |nl: usize, like: Tensor<'a>| -> Result<_, ModelError> {
-            if nl >= end {
+            if nl >= end || !plain {
                 return Ok(None);
             }
             let w = m.lw(nl, "attn_norm.weight")?;
@@ -261,7 +267,7 @@ impl Arch for Qwen35 {
             // bits), and the post-attention norm where its FFN reads its FP8 codes (#1133).
             let post_w = m.lw(il, "post_attention_norm.weight")?;
             let comm = m.tp_net_comm().filter(|_| attn.ne() == x.ne());
-            let post = match comm {
+            let post = match comm.filter(|_| plain) {
                 Some(_) => m.norm_fold(pass, x, post_w, false, (il, "ffn_gate.weight")),
                 None => None,
             };

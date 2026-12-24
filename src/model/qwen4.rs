@@ -1929,9 +1929,9 @@ impl Model {
         // the mixers and combines on those only; each block's input is gathered from every
         // rank's share and its partial output reduce-scattered to them.
         let sp = if tap.on { None } else { self.tp_seq_par(n) };
-        // `--hc-bf16` (#1183): BF16 streams between the mixers, in prompt-only passes without
-        // the sequence-parallel split.
-        let bf16 = hc_norm::hc_bf16() && pass.prompt_only() && sp.is_none() && !tap.on;
+        // `--hc-bf16` (#1183): BF16 streams between the mixers, in prompt-only passes; under
+        // `--tp-seq-par` in each rank's share (#1456; not in `--tp-overlap`'s micro-batches).
+        let bf16 = hc_norm::hc_bf16() && pass.prompt_only() && !tap.on;
         let ple_layer = q4.ple.as_ref().map(|p| p.layer);
         let (mut split, n_all) = (false, n);
         // `--tp-overlap` (#758): the split layers in two micro-batches.
@@ -2018,7 +2018,9 @@ impl Model {
                 pending = pending.map(|(out, inject)| (cols(out), cols(inject)));
                 split = true;
                 let draft_taps = sp.is_some_and(|(c, ..)| crate::tp_net::micro::draft_taps(c));
-                if micro_with_taps(taps, draft_taps) {
+                // (A steered step combines whole shares: the control vector comes between the sum
+                // and the mixer.)
+                if micro_with_taps(taps, draft_taps) && pass.steer.is_none() {
                     micro = self.micro_split(sp, n_all, res, &mut pending, ctx);
                 }
             }
@@ -2092,7 +2094,11 @@ impl Model {
             let attn = self.tp_sum_split(ctx, attn, sp.filter(|_| split));
             // The rows left, for the control vector's factors.
             let rows = pass.out_rows.filter(|_| n != pass.n);
-            let attn = pass.sublayer_rows(self, il, "attn", attn, rows);
+            let steered = |sub: &str, out: Tensor<'a>| match sp.filter(|_| split) {
+                Some(sp) => pass.sublayer_split(self, il, sub, out, Some(sp)),
+                None => pass.sublayer_rows(self, il, sub, out, rows),
+            };
+            let attn = steered("attn", attn);
             pending = Some((attn, inject));
             let pre = format!("blk.{il}.hc_ffn");
             let (r, h, inject) = self.hc_mix_after(ctx, res, pending.take(), &pre, bf16)?;
@@ -2111,7 +2117,7 @@ impl Model {
                 }
             };
             let ffn = self.tp_sum_split(ctx, ffn, sp.filter(|_| split));
-            let ffn = pass.sublayer_rows(self, il, "ffn", ffn, rows);
+            let ffn = steered("ffn", ffn);
             match ra {
                 // The stage's last layer joins its own read.
                 Some(node) if il + 1 == layers_end => {

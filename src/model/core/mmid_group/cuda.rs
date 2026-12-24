@@ -42,10 +42,10 @@ struct Params {
 }
 
 #[repr(C)]
-struct Dim3 {
-    x: u32,
-    y: u32,
-    z: u32,
+pub(in crate::model::core) struct Dim3 {
+    pub x: u32,
+    pub y: u32,
+    pub z: u32,
 }
 
 /// Kernels of the table: quantize, gather_f16, scatter, then per type of [`TYPES`] mmvq (4
@@ -111,8 +111,8 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
-const MEMCPY_H2D: c_int = 1;
-const MEMCPY_D2H: c_int = 2;
+pub(in crate::model::core) const MEMCPY_H2D: c_int = 1;
+pub(in crate::model::core) const MEMCPY_D2H: c_int = 2;
 const ATTR_SM_COUNT: c_int = 16;
 const CUBLAS_OP_N: c_int = 0;
 const CUBLAS_OP_T: c_int = 1;
@@ -124,7 +124,7 @@ const CUBLAS_TF32_TENSOR_OP_MATH: c_int = 3;
 
 /// One (device, stream)'s buffers, kept: device scratch, pinned host memory for the ids and the
 /// plan, and a cuBLAS handle set up as ggml-cuda sets up its own (`cublas_handle()`).
-struct State {
+pub(in crate::model::core) struct State {
     dev: *mut u8,
     dev_cap: usize,
     host: *mut u8,
@@ -139,7 +139,7 @@ unsafe impl Send for State {}
 type States = HashMap<(c_int, usize), Arc<Mutex<State>>>;
 static STATES: Mutex<Option<States>> = Mutex::new(None);
 
-fn check(e: c_int, what: &str) -> Result<(), String> {
+pub(in crate::model::core) fn check(e: c_int, what: &str) -> Result<(), String> {
     if e == 0 {
         Ok(())
     } else {
@@ -149,7 +149,10 @@ fn check(e: c_int, what: &str) -> Result<(), String> {
     }
 }
 
-fn state(dev: c_int, stream: *mut c_void) -> Result<Arc<Mutex<State>>, String> {
+pub(in crate::model::core) fn state(
+    dev: c_int,
+    stream: *mut c_void,
+) -> Result<Arc<Mutex<State>>, String> {
     let mut map = STATES.lock().unwrap_or_else(|e| e.into_inner());
     let map = map.get_or_insert_with(HashMap::new);
     if let Some(s) = map.get(&(dev, stream as usize)) {
@@ -173,7 +176,102 @@ fn state(dev: c_int, stream: *mut c_void) -> Result<Arc<Mutex<State>>, String> {
     Ok(s)
 }
 
+/// The calling thread's current device.
+pub(in crate::model::core) fn current_device() -> Result<c_int, String> {
+    let mut dev = 0;
+    // SAFETY: a plain query.
+    check(unsafe { cudaGetDevice(&mut dev) }, "current device")?;
+    Ok(dev)
+}
+
+/// Waits for `stream`.
+pub(in crate::model::core) fn sync(stream: *mut c_void) -> Result<(), String> {
+    // SAFETY: a live stream.
+    check(unsafe { cudaStreamSynchronize(stream) }, "sync")
+}
+
+/// Queues a copy on `stream`.
+///
+/// # Safety
+/// Both ranges live and otherwise unused until the copy is done; `kind` names their sides.
+pub(in crate::model::core) unsafe fn copy_async(
+    dst: *mut c_void,
+    src: *const c_void,
+    bytes: usize,
+    kind: c_int,
+    stream: *mut c_void,
+) -> Result<(), String> {
+    // SAFETY: the caller's.
+    check(
+        unsafe { cudaMemcpyAsync(dst, src, bytes, kind, stream) },
+        "copy",
+    )
+}
+
+/// Launches a kernel by its host stub.
+///
+/// # Safety
+/// `args` are what the kernel takes, their pointers memory of the stream's device.
+pub(in crate::model::core) unsafe fn launch_kernel(
+    kernel: *const c_void,
+    grid: Dim3,
+    block: Dim3,
+    args: &mut [*mut c_void],
+    stream: *mut c_void,
+) -> Result<(), String> {
+    // SAFETY: the caller's.
+    check(
+        unsafe { cudaLaunchKernel(kernel, grid, block, args.as_mut_ptr(), 0, stream) },
+        "launch",
+    )
+}
+
+/// `c = a · b` as ggml's cuBLAS path runs a dequantized matmul: `(m, n, k)`, `a` F16 rows
+/// `[m][k]`, `b` F16 `[n][k]`, `c` F32 `[n][m]`.
+///
+/// # Safety
+/// Buffers of those sizes on the device of `handle`'s stream.
+pub(in crate::model::core) unsafe fn gemm_f16(
+    handle: *mut c_void,
+    (m, n, k): (usize, usize, usize),
+    a: *const u8,
+    b: *const u8,
+    c: *mut f32,
+) -> Result<(), String> {
+    let (alpha, beta) = (1.0f32, 0.0f32);
+    // SAFETY: the caller's.
+    let e = unsafe {
+        cublasGemmEx(
+            handle,
+            CUBLAS_OP_T,
+            CUBLAS_OP_N,
+            m as c_int,
+            n as c_int,
+            k as c_int,
+            (&alpha as *const f32).cast(),
+            a.cast(),
+            CUDA_R_16F,
+            k as c_int,
+            b.cast(),
+            CUDA_R_16F,
+            k as c_int,
+            (&beta as *const f32).cast(),
+            c.cast(),
+            CUDA_R_32F,
+            m as c_int,
+            CUBLAS_COMPUTE_32F,
+            CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+        )
+    };
+    check(e, "cublasGemmEx")
+}
+
 impl State {
+    /// Whether the pinned buffer holds `bytes` already ([`Self::host`] would not replace it).
+    pub(in crate::model::core) fn holds(&self, bytes: usize) -> bool {
+        bytes <= self.host_cap
+    }
+
     /// At least `bytes` of device scratch. The stream is idle (the caller synced it).
     fn device(&mut self, bytes: usize) -> Result<*mut u8, String> {
         if bytes > self.dev_cap {
@@ -199,7 +297,7 @@ impl State {
 
     /// At least `bytes` of pinned host memory. The stream is idle when this grows it: the ids'
     /// copy is the first thing an op enqueues, after the last op's sync.
-    fn host(&mut self, bytes: usize) -> Result<*mut u8, String> {
+    pub(in crate::model::core) fn host(&mut self, bytes: usize) -> Result<*mut u8, String> {
         if bytes > self.host_cap {
             let cap = bytes.next_multiple_of(1 << 20);
             // SAFETY: as `device`.
@@ -220,7 +318,10 @@ impl State {
 
     /// ggml-cuda's cuBLAS handle setup: TF32 math mode, the stream, a 4 MiB workspace (a
     /// compute capability below 9.0), in that order.
-    fn cublas(&mut self, stream: *mut c_void) -> Result<*mut c_void, String> {
+    pub(in crate::model::core) fn cublas(
+        &mut self,
+        stream: *mut c_void,
+    ) -> Result<*mut c_void, String> {
         if self.cublas.is_null() {
             // SAFETY: a new handle on the current device and its workspace.
             unsafe {

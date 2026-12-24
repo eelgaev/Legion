@@ -4,6 +4,8 @@ use crate::gguf::{GgufWriter, Value};
 use crate::model::core::{Executor, Group, Logits, SeqInput};
 use crate::model::nemochonk::tiny;
 
+mod ranks;
+
 const E: usize = tiny::E as usize;
 const N_LAYER: usize = tiny::MIXERS.len();
 
@@ -512,34 +514,6 @@ fn check_arch_on(g: &GgufFile, arch: &str, backend: impl Fn() -> Backend) {
 fn nemochonk_opts_in() {
     let dir = tempfile::tempdir().unwrap();
     check_arch(&tiny_gguf(&dir), "nemochonk");
-}
-
-#[test]
-fn gemma4_opts_in() {
-    use crate::model::gemma4::tiny;
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("g.gguf");
-    // With per-layer embeddings, with experts and without, and dense as the 31B.
-    tiny::write(&path, 3).unwrap();
-    check_arch(&GgufFile::open(&path).unwrap(), "gemma4");
-    tiny::write_without_ple(&path, 3).unwrap();
-    check_arch(&GgufFile::open(&path).unwrap(), "gemma4");
-    tiny::write_dense(&path, 3).unwrap();
-    check_arch(&GgufFile::open(&path).unwrap(), "gemma4");
-}
-
-/// [`check_arch`] with the kernels and the memory plan of a GPU.
-#[cfg(feature = "cuda")]
-#[test]
-#[ignore = "needs a GPU"]
-fn gemma4_opts_in_on_cuda() {
-    use crate::model::gemma4::tiny;
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("g.gguf");
-    tiny::write_dense(&path, 3).unwrap();
-    check_arch_on(&GgufFile::open(&path).unwrap(), "gemma4", || {
-        crate::ggml::backend_by_name("CUDA0").unwrap()
-    });
 }
 
 #[test]

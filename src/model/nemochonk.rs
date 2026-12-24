@@ -968,6 +968,12 @@ impl Model {
             };
         tap.tap("ffn_moe_topk", il, selected);
         tap.tap("ffn_moe_weights", il, w);
+        // Long prompts under `--tp-prefill experts`: this rank's experts whole.
+        let clamp = p.relu_clamp;
+        let whole = self.whole_routed(ctx, &pass.graph, il, latent, selected, w, clamp)?;
+        if let Some(sum) = whole {
+            return Ok(sum);
+        }
         let width = latent.ne()[0];
         let xl = ctx.reshape_3d(latent, width, 1, n);
         let down = match self.expert_tier(il) {

@@ -2,10 +2,13 @@
 //! of a prompt's last tokens. The prompt chunks that hold rows of the scored tail return those
 //! rows ([`Logits::Tail`]) instead of none (or only the last); each row scores the prompt token
 //! after it. The rows come out of the same prompt steps as without scoring (the same chunks,
-//! tokens and kernels), so what they score is what serving computes.
+//! tokens and kernels), so what they score is what serving computes. A step of 64 rows or more
+//! hands them out as it computes them, a few at a time ([`StepScores`], #1468).
+
+use std::sync::{Arc, OnceLock};
 
 use crate::engine::{PromptLogprobs, PromptTokenLogprob};
-use crate::model::core::Logits;
+use crate::model::core::{Logits, TailRead};
 
 /// The rows a prompt chunk of `len` tokens ending at `end` of a `prompt_len`-token prompt
 /// returns for `scored`: those of positions `p` whose next token (`p + 1`) is one of the last
@@ -73,6 +76,59 @@ pub(super) fn score(row: &[f32], pos: usize, token: u32, top: u32) -> PromptToke
         token,
         logprob,
         top: ids.into_iter().map(|i| (i, lp(row[i as usize]))).collect(),
+    }
+}
+
+/// The scores of a step's prompt rows, taken as the executor computes their logits a few rows at
+/// a time ([`crate::model::core::TailUse`], #1468), so no more than those few are ever held.
+#[derive(Default)]
+pub(super) struct StepScores {
+    /// Per logits row of the step: the prompt token it scores (its position, id, and the
+    /// alternatives asked for), `None` for a row to sample from.
+    rows: Vec<Option<(usize, u32, u32)>>,
+    got: Vec<OnceLock<PromptTokenLogprob>>,
+}
+
+impl StepScores {
+    /// The step's next `n` logits rows score nothing.
+    pub(super) fn skip(&mut self, n: usize) {
+        self.rows.extend(std::iter::repeat_n(None, n));
+    }
+
+    /// The step's next rows are `prompt`'s chunk of `len` tokens ending at `end`, scored for
+    /// `scored` ([`rows`]).
+    pub(super) fn chunk(&mut self, scored: PromptLogprobs, len: usize, end: usize, prompt: &[u32]) {
+        let (first, n) = scored_rows(scored, len, end, prompt.len());
+        let row = |p: usize| Some((p + 1, prompt[p + 1], scored.top));
+        self.rows.extend((first..first + n).map(row));
+        self.skip(rows(scored, len, end, prompt.len()) - n);
+    }
+
+    /// Whether any row is scored.
+    pub(super) fn any(&self) -> bool {
+        self.rows.iter().any(Option::is_some)
+    }
+
+    /// What the executor calls with each row of a long tail: scores it, or keeps the row that
+    /// samples the first output token.
+    pub(super) fn reader(mut self) -> (Arc<Self>, TailRead) {
+        self.got = self.rows.iter().map(|_| OnceLock::new()).collect();
+        let this = Arc::new(self);
+        let s = Arc::clone(&this);
+        let read = move |at: usize, row: &[f32]| match s.rows.get(at) {
+            Some(&Some((pos, token, top))) => {
+                let _ = s.got[at].set(score(row, pos, token, top));
+                false
+            }
+            _ => true,
+        };
+        (this, Arc::new(read))
+    }
+
+    /// The scores of the rows from `at` on, `None` where a row's logits came back whole or not
+    /// at all.
+    pub(super) fn from(&self, at: usize) -> impl Iterator<Item = Option<PromptTokenLogprob>> {
+        self.got.iter().skip(at).map(|g| g.get().cloned())
     }
 }
 

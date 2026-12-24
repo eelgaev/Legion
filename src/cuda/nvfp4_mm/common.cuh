@@ -203,6 +203,10 @@ extern std::atomic<int> pdl_state[PDL_DEVICES];
 
 namespace {
 constexpr int BK = 64, STAGES = 3;
+// legion_nvfp4_mm::xpf's bit of the weights' L2 prefetch on Ada (nvfp4_mm.rs's XPF_ADA, #1467).
+constexpr int XPF_ADA = 1 << 16;
+// Without it the copies, 36 bytes of each of 128 or 256 rows a step, fed this GEMM ~290 GB/s of
+// weights on an L40S, with or without its MMAs (the grouped mv's 576-byte stages: ~700).
 // smem bytes per weight row: the three 16-byte words holding the row's 36-byte block (it starts
 // 0, 4, 8 or 12 bytes into the first), conflict-free for the fragment reads.
 constexpr int LDW = 48;
@@ -582,6 +586,19 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) nvfp4_gemm(const legion_nvfp
                 const uintptr_t a16 = a & ~(uintptr_t) 15;
                 asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;\n" ::"l"(a16),
                              "r"((uint32_t) ((e - a16 + 15) & ~(uintptr_t) 15)));
+            }
+        }
+#elif __CUDA_ARCH__ == 890
+        // Ada has no bulk prefetch: with p.xpf's XPF_ADA the same runs a 128-byte line at a time
+        // (#1467). L2 hints: the same sums.
+        if ((p.xpf & XPF_ADA) && !(DIAG & DIAG_NOW) && threadIdx.x < BM && step < steps) {
+            const int r = threadIdx.x;
+            if (row_ok(r)) {
+                const uintptr_t a = (uintptr_t) (row_src(r) + step * 36);
+                const uintptr_t e = a + min((int64_t) PF, steps - step) * 36;
+                for (uintptr_t l = a & ~(uintptr_t) 127; l < e; l += 128) {
+                    asm volatile("prefetch.global.L2 [%0];" ::"l"(l));
+                }
             }
         }
 #endif

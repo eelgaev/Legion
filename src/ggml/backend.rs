@@ -622,8 +622,26 @@ impl Backend {
             .fetch_max(need, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// The devices this backend computes on: a meta backend's, one by one.
+    pub(crate) fn devices(&self) -> Vec<Device> {
+        if !self.is_meta() {
+            return vec![self.device];
+        }
+        (0..self.n_devices())
+            .filter_map(|j| {
+                // SAFETY: a live meta backend, `j` below its count; devices live for the whole
+                // process.
+                let d = unsafe {
+                    let b = ffi::ggml_backend_meta_simple_backend(self.raw.as_ptr(), j);
+                    ffi::ggml_backend_get_device(b)
+                };
+                NonNull::new(d).map(Device)
+            })
+            .collect()
+    }
+
     /// Free bytes on each GPU this backend computes on (a meta backend's, one by one).
-    fn free_per_gpu(&self) -> Vec<usize> {
+    pub(crate) fn free_per_gpu(&self) -> Vec<usize> {
         if !self.is_meta() {
             return vec![self.device.memory().0];
         }
