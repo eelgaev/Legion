@@ -51,6 +51,15 @@ pub(crate) fn skip() -> bool {
 
 pub(super) static ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// How many ranks share the routed experts ([`crate::model::core::Model::set_tp_moe_ep`]); 1
+/// until a model holds a share.
+pub(super) static RANKS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
+
+/// See [`RANKS`].
+pub(crate) fn ranks() -> i32 {
+    RANKS.load(std::sync::atomic::Ordering::Relaxed).max(1)
+}
+
 /// Whether a model of this process runs an expert-parallel share (`--tp-moe-ep`): the rows of
 /// the experts other ranks hold are +0.0 with zero router weights, so a MoE tail may skip
 /// reading rows of zero weights for the same bits (`super::node_fuse`'s fused tail, #1176).

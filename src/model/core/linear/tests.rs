@@ -168,7 +168,7 @@ fn nvfp4_a4_batches() {
     let n = NVFP4_A4_MIN_N;
     for (a4, want) in [
         (Nvfp4A4::Off, [false, false, false, false]),
-        (Nvfp4A4::Experts, [false, false, false, true]),
+        (Nvfp4A4::Experts, [false, false, false, false]),
         (Nvfp4A4::Prefill, [false, true, false, true]),
         (Nvfp4A4::All, [true, true, true, true]),
         (Nvfp4A4::ExpertsDecode, [false, false, true, true]),
@@ -189,7 +189,10 @@ fn nvfp4_a4_batches() {
     assert!(!l.a4_batch(d, true) && l.a4_batch(d + 1, true) && l.a4_batch(16, true));
     assert!(!l.a4_batch(d + 1, false) && !l.a4_batch(4096, false));
     l.set_nvfp4_a4(Nvfp4A4::Experts);
-    assert!(!l.a4_batch(16, true));
+    // Nor a verify step of 16 sequences with 7 drafts each (#1456); prompt chunks it takes.
+    assert!(!l.a4_batch(16, true) && !l.a4_batch(16 * 8, true));
+    let p = NVFP4_A4_EXPERTS_MIN_N;
+    assert!(!l.a4_batch(p, true) && l.a4_batch(p + 1, true) && !l.a4_batch(p + 1, false));
     // Weights in host memory never take them.
     let backend = crate::ggml::Backend::cpu().unwrap();
     let ctx = Context::new(1, 0);

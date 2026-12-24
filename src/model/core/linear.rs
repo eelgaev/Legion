@@ -65,7 +65,8 @@ pub enum Nvfp4A4 {
     /// W4A16 everywhere.
     #[default]
     Off,
-    /// Routed experts' grouped matmuls of batches of more than [`NVFP4_A4_MIN_N`] tokens.
+    /// Routed experts' grouped matmuls of batches of more than [`NVFP4_A4_EXPERTS_MIN_N`]
+    /// tokens (prefill).
     Experts,
     /// Every NVFP4 matmul of a batch of more than [`NVFP4_A4_MIN_N`] tokens (prefill): dense,
     /// fused SwiGLU and routed experts.
@@ -295,7 +296,7 @@ impl Linear {
     fn a4_batch(&self, n: i64, grouped: bool) -> bool {
         match self.nvfp4_a4 {
             Nvfp4A4::Off => false,
-            Nvfp4A4::Experts => grouped && n > NVFP4_A4_MIN_N,
+            Nvfp4A4::Experts => grouped && n > NVFP4_A4_EXPERTS_MIN_N,
             Nvfp4A4::Prefill => n > NVFP4_A4_MIN_N,
             Nvfp4A4::All => true,
             Nvfp4A4::ExpertsDecode => grouped && n > NVFP4_GGML_MAX_N,
@@ -1076,7 +1077,8 @@ impl Linear {
     /// [`Self::swiglu_ffn_id`]'s W4A16 ops (or its W4A4 ops, [`Self::skips_a4`]) with `ids` that
     /// may be -1 ([`crate::model::nvfp4_mm::skips`]): those pairs go to no expert and their rows
     /// of the out are zeros. `--tp-moe-ep` (#1176): a rank's slot table, so it computes only its
-    /// own experts' pairs. `None` unless [`Self::takes_skips`].
+    /// own experts' pairs. `None` unless [`Self::takes_skips`]. `bf16_rows` as
+    /// [`Self::swiglu_ffn_id`]'s (#1456).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn swiglu_ffn_id_skips<'a>(
         &self,
@@ -1087,19 +1089,36 @@ impl Linear {
         x: Tensor<'a>,
         ids: Tensor<'a>,
         rows: Option<Tensor<'a>>,
+        bf16_rows: bool,
     ) -> Option<Tensor<'a>> {
-        use crate::model::nvfp4_mm::{mul_mat_id, skips, swiglu_id_rows};
+        use crate::model::nvfp4_mm::{Act, mul_mat_id, mul_mat_id_act, skips, swiglu_id_rows};
         let n = x.ne()[2];
         if self.skips_a4(gate, up, down, n) {
             // As the 4-bit path of `swiglu_ffn_id`, which routes by `ids` alone (no row map).
             use crate::model::nvfp4_a4;
-            let act = skips(nvfp4_a4::swiglu_id(ctx, gate.1, up.1, x, ids, gate.2, up.2));
-            return Some(skips(nvfp4_a4::mul_mat_id(ctx, down.1, act, ids, down.2)));
+            let (g, u, d) = (gate.1, up.1, down.1);
+            if bf16_rows && nvfp4_a4::gateup_stationary() && g.ne()[1] % 64 == 0 {
+                let act = nvfp4_a4::swiglu_id_quantized(ctx, g, u, x, ids, gate.2, up.2);
+                let act = skips(act);
+                let rows = nvfp4_a4::mul_mat_id_quantized(ctx, d, act, ids, down.2, Act::Bf16);
+                return Some(ctx.cast(skips(rows), types::F32));
+            }
+            let act = nvfp4_a4::swiglu_id_out(ctx, g, u, x, ids, gate.2, up.2, bf16_rows);
+            let act = skips(act);
+            if bf16_rows {
+                let rows = nvfp4_a4::mul_mat_id_act(ctx, d, act, ids, down.2, Act::Bf16);
+                return Some(ctx.cast(skips(rows), types::F32));
+            }
+            return Some(skips(nvfp4_a4::mul_mat_id(ctx, d, act, ids, down.2)));
         }
         self.takes_skips(gate, up, down, n).then(|| {
             let act = skips(swiglu_id_rows(
                 ctx, gate.1, up.1, x, ids, gate.2, up.2, rows,
             ));
+            if bf16_rows {
+                let rows = mul_mat_id_act(ctx, down.1, act, ids, down.2, Act::Bf16);
+                return ctx.cast(skips(rows), types::F32);
+            }
             skips(mul_mat_id(ctx, down.1, act, ids, down.2))
         })
     }
@@ -1265,9 +1284,14 @@ impl Linear {
 /// `tests/nvfp4_a4.rs`, `cuda_decode_timings`).
 pub const NVFP4_GGML_MAX_N: i64 = 8;
 
-/// [`Nvfp4A4::Experts`] and [`Nvfp4A4::Prefill`] take batches of more than this many tokens:
-/// prefill chunks, not decode steps (up to `--max-seqs` 16 sequences of 1 + 3 drafted tokens).
+/// [`Nvfp4A4::Prefill`] takes batches of more than this many tokens: prefill chunks, not decode steps (up to `--max-seqs` 16 sequences of 1 + 3 drafted tokens).
 pub const NVFP4_A4_MIN_N: i64 = 64;
+
+/// [`Nvfp4A4::Experts`] takes batches of more than this many tokens: prompt chunks, not verify
+/// steps. A verify step of a drafter with up to 7 drafts a sequence is 128 tokens at 16
+/// sequences, past [`NVFP4_A4_MIN_N`] (#1456: they ran slower on the W4A4 GEMM, and at other
+/// bits than the steps of fewer users). 32 such sequences still fit.
+pub const NVFP4_A4_EXPERTS_MIN_N: i64 = 256;
 
 /// BF16 weight matmuls of more than this many tokens take a BF16 cast of `x` that another
 /// matmul made ([`bf16_cast_joined`]). ggml-cuda runs BF16 weights at more than 16 tokens on

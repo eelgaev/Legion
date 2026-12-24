@@ -893,6 +893,31 @@ fn unread_skips_only_on_marked_expert_chains() {
     }
 }
 
+/// #1456: a node whose other ranks' pairs are skipped counts its share of the pairs an expert
+/// has (two ranks' half of them); every other node counts them all.
+#[test]
+fn skipped_pairs_do_not_count_as_computed() {
+    let (k, m, n_expert) = (128i64, 64i64, 8i64);
+    let cpu = crate::ggml::Backend::cpu().unwrap();
+    let weights = Context::new(1, 0);
+    let w = weights.new_tensor(types::NVFP4, &[m, k, n_expert]);
+    // In host memory: `supports` takes them on any machine.
+    weights.alloc_tensors(cpu.buffer_type()).unwrap();
+    let ctx = Context::new(64, 128);
+    let x = ctx.new_tensor(types::F32, &[m, 2, 4]);
+    let ids = ctx.new_tensor(types::I32, &[2, 4]);
+    // SAFETY: the matmul's node, just made; its params are the op's own.
+    unsafe {
+        let node = (*mul_mat_id(&ctx, w, x, ids, None).raw()).view_src;
+        assert_eq!(computed_per(&*node, 160), 160);
+        (*node).op_params[P_SKIP] = 1;
+        assert_eq!(computed_per(&*node, 160), 160, "one rank");
+        (*node).op_params[P_SKIP] = 2;
+        assert!(skipping(&*node));
+        assert_eq!(computed_per(&*node, 160), 80, "two ranks");
+    }
+}
+
 /// Expert ids `[n_used, n_tok]` in which expert `e` has `counts[e]` pairs: the pairs laid out
 /// one expert after another, slot by slot (slot `s` of token `t` is the `s * n_tok + t`-th), so
 /// no token picks an expert twice while no count is above `n_tok`.

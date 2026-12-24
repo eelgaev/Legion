@@ -2017,6 +2017,7 @@ impl Model {
             ranks,
             place.as_deref(),
         )?);
+        tp_ep::RANKS.store(ranks as i32, std::sync::atomic::Ordering::Relaxed);
         tp_ep::ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
@@ -6842,11 +6843,11 @@ impl Model {
                 let (wd, sd, dn) = weight("ffn_down_exps.weight")?;
                 let (g, u, d) = ((&*gn, wg, sg), (&*un, wu, su), (&*dn, wd, sd));
                 let rows = rows.filter(|r| r.ne()[0] == selected.ne()[1]);
+                let bf16 = prompt && crate::model::nvfp4_mm::expert_rows_bf16(n);
                 if ep_skip {
                     let l = &self.linear;
-                    l.swiglu_ffn_id_skips(ctx, g, u, d, x, selected, rows)
+                    l.swiglu_ffn_id_skips(ctx, g, u, d, x, selected, rows, bf16)
                 } else {
-                    let bf16 = prompt && crate::model::nvfp4_mm::expert_rows_bf16(n);
                     self.linear
                         .swiglu_ffn_id(ctx, g, u, d, x, selected, rows, bf16)
                 }
