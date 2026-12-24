@@ -163,7 +163,8 @@ pub trait Arch: Debug + Send + Sync + Any {
     }
 
     /// Whether the layers hand each sub-layer's output to [`Pass::sublayer_out`] before writing
-    /// it to the residual stream: control vectors ([`super::cvec`]) work.
+    /// it to the residual stream, summed over the ranks under tensor parallelism: control vectors
+    /// ([`super::cvec`]) work, and with `--tp` on one executor per rank nothing else is needed.
     fn control_vectors(&self) -> bool {
         false
     }

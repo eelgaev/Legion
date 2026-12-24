@@ -25,6 +25,13 @@
 //! An architecture opts in ([`Arch::control_vectors`]) and calls [`Pass::sublayer_out`] on each
 //! sub-layer's output before writing it.
 //!
+//! Under tensor parallelism with one executor per rank (`--tp-per-gpu`, `--tp-rank`) every rank
+//! loads the whole vector ([`Model::control_vector_id`]: checked at the hello), rank 0 sends each
+//! sequence's factor with the step ([`crate::node::WireSeq::steer`]) and both build the same steered
+//! graph. All an architecture does is call [`Pass::sublayer_out`] on the *summed* output, after
+//! [`Model::tp_sum`]: `add` on each rank's part would count once per rank. Both ranks then steer
+//! the same bits the same way.
+//!
 //! With `--control-vector-override` the change is made to the weights at load instead ([`weights`]).
 //!
 //! [`Executor::set_steer`]: super::Executor::set_steer
@@ -314,6 +321,8 @@ fn to_projector(values: &mut [f32], n_embd: usize) -> Result<(), String> {
 /// A [`ControlVector`]'s tensors beside a model's weights.
 pub(crate) struct Loaded {
     mode: Mode,
+    /// [`Model::control_vector_id`].
+    id: u64,
     /// One context per buffer type, tensors named `cvec.<L>`.
     ctxs: Vec<Context>,
 }
@@ -365,8 +374,25 @@ impl Model {
             ctx.index_names();
             ctxs.push(ctx);
         }
-        self.cvec = Some(Loaded { mode: v.mode, ctxs });
+        // FNV-1a, to tell files apart (the caches' keys use SHA-256); never 0.
+        let mut id = 0xcbf2_9ce4_8422_2325u64;
+        v.identity(|b| {
+            for &b in b {
+                id = (id ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+            }
+        });
+        self.cvec = Some(Loaded {
+            mode: v.mode,
+            id: id.max(1),
+            ctxs,
+        });
         Ok(())
+    }
+
+    /// What the loaded control vector does ([`ControlVector::identity`]; its scale is part of
+    /// each sequence's factor) as a number the ranks compare; 0 without one.
+    pub fn control_vector_id(&self) -> u64 {
+        self.cvec.as_ref().map_or(0, |v| v.id)
     }
 
     /// Whether a control vector is loaded ([`Self::set_control_vector`]).
@@ -378,7 +404,7 @@ impl Model {
 impl<'a> Pass<'a> {
     /// What sub-layer `sub` (`attn`, `ffn`) of layer `il` writes to the residual stream: `out`
     /// (`[n_embd, n]`), steered by the model's control vector in a step that steers and a layer
-    /// the vector has.
+    /// the vector has. Under tensor parallelism the ranks' sum, not one rank's part of it.
     pub(crate) fn sublayer_out(
         &self,
         m: &'a Model,
