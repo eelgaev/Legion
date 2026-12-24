@@ -27,9 +27,9 @@ use std::ops::Range;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-/// Frames before this version are refused: both ranks must run the same build. 17: rank 1's
-/// [`Reply::Hello`] says whether its MoE routers run on Legion's kernel (#1183).
-const VERSION: u32 = 17;
+/// Frames before this version are refused: both ranks must run the same build. 18: a step's
+/// sequences carry their control-vector factors ([`WireSeq::steer`], #1435).
+const VERSION: u32 = 18;
 
 /// The node settings of a `legion serve` (`--node-rank`, `--node-peer`, `--node-split`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,6 +65,9 @@ pub struct WireSeq {
     /// The sequence's images ([`crate::model::core::Media`]) by the id a [`Request::TpMedia`]
     /// gave them before, 0 for none (#1195).
     pub media: u32,
+    /// The control vector's factor for the sequence, as bits
+    /// ([`crate::model::core::Executor::set_steer`]); set in a [`Request::TpStep`] only.
+    pub steer: u32,
 }
 
 /// A group of a step on the wire (see [`crate::model::core::Group`]).
@@ -106,7 +109,8 @@ pub enum Request {
     /// `image_step`: the most tokens of one image rank 0's steps take whole (#1217, 0 without
     /// images): the rank's sliding-window rings must hold such a step. `dense`: which of
     /// rank 0's steps read `--dense-fp8` copies ([`crate::model::core::Model::fp8_copies`],
-    /// #1183), which the rank's must too.
+    /// #1183), which the rank's must too. `cvec`: rank 0's control vector
+    /// ([`crate::model::core::Model::control_vector_id`]; 0: none), which every rank loads whole.
     TpHello {
         version: u32,
         n_ranks: u32,
@@ -115,6 +119,7 @@ pub enum Request {
         n_blocks: u32,
         image_step: u32,
         dense: u32,
+        cvec: u64,
         /// The tail of rank 0's KV pool lent to its expert cache (blocks kept, mapped in parts),
         /// for the other rank of a GPU pair; not sent over the network, where no rank lends one.
         lend: Option<(usize, bool)>,
@@ -553,6 +558,7 @@ fn put_groups(head: &mut Vec<u8>, groups: &[WireGroup]) {
             head.push(s.logits.0);
             put_u32(head, s.logits.1);
             put_u32(head, s.media);
+            put_u32(head, s.steer);
         }
     }
 }
@@ -573,6 +579,7 @@ fn get_groups(r: &mut Cursor<'_>) -> Result<Vec<WireGroup>, String> {
                 ring: r.u32()?,
                 logits: (r.u8()?, r.u32()?),
                 media: r.u32()?,
+                steer: r.u32()?,
             });
         }
         groups.push(WireGroup { slot, verify, seqs });
@@ -627,11 +634,13 @@ impl Request {
                 n_blocks,
                 image_step,
                 dense,
+                cvec,
                 lend: _,
             } => {
                 for v in [version, n_ranks, rank, n_layer, n_blocks, image_step, dense] {
                     put_u32(&mut head, v);
                 }
+                head.extend_from_slice(&cvec.to_le_bytes());
                 K_TP_HELLO
             }
             Request::TpStep {
@@ -815,6 +824,7 @@ impl Request {
                 n_blocks: r.u32()?,
                 image_step: r.u32()?,
                 dense: r.u32()?,
+                cvec: r.u64()?,
                 lend: None,
             },
             K_TP_STEP => Request::TpStep {
@@ -1419,6 +1429,7 @@ pub fn tp_hello(
     n_blocks: usize,
     image_step: usize,
     dense: u32,
+    cvec: u64,
 ) -> Request {
     Request::TpHello {
         version: VERSION,
@@ -1428,8 +1439,25 @@ pub fn tp_hello(
         n_blocks: n_blocks as u32,
         image_step: image_step as u32,
         dense,
+        cvec,
         lend: None,
     }
+}
+
+/// A rank's check that it steers by rank 0's control vector `cvec`
+/// ([`crate::model::core::Model::control_vector_id`]), `mine` this rank's (0: none).
+pub fn check_tp_cvec(cvec: u64, mine: u64) -> Result<(), String> {
+    if cvec == mine {
+        return Ok(());
+    }
+    Err(match (cvec, mine) {
+        (0, _) => "rank 0 has no control vector, this rank does",
+        (_, 0) => "rank 0 has a control vector, this rank none",
+        _ => "rank 0 has another control vector than this rank",
+    }
+    .to_string()
+        + ": give every rank the same --control-vector file, --control-vector-layers and \
+           --control-vector-mode")
 }
 
 /// A rank's check that its steps read `--dense-fp8` copies as rank 0's do (#1183): `dense` is

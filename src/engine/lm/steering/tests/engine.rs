@@ -303,3 +303,67 @@ async fn mtp_keeps_the_steered_text() {
     assert_eq!(texts[0], texts[1]);
     assert_ne!(texts[0].0, texts[0].1);
 }
+
+/// `--tp 2`, one executor per rank: rank 1 steers every sequence as rank 0 says, so replies are one
+/// executor's, with off, on and a factor in one batch, plain and with `--spec mtp`; prefixes are
+/// cached per setting on both.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_ranks_give_one_executors_steered_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let (model, head) = (dir.path().join("m.gguf"), dir.path().join("mtp.gguf"));
+    tiny::write_with_mtp(&model, &head, 13, 4096).unwrap();
+    let v = vector(dir.path(), 1);
+    for (mtp, mode) in [(false, cvec::Mode::Add), (true, cvec::Mode::Project)] {
+        let load = |tp: usize, steered: bool| {
+            let mut cfg = config(&model, steered.then(|| v.clone()));
+            if let Some(o) = &mut cfg.control_vector {
+                o.mode = Some(mode);
+                // At full strength every steered reply is one token over and over.
+                o.scale = 0.2;
+            }
+            cfg.tp = tp;
+            cfg.max_seqs = 4;
+            if mtp {
+                cfg.spec = SpecConfig {
+                    kind: SpecKind::Mtp,
+                    draft: Some(head.clone()),
+                    k: 2,
+                    fixed: true,
+                    ..Default::default()
+                };
+            }
+            LmEngine::load(cfg).unwrap()
+        };
+        let p = prompt();
+        let texts = async |e: &LmEngine| {
+            let ((off, _), (on, _), (part, _)) = tokio::join!(
+                ask(e, &p, json!(false)),
+                ask(e, &p, Json::Null),
+                ask(e, &p, json!(-0.7)),
+            );
+            [off, on, part]
+        };
+        let one = texts(&load(1, true)).await;
+        let stock = load(2, false);
+        let (plain, _) = ask(&stock, &p, Json::Null).await;
+        drop(stock);
+        let e = load(2, true);
+        let two = texts(&e).await;
+        assert_eq!(one, two, "mtp {mtp}");
+        assert_eq!(
+            two[0], plain,
+            "mtp {mtp}: off is the server without a vector"
+        );
+        assert!(two[0] != two[1] && two[1] != two[2], "mtp {mtp}: {two:?}");
+        // Again, from each setting's own cached prefix; a new factor finds none.
+        for (c, want) in [json!(false), json!(true), json!(-0.7)]
+            .into_iter()
+            .zip(&two)
+        {
+            let (text, cached) = ask(&e, &p, c).await;
+            assert_eq!(&text, want, "mtp {mtp}: resumed");
+            assert!(cached > 0);
+        }
+        assert_eq!(ask(&e, &p, json!(0.5)).await.1, 0);
+    }
+}

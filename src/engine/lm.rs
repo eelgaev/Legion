@@ -5691,13 +5691,13 @@ impl LmEngine {
         {
             return Err(LoadError::Device(why));
         }
-        // A sequence's steering is not sent to other ranks or nodes.
-        if cfg.control_vector.is_some()
-            && (cfg.tp > 1 || cfg.tp_per_gpu || cfg.tp_net.is_some() || cfg.node.is_some())
-        {
+        // Tensor parallel ranks get every sequence's factor with the step
+        // ([`crate::node::WireSeq::steer`]); a GPU pair's meta device and the nodes of a model
+        // split by layers do not steer.
+        if cfg.control_vector.is_some() && ((cfg.tp > 1 && !cfg.tp_per_gpu) || cfg.node.is_some()) {
             return Err(LoadError::Device(
-                "--control-vector does not run with tensor parallelism or a model split over \
-                 machines yet"
+                "--control-vector does not run with this architecture's --tp (one executor over \
+                 the GPUs) or a model split over machines by layers yet"
                     .into(),
             ));
         }
