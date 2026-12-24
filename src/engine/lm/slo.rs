@@ -617,12 +617,14 @@ impl Worker {
             return cap;
         }
         let now = Instant::now();
+        // Any of them may lead the step ([`Self::leads_in_micros`]).
+        let lead = self.leads_in_micros(decoding.is_empty() && prefilling.len() == 1);
         let prompts: Vec<Prompt> = prefilling
             .iter()
             .map(|s| {
                 let left = s.prompt.len() - s.n_past;
                 // A save point the step saves inside the chunk does not end it (#46).
-                let take = self.save_cut(s, s.n_past + chunk.min(left)) - s.n_past;
+                let take = self.save_cut(s, s.n_past + chunk.min(left), lead) - s.n_past;
                 // A preempted decoding sequence read again has streamed its first token: its
                 // stream stalls until it is read, so it is due now (at risk, not late).
                 let due_ms = ttft.map_or(f64::INFINITY, |t| {

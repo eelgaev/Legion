@@ -132,6 +132,22 @@ pub fn inside_saves(
     points
 }
 
+/// Where to save the states wanted at `points` (`--prefix-cache-interval`'s, ascending) inside a
+/// prompt step that saves them only where a micro-chunk starts (`starts`, ascending): each at the
+/// nearest start at a whole block (the earlier of two as near), each start once. Fewer than
+/// `points` where the micro-chunks are longer than the interval, none without such a start.
+pub fn spaced_saves(points: &[usize], starts: &[usize], block: usize) -> Vec<usize> {
+    let mut out: Vec<usize> = (points.iter())
+        .filter_map(|&p| {
+            (starts.iter().copied())
+                .filter(|s| s.is_multiple_of(block))
+                .min_by_key(|s| s.abs_diff(p))
+        })
+        .collect();
+    out.dedup();
+    out
+}
+
 /// Where [`SavedStates::store`] put a state.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Stored {

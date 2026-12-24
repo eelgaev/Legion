@@ -103,6 +103,9 @@ pub(super) struct Flow<'a, 'g> {
     pub paged: bool,
     /// The last stage's deferred cache work runs beside the first stage's first graph.
     pub overlap_mtp: bool,
+    /// States saved between micro-chunks ([`Executor::cut_copies`]): each stage's copy runs
+    /// once its graph before the point is done, before anything of its next micro-chunk.
+    pub copies: &'a [super::capture::CutCopy],
 }
 
 /// Where a stage's next micro-chunk is.
@@ -436,6 +439,9 @@ impl Executor {
                         stage_phase,
                         &mut sinks,
                     )?;
+                    // Its states after that micro-chunk, where asked: the stage is idle, with
+                    // nothing of the next one queued (`ahead` below).
+                    self.cut_copy(s, m + 1, f.copies)?;
                     gpu_done[s] = Some(gpu_at);
                     tl.finished(s, m, ms_since(t0, gpu_at));
                     last_done[s] = Some(seen);
@@ -443,11 +449,12 @@ impl Executor {
                     host_ms[s][3] += seen.elapsed().as_secs_f64() * 1e3;
                 }
                 // A stage runs its next micro-chunk ahead only into a graph it keeps: building
-                // one may drop the graph that runs.
+                // one may drop the graph that runs. Nor past a state to copy first.
                 for s in 0..n_stages {
                     let m = p.launched[s];
                     p.ahead[s] = ahead[s]
                         && m < n_micro
+                        && f.copies.iter().all(|c| c.micro != m)
                         && (prep[s] != Prep::No || self.stages[s].kept(&f.shapes[m]).is_some());
                 }
                 let Some((s, work)) =

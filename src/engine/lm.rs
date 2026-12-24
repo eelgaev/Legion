@@ -9223,6 +9223,33 @@ impl LmEngine {
             );
             cfg.prompt_first_cell = first_cell;
         }
+        // Whether `--prefix-cache-interval` leaves the prompt steps whole (#649).
+        let keeps_states = saved_slots > 0 && ring.is_none() && slot_blocks == 0;
+        if keeps_states && hp.has_slot_state() {
+            let l = &long_prompts;
+            let lends = mode == ExpertMode::Cache && l.min_tokens < cfg.ctx_size;
+            let step = if lends {
+                l.lent_budget(l.alone_tokens.max(l.batch_tokens))
+            } else if exec.paged() {
+                pipeline_prompt.max(cfg.max_batch_tokens)
+            } else {
+                pipeline_prompt.max(cfg.max_batch_tokens.min(cfg.prefill_chunk))
+            };
+            let note = captures::IntervalNote {
+                interval: cfg.prefix_cache_interval.next_multiple_of(KV_BLOCK),
+                step: step.min(cfg.ctx_size),
+                capture_cut: cfg.prefix_capture_cut,
+                graph: exec.can_capture_states(),
+                between: exec.stages_copy_states() && (micro > 0 || (lends && l.micro > 0)),
+                host_only: saved_host && hp.arch.state_captures(),
+                parallel: cfg.tp > 1 || exec.spans_ranks(),
+            };
+            match note.line() {
+                Some((true, line)) => tracing::warn!("{line}"),
+                Some((false, line)) => tracing::info!("{line}"),
+                None => {}
+            }
+        }
         let worker = Worker {
             exec,
             tokenizer: tokenizer.clone(),
@@ -12835,7 +12862,8 @@ impl Worker {
             // computes ([`take_in_later`]).
             self.reserve_stash(&prefilling[i], len);
         }
-        let mut asked = self.ask_captures(prefilling, &plan.chunks);
+        let lone = decoding.is_empty() && prefilling.len() == 1;
+        let (mut asked, spaced) = self.ask_captures(prefilling, &plan.chunks, lone);
         let fed = fed_tokens(decoding, &plan);
         // Which rows are padding, for the MoE layers' expert kernels (`pad_rows`).
         let pad = crate::model::core::pad_rows::register(
@@ -12923,6 +12951,7 @@ impl Worker {
         self.exec.set_prompt_next_ids(next_ids);
         self.exec.set_prompt_cuts(plan.cuts.clone());
         if let Some(&(i, len)) = plan.chunks.last() {
+            self.ask_spaced_between(&prefilling[i], &spaced, &groups, &mut asked);
             self.ask_inside_saves(&prefilling[i], len, &groups, &mut asked);
         }
         self.exec.set_prompt_fold(plan.fold);
@@ -13456,6 +13485,7 @@ impl Worker {
         // The lone chunk's fold (`StepPlan::fold`).
         let mut fold = 0;
         let bidir = self.exec.model().hp.arch.image_tokens_bidirectional();
+        let lone_leads = self.leads_in_micros(decoding.is_empty() && prefilling.len() == 1);
         for (i, seq) in prefilling.iter_mut().enumerate() {
             let take = if riders && !chunks.is_empty() {
                 chunk.min(budget).min(ride)
@@ -13478,7 +13508,8 @@ impl Worker {
             } else {
                 take
             };
-            let end = self.save_cut(seq, (seq.n_past + take).min(seq.prompt.len()));
+            let lead = i == 0 && lone_leads;
+            let end = self.save_cut(seq, (seq.n_past + take).min(seq.prompt.len()), lead);
             // `--prompt-step-grid`: whole cells of the grid, the part past them alone, so the
             // chunk ends are those of grid-sized steps (even steps choose their own sizes); a
             // long enough last part of the prompt joins the cells' step where every MoE router

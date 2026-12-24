@@ -1867,9 +1867,11 @@ struct EngineArgs {
     /// whole 64-token KV blocks), so the second request on a new shared prefix (a system
     /// prompt) resumes at the last point before it branches instead of reading it all again.
     /// On Qwen3.5+ and Flash-Next (one machine, saved states in the GPU's memory) the prefill
-    /// step saves the state at a point inside it as it runs, and the steps stay those of a run
-    /// without the interval; elsewhere (or at a point not 64 tokens into a step) each point
-    /// ends a prefill step, one more step per point. 0 (default): states only at branch points,
+    /// step saves the state at a point inside it as it runs. Over several GPUs with the saved
+    /// states in host memory (`--experts cache`), a long prompt's states are saved where its
+    /// micro-chunks start, at the one nearest each point. Both leave the steps as they are
+    /// without the interval. Elsewhere each point ends a prefill step, one more step per point:
+    /// a warning at startup says so. 0 (default): states only at branch points,
     /// prompt ends and reply ends. Try 2048-4096 for many requests sharing a system prompt.
     #[arg(long, value_name = "N", default_value_t = 0)]
     prefix_cache_interval: usize,

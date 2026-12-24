@@ -333,3 +333,29 @@ fn a_failed_step_leaves_no_entry_without_its_state() {
     assert!(s.contains(&[1]) && !s.contains(&[2]) && !s.contains(&[3, 4]));
     assert!(s.drop_pending().is_empty());
 }
+
+/// #649: a point every 4,096 tokens over micro-chunks of 3,072: each at the nearest start.
+#[test]
+fn spaced_saves_move_to_the_nearest_micro_chunk_start() {
+    let starts: Vec<usize> = (1..39).map(|k| k * 3072).collect();
+    let points: Vec<usize> = (1..=29).map(|k| k * 4096).collect();
+    let at = spaced_saves(&points, &starts, 64);
+    // 4096 -> 3072, 8192 -> 9216, 12288 is a start itself, and so on.
+    assert_eq!(at[..6], [3072, 9216, 12288, 15360, 21504, 24576]);
+    assert_eq!(at.len(), points.len());
+    for (p, s) in points.iter().zip(&at) {
+        assert!(starts.contains(s) && s.abs_diff(*p) <= 1536);
+    }
+}
+
+#[test]
+fn spaced_saves_take_each_start_once_and_only_whole_blocks() {
+    // An interval under the micro-chunk: one state per start.
+    let points: Vec<usize> = (1..10).map(|k| k * 1024).collect();
+    assert_eq!(spaced_saves(&points, &[3072, 6144], 64), [3072, 6144]);
+    // As near to both: the earlier.
+    assert_eq!(spaced_saves(&[4608], &[3072, 6144], 64), [3072]);
+    // A prompt resumed inside a block has no start at a whole one: nothing, and no cut.
+    assert!(spaced_saves(&points, &[3172, 6244], 64).is_empty());
+    assert!(spaced_saves(&points, &[], 64).is_empty());
+}

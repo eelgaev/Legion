@@ -8,6 +8,13 @@
 //! a run without the interval takes. Anchors (a branch point, a prompt's last full block) still
 //! end their chunk, as before.
 //!
+//! Saved states in pinned host memory (`--experts cache` on discrete GPUs) cannot be written by
+//! the graph. Over several GPUs a long prompt's step runs as micro-chunks, and each GPU copies its
+//! layers' states out between two of them (#649): a spaced point moves to the nearest
+//! micro-chunk start ([`saved_states::spaced_saves`]). It used to cut the step, and a pipeline of
+//! six GPUs never filled (a 119K prompt: 30 steps of two micro-chunks, not one of 39). What still
+//! cuts steps is said at startup ([`IntervalNote`]).
+//!
 //! Exactness: the steps are the ones a run without the interval takes, so every state and
 //! output is bitwise the same as with no interval. A captured state is not bitwise the state a
 //! cut at the same point gives: a matmul's sums depend on the step's token count (stream-k
@@ -20,19 +27,45 @@ use crate::engine::saved_states::{self, Kind as SaveKind};
 use crate::model::core::capture;
 use crate::model::core::{Group, KV_BLOCK, Pool, StateCapture, fnv1a};
 
+/// How a prompt step saves the state at a spaced point inside its chunk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Inside {
+    /// It cannot: the chunk ends at the point.
+    Cut,
+    /// In its graph, at the point ([`capture::offset`]).
+    Graph,
+    /// Between its micro-chunks, near the point, if the chunk is longer than this
+    /// ([`crate::model::core::Executor::copies_past`]); a shorter one ends at the point.
+    Between(usize),
+}
+
 impl Worker {
-    /// Whether `seq`'s spaced save points are saved inside its prompt steps.
-    pub(super) fn captures_saves(&self, seq: &Seq<'_>) -> bool {
-        self.prefix_interval > 0
-            && !self.capture_cut
-            && seq.media().is_none()
-            && self.exec.can_capture_states()
+    /// Whether a step's first prompt runs as micro-chunks of its own when it is longer than one:
+    /// alone in its step (`alone`), or leading a long prompt's step the others ride ahead of
+    /// (`Executor::set_pipeline_riders`).
+    pub(super) fn leads_in_micros(&self, alone: bool) -> bool {
+        alone || (self.lent && !self.lent_short && self.exec.kv_ring().is_none())
+    }
+
+    /// How `seq`'s spaced save points are saved inside its prompt steps; `lead`: its chunk runs
+    /// as micro-chunks ([`Self::leads_in_micros`]).
+    pub(super) fn saves_inside(&self, seq: &Seq<'_>, lead: bool) -> Inside {
+        if self.prefix_interval == 0 || self.capture_cut || seq.media().is_some() {
+            return Inside::Cut;
+        }
+        if self.exec.can_capture_states() {
+            return Inside::Graph;
+        }
+        // Scored prompt rows may keep the chunk in one graph.
+        (self.exec.copies_past())
+            .filter(|_| lead && seq.active.prompt_logprobs.is_none())
+            .map_or(Inside::Cut, Inside::Between)
     }
 
     /// Where `seq`'s prompt chunk, planned to end at `end`, ends: at its first save point
-    /// before `end` that the step cannot save inside it ([`capture::offset`]); `end` if none.
-    pub(super) fn save_cut(&self, seq: &Seq<'_>, end: usize) -> usize {
-        chunk_end(&seq.saves, seq.n_past, end, self.captures_saves(seq))
+    /// before `end` that the step cannot save inside it ([`Self::saves_inside`]); `end` if none.
+    pub(super) fn save_cut(&self, seq: &Seq<'_>, end: usize, lead: bool) -> usize {
+        chunk_end(&seq.saves, seq.n_past, end, self.saves_inside(seq, lead))
     }
 
     /// A lone prompt's chunk over several stages that ends at an anchor (`end`, as
@@ -90,7 +123,7 @@ impl Worker {
                 .filter(|&(at, _)| at > end)
                 .collect();
             let limit = (end + room).min(seq.prompt.len());
-            let next = chunk_end(&later, end, limit, self.captures_saves(seq));
+            let next = chunk_end(&later, end, limit, self.saves_inside(seq, true));
             if next < end + 2 {
                 break;
             }
@@ -103,14 +136,20 @@ impl Worker {
 
     /// Records the save points inside the step's prompt chunks `chunks` (`(prefilling index,
     /// tokens)`, as [`Self::save_cut`] left them) as saved and asks the executor to save them;
-    /// returns what it asked for [`Self::settle_captures`].
+    /// returns what it asked for [`Self::settle_captures`], and the spaced points of the last
+    /// chunk to save between its micro-chunks ([`Self::ask_spaced_between`]). `alone`: no
+    /// other sequence is in the step.
     pub(super) fn ask_captures(
         &mut self,
         prefilling: &mut [Seq<'_>],
         chunks: &[(usize, usize)],
-    ) -> Vec<StateCapture> {
+        alone: bool,
+    ) -> (Vec<StateCapture>, Vec<usize>) {
         let mut asked: Vec<StateCapture> = Vec::new();
-        for &(i, len) in chunks {
+        let mut between = Vec::new();
+        for (k, &(i, len)) in chunks.iter().enumerate() {
+            let lead = k + 1 == chunks.len() && self.leads_in_micros(alone);
+            let how = self.saves_inside(&prefilling[i], lead);
             let seq = &mut prefilling[i];
             let end = seq.n_past + len;
             let n = seq.saves.iter().take_while(|&&(at, _)| at < end).count();
@@ -120,6 +159,10 @@ impl Worker {
             let points: Vec<_> = seq.saves.drain(..n).collect();
             // Spaced points, and anchors at the cuts of a lone prompt's chunk (`anchor_cuts`).
             for (at, kind) in points {
+                if kind == SaveKind::Spaced && matches!(how, Inside::Between(_)) {
+                    between.push(at);
+                    continue;
+                }
                 if let Some(s) = self.saved.store(&seq.cache_key()[..at], kind, None) {
                     if let Some(b) = s.dropped {
                         self.pool.decref(b);
@@ -138,7 +181,43 @@ impl Worker {
         if !asked.is_empty() {
             self.exec.set_state_captures(asked.clone());
         }
-        asked
+        (asked, between)
+    }
+
+    /// The spaced points `points` inside the prompt chunk of `seq` that ends the step's `groups`,
+    /// saved where its micro-chunks start (#649, [`saved_states::spaced_saves`]). Adds to `asked`
+    /// ([`Self::ask_captures`]).
+    pub(super) fn ask_spaced_between(
+        &mut self,
+        seq: &Seq<'_>,
+        points: &[usize],
+        groups: &[Group<'_>],
+        asked: &mut Vec<StateCapture>,
+    ) {
+        if points.is_empty() {
+            return;
+        }
+        let starts = self.exec.copy_points(groups);
+        for at in saved_states::spaced_saves(points, &starts, KV_BLOCK) {
+            let kept = &seq.cache_key()[..at];
+            if let Some(s) = self.saved.store(kept, SaveKind::Spaced, None) {
+                if let Some(b) = s.dropped {
+                    self.pool.decref(b);
+                }
+                // A slot taken again in this step holds the later point: at most the slots'
+                // number of copies, however long the prompt.
+                asked.retain(|c| c.saved != s.slot);
+                asked.push(StateCapture {
+                    slot: seq.slot,
+                    at,
+                    saved: s.slot,
+                    between: true,
+                });
+            }
+        }
+        if !asked.is_empty() {
+            self.exec.set_state_captures(asked.clone());
+        }
     }
 
     /// The end of a long prompt read in one big step over several stages (#1434): no step ends
@@ -158,6 +237,8 @@ impl Worker {
         if self.radix.is_none()
             || !self.saved.saves_steps()
             || !ends
+            // Not in a dataflow step: `--prefix-cache-interval` alone saves inside those.
+            || !self.exec.takes_prompt_cuts()
             || len < saved_states::INSIDE_SAVE_MIN
             || seq.media().is_some()
         {
@@ -224,13 +305,12 @@ impl Worker {
 
 /// [`Worker::save_cut`] of a prompt chunk from `n_past` planned to end at `end`, whose save
 /// points ahead are `saves` (ascending): the first point before `end` where the chunk must end,
-/// an anchor or (`inside` false: the step saves no state inside itself) any point, or a spaced
-/// one the step cannot save inside the chunk ([`capture::offset`]); `end` if none.
+/// an anchor, or a spaced one the step cannot save inside the chunk (`inside`); `end` if none.
 pub(super) fn chunk_end(
     saves: &[(usize, SaveKind)],
     n_past: usize,
     mut end: usize,
-    inside: bool,
+    inside: Inside,
 ) -> usize {
     let cut = |end: usize| {
         saves
@@ -238,9 +318,12 @@ pub(super) fn chunk_end(
             .take_while(|&&(at, _)| at < end)
             .find(|&&(at, kind)| {
                 let len = end - n_past;
-                !(inside
-                    && kind == SaveKind::Spaced
-                    && capture::offset(n_past, len, at).is_some_and(|o| o < len))
+                let saved = match inside {
+                    Inside::Cut => false,
+                    Inside::Graph => capture::offset(n_past, len, at).is_some_and(|o| o < len),
+                    Inside::Between(micro) => len > micro,
+                };
+                !(kind == SaveKind::Spaced && saved)
             })
             .map(|&(at, _)| at)
     };
@@ -249,6 +332,67 @@ pub(super) fn chunk_end(
         end = at;
     }
     end
+}
+
+/// What `--prefix-cache-interval` does to prompt steps on this load, for one line at startup.
+pub(super) struct IntervalNote {
+    /// The interval, in whole blocks (0: off).
+    pub interval: usize,
+    /// The most tokens a prompt step takes without it.
+    pub step: usize,
+    /// `--prefix-capture-cut`.
+    pub capture_cut: bool,
+    /// [`crate::model::core::Executor::can_capture_states`].
+    pub graph: bool,
+    /// [`crate::model::core::Executor::stages_copy_states`], and long prompts run as
+    /// micro-chunks.
+    pub between: bool,
+    /// The model's graph could save them, were the saved states in VRAM.
+    pub host_only: bool,
+    /// Tensor parallelism, or layers on another machine.
+    pub parallel: bool,
+}
+
+impl IntervalNote {
+    /// The line, and whether it is a warning: the points cut steps. `None` with nothing to say.
+    pub(super) fn line(&self) -> Option<(bool, String)> {
+        if self.interval == 0 {
+            return None;
+        }
+        if !self.capture_cut && self.graph {
+            return None;
+        }
+        if !self.capture_cut && self.between {
+            return Some((
+                false,
+                "--prefix-cache-interval: long prompts keep their steps, each state is saved at \
+                 the micro-chunk start nearest its point"
+                    .into(),
+            ));
+        }
+        if self.step <= self.interval {
+            return None;
+        }
+        let why = if self.capture_cut {
+            "--prefix-capture-cut asks for it"
+        } else if self.parallel {
+            "steps over several ranks or machines save no state inside them"
+        } else if self.host_only {
+            "the saved states are in host memory, where a step cannot write them; \
+             --prefix-states-vram keeps them in VRAM and the steps whole"
+        } else {
+            "this model's steps save no state inside them here"
+        };
+        Some((
+            true,
+            format!(
+                "--prefix-cache-interval ends a prompt step at every point: steps of at most {} \
+                 tokens instead of up to {}, so long prompts can read several times slower \
+                 ({why}). A larger interval costs less",
+                self.interval, self.step
+            ),
+        ))
+    }
 }
 
 #[cfg(test)]

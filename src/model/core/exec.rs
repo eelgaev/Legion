@@ -4204,9 +4204,8 @@ impl Executor {
                 with_steer(shape, &st.rec)
             })
             .collect();
-        // Saves at the prompt chunk's cuts: copies between rounds (`cut_copies`). The engine
-        // gives cuts only without dataflow (`takes_prompt_cuts`); should the experts be lent
-        // since it planned, the step runs in rounds so the copies still happen.
+        // Saves at the prompt chunk's cuts and between its micro-chunks: copies between two
+        // graphs of a stage (`cut_copies`), in rounds or in a dataflow step.
         let cut_copies = self.cut_copies(&micros);
         self.annotate_captures(&micros, &mut shapes);
         // Where it may end early ([`Self::set_prompt_stop`]): one prompt chunk that asks for no
@@ -4292,13 +4291,14 @@ impl Executor {
         let mut launched_at: Option<std::time::Instant> = None;
         let mut tail_output_ms = 0.0;
         front.lap("shapes");
-        if self.dataflow_for(n_micro) && cut_copies.is_empty() {
+        if self.dataflow_for(n_micro) {
             let flow = dataflow::Flow {
                 micros: &micros,
                 shapes: &shapes,
                 kind,
                 paged,
                 overlap_mtp,
+                copies: &cut_copies,
             };
             let sinks = dataflow::Sinks {
                 deferred: &mut deferred,

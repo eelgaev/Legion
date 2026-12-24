@@ -133,13 +133,31 @@ pub(super) struct CutCopy {
 }
 
 impl Executor {
+    /// Whether this executor's stages can copy their states between a prompt chunk's
+    /// micro-chunks ([`Self::copy_points`]), wherever the saved states live: several stages on
+    /// this machine, in rounds or as a dataflow step (#649), each running its own layers.
+    pub fn stages_copy_states(&self) -> bool {
+        self.stages.len() > 1 && self.tp.is_none() && self.remote.is_none() && !self.par.every_step
+    }
+
+    /// Whether steps run over several ranks or machines, which save no state inside a step.
+    pub fn spans_ranks(&self) -> bool {
+        self.tp.is_some() || self.remote.is_some()
+    }
+
+    /// The longest prompt chunk that runs in one graph, with no place to copy a state inside it
+    /// ([`Self::copy_points`]), where longer ones run as micro-chunks; `None` where none does.
+    pub fn copies_past(&self) -> Option<usize> {
+        (self.stages_copy_states() && self.pipeline_micro > 0).then_some(self.pipeline_micro)
+    }
+
     /// Where a step of `groups` can save its last group's recurrent states without a cut of
     /// its own (#1434): the token positions at which that prompt chunk's micro-chunks after the
-    /// first start. Each stage copies its layers' states there between two rounds
+    /// first start. Each stage copies its layers' states there between two of its graphs
     /// ([`Self::cut_copy`]), whatever micro-chunk the other stages are at. Empty where the
-    /// chunk runs in one graph or without rounds ([`Self::takes_prompt_cuts`]).
+    /// chunk runs in one graph ([`Self::copies_past`]).
     pub fn copy_points(&self, groups: &[Group<'_>]) -> Vec<usize> {
-        let Some(lead) = groups.last().filter(|_| self.takes_prompt_cuts()) else {
+        let Some(lead) = groups.last().filter(|_| self.copies_past().is_some()) else {
             return Vec::new();
         };
         let mut starts: Vec<usize> = (self.micro_chunks(groups).iter())
@@ -207,7 +225,8 @@ impl Executor {
 
     /// Stage `s` starts micro-chunk `micro` of the step: the cut copies due before it
     /// ([`Self::cut_copies`]). The stage is done with the micro-chunks before (its rounds
-    /// waited for it); the copy waits for the work queued on its stream.
+    /// waited for it, or the dataflow step's host saw its last graph done and gave it nothing
+    /// since); the copy waits for the work queued on its stream.
     pub(super) fn cut_copy(
         &mut self,
         s: usize,

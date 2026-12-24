@@ -207,3 +207,88 @@ fn states_saved_between_micro_chunks_are_those_of_steps_that_end_there() {
         }
     }
 }
+
+/// #649: the same in a dataflow step (`--long-dataflow`) over two and three stages, with points
+/// asked at an interval that is not the micro-chunk's: the step keeps its micro-chunks and its
+/// logits' bits, and a prompt resumed from each state gives the reply of one read fresh in the
+/// same chunks, its next tokens too.
+#[test]
+fn states_saved_in_a_dataflow_step_resume_as_a_fresh_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tiny.gguf");
+    crate::model::qwen4::tiny::write(&path, None, 5).unwrap();
+    let gguf = GgufFile::open(&path).unwrap();
+    let prompt = prompt();
+    let staged = |cuts: &[usize]| {
+        let cpu = || {
+            let mut b = Backend::cpu().unwrap();
+            b.set_threads(2);
+            b.set_use_ref(true);
+            b
+        };
+        let first = cpu();
+        let host = first.buffer_type();
+        let model = Model::load(&gguf, |_| host).unwrap();
+        let n = model.hp.n_layer;
+        let mut stages = Vec::new();
+        let mut from = 0;
+        let mut b = Some(first);
+        for &to in cuts.iter().chain([&n]) {
+            stages.push((b.take().unwrap_or_else(cpu), from..to));
+            from = to;
+        }
+        let mut e = Executor::new_staged(model, stages, 8, 2, 2).unwrap();
+        e.set_pipeline_micro(64);
+        e.set_dataflow(true);
+        e
+    };
+    for cuts in [&[2][..], &[1, 2]] {
+        let mut plain = staged(cuts);
+        let whole = step(&mut plain, 0, &prompt, 0, PROMPT);
+
+        let mut e = staged(cuts);
+        assert!(!e.takes_prompt_cuts() && e.copies_past() == Some(64));
+        let blocks: Vec<u32> = (0..8).collect();
+        let starts = e.copy_points(&[Group {
+            slot: 0,
+            verify: false,
+            seqs: vec![SeqInput {
+                tokens: &prompt,
+                n_past: 0,
+                blocks: &blocks,
+                ring: 0,
+                logits: Logits::Last,
+                media: None,
+            }],
+        }]);
+        assert_eq!(starts, [64, 128, 192, 256]);
+        // A point every 96 tokens: 96, 192 and 288 go to 64, 192 and 256; two slots keep two.
+        let points = crate::engine::saved_states::spaced_saves(&[96, 192, 288], &starts, 64);
+        assert_eq!(points, [64, 192, 256]);
+        let asked: Vec<StateCapture> = (points[1..].iter().enumerate())
+            .map(|(saved, &at)| StateCapture {
+                slot: 0,
+                at,
+                saved,
+                between: true,
+            })
+            .collect();
+        e.set_state_captures(asked.clone());
+        let got = step(&mut e, 0, &prompt, 0, PROMPT);
+        assert_eq!(e.take_applied_captures(), asked);
+        assert_eq!(bits(&got), bits(&whole), "a save changed the step");
+
+        for c in asked {
+            e.copy_states(&[(Pool::Saved, c.saved, Pool::Seq, 1)])
+                .unwrap();
+            let resumed = step(&mut e, 1, &prompt, c.at, PROMPT);
+            assert_eq!(bits(&resumed), bits(&whole), "resumed after {}", c.at);
+            assert_eq!(
+                e.state_digests(Pool::Seq, 1),
+                plain.state_digests(Pool::Seq, 0),
+                "the state after the prompt, resumed after {}",
+                c.at
+            );
+        }
+    }
+}
