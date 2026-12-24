@@ -853,13 +853,36 @@ fn auto_keep_where(
 /// A layer of a staging device for [`auto_keep_carved`]: its slots, one slot's bytes per
 /// expert kind, the bytes the quantized matmuls read past a slot's last row per kind (see
 /// [`kept_slots`]), and whether it stages (an MTP head's layer lends all of its slots and stages
-/// nothing).
+/// nothing), and whether its gate kind is a gateless layer's stand-in ([`holds_kind`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LendLayer {
     pub slots: usize,
     pub bytes: [usize; 3],
     pub over: [usize; 3],
     pub staged: bool,
+    pub stub_gate: bool,
+}
+
+/// The gate's index among a layer's expert kinds ([`super::experts::KINDS`]).
+pub const GATE_KIND: usize = 1;
+
+/// Whether expert kind `k` of a layer holds bytes that a pass or the cache reads: every kind
+/// but the stand-in gate of a layer whose experts have none (`stub_gate`,
+/// [`super::ResidencyConfig::gateless`]). Nothing copies into or out of a stand-in's slots.
+pub fn holds_kind(stub_gate: bool, k: usize) -> bool {
+    !(stub_gate && k == GATE_KIND)
+}
+
+/// A layer's slots kept while its tail is lent, from each kind's [`kept_slots`]: the fewest of
+/// the kinds that hold bytes ([`holds_kind`]). A stand-in gate's four bytes per slot fit in one
+/// granule, which a partial lend unmaps whole, so it keeps no slot; as nothing reads or writes
+/// its slots, it does not cut the up and down tensors' keep to zero.
+pub fn layer_kept(per_kind: [usize; 3], stub_gate: bool) -> usize {
+    (0..3)
+        .filter(|&k| holds_kind(stub_gate, k))
+        .map(|k| per_kind[k])
+        .min()
+        .unwrap_or(0)
 }
 
 /// The slots of a tiered tensor kept while its tail is lent: those that end, with the `over`
@@ -1088,10 +1111,10 @@ fn lend_parts(
         }
         // Per kind: the bytes of slots before the tail, and one slot's.
         let head = |k: usize| (geo[k].2.saturating_sub(geo[k].1), l.bytes[k].max(1));
-        let n_kept = (0..3)
-            .map(|k| kept_slots(geo[k].1, geo[k].2, l.bytes[k], l.over[k], l.slots))
-            .min()
-            .unwrap_or(0);
+        let n_kept = layer_kept(
+            std::array::from_fn(|k| kept_slots(geo[k].1, geo[k].2, l.bytes[k], l.over[k], l.slots)),
+            l.stub_gate,
+        );
         let stage_first = (0..3)
             .map(|k| head(k).0.div_ceil(head(k).1))
             .max()

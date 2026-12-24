@@ -4,6 +4,16 @@ use crate::gguf::{GgufFile, GgufWriter, Value};
 use serde_json::json;
 
 fn tokenizer(tokens: &[&str], pre: &str) -> Tokenizer {
+    vocab(tokens, pre, false)
+}
+
+/// [`tokenizer`] with every token a control token (`tokenizer.ggml.token_type` 3), as the
+/// markup of a real vocabulary is: text then encodes them as the tokens.
+fn control_tokenizer(tokens: &[&str], pre: &str) -> Tokenizer {
+    vocab(tokens, pre, true)
+}
+
+fn vocab(tokens: &[&str], pre: &str, control: bool) -> Tokenizer {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vocab.gguf");
     let mut writer = GgufWriter::new();
@@ -18,12 +28,18 @@ fn tokenizer(tokens: &[&str], pre: &str) -> Tokenizer {
     ] {
         writer.set(key, &value).unwrap();
     }
+    if control {
+        let types = tokens.iter().map(|_| Value::I32(3)).collect();
+        writer
+            .set("tokenizer.ggml.token_type", &Value::Array(types))
+            .unwrap();
+    }
     writer.write(&path).unwrap();
     Tokenizer::from_gguf(&GgufFile::open(path).unwrap()).unwrap()
 }
 
 fn check_parsers(format: &ChatFormat, reasoning: &str, call: &str) {
-    let mut parser = format.reasoning_parser(false, false);
+    let mut parser = format.reasoning_parser(false, &[], false);
     let mut events = Vec::new();
     for c in reasoning.chars() {
         events.extend(parser.push(&c.to_string()));
@@ -91,6 +107,45 @@ fn qwen_and_nemotron_keep_think_and_coder_parsers() {
             "<tool_call><function=lookup><parameter=n>3</parameter></function></tool_call>",
         );
     }
+}
+
+/// NemoChonk's Mistral markup: `[THINK]` reasoning, `[TOOL_CALLS]NAME[ARGS]{...}` calls, the
+/// four control tokens printed for the parsers.
+#[test]
+fn mistral_markup_takes_its_parsers() {
+    let tok = control_tokenizer(
+        &[
+            "</s>",
+            "[THINK]",
+            "[/THINK]",
+            "[TOOL_CALLS]",
+            "[ARGS]",
+            "[INST]",
+        ],
+        "tekken-num3",
+    );
+    let format = ChatFormat::detect(&tok);
+    let shown: Vec<u32> = ["[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]"]
+        .iter()
+        .map(|t| tok.token_id(t).unwrap())
+        .collect();
+    assert_eq!(format.shown_for(true, true), shown);
+    // Markup of a parser that does not run stays hidden.
+    assert_eq!(format.shown_for(true, false), shown[..2]);
+    assert_eq!(format.shown_for(false, true), shown[2..]);
+    assert!(format.shown_for(false, false).is_empty());
+    assert!(!format.framed());
+    assert!(format.template_bos());
+    assert_eq!(
+        format.prompt_reasoning("[INST]hi[/INST][THINK]a[/THINK]b</s>[INST]more[/INST]"),
+        Some(false)
+    );
+    assert!(format.think_marks().is_some());
+    check_parsers(
+        &format,
+        "[THINK]plan[/THINK]answer",
+        "[TOOL_CALLS]lookup[ARGS]{\"n\": 3}",
+    );
 }
 
 #[test]
@@ -275,7 +330,7 @@ fn inkling_markup_is_shown_and_parsed_on_every_reply() {
         assert_eq!(format.prompt_reasoning(prompt), Some(false), "{prompt}");
     }
     // Reasoning, then the framed answer, through both parsers.
-    let mut reasoning = format.reasoning_parser(false, false);
+    let mut reasoning = format.reasoning_parser(false, &[], false);
     let mut parser = format.tool_parser(&[], false);
     let mut events = Vec::new();
     let reply = "<|message_model|><|content_thinking|>plan<|end_message|>\
@@ -408,7 +463,7 @@ fn split_reply(format: &ChatFormat, tools: bool, reply: &str) -> (String, String
         parameters: json!({"type": "object", "properties": {"n": {"type": "integer"}}}),
         strict: false,
     }];
-    let mut reasoning = format.reasoning_parser(true, tools);
+    let mut reasoning = format.reasoning_parser(true, if tools { &declared } else { &[] }, false);
     let mut calls = format.tool_parser(&declared, false);
     let mut events = Vec::new();
     for c in reply.chars() {
@@ -475,4 +530,170 @@ fn qwen_calls_in_open_reasoning_end_it_only_with_tools() {
         assert!(!format.calls_end_reasoning);
         assert_eq!(split_reply(format, true, reply).0, reply);
     }
+}
+
+/// `(reasoning, text, calls as (name, arguments))`.
+type Split = (String, String, Vec<(String, String)>);
+
+/// `pieces` through `format`'s reasoning parser (`inside`: the prompt opened the think block)
+/// and tool parser for a request declaring `remember`, as the stream sends them.
+fn through_both(format: &ChatFormat, inside: bool, pieces: &[&str]) -> Split {
+    let declared = [Tool {
+        name: "remember".into(),
+        description: None,
+        parameters: json!({"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}),
+        strict: false,
+    }];
+    let mut reasoning = format.reasoning_parser(inside, &declared, false);
+    let mut calls = format.tool_parser(&declared, false);
+    let mut out: Split = Default::default();
+    let take = |events: Vec<TokenEvent>, out: &mut Split| {
+        for e in events {
+            match e {
+                TokenEvent::Reasoning(t) => out.0.push_str(&t),
+                TokenEvent::Text(t) => out.1.push_str(&t),
+                TokenEvent::ToolCall(c) => out.2.push((c.name, c.arguments)),
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+    };
+    let mut through_tools = |events: Vec<TokenEvent>, out: &mut Split| {
+        for e in events {
+            match e {
+                TokenEvent::Text(t) => take(calls.push(&t), out),
+                other => take(vec![other], out),
+            }
+        }
+    };
+    for piece in pieces {
+        through_tools(reasoning.push(piece), &mut out);
+    }
+    through_tools(reasoning.finish(), &mut out);
+    take(calls.finish(), &mut out);
+    out
+}
+
+/// [`through_both`] for `reply` whole, split at every char boundary and char by char: all
+/// agree (a streamed reply and a whole one), and that is the result.
+fn every_split(format: &ChatFormat, inside: bool, reply: &str) -> Split {
+    let whole = through_both(format, inside, &[reply]);
+    for cut in (0..=reply.len()).filter(|&c| reply.is_char_boundary(c)) {
+        let got = through_both(format, inside, &[&reply[..cut], &reply[cut..]]);
+        assert_eq!(got, whole, "cut at {cut} of {reply:?}");
+    }
+    let chars: Vec<String> = reply.chars().map(String::from).collect();
+    let refs: Vec<&str> = chars.iter().map(String::as_str).collect();
+    assert_eq!(through_both(format, inside, &refs), whole, "char by char");
+    whole
+}
+
+/// Fara1.5 ([`ToolQuirks`]): a bare call, or a call left without `</tool_call>`, that ends a
+/// reply in its open reasoning ends the reasoning and is called, through both parsers,
+/// streamed or not. Text that does not read as a call stays reasoning. Without the quirks
+/// (Qwen3.5 and every other model) the replies split as before: all reasoning.
+#[test]
+fn fara_calls_in_open_reasoning_end_it_through_both_parsers() {
+    let qwen = ChatFormat::detect(&tokenizer(
+        &["<think>", "</think>", "<tool_call>", "</tool_call>"],
+        "qwen35",
+    ))
+    .for_arch(Some("qwen35"));
+    let fara = qwen.clone().with_tool_quirks(ToolQuirks { lenient: true });
+    let tea = || {
+        vec![(
+            "remember".to_string(),
+            r#"{"text":"Likes tea"}"#.to_string(),
+        )]
+    };
+    let call = "<function=remember>\n<parameter=text>\nLikes tea\n</parameter>\n</function>";
+    let s = |r: &str, t: &str, c: Vec<(String, String)>| (r.to_string(), t.to_string(), c);
+
+    for reply in [
+        // Bare.
+        format!("I'll save it.\n{call}"),
+        // No `</tool_call>`.
+        format!("I'll save it.\n<tool_call>\n{call}"),
+        // Bare, then a stray close.
+        format!("I'll save it.\n{call}\n</tool_call>\n"),
+        // Complete, as before (#1267).
+        format!("I'll save it.\n<tool_call>\n{call}\n</tool_call>"),
+    ] {
+        assert_eq!(
+            every_split(&fara, true, &reply),
+            s("I'll save it.\n", "", tea()),
+            "{reply:?}"
+        );
+        let main = if reply.ends_with("</tool_call>") && reply.contains("\n<tool_call>") {
+            s("I'll save it.\n", "", tea())
+        } else {
+            s(&reply, "", vec![])
+        };
+        assert_eq!(every_split(&qwen, true, &reply), main, "{reply:?}");
+    }
+    // The reply opens its reasoning itself.
+    let opened = format!("<think>\nI'll save it.\n{call}");
+    assert_eq!(
+        every_split(&fara, false, &opened),
+        s("I'll save it.\n", "", tea())
+    );
+    assert_eq!(
+        every_split(&qwen, false, &opened),
+        s(&opened[8..], "", vec![])
+    );
+
+    // Not calls: they stay reasoning, with the quirks too.
+    for reply in [
+        "maybe <function=remember> later".to_string(),
+        "maybe <tool_call>\n<function=remember>\nlater".to_string(),
+        "x\n<function=assistant>\n<parameter=action>\nstop\n</parameter>\n</function>".to_string(),
+        format!("{call}\nand then more"),
+        format!("{call}\n</think>"),
+    ] {
+        let thought = reply.strip_suffix("</think>").unwrap_or(&reply).to_string();
+        assert_eq!(
+            every_split(&fara, true, &reply),
+            s(&thought, "", vec![]),
+            "{reply:?}"
+        );
+        assert_eq!(
+            every_split(&qwen, true, &reply),
+            s(&thought, "", vec![]),
+            "{reply:?}"
+        );
+    }
+
+    // Fara answering through a function it made up at the end of its open reasoning (shapes
+    // from a real run): the answer is the reply's text, the markup is gone.
+    for (reply, answer) in [
+        (
+            "Greet.\n<tool_call>\n<function=assistant>\n<parameter=action>\nreply\n</parameter>\n<parameter=text>\nHello, how can I help you today?\n</parameter>\n</function>\n</tool_call>",
+            "Hello, how can I help you today?",
+        ),
+        (
+            "Greet.\n<tool_call>\n<function=answer>direct\n</parameter>\n<parameter=answer_text>\nHi! What can I help you with today?\n</parameter>\n</function>\n</tool_call>",
+            "Hi! What can I help you with today?",
+        ),
+        (
+            "Greet.\n<tool_call>\n<function=answer>\nHi! How can I help you today?\n</answer>\n</tool_call>",
+            "Hi! How can I help you today?",
+        ),
+        ("Greet.\n<function=answer>\nHi\n</function>", "Hi"),
+    ] {
+        assert_eq!(
+            every_split(&fara, true, reply),
+            s("Greet.\n", answer, vec![]),
+            "{reply:?}"
+        );
+        // Main: a complete block ends the reasoning and stays text (#1267), a bare one is reasoning.
+        let main = match reply.find("<tool_call>") {
+            Some(at) => s(&reply[..at], &reply[at..], vec![]),
+            None => s(reply, "", vec![]),
+        };
+        assert_eq!(every_split(&qwen, true, reply), main, "{reply:?}");
+    }
+
+    // After the reasoning closed: the tool parser alone, as before.
+    let closed = format!("plan</think>\n{call}");
+    assert_eq!(every_split(&fara, true, &closed), s("plan", "", tea()));
+    assert_eq!(every_split(&qwen, true, &closed), s("plan", call, vec![]));
 }

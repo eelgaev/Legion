@@ -523,6 +523,13 @@ pub fn view_with(
             // A Basalt pack's native int8 row scales (#1392): cut with their weight's rows,
             // whole where its columns are cut ([`copy_piece`]'s rule for row scales).
             (None, None) => match native_scale_of(&t.name, |w| i8_weights.contains_key(w)) {
+                // Block-scaled experts (Flash-Next's MTP head, #1467): a scale per tile.
+                Some(weight) if t.shape.len() == 3 => {
+                    let cut = piece(&d, &i8_weights[&weight], &down, n, rank)?;
+                    let s = grid_share(gguf, &paths, &t, &i8_weights[&weight], cut, &mut recipes)?;
+                    out.push(s);
+                    continue;
+                }
                 Some(weight) => {
                     let w = &i8_weights[&weight];
                     if t.shape.len() != 1 || w.shape.get(1) != t.shape.first() {
@@ -600,6 +607,88 @@ pub fn view_with(
         .map_err(|e| e.to_string())?;
     cut.set_checkpoint(gguf.checkpoint());
     Ok(cut)
+}
+
+/// The tiles of `tile` rows (or columns) a cut `at..at + len` reads: their size in the share, and
+/// for each of the share's tiles the whole grid's. A cut inside a tile makes smaller ones that
+/// repeat its scale (half of Flash-Next's 640 rows are 2.5 tiles of 128: five of 64), so every
+/// value keeps its scale.
+pub(super) fn tiles(tile: u64, at: u64, len: u64) -> (u64, Vec<u64>) {
+    let gcd = |mut a: u64, mut b: u64| {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    };
+    let size = gcd(gcd(tile, at), len);
+    (
+        size,
+        (0..len / size).map(|i| (at + i * size) / tile).collect(),
+    )
+}
+
+/// The share of `t`, the F32 scale grid `[k / block_k, m / block_m, n_expert]` of the
+/// block-scaled FP8 experts `w` ([`crate::model::fp8_block`]), for `w`'s cut `p`.
+fn grid_share(
+    gguf: &GgufFile,
+    paths: &[PathBuf],
+    t: &TensorInfo,
+    w: &TensorInfo,
+    p: Piece,
+    recipes: &mut HashMap<String, Recipe>,
+) -> Result<TensorInfo, String> {
+    let bad = |why: &str| {
+        Err(format!(
+            "{}: scale grid {:?} of {} {:?}: {why}",
+            t.name, t.shape, w.name, w.shape
+        ))
+    };
+    let (&[kb, mb, e], &[k, m, we]) = (&t.shape[..], &w.shape[..]) else {
+        return bad("not a grid per expert");
+    };
+    if t.ggml_type != ggml::types::F32
+        || e != we
+        || kb == 0
+        || mb == 0
+        || !k.is_multiple_of(kb)
+        || !m.is_multiple_of(mb)
+    {
+        return bad("the tiles do not cover the weight");
+    }
+    // The tiles kept along the columns and the rows.
+    let (cols, rows) = match &p {
+        Piece::Cols(r) if r.len() == 1 => {
+            let (size, c) = tiles(k / kb, r[0].0, r[0].1);
+            // The matmul's loads of 16 columns stay within one tile.
+            if !size.is_multiple_of(16) {
+                return bad("the cut leaves tiles of less than 16 columns");
+            }
+            (c, (0..mb).collect())
+        }
+        Piece::Rows(r) if r.len() == 1 => ((0..kb).collect(), tiles(m / mb, r[0].0, r[0].1).1),
+        _ => return bad("not one run of rows or columns"),
+    };
+    let mut s = t.clone();
+    s.shape = vec![cols.len() as u64, rows.len() as u64, e];
+    s.size = 4 * s.shape.iter().product::<u64>();
+    let whole = super::whole_bytes(gguf, paths, t);
+    recipes.insert(
+        t.name.clone(),
+        Recipe::Computed(Arc::new(move || {
+            let w = whole()?;
+            let mut b = Vec::new();
+            for expert in 0..e {
+                for r in &rows {
+                    for c in &cols {
+                        let at = 4 * ((expert * mb + r) * kb + c) as usize;
+                        b.extend_from_slice(&w[at..at + 4]);
+                    }
+                }
+            }
+            Ok(b)
+        })),
+    );
+    Ok(s)
 }
 
 /// Tensor `t` of `gguf` (backed by `paths`) cut as `p` says (mirrored, rows or columns; not

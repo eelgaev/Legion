@@ -9,6 +9,9 @@
 
 use crate::model::moe_ffn::PairOut;
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Switches {
     /// Gated DeltaNet layers' output norm and gate as one op ([`crate::model::core::set_gated_norm`]).
@@ -38,6 +41,15 @@ pub struct Switches {
     /// That folded kernel split into producers and consumers
     /// ([`crate::model::core::set_gdn_pipe`]).
     pub gdn_pipe: Option<bool>,
+    /// A GB10's DeltaNet and mixer prompt kernels on Ada GPUs too
+    /// ([`crate::hw::per_device::set_ada_prompt`]).
+    pub ada_prompt: Option<bool>,
+    /// The NVFP4 prompt GEMMs' weight prefetch into L2 on Ada
+    /// ([`crate::model::nvfp4_mm::set_ada_prefetch`]).
+    pub nvfp4_ada_prefetch: Option<bool>,
+    /// `--hc-fp8`'s mixers of this many to 16 tokens on the tensor cores ([`crate::model::qwen4::hc_fp8::set_mma`];
+    /// off by default).
+    pub hc_fp8_mma: Option<i64>,
     /// Gated DeltaNet verify and commit steps' delta rule as Legion's op
     /// ([`crate::model::core::set_gdn`]).
     pub gdn: Option<bool>,
@@ -158,6 +170,12 @@ pub struct Switches {
     /// The router op's kernel on a side stream beside the shared expert
     /// ([`crate::model::core::router_mv::set_router_side`]); `None` is automatic (an RTX 40).
     pub router_side: Option<bool>,
+    /// Small steps' shared expert on a side stream beside the routed experts
+    /// ([`crate::model::core::shexp_side::set_shexp_side`]).
+    pub shexp_side: Option<bool>,
+    /// The decode weight read-ahead into L2 ([`crate::model::core::read_ahead::set_mode`],
+    /// #1427); `None` is automatic (an RTX 40).
+    pub read_ahead: Option<bool>,
     /// A DeltaNet layer's BF16 alpha and beta matmuls of 1-8 tokens as one op
     /// ([`crate::model::core::set_mvf_ab`]).
     pub mvf_ab: Option<bool>,
@@ -170,6 +188,12 @@ pub struct Switches {
     /// MoE routers' logits of 17+ token steps in Legion's kernel
     /// ([`crate::model::core::set_legion_router`]).
     pub legion_router: Option<bool>,
+    /// Verify steps of 17+ tokens a sequence on batch-invariant matmuls
+    /// ([`crate::model::core::set_verify_invariant`]).
+    pub verify_invariant: Option<bool>,
+    /// F32 MoE routers' prompt-step logits as one TF32 chain with cuBLAS's bits
+    /// ([`crate::model::core::set_router_tf32`]).
+    pub router_tf32: Option<bool>,
     /// Late n-gram rows' reads issued by the step's fill
     /// ([`crate::model::qwen4::set_ple_early_reads`]).
     pub ple_early_reads: Option<bool>,
@@ -249,6 +273,9 @@ pub struct Switches {
     /// activation-stationary token tiles, quantizing BF16 rows for the down GEMM
     /// ([`crate::model::nvfp4_a4::set_gateup_stationary`]; off by default).
     pub nvfp4_a4_gateup_stationary: Option<bool>,
+    /// Tiered NVFP4 expert stacks on Legion's fused expert GEMM with their per-expert scalars
+    /// ([`crate::residency::experts::set_nvfp4_fused`]; off by default).
+    pub nvfp4_fused: Option<bool>,
     /// Verify steps routing their padding rows' experts as their sequences' first rows
     /// ([`crate::model::core::pad_rows::set_pad_remap`]).
     pub moe_pad_remap: Option<bool>,
@@ -421,12 +448,24 @@ pub struct Switches {
     /// Q4_K / Q5_1 expert matmuls of 9-63 tokens on Legion's kernel with MMQ's bits
     /// ([`crate::model::core::set_mmq_ids`]).
     pub mmq_ids: Option<bool>,
+    /// MXFP4 / Q8_0 / Q4_K expert matmuls of a few tokens on llama.cpp's few-row MMQ
+    /// ([`crate::model::core::set_mmq_few`]).
+    pub mmq_few: Option<bool>,
+    /// Plain Q8_0 matmuls of a few columns on llama.cpp's few-row MMQ
+    /// ([`crate::model::core::set_dense_mmq_few`]).
+    pub dense_mmq_few: Option<bool>,
+    /// NemoChonk's clamped squared ReLU as one node, ggml's bits
+    /// ([`crate::model::nemochonk::act::set_fused`]).
+    pub relu_clamp_fused: Option<bool>,
     /// Q4_K / Q5_K / Q6_K expert matmuls of 64+ token steps on a V100 grouped into a few
     /// launches with ggml's per-expert bits ([`crate::model::core::set_mmid_group`]).
     pub mmid_group: Option<bool>,
     /// NVFP4 expert matmuls of 2-8 tokens reading each routed expert once, with ggml's MMVQ bits
     /// ([`crate::model::core::set_nvfp4_once`]).
     pub nvfp4_once: Option<bool>,
+    /// The down projections of 2-8-token steps on that op without it (#1394,
+    /// [`crate::model::core::set_nvfp4_once_down`]).
+    pub nvfp4_once_down: Option<bool>,
     /// NVFP4 expert matmuls of one token on Legion's kernels with ggml's MMVQ bits for every
     /// row length (`true`) or none (`false`); unset: the rows that fill the kernel's warps
     /// (#1241, [`crate::model::core::set_nvfp4_mv1`]).
@@ -443,6 +482,9 @@ pub struct Switches {
     /// How the op adds up split tiles' pieces, all with MMQ's bits
     /// ([`crate::model::q8_mmq::set_q8_mmq_fixup`]).
     pub q8_mmq_fixup: Option<crate::model::q8_mmq::Fixup>,
+    /// Wide Q8_0 prompt matmuls' tiles in column groups, MMQ's bits
+    /// ([`crate::model::q8_mmq::set_q8_mmq_wide`]).
+    pub q8_mmq_wide: Option<bool>,
     /// Prompt matmuls on Turing GPUs without tensor cores on Legion's dp4a op with MMQ's bits
     /// ([`crate::model::tu_mmq::set_tu_mmq`]).
     pub tu_mmq: Option<bool>,
@@ -543,7 +585,10 @@ pub struct Switches {
     pub commit_capture: Option<bool>,
     /// On a meta device, kept graphs initialized again only when their per-device tensors
     /// are gone, together with the graphs run last ([`crate::ggml::co_init::set_meta_co_init`];
-    /// off by default, `--meta-co-init`).
+    /// on for a meta device (`--tp` on one machine) when not given,
+    /// [`crate::ggml::co_init::apply_default`] at load, `--meta-co-init` / `--no-meta-co-init`).
+    /// [`Self::apply`] sets it when `Some`, like the other switches; `None` leaves the
+    /// process-wide state alone, so the default is the load's to pick.
     pub meta_co_init: Option<bool>,
     /// Gemma 4's greedy picks on a meta device as Legion's split argmax
     /// ([`crate::model::gemma4::meta_ops::set_meta_argmax`]; on for Gemma 4 when not given,
@@ -553,6 +598,11 @@ pub struct Switches {
     /// ([`crate::model::gemma4::meta_ops::set_meta_norm_add`]; on for Gemma 4 when not given,
     /// `--meta-norm-add` / `--no-meta-norm-add`).
     pub meta_norm_add: Option<bool>,
+    /// Q4_0 matvecs of one input as one launch on a meta device
+    /// ([`crate::model::core::q8_group::meta::set_meta_group_mv`]; on for Gemma 4 when not
+    /// given, [`crate::model::core::q8_group::meta::default_on`], `--meta-group-mv` /
+    /// `--no-meta-group-mv`).
+    pub meta_group_mv: Option<bool>,
     /// MTP draft passes queue the next pass's inputs while they compute
     /// ([`crate::model::core::Executor::set_mtp_ahead`]; off by default).
     pub mtp_ahead: Option<bool>,
@@ -568,6 +618,18 @@ pub struct Switches {
     /// GLM-5.3-Flash: routed experts in GPU memory through the expert matvec in small steps
     /// ([`crate::model::glm5next::set_expert_mv_device`]).
     pub glm_expert_mv: Option<bool>,
+    /// DeepSeek-V4.1-Flash: routed experts in GPU memory through the expert matvec in small steps
+    /// ([`crate::model::deepseek41::set_expert_mv`]).
+    pub ds41_expert_mv: Option<bool>,
+    /// NemoChonk: the hyper-connection op for small steps ([`crate::model::nemochonk::set_hc`];
+    /// on by default).
+    pub nc_hc: Option<bool>,
+    /// NemoChonk: the small-step squared ReLU, decay, conv, delta-rule input and output norm
+    /// ops ([`crate::model::nemochonk::set_ops`]; on by default).
+    pub nc_ops: Option<bool>,
+    /// NemoChonk: the small-step router op ([`crate::model::nemochonk::set_router`]; on by
+    /// default).
+    pub nc_router: Option<bool>,
     /// GLM-5.3-Flash: the most tokens of a verify step over tiered experts the expert matvec
     /// takes ([`crate::model::glm5next::set_verify_mv_tokens`]).
     pub glm_verify_mv_tokens: Option<usize>,
@@ -640,6 +702,13 @@ pub struct Switches {
     /// Verify shapes each stage keeps apart from prompt shapes
     /// ([`crate::model::core::set_verify_kept_graphs`]; 0 by default: shared).
     pub verify_kept_graphs: Option<usize>,
+    /// The kept verify graphs share their compute buffers
+    /// ([`crate::model::core::Executor::set_verify_shared`]); `None`: on two GPUs without peer access
+    /// (`--tp 2`) only.
+    pub verify_shared_buffer: Option<bool>,
+    /// One sequence's verify graphs built before the first request (`--verify-warmup`, #1467);
+    /// `None`: on two GPUs without peer access (`--tp 2`) only.
+    pub verify_warmup: Option<bool>,
     /// MiB each stage's kept verify graphs may hold before the least recently run go
     /// ([`crate::model::core::Executor::set_verify_budget`]; `None`: an eighth of the free
     /// memory after the load, at most 2 GiB; 0: no limit).
@@ -675,6 +744,9 @@ pub struct Switches {
 fn apply_stage_graphs(on: bool) {
     use crate::ggml::stage_graph;
     stage_graph::set_safe_ops(crate::model::core::stage_ops::capture_safe);
+    stage_graph::set_fork_of(crate::model::core::l2_prefetch::fork_of);
+    #[cfg(feature = "cuda")]
+    stage_graph::set_capture_edge(crate::model::core::read_ahead::settle);
     let ggml_off = std::env::var_os("GGML_CUDA_DISABLE_GRAPHS").is_some();
     if on && !ggml_off {
         tracing::warn!("--stage-graphs needs GGML_CUDA_DISABLE_GRAPHS set before CUDA starts; off");
@@ -683,7 +755,19 @@ fn apply_stage_graphs(on: bool) {
 }
 
 impl Switches {
+    /// `--meta-co-init` / `--no-meta-co-init` when given (#1361); `None` changes nothing, and
+    /// [`LmEngine::load`](super::lm::LmEngine::load) then turns it on on a meta device and
+    /// leaves it alone otherwise ([`crate::ggml::co_init::apply_default`], where an explicit
+    /// value still wins).
+    fn apply_meta_co_init(&self) {
+        if let Some(on) = self.meta_co_init {
+            crate::ggml::co_init::set_meta_co_init(on);
+        }
+    }
+
     /// Sets the process-wide state for what is `Some` (`qsa_scores_f16`: off for `None` too).
+    /// `meta_co_init` too: an explicit value turns it on or off here; with `None` the default
+    /// (on for a meta device) is set by [`LmEngine::load`](super::lm::LmEngine::load).
     pub fn apply(&self) {
         use crate::model::core::{self, expert_mv};
         use crate::model::qwen4::{self, qsa_attn};
@@ -698,6 +782,14 @@ impl Switches {
         set(self.gdn_ahead, core::set_gdn_ahead);
         set(self.gdn_conv_fold, core::set_gdn_conv_fold);
         set(self.gdn_pipe, core::set_gdn_pipe);
+        set(self.ada_prompt, crate::hw::per_device::set_ada_prompt);
+        set(
+            self.nvfp4_ada_prefetch,
+            crate::model::nvfp4_mm::set_ada_prefetch,
+        );
+        if let Some(from) = self.hc_fp8_mma {
+            qwen4::hc_fp8::set_mma(from);
+        }
         set(self.gdn, core::set_gdn);
         set(self.gdn_decode, core::set_gdn_decode);
         set(self.gdn_replay_staged, core::set_gdn_replay_staged);
@@ -759,7 +851,7 @@ impl Switches {
             self.cluster_select,
             crate::model::cluster_select::set_cluster_select,
         );
-        set(self.meta_co_init, crate::ggml::co_init::set_meta_co_init);
+        self.apply_meta_co_init();
         set(
             self.meta_argmax,
             crate::model::gemma4::meta_ops::set_meta_argmax,
@@ -767,6 +859,10 @@ impl Switches {
         set(
             self.meta_norm_add,
             crate::model::gemma4::meta_ops::set_meta_norm_add,
+        );
+        set(
+            self.meta_group_mv,
+            crate::model::core::q8_group::meta::set_meta_group_mv,
         );
         set(self.dense_mv_f32, crate::model::dense_mv::set_f32);
         set(self.dense_mv_ab, crate::model::dense_mv::set_chain);
@@ -777,10 +873,14 @@ impl Switches {
         );
         set(self.router_mv, core::set_router_mv);
         set(self.router_side, core::router_mv::set_router_side);
+        set(self.shexp_side, core::shexp_side::set_shexp_side);
+        core::read_ahead::set_mode(self.read_ahead);
         set(self.mvf_ab, core::set_mvf_ab);
         set(self.router_join, core::set_router_join);
         set(self.router_bf16, core::set_router_bf16);
         set(self.legion_router, core::set_legion_router);
+        set(self.verify_invariant, core::set_verify_invariant);
+        set(self.router_tf32, core::set_router_tf32);
         set(
             self.ple_early_reads,
             crate::model::qwen4::set_ple_early_reads,
@@ -864,6 +964,7 @@ impl Switches {
             self.nvfp4_a4_gateup_stationary,
             crate::model::nvfp4_a4::set_gateup_stationary,
         );
+        set(self.nvfp4_fused, crate::residency::experts::set_nvfp4_fused);
         set(
             self.moe_pad_remap,
             crate::model::core::pad_rows::set_pad_remap,
@@ -979,8 +1080,15 @@ impl Switches {
         set(self.hc_xn16, qwen4::set_xn16);
         set(self.hc_quant, core::set_mmq_preq);
         set(self.mmq_ids, core::set_mmq_ids);
+        set(self.mmq_few, core::set_mmq_few);
+        set(self.dense_mmq_few, core::set_dense_mmq_few);
+        set(
+            self.relu_clamp_fused,
+            crate::model::nemochonk::act::set_fused,
+        );
         set(self.mmid_group, core::set_mmid_group);
         set(self.nvfp4_once, core::set_nvfp4_once);
+        set(self.nvfp4_once_down, core::set_nvfp4_once_down);
         set(self.nvfp4_mv1, core::set_nvfp4_mv1);
         set(self.nvfp4_mvq, core::set_nvfp4_mvq);
         set(self.q8_mmq, crate::model::q8_mmq::set_q8_mmq);
@@ -990,6 +1098,7 @@ impl Switches {
         if let Some(f) = self.q8_mmq_fixup {
             crate::model::q8_mmq::set_q8_mmq_fixup(f);
         }
+        set(self.q8_mmq_wide, crate::model::q8_mmq::set_q8_mmq_wide);
         set(self.tu_mmq, crate::model::tu_mmq::set_tu_mmq);
         set(self.q40_mm, crate::model::q40_mm::set_q40_mm);
         set(self.hc_up_mix, qwen4::set_up_mix);
@@ -1016,6 +1125,10 @@ impl Switches {
         set(self.ple, qwen4::set_fused_ple);
         use crate::model::glm5next;
         set(self.glm_expert_mv, glm5next::set_expert_mv_device);
+        set(self.ds41_expert_mv, crate::model::deepseek41::set_expert_mv);
+        set(self.nc_hc, crate::model::nemochonk::set_hc);
+        set(self.nc_ops, crate::model::nemochonk::set_ops);
+        set(self.nc_router, crate::model::nemochonk::set_router);
         if let Some(n) = self.glm_verify_mv_tokens {
             glm5next::set_verify_mv_tokens(n);
         }

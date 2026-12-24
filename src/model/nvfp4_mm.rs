@@ -307,18 +307,54 @@ pub fn dense_mv_max_n() -> i64 {
 /// Whether `w · x` can take these ops on `w`'s device: an NVFP4 weight (one matrix, or stacked
 /// experts) with `k` a multiple of 64, on the CPU or on a GPU with BF16 tensor cores (sm_80+).
 pub fn supports(w: Tensor<'_>) -> bool {
-    let [k, _, _, w3] = w.ne();
-    w.ty() == types::NVFP4
-        && k % 64 == 0
-        && w3 == 1
-        && w.nb()[1] as i64 == k / 64 * BLOCK_BYTES
-        && (w.is_host() || device_supported())
+    supports_layout(w) && (w.is_host() || device_supported())
 }
 
 /// Whether this process's GPU runs the kernels on device-resident weights (BF16 tensor cores,
 /// sm_80+; probed on the current device): [`supports`] is false for them elsewhere.
 pub fn device_supported() -> bool {
     crate::model::fp8::bf16_mma()
+}
+
+/// [`supports`], or a device-resident weight of that layout on a GPU of compute capability 7.x
+/// (V100, Turing; [`sm70_device`]), where every op of this module runs on the kernels of
+/// `src/cuda/nvfp4_mm/sm70.cu` (#1405): WMMA F16 tiles of exactly decoded weights at prompt
+/// steps, a warp per row in F32 at decode steps (other sums than the sm_80+ kernels', the
+/// same values up to F32 rounding). GLM-5.3-Flash's NVFP4 paths ask this one; the other models
+/// keep [`supports`], so nothing changes for them on any GPU.
+pub fn takes(w: Tensor<'_>) -> bool {
+    supports(w) || (sm70_device() && supports_layout(w))
+}
+
+/// The most tokens a step (grouped: per expert, the step's tokens) that takes sm70.cu's
+/// `nvfp4_mv70` instead of its WMMA GEMM (`SM70_MV_MAX` there; keep the two equal).
+pub const SM70_MV_MAX_TOKENS: i64 = 32;
+
+/// Whether a step of `n_step` tokens takes sm70.cu's mv kernel ([`SM70_MV_MAX_TOKENS`]) on a
+/// [`sm70_device`], where the host's sm_80 kernel pick does not apply.
+pub fn sm70_mv(n_step: i64) -> bool {
+    n_step <= SM70_MV_MAX_TOKENS
+}
+
+/// [`supports`]'s weight layout alone.
+fn supports_layout(w: Tensor<'_>) -> bool {
+    let [k, _, _, w3] = w.ne();
+    w.ty() == types::NVFP4 && k % 64 == 0 && w3 == 1 && w.nb()[1] as i64 == k / 64 * BLOCK_BYTES
+}
+
+/// Whether the current GPU is compute capability 7.x, where the CUDA launches of this module
+/// take the sm_70 kernels ([`takes`]).
+pub fn sm70_device() -> bool {
+    #[cfg(feature = "cuda")]
+    {
+        unsafe extern "C" {
+            fn legion_nvfp4_sm70_device() -> i32;
+        }
+        // SAFETY: a device attribute query.
+        unsafe { legion_nvfp4_sm70_device() != 0 }
+    }
+    #[cfg(not(feature = "cuda"))]
+    false
 }
 
 /// `x` (F32 or BF16) as contiguous BF16, the kernels' input (one cast shared by the matmuls of
@@ -411,7 +447,7 @@ pub fn mul_mat_act<'a>(
     act: Act,
 ) -> Tensor<'a> {
     assert!(
-        supports(w) && w.ne()[2] == 1,
+        takes(w) && w.ne()[2] == 1,
         "unsupported NVFP4 weight {:?}",
         w.ne()
     );
@@ -707,7 +743,7 @@ fn id_node<'a>(
     tile: i32,
     from: Option<Tensor<'a>>,
 ) -> Tensor<'a> {
-    assert!(supports(w), "unsupported NVFP4 experts {:?}", w.ne());
+    assert!(takes(w), "unsupported NVFP4 experts {:?}", w.ne());
     let [k, m, n_expert, _] = w.ne();
     let [n_used, n_tok, _, _] = ids.ne();
     let [xk, n_x, xt, _] = x.ne();
@@ -820,7 +856,7 @@ fn glu<'a>(
     gelu: bool,
 ) -> Tensor<'a> {
     assert!(
-        supports(wg) && supports(wu) && wg.ne() == wu.ne() && wg.ne()[2] == 1,
+        takes(wg) && takes(wu) && wg.ne() == wu.ne() && wg.ne()[2] == 1,
         "unsupported NVFP4 gate / up {:?} {:?}",
         wg.ne(),
         wu.ne()
@@ -1084,7 +1120,7 @@ fn swiglu_id_full<'a>(
     rows: Option<Tensor<'a>>,
 ) -> Tensor<'a> {
     assert!(
-        supports(wg) && supports(wu) && wg.ne() == wu.ne() && wg.nb() == wu.nb(),
+        takes(wg) && takes(wu) && wg.ne() == wu.ne() && wg.nb() == wu.nb(),
         "unsupported NVFP4 gate / up experts {:?} {:?}",
         wg.ne(),
         wu.ne()
@@ -1421,6 +1457,19 @@ pub const GLU_MV_TILE: GroupedMv = GroupedMv {
     rpt: 4,
     sb: 16,
     pft: 1,
+};
+
+/// The row length [`GLU_MV_ROW`] stages whole.
+pub const GLU_MV_ROW_K: i64 = 2560;
+
+/// [`GLU_MV`] with stages of a whole row of [`GLU_MV_ROW_K`] values, at one token per tile on compute
+/// capability 8.9 (#1467): an L40S, 16 tokens over 76-93 experts of half height (`legion nvfp4-mv-bench
+/// --m 320`): 0.95-0.96x the FFN's time, the same bits.
+pub const GLU_MV_ROW: GroupedMv = GroupedMv {
+    rtw: 1,
+    rpt: 8,
+    sb: (GLU_MV_ROW_K / 64) as i32,
+    pft: 0,
 };
 
 /// The down mv on a [`swiglu_id`]'s plan at one token per tile under
@@ -1770,6 +1819,32 @@ pub fn grouped_gemm_xpf(k: i64, n_expert: i64, mi: i32, nt: i32, glu: bool) -> i
     }
 }
 
+/// `legion_nvfp4_mm::xpf`'s bit of the GEMMs' weight prefetch into L2 on Ada (8.9), whose kernels
+/// have none otherwise: `cp.async.bulk.prefetch` starts at sm_90 (#1467). Never set elsewhere.
+pub const XPF_ADA: i32 = 1 << 16;
+
+static ADA_PREFETCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the routed experts' prompt GEMMs prefetch each weight row into L2 a few blocks ahead of
+/// its copies on Ada ([`XPF_ADA`]). L2 hints only: the same bits either way. Off by default (`legion
+/// serve --nvfp4-ada-prefetch`): on an L40S Qwen3.8-Flash-Next's gate/up take
+/// 0.47-0.57x the time and down 0.78-0.81x where 2,048-4,096 tokens use all 512 experts (`legion
+/// nvfp4-gemm-bench`), and prompts of 8K and 32K tokens read 5-7% faster (#1467). Prefetching the
+/// activation rows, or whole tiles of weights some tiles ahead, was slower.
+pub fn set_ada_prefetch(on: bool) {
+    ADA_PREFETCH.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `xpf` with [`XPF_ADA`] where the prefetch is `on` and the GPU's compute capability is 8.9.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn with_ada(xpf: i32, on: bool, cc: Option<i32>) -> i32 {
+    if on && cc == Some(89) {
+        xpf | XPF_ADA
+    } else {
+        xpf
+    }
+}
+
 /// `legion_nvfp4_mm::wst` bit 0 (`EPI_WIDE`): the grouped down tile's outputs staged through
 /// the free stages' shared memory, then stored 16 bytes a thread, a warp writing 512 bytes of
 /// one pair's row at a time (the fragments' own stores: 2 bytes a thread for BF16 rows, 16 bytes
@@ -1990,6 +2065,12 @@ mod cuda {
         unsafe { legion_cuda_sm_count() as i64 }
     }
 
+    /// [`super::with_ada`] for the stream's GPU.
+    fn ada_xpf(xpf: i32) -> i32 {
+        let on = super::ADA_PREFETCH.load(Ordering::Relaxed);
+        super::with_ada(xpf, on, crate::model::dense_mv::compute_capability())
+    }
+
     fn launch(p: &mut Params, kernel: Kernel, stream: *mut c_void) -> Result<(), String> {
         let tune = match kernel {
             Kernel::Gemm { mi, nt } if !p.plan.is_null() => forced_tune()
@@ -2011,6 +2092,9 @@ mod cuda {
             }
             _ => 0,
         });
+        if matches!(kernel, Kernel::Gemm { .. }) && !p.plan.is_null() {
+            p.xpf = ada_xpf(p.xpf);
+        }
         p.wst = forced_wst().unwrap_or(match kernel {
             Kernel::Gemm { mi, nt } if !p.plan.is_null() => {
                 let bf16_rows = p.act == Act::Bf16.code() || p.act == Act::ReluSqr.code();
@@ -2555,7 +2639,12 @@ mod cuda {
                 p.tiles_n = p.tiles_n.min(t);
             }
             let g = decode_grouped(FORCED_GLU.load(Ordering::Relaxed)).unwrap_or(
-                if (nt == 1 || forced_mv_nt.is_some())
+                if nt == 1
+                    && k == GLU_MV_ROW_K
+                    && crate::model::dense_mv::compute_capability() == Some(89)
+                {
+                    super::GLU_MV_ROW
+                } else if (nt == 1 || forced_mv_nt.is_some())
                     && EXPERT_TILE_PREFETCH.load(Ordering::Relaxed)
                 {
                     GLU_MV_TILE
@@ -2587,6 +2676,7 @@ mod cuda {
         stream: *mut c_void,
     ) -> Result<(), String> {
         p.wst = forced_wst().unwrap_or_else(|| grouped_glu_wst(nt, tune));
+        p.xpf = ada_xpf(p.xpf);
         let diag = match FORCED_DIAG.load(Ordering::Relaxed) as i32 {
             0 if forced_pf() != 0 => forced_pf(),
             0 if pf32() && matches!((nt, tune.code()), (16, 31) | (8, 31) | (8, 41)) => 2048,
@@ -2761,6 +2851,7 @@ pub fn force_grouped_tiles(nt: Option<i32>, tiles: Option<i32>) {
 }
 
 pub mod bench;
+pub mod check;
 pub mod dense_bench;
 pub mod gemm_bench;
 

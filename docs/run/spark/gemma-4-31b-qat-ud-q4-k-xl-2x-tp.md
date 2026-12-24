@@ -1,6 +1,6 @@
 # Gemma 4 31B QAT UD-Q4_K_XL: 2x DGX Spark (tensor parallel)
 
-[Back to the performance tables](../../../README.md#performance). How these runs were measured: [docs/run/README.md](../README.md).
+[Back to the performance tables](../../../README.md#performance). How these runs were measured: [docs/run/README.md](../README.md). Send in your own numbers: [two machines](../../bench.md#two-machines).
 
 ```sh
 # rank 0

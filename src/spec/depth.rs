@@ -19,7 +19,15 @@
 //! Rows never measured are interpolated between measured neighbours, or held at the nearest
 //! measured value (optimistic above the largest: the policy goes there and measures it). Every
 //! [`PROBE_EVERY`]th choice tries a depth next to the best one, so neighbours get measured and
-//! drifting costs (a growing context) are followed. A new choice must beat the current one by
+//! drifting costs (a growing context) are followed. A probe changes the verify graph's shape
+//! twice (there and back), which on two V100s costs a 3-row step 35 ms against 27 for the 4-row
+//! steps around it (#1159): while the shallower neighbour is measured well below the best depth
+//! ([`PROBE_BACKOFF`]), the gap to the next probe down doubles, up to [`MAX_PROBE_GAP`] (the
+//! probe slots between go to the best depth), and a neighbour that comes close (or is not
+//! measured, as in a new context bucket) brings it back to [`PROBE_EVERY`]. Only one
+//! sequence backs off: a batch's probes and probes up never do (with a batch's probes down
+//! backed off too, 16 users' second round ran at 1.9 tokens a step against 2.3 on an AC922).
+//! A new choice must beat the current one by
 //! [`HYSTERESIS`] (a block drafter's climb by [`BLOCK_CLIMB`]), so noise does not flip depths (and the verify graph's shape) every step, and
 //! the depth climbs one step per choice (it drops at once): a brief run of accepted drafts does
 //! not buy a deep, expensive step.
@@ -42,7 +50,9 @@
 //! Step and pass costs grow with the context (attention reads every cached key): they are
 //! kept per context bucket ([`DepthModel::set_context`]: under 4K positions, then doubling),
 //! so a long prompt's steps do not make every depth look dear to the short chats after it
-//! (and a depth not visited since would stay dear until probed).
+//! (and a depth not visited since would stay dear until probed). A block drafter's widths a
+//! bucket has not timed are priced from the ones it has, scaled as another bucket's steps grow
+//! between them ([`DepthModel::price_in`]).
 //!
 //! Within the chosen cap, the head keeps drafting while its probability for the draft pays for
 //! the pass ([`DepthModel::confidence_floor`]): `--spec-p-min` becomes a ceiling. A dense
@@ -75,6 +85,11 @@ use std::time::Instant;
 const EWMA: f64 = 0.2;
 /// Every this many choices, a neighbouring depth instead of the best one.
 pub const PROBE_EVERY: usize = 16;
+/// A shallower neighbour probed and predicted below this share of the best depth's throughput
+/// doubles the gap to one sequence's next probe down.
+pub const PROBE_BACKOFF: f64 = 0.9;
+/// Most choices between two probes down.
+pub const MAX_PROBE_GAP: usize = 256;
 /// Factor by which a depth's predicted throughput must beat the current depth's to replace it.
 pub const HYSTERESIS: f64 = 1.02;
 /// [`HYSTERESIS`] for a block drafter's climb: its switch cost is charged on its own
@@ -84,6 +99,22 @@ pub const HYSTERESIS: f64 = 1.02;
 const BLOCK_CLIMB: f64 = 1.01;
 /// Depth before anything is measured.
 const FIRST_DEPTH: usize = 2;
+/// The depths a block drafter runs first in each context bucket: no drafts, then one, each twice
+/// (a shape's first step builds its graph). They are the cheapest steps there are, and what the
+/// others are weighed against. Another bucket cannot stand in for them: on two V100s a 2-row step
+/// took 31 ms against 27 for a plain one in a short chat, and 72 against 28 at ~10K tokens.
+/// Priced from the short chat, not drafting looked dear there and was never tried: a chat that
+/// kept 0.73 drafts a round ran at 19 tok/s where it decodes at 35 without a drafter (#1436).
+const BLOCK_FIRST: [usize; 4] = [0, 0, FIRST_TIMED, FIRST_TIMED];
+
+/// Rounds a context spends at most on timing [`BLOCK_FIRST`]. A round counts once a step of its
+/// shape was timed; one whose step took in a prompt too, or whose drafter made no draft
+/// (`--spec-min-confidence`), is tried again. After these the policy goes on without.
+const BLOCK_FIRST_TRIES: usize = 12;
+
+/// The deepest of [`BLOCK_FIRST`]: a round whose sequences cannot all draft this many does not
+/// run them ([`DepthModel::set_runs_choice`]).
+pub const FIRST_TIMED: usize = 1;
 /// A MTP head's first depth for a batch of several sequences it has not chosen for yet
 /// ([`DepthModel::choose`]).
 const BATCH_FIRST_DEPTH: usize = 1;
@@ -190,6 +221,50 @@ const CHANCE_BINS: usize = CHANCE_EDGES.len() + 1;
 const CHANCE_DECAY: f32 = 0.98;
 /// Weight of the stated chance as a bin's prior, in drafts (Basalt's 10).
 const CHANCE_PRIOR: f32 = 10.0;
+/// Steps of a row count after which [`DepthModel::block_window`] prices it from its own steps
+/// (the first builds the count's graph; the second replaces a dearer first, [`Mean::add`]).
+const WINDOW_TRUSTED: u32 = 2;
+/// What each row past the first adds to a step, relative to a 1-row step, for row counts
+/// [`DepthModel::block_window`] has no line for: Basalt's `kResidentRow` (all weights on the
+/// card).
+const WINDOW_ROW_SHAPE: f64 = 0.14;
+/// The chance of the whole window at which [`DepthModel::block_window`] takes one draft more
+/// when that row count is not priced from its own steps yet, so that a guessed price cannot
+/// keep it from ever being measured (Basalt's `kProbeChance`).
+const WINDOW_PROBE_CHANCE: f64 = 0.85;
+
+/// A step of `x` rows priced from the trusted row counts `at(i)`, `i < len`
+/// ([`DepthModel::window_ms`]): measured; interpolated between two; past the largest along the
+/// line of the two largest (never down); below the smallest, or past a lone one, scaled by
+/// [`WINDOW_ROW_SHAPE`].
+fn window_price(len: usize, at: impl Fn(usize) -> Option<f64>, x: usize) -> Option<f64> {
+    if let Some(v) = at(x) {
+        return Some(v);
+    }
+    let shape = |r: usize| 1.0 + WINDOW_ROW_SHAPE * r.saturating_sub(1) as f64;
+    let mut below = (1..x.min(len)).rev().filter_map(|i| Some((i, at(i)?)));
+    let lo = below.next();
+    let lo2 = below.next();
+    let hi = (x + 1..len).find_map(|i| Some((i, at(i)?)));
+    Some(match (lo, lo2, hi) {
+        (Some((i, a)), _, Some((j, b))) => a + (b - a) * (x - i) as f64 / (j - i) as f64,
+        (Some((i, a)), Some((h, b)), None) => {
+            a + ((a - b) / (i - h) as f64).max(0.0) * (x - i) as f64
+        }
+        (Some((i, a)), None, None) => a * shape(x) / shape(i),
+        (None, _, Some((j, b))) => b * shape(x) / shape(j),
+        (None, _, None) => return None,
+    })
+}
+
+/// The price of a lone step of `rows` rows in `c` when that count was stepped at least
+/// [`WINDOW_TRUSTED`] times ([`DepthModel::window_ms`]).
+fn lone_trusted(c: &Costs, rows: usize) -> Option<f64> {
+    c.lone
+        .get(rows)
+        .filter(|m| m.n >= WINDOW_TRUSTED)
+        .map(|m| m.ms)
+}
 
 /// How often a block drafter's drafts are accepted (where every draft before them was) by the
 /// chance the drafter stated for them (DFlash 2: the selector's softmax share of its pick),
@@ -378,6 +453,9 @@ impl SoloCap {
 #[derive(Debug, Clone, Default)]
 struct Costs {
     step: Vec<Mean>,
+    /// By rows, the steps of one decoding sequence ([`DepthModel::record_lone_step`]): what
+    /// [`DepthModel::block_window`] prices a lone sequence's window at.
+    lone: Vec<Mean>,
     /// Block drafters ([`DepthModel::block`]): by verify shape, the steps that ran the shape of
     /// the step before (a shape's price, [`DepthModel::shape_ms`]).
     steady: Vec<Mean>,
@@ -385,6 +463,13 @@ struct Costs {
     /// its steady price ([`DepthModel::switch_ms`]).
     switch: Vec<Mean>,
     pass: Vec<Mean>,
+    /// Block drafters that take in every step's rows: a round that only takes in, by sequences
+    /// ([`DepthModel::record_take_in`]).
+    take: Vec<Mean>,
+    /// How many of [`BLOCK_FIRST`] were timed here, and the rounds that tried
+    /// ([`BLOCK_FIRST_TRIES`]).
+    first: usize,
+    tries: usize,
     /// By verify shape (rows), step time over the rows that carry drafts.
     fill: Vec<Fill>,
 }
@@ -512,6 +597,17 @@ pub struct DepthModel {
     last_rows: Option<usize>,
     switched: bool,
     choices: usize,
+    /// Whether each context bucket starts with [`BLOCK_FIRST`] (a block drafter's).
+    times_first: bool,
+    /// Whether the next round runs the depth chosen for it ([`Self::set_runs_choice`]).
+    runs_choice: bool,
+    /// The context bucket and the rows of the step that times the [`BLOCK_FIRST`] depth chosen
+    /// last ([`Self::record_step`]).
+    first_rows: Option<(usize, usize)>,
+    /// Choices between probes down, and the choice the next one may run at (see
+    /// [`PROBE_BACKOFF`]).
+    down_gap: usize,
+    next_down: usize,
     calibration: Calibration,
     /// [`Calibration`] of the head's first drafts alone ([`Self::first_floor`]).
     first: Calibration,
@@ -579,6 +675,11 @@ impl DepthModel {
             last_rows: None,
             switched: false,
             choices: 0,
+            times_first: true,
+            runs_choice: true,
+            first_rows: None,
+            down_gap: PROBE_EVERY,
+            next_down: 0,
             calibration: Calibration::default(),
             first: Calibration::default(),
             length: DraftLength::default(),
@@ -616,10 +717,10 @@ impl DepthModel {
     /// stated about as sure), and costs the verify step of its rows, as every step of that many
     /// rows took (its switch steps included: the window moves with every block), and the next
     /// pass. A block whose drafts are sure (a count, a copy) is verified whole at once; one
-    /// that is not (prose) only as far as its drafts pay, and a miss costs one step. Rows not
-    /// measured yet are priced as [`Self::step_ms`] predicts them (held above the largest
-    /// measured: the window goes there and measures it). All of them before any step is
-    /// measured.
+    /// that is not (prose) only as far as its drafts pay, and a miss costs one step. Row counts
+    /// not stepped often enough yet are priced from the others ([`Self::window_ms`]), and one
+    /// draft more is taken to measure such a count when the window with it is likely accepted
+    /// whole ([`WINDOW_PROBE_CHANCE`]). All of them before any step is measured.
     pub fn block_window(&self, chance: &[f32]) -> usize {
         let Some(at_one) = self.window_ms(1) else {
             return chance.len();
@@ -638,13 +739,69 @@ impl DepthModel {
                 (best, best_t) = (r, t + 1);
             }
         }
+        // A row count priced only by guess is taken when the window with one draft more is
+        // likely accepted whole, so it gets measured (Basalt's probe in `DraftPolicy::window`).
+        if best_t < chance.len() && !self.window_trusted(best_t + 2) {
+            let joint: f64 = (chance[..=best_t].iter())
+                .map(|&c| f64::from(self.chances.rate(c)))
+                .product();
+            if joint >= WINDOW_PROBE_CHANCE {
+                best_t += 1;
+            }
+        }
         best_t
     }
 
-    /// Predicted time of a step of `rows` rows from every step of that many rows (switch
-    /// steps included, [`Self::record_step`]), as [`Self::step_ms`] interpolates.
+    /// What [`Self::block_window`] weighed for `chance` (`LEGION_DEBUG_DRAFT_LOG`): per window of
+    /// `1 + t` rows, `rows:rate:tokens:ms`.
+    pub fn block_window_debug(&self, chance: &[f32]) -> String {
+        let pass = self.pass_ms(1).unwrap_or(0.0);
+        let mut s = format!("pass={pass:.2}");
+        let mut tokens = 1.0f64;
+        let mut all = 1.0f64;
+        for t in 0..=chance.len() {
+            let rate = if t == 0 {
+                1.0
+            } else {
+                f64::from(self.chances.rate(chance[t - 1]))
+            };
+            if t > 0 {
+                all *= rate;
+                tokens += all;
+            }
+            let ms = self.window_ms(t + 1).unwrap_or(f64::NAN);
+            s += &format!(" {}:{rate:.3}:{tokens:.2}:{ms:.2}", t + 1);
+        }
+        s
+    }
+
+    /// Predicted time of a step of `rows` rows from every step of one sequence with that many
+    /// rows (switch steps included, [`Self::record_lone_step`]), counting only row counts
+    /// stepped at least
+    /// [`WINDOW_TRUSTED`] times: a count's first step builds its graph (on a GB10 with
+    /// Qwen4-35B-A3B and DFlash 2, 3- to 7-row firsts took 29-34 ms against 29 ms for a run of
+    /// 8-row steps and 20 ms for 2-row ones), and a window priced at it was never taken again,
+    /// so the window stayed at the whole block on json, code and prose alike. Between trusted
+    /// counts the price is interpolated; past the largest it goes on along the line of the two
+    /// largest (the cost of a row), below the smallest (or with one) along
+    /// [`WINDOW_ROW_SHAPE`]: Basalt's `DraftPolicy::base_from` (`src/spec/draft_policy.cpp`,
+    /// v0.7.3, github.com/jesdga95/basalt, MIT). Before any count is trusted, the lone steps'
+    /// averages interpolated, and before any lone step, every step's.
     fn window_ms(&self, rows: usize) -> Option<f64> {
-        self.nearest(|c| predict(&c.step, rows))
+        self.nearest(|c| window_price(c.lone.len(), |i| lone_trusted(c, i), rows))
+            .or_else(|| self.nearest(|c| predict(&c.lone, rows)))
+            .or_else(|| self.nearest(|c| predict(&c.step, rows)))
+    }
+
+    /// Whether a step of `rows` rows is priced from its own steps ([`Self::window_ms`]): in
+    /// the bucket [`Self::window_ms`] priced it from, not in another context's, whose 2-row
+    /// steps would otherwise stop the probe of a 2-row window this context only guessed.
+    fn window_trusted(&self, rows: usize) -> bool {
+        self.nearest(|c| {
+            window_price(c.lone.len(), |i| lone_trusted(c, i), rows)
+                .map(|_| lone_trusted(c, rows).is_some())
+        })
+        .unwrap_or(false)
     }
 
     /// `--spec-fast-climb`: one sequence's depth climbs after [`FAST_CLIMB_CHAINS`] chains
@@ -675,6 +832,10 @@ impl DepthModel {
             self.own = [0.0; MAX_GAIN_DEPTH + 1];
             self.own_hits = [0.0; MAX_GAIN_DEPTH + 1];
             self.own_reach = [0.0; MAX_GAIN_DEPTH + 1];
+            // The last sequence's back-off from its probes down ([`PROBE_BACKOFF`]) is not
+            // this one's.
+            self.down_gap = PROBE_EVERY;
+            self.next_down = 0;
         }
     }
 
@@ -714,7 +875,8 @@ impl DepthModel {
 
     /// For a drafter that drafts a whole block in one pass whatever the depth and takes in
     /// every step's positions (DFlash 2, [`crate::spec::ModelDrafter::block_drafts`]): one pass
-    /// at every depth, 0 included, so only the verify step's rows price the depth.
+    /// at every depth but 0, whose round only takes in ([`Self::record_take_in`]; a pass until
+    /// one was timed).
     pub fn block() -> Self {
         Self {
             block: true,
@@ -796,10 +958,40 @@ impl DepthModel {
     /// The steps measured and chosen for from now on read a context of `span` positions (the
     /// batch's longest): their costs go to, and come from, its bucket ([`context_bucket`]).
     pub fn set_context(&mut self, span: usize) {
-        self.active = context_bucket(span);
+        let was = std::mem::replace(&mut self.active, context_bucket(span));
         if self.buckets.len() <= self.active {
             self.buckets.resize(self.active + 1, Costs::default());
         }
+        // A probe of the context left is not run again before this one's first depths.
+        let costs = &self.buckets[self.active];
+        let timing = costs.first < BLOCK_FIRST.len() && costs.tries < BLOCK_FIRST_TRIES;
+        if self.block && self.times_first && was != self.active && timing {
+            self.retime = None;
+        }
+    }
+
+    /// Whether every sequence of the next round can draft as deep as [`Self::choose`] says. Where
+    /// a grammar, a token limit or a caller's own depth replaces the choice, a context's first
+    /// depths ([`BLOCK_FIRST`]) wait for a round that runs them.
+    pub fn set_runs_choice(&mut self, runs: bool) {
+        self.runs_choice = runs;
+    }
+
+    /// A target step of `rows` rows (decode or verify, no prompt chunk) of one decoding sequence
+    /// took `ms` (given to [`Self::record_step`] as well). [`Self::block_window`] prices a lone
+    /// sequence's window from these alone: a step of several sequences with as many rows in all
+    /// runs far dearer (4 sequences' 2-row steps: about 65 ms against 31 for one sequence's 8
+    /// rows on a GB10 with Qwen4-35B-A3B and DFlash 2), and after 4 users the last one's window
+    /// was cut at those prices.
+    pub fn record_lone_step(&mut self, rows: usize, ms: f64) {
+        if rows == 0 || !ms.is_finite() {
+            return;
+        }
+        let costs = &mut self.buckets[self.active];
+        if costs.lone.len() <= rows {
+            costs.lone.resize(rows + 1, Mean::default());
+        }
+        costs.lone[rows].add(ms);
     }
 
     /// A target step of `rows` rows (decode or verify, no prompt chunk) took `ms`.
@@ -822,6 +1014,9 @@ impl DepthModel {
         self.switched = self.last_rows != Some(rows);
         self.last_rows = Some(rows);
         let costs = &mut self.buckets[self.active];
+        if self.first_rows.take() == Some((self.active, rows)) {
+            costs.first += 1;
+        }
         if costs.step.len() <= rows {
             costs.step.resize(rows + 1, Mean::default());
         }
@@ -938,11 +1133,63 @@ impl DepthModel {
         pass[seqs].add(ms / passes as f64);
     }
 
+    /// A block drafter's round over `seqs` sequences that drafted nothing (depth 0) and only took
+    /// in the step's rows took `ms`: what depth 0 pays instead of a pass ([`Self::block`]).
+    /// Charged a whole pass, not drafting looked dearer than it is, and hard prompts kept
+    /// drafting where it lost (#1436).
+    pub fn record_take_in(&mut self, seqs: usize, ms: f64) {
+        if seqs == 0 || !ms.is_finite() {
+            return;
+        }
+        let take = &mut self.buckets[self.active].take;
+        if take.len() <= seqs {
+            take.resize(seqs + 1, Mean::default());
+        }
+        take[seqs].add(ms);
+    }
+
     /// Predicted time of a target step of `rows` rows, in the active bucket (or, before it has
     /// any, the nearest one that has). A block drafter's shapes are priced from their steady
     /// steps ([`Self::record_step`]).
     pub fn step_ms(&self, rows: usize) -> Option<f64> {
-        self.nearest(|c| self.price(c, rows))
+        self.nearest_bucket(|i| self.price_in(i, rows))
+    }
+
+    /// [`Self::price`] in bucket `i`. A block drafter's rows past the ones the bucket measured
+    /// (on either side) take the nearest measured price scaled as another bucket's steps grew
+    /// between those rows, where one has timed `rows` (or rows around them). Held flat instead,
+    /// a policy that came into a longer context at full width found every narrower width as
+    /// dear as the full one, and stayed there: a chat at ~9.5K tokens on two V100s verified 16
+    /// rows a round, ~100 ms, for ~2 tokens (#1436). Where a step costs about the same at any
+    /// width (a GB10), the ratio is about 1 and nothing changes.
+    fn price_in(&self, i: usize, rows: usize) -> Option<f64> {
+        let c = &self.buckets[i];
+        let held = self.price(c, rows)?;
+        if !self.block || self.shape_ms(c, rows).is_some() {
+            return Some(held);
+        }
+        let timed = |r: &usize| self.shape_ms(c, *r).is_some();
+        let below = (1..rows.min(c.step.len())).rev().find(timed);
+        let above = (rows + 1..c.step.len()).find(timed);
+        let anchor = match (below, above) {
+            (Some(r), None) | (None, Some(r)) => r,
+            _ => return Some(held),
+        };
+        let ratio = (1..self.buckets.len())
+            .flat_map(|d| [i.checked_sub(d), i.checked_add(d)])
+            .flatten()
+            .filter_map(|o| self.buckets.get(o))
+            .find_map(|o| Some(self.spanned(o, rows)? / self.price(o, anchor)?));
+        Some(ratio.map_or(held, |r| held * r))
+    }
+
+    /// The price of `rows` rows in `c`, measured or between two measured row counts; `None`
+    /// outside them.
+    fn spanned(&self, c: &Costs, rows: usize) -> Option<f64> {
+        let timed = |r: usize| self.shape_ms(c, r).is_some();
+        let inside = timed(rows)
+            || ((1..rows.min(c.step.len())).any(timed) && (rows + 1..c.step.len()).any(timed));
+        inside.then(|| self.price(c, rows)).flatten()
     }
 
     /// [`Self::shape_ms`] at `rows`, else interpolated or held as [`predict`] does.
@@ -959,8 +1206,10 @@ impl DepthModel {
     /// its fit come from the same context bucket: a bucket without a fit keeps its step time.
     pub fn verify_ms(&self, b: usize, k: usize) -> Option<f64> {
         let rows = b * (1 + k);
-        let (step, fit) =
-            self.nearest(|c| Some((self.price(c, rows)?, c.fill.get(rows).and_then(Fill::fit))))?;
+        let (step, fit) = self.nearest_bucket(|i| {
+            let fit = self.buckets[i].fill.get(rows).and_then(Fill::fit);
+            Some((self.price_in(i, rows)?, fit))
+        })?;
         Some(match fit {
             Some((slope, base)) if k > 0 => {
                 (step + slope * (b as f64 * self.length.expected(k) - base)).max(0.5 * step)
@@ -977,14 +1226,14 @@ impl DepthModel {
     /// `f` of the active bucket, else of the nearest bucket where it has a value (the shorter
     /// one first).
     fn nearest<T>(&self, f: impl Fn(&Costs) -> Option<T>) -> Option<T> {
+        self.nearest_bucket(|i| f(&self.buckets[i]))
+    }
+
+    /// [`Self::nearest`] by the bucket's index.
+    fn nearest_bucket<T>(&self, f: impl Fn(usize) -> Option<T>) -> Option<T> {
         let a = self.active;
-        (0..self.buckets.len()).find_map(|d| {
-            let below = a
-                .checked_sub(d)
-                .and_then(|b| self.buckets.get(b))
-                .and_then(&f);
-            below.or_else(|| self.buckets.get(a + d).and_then(&f))
-        })
+        let at = |i: usize| (i < self.buckets.len()).then(|| f(i)).flatten();
+        (0..self.buckets.len()).find_map(|d| a.checked_sub(d).and_then(&at).or_else(|| at(a + d)))
     }
 
     /// Predicted tokens per millisecond for depth `k`, where `gains[i][k]` is what sequence `i`
@@ -1000,6 +1249,10 @@ impl DepthModel {
         let step = self.verify_ms(b, k)?;
         // Before the first draft pass, a tenth of the step (the heads are a layer or a few).
         let pass = self.pass_ms(b).unwrap_or(step / 10.0);
+        if self.block && self.take_in && k == 0 {
+            let take = self.nearest(|c| predict(&c.take, b));
+            return Some(step + take.unwrap_or(pass));
+        }
         let passes = match (self.block, self.take_in) {
             (true, true) => 1,
             (true, false) => usize::from(k > 0),
@@ -1186,6 +1439,18 @@ impl DepthModel {
         {
             return k;
         }
+        self.first_rows = None;
+        if self.block && self.times_first && self.runs_choice {
+            let costs = &mut self.buckets[self.active];
+            if let Some(&k) = BLOCK_FIRST.get(costs.first)
+                && costs.tries < BLOCK_FIRST_TRIES
+            {
+                costs.tries += 1;
+                let k = k.min(k_max);
+                self.first_rows = Some((self.active, b * (1 + k)));
+                return k;
+            }
+        }
         let known = if self.block {
             self.current
         } else {
@@ -1222,8 +1487,9 @@ impl DepthModel {
             };
             cost.map_or(0.0, |ms| tokens / (ms + charge))
         };
+        let scores: Vec<f64> = (0..=k_max).map(score).collect();
         let top = (0..=k_max)
-            .max_by(|&x, &y| score(x).total_cmp(&score(y)))
+            .max_by(|&x, &y| scores[x].total_cmp(&scores[y]))
             .unwrap_or(cur);
         // Down at once, up one step at a time: a short run of accepted drafts lifts the
         // acceptance estimate for a step or two, and a deep step it does not hold up costs.
@@ -1232,7 +1498,7 @@ impl DepthModel {
         } else {
             HYSTERESIS
         };
-        let best = if score(top) <= score(cur) * margin {
+        let best = if scores[top] <= scores[cur] * margin {
             cur
         } else if top > cur {
             if self.climb_pays(gains, cur, false) {
@@ -1262,7 +1528,7 @@ impl DepthModel {
             // one user stayed at depth 2, its 4-row shape priced at 51.6 ms where it runs 23.7
             // against 21.8 at 3 rows, #1371).
             let up = (self.choices / PROBE_EVERY) % 2 == 1;
-            match (up, best) {
+            let probe = match (up, best) {
                 (true, d)
                     if d < k_max
                         && (b > 1 || self.settled(2 + d))
@@ -1273,6 +1539,11 @@ impl DepthModel {
                 (true, d) if d < k_max => d + 1,
                 (_, d) if d > 0 => d - 1,
                 (_, d) => d + 1,
+            };
+            if probe < best && b == 1 {
+                self.probe_down(b, best, probe, &scores)
+            } else {
+                probe
             }
         } else {
             best
@@ -1300,6 +1571,26 @@ impl DepthModel {
             self.since_up + 1
         };
         k
+    }
+
+    /// A probe slot's depth where it would probe `probe`, below `best` ([`PROBE_BACKOFF`]):
+    /// `best` until the next probe down is due, then `probe`, with the gap to the one after it
+    /// doubled while `probe`'s shape is measured and `scores` puts it far below `best`. The
+    /// condition is checked at every probe slot: a neighbour that comes close or is not measured
+    /// (another context bucket, another best depth) is probed at once, back on [`PROBE_EVERY`].
+    fn probe_down(&mut self, b: usize, best: usize, probe: usize, scores: &[f64]) -> usize {
+        let n = self.choices;
+        let far = self.settled(b * (1 + probe)) && scores[probe] < scores[best] * PROBE_BACKOFF;
+        if far && n < self.next_down {
+            return best;
+        }
+        self.down_gap = if far {
+            (self.down_gap * 2).min(MAX_PROBE_GAP)
+        } else {
+            PROBE_EVERY
+        };
+        self.next_down = n + self.down_gap;
+        probe
     }
 
     /// Whether a MTP head's batch of several sequences at depth `best` probes `best + 1` now,

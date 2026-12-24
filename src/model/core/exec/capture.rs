@@ -15,6 +15,9 @@ pub struct StateCapture {
     pub slot: usize,
     pub at: usize,
     pub saved: usize,
+    /// Only as a copy between the step's micro-chunks ([`Executor::copy_points`]), never in a
+    /// graph.
+    pub between: bool,
 }
 
 impl Executor {
@@ -69,7 +72,8 @@ impl Executor {
         micros: &[Vec<Group<'_>>],
         shapes: &mut [Vec<GroupShape>],
     ) {
-        let pending = std::mem::take(&mut self.captures);
+        let mut pending = std::mem::take(&mut self.captures);
+        pending.retain(|c| !c.between);
         if pending.is_empty() || !self.can_capture_states() {
             return;
         }
@@ -129,21 +133,45 @@ pub(super) struct CutCopy {
 }
 
 impl Executor {
+    /// Where a step of `groups` can save its last group's recurrent states without a cut of
+    /// its own (#1434): the token positions at which that prompt chunk's micro-chunks after the
+    /// first start. Each stage copies its layers' states there between two rounds
+    /// ([`Self::cut_copy`]), whatever micro-chunk the other stages are at. Empty where the
+    /// chunk runs in one graph or without rounds ([`Self::takes_prompt_cuts`]).
+    pub fn copy_points(&self, groups: &[Group<'_>]) -> Vec<usize> {
+        let Some(lead) = groups.last().filter(|_| self.takes_prompt_cuts()) else {
+            return Vec::new();
+        };
+        let mut starts: Vec<usize> = (self.micro_chunks(groups).iter())
+            .filter_map(|m| match &m[..] {
+                [g] if g.slot == lead.slot && !g.verify => match &g.seqs[..] {
+                    [seq] => Some(seq.n_past),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        if !starts.is_empty() {
+            starts.remove(0);
+        }
+        starts
+    }
+
     /// The asked captures (`set_state_captures`) at a cut of the step's prompt chunk
-    /// (`set_prompt_cuts`), taken out of the captures and listed as taken: each one a copy of
+    /// (`set_prompt_cuts`) or between its micro-chunks ([`StateCapture::between`]), taken out of the captures and listed as taken: each one a copy of
     /// the states at the start of the micro-chunk after the cut ([`Self::cut_copy`]), not a
     /// capture in the graph, so every graph is the one the separate steps ran.
     pub(super) fn cut_copies(&mut self, micros: &[Vec<Group<'_>>]) -> Vec<CutCopy> {
-        if self.prompt_cuts.is_empty() || self.captures.is_empty() {
+        let cut = !self.prompt_cuts.is_empty();
+        if !self.captures.iter().any(|c| cut || c.between) {
             return Vec::new();
         }
         let mut out = Vec::new();
         let mut toks: HashMap<usize, Vec<u32>> = HashMap::new();
         for (k, groups) in micros.iter().enumerate() {
-            let [g] = &groups[..] else { return Vec::new() };
-            let [seq] = &g.seqs[..] else {
-                return Vec::new();
-            };
+            // Decoding sequences and other prompts riding ahead of the chunk save nothing here.
+            let [g] = &groups[..] else { continue };
+            let [seq] = &g.seqs[..] else { continue };
             let start = seq.n_past;
             let before = toks.entry(g.slot).or_default().clone();
             toks.entry(g.slot)
@@ -155,7 +183,7 @@ impl Executor {
             let Some(i) = self
                 .captures
                 .iter()
-                .position(|c| c.slot == g.slot && c.at == start)
+                .position(|c| (cut || c.between) && c.slot == g.slot && c.at == start)
             else {
                 continue;
             };

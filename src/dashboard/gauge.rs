@@ -5,7 +5,7 @@
 //! bright tick marks the highest value since the dashboard started (the max, which never
 //! decays; `r` resets it); the value, the peak and the max sit centred inside. A title line
 //! above the pair carries the link's name,
-//! full scale and Legion bytes and gets shorter on narrow panels; where the panel has no room
+//! full scale and Legion's model bytes and gets shorter on narrow panels; where the panel has no room
 //! for it, the bars' rows carry a short name instead (`G0 CPU RX`). A link without a counter
 //! gets one bar of Legion's own bytes and the reason.
 //!
@@ -496,7 +496,7 @@ impl LinkGauge {
 
     /// The title at `level`, 0 the longest and [`LEVELS`] - 1 the shortest.
     ///
-    /// - 0: `GPU0 NVLink CPU  / 75.0 GB/s  Legion 12.1  3 links NVLink 2`
+    /// - 0: `GPU0 NVLink CPU  / 75.0 GB/s  model 12.1  3 links NVLink 2`
     /// - 1: without the link's detail.
     /// - 2: `G0 CPU / 75.0 GB/s L 12.1`; 3: `G0 CPU /75.0 L 12.1`.
     /// - 4: without the full scale (the bars show it).
@@ -519,7 +519,13 @@ impl LinkGauge {
             _ => {}
         }
         if let Some(l) = self.legion {
-            let word = if level <= 1 { "Legion" } else { "L" };
+            // A GPU link's figure is what the steps must read, not traffic: it can pass the
+            // link's speed. The TP exchange's is its frames.
+            let word = match (level, self.kind) {
+                (0 | 1, LinkKind::Network) => "Legion",
+                (0 | 1, _) => "model",
+                _ => "L",
+            };
             parts.push((format!("{word} {}", gb(l)), Style::default().fg(LEGION)));
         }
         if level == 0

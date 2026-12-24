@@ -609,7 +609,13 @@ impl Context {
     // ---- operations (add more as model code needs them) ----
 
     /// `a @ b^T` in ggml terms: `a` is `[k, m]` (weights), `b` is `[k, n]`; result `[m, n]`.
+    /// In a wide speculative verify step's graph, matmuls ggml-cuda would run on cuBLAS take
+    /// kernels whose rows do not depend on where they sit in the step
+    /// ([`crate::model::core::verify_inv::mul_mat`], #1394).
     pub fn mul_mat<'a>(&'a self, a: Tensor<'a>, b: Tensor<'a>) -> Tensor<'a> {
+        if let Some(t) = crate::model::core::verify_inv::mul_mat(self, a, b) {
+            return t;
+        }
         self.wrap(unsafe { ffi::ggml_mul_mat(self.raw(), a.raw(), b.raw()) })
     }
 
@@ -919,6 +925,19 @@ impl<'a> Tensor<'a> {
         let mut out = vec![0u8; self.nbytes()];
         unsafe { ffi::ggml_backend_tensor_get(self.raw(), out.as_mut_ptr().cast(), 0, out.len()) };
         out
+    }
+
+    /// The tensor's data address: host bytes for host buffers and a tiered buffer's
+    /// host part, a device virtual address for CUDA buffers. The conversation cold
+    /// tier reads host ranges directly and device ranges through `cudaMemcpyAsync`;
+    /// never dereference the returned pointer as a slice unless the buffer is host.
+    ///
+    /// # Safety
+    /// The caller guarantees the tensor is allocated and its memory outlives the use
+    /// of the address, and upholds the exclusivity rule of [`Self::host_bytes_mut`]
+    /// for host ranges.
+    pub unsafe fn data_addr(self) -> *mut u8 {
+        unsafe { (*self.raw()).data.cast::<u8>() }
     }
 
     /// Copies the tensor's first `n` bytes out (host or device): the first rows of a matrix.
@@ -1387,8 +1406,10 @@ pub struct KeptGraph {
     ctx: Context,
     /// What a run of the graph must read of the weights ([`Self::set_model_bytes`]).
     model_bytes: super::model_bytes::GraphBytes,
-    /// Its stage-graph cache entry between unchanged runs ([`Self::kept_run`]).
-    stage: super::stage_graph::kept_words::KeptSlot,
+    /// Its stage-graph cache entry between unchanged runs ([`Self::kept_run`]). Boxed: a
+    /// [`super::Launcher`] on another thread points at it while this struct may move in its
+    /// stage's list (a round's next graph built ahead, #1467).
+    stage: Box<super::stage_graph::kept_words::KeptSlot>,
     /// Its entry in the input check across graphs, while it is kept (`--audit-graph-inputs`).
     _audit: super::input_audit::Registration,
 }
@@ -2469,6 +2490,13 @@ impl ComputeAllocator {
         Self::over(buft, super::padded::Pad::Light).with_unbacked_plans()
     }
 
+    /// [`Self::new`] whose buffer has `floor` bytes at least, where the device has the room: graphs
+    /// of different sizes that take each other's allocators then never make it grow (a `cudaFree`,
+    /// which waits for the device's running work, and a `cudaMalloc`; #1467).
+    pub fn at_least(buft: BufferType, floor: usize) -> Self {
+        Self::over(buft, super::padded::Pad::AtLeast(floor))
+    }
+
     /// This allocator planning the graphs a relayout rewrites as built in a [`Shadow`] (address
     /// space only), so its buffer is sized by the plans its graphs run in: as rewritten, or as
     /// built where the rewrite is not taken or undone. The layouts are the same as without it.
@@ -2615,7 +2643,7 @@ pub(crate) fn kv_rows_mapped() -> Result<(), GgmlError> {
 
 /// The compute buffer `graph`'s intermediates need in `buft`, planned by a fresh allocator
 /// without allocating (what an allocation that failed asked for).
-fn graph_buffer_size(buft: BufferType, graph: &Graph<'_>) -> usize {
+pub(crate) fn graph_buffer_size(buft: BufferType, graph: &Graph<'_>) -> usize {
     let a = ComputeAllocator::new(buft);
     let mut size = 0usize;
     // SAFETY: a fresh allocator of one buffer (null buffer ids: all in buffer 0) plans the

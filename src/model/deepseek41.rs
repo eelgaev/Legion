@@ -52,6 +52,7 @@ use std::ops::Range;
 use crate::ggml::{Context, Tensor, types};
 use crate::gguf::{GgufFile, TensorInfo};
 use crate::model::core::arch::same_as;
+use crate::model::core::expert_mv;
 use crate::model::core::state::{KvPool, NO_TOKEN};
 use crate::model::core::{
     Arch, ArchRef, AttnInputs, Group, GroupShape, Hparams, InputSink, Inputs, Model, ModelError,
@@ -68,6 +69,29 @@ pub const ARCH: &str = "deepseek41";
 /// Compressed positions a step's scores cover are padded to a multiple of this many positions
 /// (the score tensors' width; graphs are reused within it).
 const SCORE_PAD: usize = 256;
+
+/// What a prompt step of `tokens` tokens at the end of a `ctx`-token context keeps in its
+/// compute buffer that grows with the context (#1410): the candidate mask (an F32 entry per
+/// block of `bs` positions per token, live from the candidate layer to the last masked one)
+/// and one chunk of scores ([`ops::score_chunks`]). `nc`: the most compressed positions a score row
+/// covers (the context at the smallest ratio of an index source, padded).
+pub(crate) fn step_context_bytes(nc: usize, tokens: usize, cand_block: Option<usize>) -> usize {
+    if nc == 0 || tokens == 0 {
+        return 0;
+    }
+    let cand = cand_block.map_or(0, |bs| nc.div_ceil(bs) * tokens * 4);
+    cand + score_chunk_bound(nc, tokens)
+}
+
+/// A bound on one score chunk's bytes ([`ops::score_chunks`]) that never falls as `nc` grows, so
+/// the KV fit's search for the largest context (which assumes every smaller one fits) holds: the
+/// group's scores while they fit [`ops::SCORE_CHUNK_BYTES`], then that cap, then the fewest-query
+/// chunk once that is bigger. The chunk itself drops each time `score_chunk_queries` steps down by
+/// a query tile (#1410 review: ~74 MiB from 209,664 to 209,920 positions); the bound does not.
+pub(crate) fn score_chunk_bound(nc: usize, tokens: usize) -> usize {
+    let cap = ops::SCORE_CHUNK_BYTES.max(nc * ops::SCORE_CHUNK_MIN * 4);
+    (nc * tokens * 4).min(cap)
+}
 
 /// Engram: the hashed n-gram lookups of a few layers.
 #[derive(Debug, Clone, PartialEq)]
@@ -96,6 +120,25 @@ impl EngramParams {
     pub fn width(&self) -> i64 {
         self.cols() as i64 * self.dim
     }
+}
+
+static EXPERT_MV: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether graphs built from now on run the routed experts of steps of up to
+/// [`expert_mv::max_tokens`] tokens (decode, small verify steps) through Legion's expert matvec
+/// when every expert is in GPU memory (`legion serve --ds41-expert-mv`, #1408): each chosen
+/// expert streamed once, gate and up in one launch with the clamped SwiGLU, the down matvec,
+/// then the router-weighted sum; under tensor parallelism over machines the other ranks'
+/// experts are skipped ([`expert_mv::Share`]). Instead of the fused op's GEMM tiles, which take
+/// ~4x the experts' bytes' time in a GB10 decode step. The matvec sums Q8_1-quantized
+/// activations as ggml's mmvq does (as llama.cpp's decode does), the fused op F16 ones in
+/// tiles, so greedy output differs from the default: off by default.
+pub fn set_expert_mv(on: bool) {
+    EXPERT_MV.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn expert_mv_on() -> bool {
+    EXPERT_MV.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The DeepSeek-V4.1-Flash hyperparameters beyond [`Hparams`].
@@ -320,14 +363,20 @@ pub(crate) fn hparams(g: &GgufFile) -> Result<Hparams, ModelError> {
         Rope::plain(n_rot, cbase)
     };
 
-    let engram = if flag("engram.present", false) {
-        let layers = layer_list(&["engram.layer_ids"])?;
+    // The older files' keys, or llama.cpp's PLE layout's (the tensors of which
+    // `crate::gguf` opens under the older names).
+    let un = |names: &[&str]| -> Result<u64, ModelError> {
+        let k = find(names).ok_or_else(|| ModelError::Metadata(key(names[0])))?;
+        g.get_u64(&k).ok_or(ModelError::Metadata(k))
+    };
+    let engram = if flag("engram.present", false) || g.get(&key("ple.layers")).is_some() {
+        let layers = layer_list(&["engram.layer_ids", "ple.layers"])?;
         let mut e = EngramParams {
             layers: layers.clone(),
-            ngram: u("engram_max_ngram_size")? as usize,
-            heads: u("engram_n_heads")? as usize,
-            dim: u("engram_head_dim")? as i64,
-            pad: u("engram_pad_token_id")? as u32,
+            ngram: un(&["engram_max_ngram_size", "ple.ngram_size"])? as usize,
+            heads: un(&["engram_n_heads", "ple.heads_per_ngram"])? as usize,
+            dim: un(&["engram_head_dim", "embedding_length_per_layer_input"])? as i64,
+            pad: un(&["engram_pad_token_id", "engram.pad_token_id"])? as u32,
             tables: Vec::new(),
         };
         if e.ngram < 2 || e.heads == 0 || layers.is_empty() || layers.iter().any(|&l| l >= n_layer)
@@ -548,6 +597,20 @@ impl Ds41Params {
 }
 
 impl Arch for Ds41Params {
+    /// The candidate mask and one score chunk at the context's end ([`step_context_bytes`]).
+    fn step_context_bytes(&self, _hp: &Hparams, ctx: usize, tokens: usize) -> usize {
+        let ratio = (self.index_source.iter().zip(&self.ratios))
+            .filter(|&(&ix, &r)| ix && r > 0)
+            .map(|(_, &r)| r)
+            .min();
+        let Some(ratio) = ratio else {
+            return 0;
+        };
+        // As `group_pools` pads a step's positions; one more for a verify step's drafts.
+        let nc = (ctx + 1).div_ceil(SCORE_PAD) * SCORE_PAD / ratio;
+        step_context_bytes(nc, tokens, self.candidates.map(|c| c.1))
+    }
+
     fn name(&self) -> &'static str {
         ARCH
     }
@@ -558,6 +621,10 @@ impl Arch for Ds41Params {
 
     fn same(&self, other: &dyn Arch) -> bool {
         same_as(self, other)
+    }
+
+    fn control_vectors(&self) -> bool {
+        true
     }
 
     fn is_recurrent(&self, _hp: &Hparams, _il: usize) -> bool {
@@ -681,12 +748,7 @@ impl Arch for Ds41Params {
         capture: &[usize],
         layers: Range<usize>,
     ) -> Result<(Tensor<'a>, Vec<(usize, Tensor<'a>)>), ModelError> {
-        if !capture.is_empty() {
-            return Err(ModelError::Unsupported(format!(
-                "hidden-state captures {capture:?} of DeepSeek-V4.1-Flash"
-            )));
-        }
-        Ok((m.ds41_layers(pass, x, layers)?, Vec::new()))
+        m.ds41_layers(pass, x, layers, capture)
     }
 
     /// The last layer ends in the collapsed streams, normed, at the output rows.
@@ -704,8 +766,10 @@ impl Arch for Ds41Params {
         Ok(Some((logits, glm_ops::argmax(ctx, logits))))
     }
 
+    /// A DSpark drafter of its own kind reads the stream means of its target layers
+    /// ([`crate::spec::dspark_ds41`], #1408).
     fn external_drafters(&self) -> bool {
-        false
+        true
     }
 
     /// The head's [`glm_ops::argmax`] takes the first of the largest (#695).
@@ -890,7 +954,8 @@ impl Hash<'_> {
 struct Shared<'a> {
     kv_written: Vec<Option<Tensor<'a>>>,
     sel: Vec<Option<Tensor<'a>>>,
-    cand: Vec<Option<Tensor<'a>>>,
+    /// Per group: the candidate mask of each of its score chunks ([`ops::score_chunks`]).
+    cand: Vec<Option<Vec<Tensor<'a>>>>,
 }
 
 impl Model {
@@ -950,12 +1015,17 @@ impl Model {
     }
 
     /// The layers over the streams `x` (`[n_embd · hc, n]`); ends in the head's input.
+    /// Also returns the mean of the output streams of each layer in `capture`, every row
+    /// ([`glm_ops::stream_mean`], not normed: llama.cpp's `build_hc_mean` of the next layer's
+    /// input, a DFlash drafter's taps), the way GLM-5.3-Flash gives them (#1382).
+    #[allow(clippy::type_complexity)]
     fn ds41_layers<'a>(
         &'a self,
         pass: &Pass<'a>,
         x: Tensor<'a>,
         layers: Range<usize>,
-    ) -> Result<Tensor<'a>, ModelError> {
+        capture: &[usize],
+    ) -> Result<(Tensor<'a>, Vec<(usize, Tensor<'a>)>), ModelError> {
         let (ctx, tap) = (pass.ctx, &pass.tap);
         let p = self.ds41();
         let hp = &self.hp;
@@ -979,6 +1049,7 @@ impl Model {
         let mut res = ctx.reshape_3d(x, hp.n_embd, p.hc, pass.n);
         // The first attention reads stream 0 alone.
         let mut mix: Option<Tensor<'a>> = None;
+        let mut taps = Vec::with_capacity(capture.len());
         for il in layers {
             if let Some(li) = p
                 .engram
@@ -992,8 +1063,11 @@ impl Model {
             let h = ops::collapse(ctx, res, mix, None);
             let h = self.ds41_rms(ctx, il, "attn_norm.weight", h)?;
             tap.tap("attn_norm", il, h);
-            let out = self.ds41_attn(pass, il, h, &mut st)?;
+            // Under tensor parallelism over machines this rank's heads' share, summed
+            // ([`crate::tp_net::shard::deepseek41`]); `out` itself without.
+            let out = self.tp_sum(ctx, self.ds41_attn(pass, il, h, &mut st)?);
             tap.tap("attn_out", il, out);
+            let out = pass.sublayer_out(self, il, "attn", out);
             res = glm_ops::hc_post(ctx, out, None, res, &am);
 
             let fm = self.ds41_hc(ctx, il, "ffn", res)?;
@@ -1002,16 +1076,38 @@ impl Model {
             tap.tap("ffn_norm", il, h);
             let moe = self.ds41_moe(pass, il, h)?;
             tap.tap("ffn_moe_out", il, moe);
-            let sh = self.ds41_shexp(ctx, il, h)?;
-            tap.tap("ffn_shexp", il, sh);
-            res = glm_ops::hc_post(ctx, moe, Some(sh), res, &fm);
+            if self.tp_on() {
+                // This rank's experts' pairs, and the shared expert on the rank that holds it
+                // (rank 0): one sum of both.
+                let ffn = match self.lw(il, "ffn_gate_shexp.weight") {
+                    Ok(_) => ctx.add(moe, self.ds41_shexp(ctx, il, h)?),
+                    Err(_) => moe,
+                };
+                let ffn = pass.sublayer_out(self, il, "ffn", self.tp_sum(ctx, ffn));
+                res = glm_ops::hc_post(ctx, ffn, None, res, &fm);
+            } else {
+                let sh = self.ds41_shexp(ctx, il, h)?;
+                tap.tap("ffn_shexp", il, sh);
+                res = if pass.steers(self, il) || tap.last.is_some() {
+                    let ffn = pass.sublayer_out(self, il, "ffn", ctx.add(moe, sh));
+                    glm_ops::hc_post(ctx, ffn, None, res, &fm)
+                } else {
+                    glm_ops::hc_post(ctx, moe, Some(sh), res, &fm)
+                };
+            }
             tap.tap("l_out", il, res);
+            if tap.last.is_some() {
+                tap.streams(il, res);
+            }
+            if capture.contains(&il) {
+                taps.push((il, glm_ops::stream_mean(ctx, res)));
+            }
             mix = Some(fm.pre);
         }
         let x = ops::collapse(ctx, res, mix, pass.out_rows);
         let x = glm_ops::rms_norm(ctx, x, Some(self.w("output_norm.weight")?), hp.rms_eps);
         tap.tap("result_norm", 0, x);
-        Ok(x)
+        Ok((x, taps))
     }
 
     /// Engram `li` (layer `il`) over the streams `res`.
@@ -1246,44 +1342,98 @@ impl Model {
             1.0 / ((di * ih) as f32).sqrt(),
             None,
         );
+        let cand_of = p.candidates.filter(|c| c.0 == il).map(|c| (c.1, c.2));
         for (gi, (off, sh)) in pass.groups().enumerate() {
             let ng = sh.tokens() as i64;
             let nc = (sh.n_pool / r) as i64;
             let pos = ctx.view_2d(pass.pos, [ng, 1], ng as usize * es, off as usize * es);
             let qnb = iq.nb();
             let qg = ctx.view_3d(iq, [di, ih, ng], [qnb[1], qnb[2]], off as usize * qnb[2]);
-            let mask = if p.masked(il) {
-                Some(st.cand[gi].expect("the candidate source ran first"))
+            let masks = if p.masked(il) {
+                let (_, bs, _) = p.candidates.expect("masked layers have candidates");
+                let m = st.cand[gi].clone();
+                Some((m.expect("the candidate source ran first"), bs))
             } else {
                 None
             };
-            let score = ops::index_scores(
+            let chunks = ops::score_chunks(sh.n_seqs, sh.n_tok, nc as usize);
+            let picks = ops::index_select(
                 ctx,
-                qg,
-                cols(ctx, w, off, ng),
-                kcache,
-                tables[gi],
-                pos,
-                mask,
-                sh.n_tok as i64,
-                r,
-                2 * d,
-                nc,
-                written,
+                &chunks,
+                ops::IndexIn {
+                    iq: qg,
+                    w: cols(ctx, w, off, ng),
+                    kcache,
+                    table: tables[gi],
+                    pos,
+                    ratio: r,
+                    koff: 2 * d,
+                    nc,
+                    after: written,
+                },
+                masks.as_ref().map(|(m, bs)| (&m[..], *bs)),
+                cand_of,
+                p.top_k.min(nc as usize),
             );
-            tap.tap("index_score", il, score);
-            if let Some((c, bs, tb)) = p.candidates
-                && c == il
-            {
-                let cand = ops::cand_mask(ctx, score, pos, r, bs, tb);
-                tap.tap("cand", il, cand);
-                st.cand[gi] = Some(cand);
+            if let Some(score) = picks.score {
+                tap.tap("index_score", il, score);
             }
-            let sel = ops::topk(ctx, score, p.top_k.min(nc as usize));
-            tap.tap("sel", il, sel);
-            st.sel[gi] = Some(sel);
+            if cand_of.is_some() {
+                if let [c] = picks.cands[..] {
+                    tap.tap("cand", il, c);
+                }
+                st.cand[gi] = Some(picks.cands.clone());
+            }
+            {
+                let mut g = pass.graph.borrow_mut();
+                for &t in &picks.order {
+                    g.expand(t);
+                }
+            }
+            tap.tap("sel", il, picks.sel);
+            st.sel[gi] = Some(picks.sel);
         }
         Ok(())
+    }
+
+    /// A small step's routed experts `[up, gate, down]` (all in GPU memory) through Legion's
+    /// expert matvec ([`set_expert_mv`]): the per-expert outputs, F32 `[n_embd, n_used, n]`,
+    /// the SwiGLU clamped at `limit`; under tensor parallelism over machines the other ranks'
+    /// experts' rows 0 ([`Model::tp_ep_share`]). `None` where the matvec does not take the step
+    /// or the weights (the caller runs the fused op).
+    fn ds41_expert_mv<'a>(
+        &'a self,
+        ctx: &'a Context,
+        il: usize,
+        [up, gate, down]: [Tensor<'a>; 3],
+        x: Tensor<'a>,
+        ids: Tensor<'a>,
+        limit: f32,
+    ) -> Option<Tensor<'a>> {
+        let n = x.ne()[1];
+        let max = expert_mv::max_tokens();
+        if n > max || !x.is_contiguous() || !ids.is_contiguous() {
+            return None;
+        }
+        let x = ctx.reshape_3d(x, x.ne()[0], 1, n);
+        let share = self.tp_ep_share(il, up).unwrap_or(expert_mv::Share {
+            first: 0,
+            map: None,
+        });
+        if !expert_mv::glu_fits_ds41_up_to(gate, up, x, ids, max) {
+            return None;
+        }
+        // The down op's input: the SwiGLU rows of each pair, `[n_ff, n_used, n]`.
+        let act_shape = Context::new(1, 0);
+        let act = act_shape.new_tensor(types::F32, &[gate.ne()[1], ids.ne()[0], n]);
+        if !expert_mv::fits_ds41_up_to(down, act, ids, max)
+            || down.ne()[0] != gate.ne()[1]
+            || down.ne()[2] != gate.ne()[2]
+        {
+            return None;
+        }
+        let act = expert_mv::glu_share_clamped(ctx, gate, up, x, ids, share, limit);
+        Some(expert_mv::mul_mat_id_share(ctx, down, act, ids, share))
     }
 
     /// The shared expert of layer `il`.
@@ -1325,6 +1475,7 @@ impl Model {
             gate,
             down,
             table: None,
+            scale: None,
         };
         let unsupported = |w: [Tensor<'a>; 3]| {
             Err(ModelError::Unsupported(format!(
@@ -1367,15 +1518,26 @@ impl Model {
         }
         let lw = |s: &str| self.lw(il, &format!("ffn_{s}_exps.weight"));
         let experts = [lw("up")?, lw("gate")?, lw("down")?];
+        if expert_mv_on()
+            && let Some(y) = self.ds41_expert_mv(ctx, il, experts, x, ids, limit)
+        {
+            return Ok(glm_ops::weighted_sum(ctx, y, w));
+        }
         if !moe_ffn::supported_glm(&refs(experts)) {
             return unsupported(experts);
         }
+        // Under tensor parallelism over machines this rank holds a share of the experts
+        // ([`crate::tp_net::shard::deepseek41`]): the others' pairs are skipped.
+        let table = self.tp_ep_table(il, experts[0]);
         Ok(moe_ffn::moe_ffn_clamped(
             ctx,
             x,
             ids,
             w,
-            refs(experts),
+            moe_ffn::ExpertRefs {
+                table,
+                ..refs(experts)
+            },
             pair,
             limit,
         ))

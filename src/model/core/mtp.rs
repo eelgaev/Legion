@@ -85,7 +85,16 @@ impl Model {
         place: impl Fn(&TensorInfo) -> BufferType,
     ) -> Result<(), ModelError> {
         self.hp.arch = self.hp.arch.mtp_head(&self.hp, gguf)?;
-        self.mtp = Some(Weights::load(gguf, place)?);
+        // Copies of the target's own tensors the head reads from the target: not loaded.
+        let skip: Vec<String> = (self.hp.arch.mtp_head_skips().iter())
+            .filter(|name| self.weights.get(name).is_some())
+            .map(|name| name.to_string())
+            .collect();
+        let opts = crate::load_io::Options {
+            skip: &skip,
+            ..crate::load_io::Options::configured()
+        };
+        self.mtp = Some(Weights::load_with(gguf, place, &opts)?);
         self.joined = Default::default();
         self.router_bf16 = Default::default();
         if !self.has_mtp() {

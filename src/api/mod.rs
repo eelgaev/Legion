@@ -20,6 +20,15 @@ impl OneOrMany {
     }
 }
 
+/// A request's `control_vector` (not in any vendor's API): on, off, or how strongly the server's
+/// control vector (`--control-vector`) steers the reply, as a factor of its own scale.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(untagged)]
+pub enum ControlVector {
+    On(bool),
+    Scale(f32),
+}
+
 /// Unix time in seconds.
 pub fn unix_now() -> u64 {
     std::time::SystemTime::now()

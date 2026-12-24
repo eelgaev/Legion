@@ -121,6 +121,37 @@ impl GgufFile {
         })
     }
 
+    /// Replaces the tensors named in `changed` by ones of their info (type and size) made by their
+    /// recipe, in memory: the file stays as it is. Every other tensor and the metadata stay.
+    pub fn replace_tensors(&mut self, changed: Vec<(TensorInfo, Recipe)>) -> Result<(), GgufError> {
+        if self.synth.is_none() {
+            let tensors = self.tensors();
+            self.synth = Some(Box::new(Synthetic {
+                files: self.shard_paths().map(|p| p.to_path_buf()).collect(),
+                by_name: (tensors.iter().enumerate())
+                    .map(|(i, t)| (t.name.clone(), i))
+                    .collect(),
+                tensors,
+                recipes: HashMap::new(),
+                stacks: HashMap::new(),
+                checkpoint: None,
+            }));
+        }
+        let s = self.synth.as_mut().expect("made above");
+        for (info, recipe) in changed {
+            let Some(&i) = s.by_name.get(&info.name) else {
+                return Err(GgufError::Unsupported(
+                    info.name,
+                    "a changed tensor that is not in the model",
+                ));
+            };
+            s.stacks.remove(&info.name);
+            s.recipes.insert(info.name.clone(), recipe);
+            s.tensors[i] = info;
+        }
+        Ok(())
+    }
+
     /// Records the safetensors checkpoint this synthetic model's recipes read through.
     pub fn set_checkpoint(&mut self, checkpoint: Option<Arc<Checkpoint>>) {
         if let Some(s) = self.synth.as_mut() {
@@ -138,19 +169,17 @@ impl GgufFile {
     /// elsewhere (host tensors pointed into a file mapping) stay; anything read later comes
     /// from the file again, so the bytes are the same.
     pub fn release_page_cache(&self) {
-        use std::os::fd::AsRawFd;
-        if let Some(c) = self.synth.as_ref().and_then(|s| s.checkpoint.as_ref()) {
-            c.release_pages();
-        }
-        for p in self.shard_paths() {
-            if let Ok(f) = std::fs::File::open(p) {
-                let _ = nix::fcntl::posix_fadvise(
-                    f.as_raw_fd(),
-                    0,
-                    0,
-                    nix::fcntl::PosixFadviseAdvice::POSIX_FADV_DONTNEED,
-                );
-            }
+        self.file_cache().release();
+    }
+
+    /// The model's files, for [`FileCache::release`] from another thread.
+    pub fn file_cache(&self) -> FileCache {
+        FileCache {
+            checkpoint: self.checkpoint(),
+            paths: self
+                .shard_paths()
+                .map(std::path::Path::to_path_buf)
+                .collect(),
         }
     }
 
@@ -175,5 +204,31 @@ impl GgufFile {
     /// Whether this model was synthesized (e.g. from a safetensors checkpoint).
     pub fn is_synthetic(&self) -> bool {
         self.synth.is_some()
+    }
+}
+
+/// A model's files as [`GgufFile::release_page_cache`] drops them.
+pub struct FileCache {
+    checkpoint: Option<Arc<Checkpoint>>,
+    paths: Vec<std::path::PathBuf>,
+}
+
+impl FileCache {
+    /// See [`GgufFile::release_page_cache`].
+    pub fn release(&self) {
+        use std::os::fd::AsRawFd;
+        if let Some(c) = &self.checkpoint {
+            c.release_pages();
+        }
+        for p in &self.paths {
+            if let Ok(f) = std::fs::File::open(p) {
+                let _ = nix::fcntl::posix_fadvise(
+                    f.as_raw_fd(),
+                    0,
+                    0,
+                    nix::fcntl::PosixFadviseAdvice::POSIX_FADV_DONTNEED,
+                );
+            }
+        }
     }
 }

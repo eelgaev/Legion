@@ -42,7 +42,8 @@ end up running the code: the sm70 kernels also run on newer GPUs when the dispat
 
 The other files have no architecture-specific code (`fused.cu`, `dflash_draft.cu`, `expert_mv/` (split by weight type into its own translation units, #955),
 `dequant.cu`, `shim.cu`, `gdn_scan.cu`) or one family only (`nvfp4_mm/` (split into the GEMM,
-mv and grouped-mv parts by tile width, #955), `gdn_mma.cu`, sm_80+), and stay whole. `gdn_mma.cu` is Legion's port of ggml-cuda's chunked gated delta rule
+mv and grouped-mv parts by tile width, #955; on compute capability 7.x `dispatch.cu` hands every
+launch to `sm70.cu`'s WMMA and SIMT kernels instead, #1405), `gdn_mma.cu`, sm_80+), and stay whole. `gdn_mma.cu` is Legion's port of ggml-cuda's chunked gated delta rule
 (`--gdn-mma`), kernels only and without any ggml-cuda header: `src/model/core/gdn_mma.rs`
 picks the schedule, gives the kernels their shared memory and launches them from the
 `legion_gdn_mma_kernels` table. `gdn_scan.cu` is plain SIMT code that the Rust side picks on 7.x GPUs only (ggml's bits
@@ -65,6 +66,17 @@ ggml's tile loaders from `mmq.cuh`, launched from the `legion_tu_mmq_kernels` ta
 kernels only, launched from the `legion_q40_mm_kernels` table, without any ggml-cuda header: its
 quantization is plain SIMT code, its matmul body (cp.async and int8 `mma.sync`) is compiled for
 sm_80+ and traps elsewhere.
+
+`cvec.cu` (control vectors, `src/model/core/cvec.rs`, #1435) is plain SIMT code for every target,
+kernels only, launched from Rust.
+
+`whole_experts.cu` (`--tp-prefill experts`, `src/model/core/whole_experts.rs`, #1465) is plain SIMT
+code for every target, kernels only, launched from Rust; it includes ggml-cuda's `dequantize.cuh`.
+
+`mmq_few.cu` (`--expert-mmq-few`, `src/model/core/mmq_few.rs`, #1414) is a port of llama.cpp's
+few-row MMQ for MUL_MAT_ID (ggml-org/llama.cpp#31533, #32065, #34768; MIT): MXFP4, Q8_0 and Q4_K
+experts at 2-24 tokens on `cp.async` and int8 `mma.sync.m16n8k32`, compiled for sm_80+ (older
+targets get a trap, and the Rust side keeps V100s on ggml).
 
 `mmq_preq.cu` has no kernel: it is the one piece of C++ host code the owner allowed for #363,
 the glue that runs ggml-cuda's MMQ (`mul_mat_q_case`, which has no C API) on activations that

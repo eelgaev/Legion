@@ -67,7 +67,7 @@ pub fn takes_weight(w: Tensor<'_>) -> bool {
 
 /// Why [`takes_weight`] refuses the router's BF16 copy `w`; `None` where it takes it.
 pub fn weight_miss(w: Tensor<'_>) -> Option<&'static str> {
-    if !on() {
+    if !on() && !super::verify_inv::active() {
         Some("--legion-router is off")
     } else if !cfg!(feature = "cuda") {
         Some("not a CUDA build")

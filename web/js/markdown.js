@@ -1,8 +1,13 @@
 // Markdown for assistant messages, with no third-party code. `parse` turns text into a plain
 // object tree (pure, so node can test it without a DOM); the builder below turns that tree into
 // DOM nodes with createElement/textContent/setAttribute only. Model text is never parsed as
-// HTML, so raw HTML shows up as literal text and no sanitizer is needed. Links get an href only
+// HTML, so raw HTML shows up as literal text and no sanitizer is needed (SVG drawings go through
+// svg.js, which rebuilds them from an allowlist and shows them as images). Links get an href only
 // for http(s)/mailto, and images become plain links so the browser never fetches one.
+
+import { mermaidBlock } from "./mermaid.js";
+import { SVG_START, isSvgCode, rawSvg, svgBlock } from "./svg.js";
+import { highlightBlock } from "./syntax.js";
 
 const RENDER_INTERVAL_MS = 50;
 
@@ -171,7 +176,7 @@ export function parse(text) {
 
 const startsBlock = (lines, i) => {
   const l = lines[i];
-  return FENCE.test(l) || ATX.test(l) || HR.test(l) || QUOTE.test(l) || ITEM.test(l) || isTable(lines, i);
+  return FENCE.test(l) || ATX.test(l) || HR.test(l) || QUOTE.test(l) || ITEM.test(l) || SVG_START.test(l) || isTable(lines, i);
 };
 
 function parseBlocks(lines) {
@@ -181,6 +186,12 @@ function parseBlocks(lines) {
     const line = lines[i];
     if (BLANK.test(line)) {
       i++;
+      continue;
+    }
+    if (SVG_START.test(line)) {
+      const [svg, next] = rawSvg(lines, i); // raw <svg> lines: a drawing (svg.js)
+      blocks.push(svg);
+      i = next;
       continue;
     }
     let m;
@@ -194,7 +205,8 @@ function parseBlocks(lines) {
       const unclosed = i >= lines.length;
       i++; // the closing fence, or past the end
       if (unclosed) while (body.length && BLANK.test(body.at(-1))) body.pop();
-      blocks.push({ type: "code", lang: m[2].trim().split(/\s+/)[0], text: body.join("\n") });
+      const code = { type: "code", lang: m[2].trim().split(/\s+/)[0], text: body.join("\n") };
+      blocks.push(unclosed ? { ...code, open: true } : code); // open: still streaming
       continue;
     }
     if ((m = ATX.exec(line))) {
@@ -344,13 +356,17 @@ function blockNode(b) {
     case "code": {
       const code = make("code");
       code.textContent = b.text; // the code is text, never markup
-      return make("div", { class: "code-block" }, [
+      const node = make("div", { class: "code-block" }, [
         make("div", { class: "code-head" }, [
           make("span", {}, [textNode(b.lang || "text")]),
           make("button", { type: "button", class: "copy-code" }, [textNode("Copy")]),
         ]),
         make("pre", {}, [code]),
       ]);
+      const lang = b.lang.toLowerCase();
+      if (lang === "mermaid") return mermaidBlock(node, b.text, !!b.open);
+      if (isSvgCode(lang, b.text)) return svgBlock(node, b.text, !!b.open);
+      return highlightBlock(node, lang, b.text, !!b.open); // colours, if the user loads highlight.js
     }
     case "list": {
       const items = b.items.map((blocks) =>

@@ -3,14 +3,27 @@ on:
   push:
     branches: [main]
     # A main push that only touches docs (README rows, run docs) builds nothing new; skip it so the
-    # single self-hosted runner stays free for pull requests. Pull requests always run.
+    # single self-hosted runner stays free for pull requests.
     paths-ignore:
       - '**.md'
       - 'docs/**'
       - 'LICENSE'
       - 'THIRD-PARTY-NOTICES'
       - '.coderabbit.yaml'
+      - 'web/**'
+      - 'tests/web_*.test.mjs'
+      - 'benchmarks/**'
+  # Docs-only pull requests build nothing; web-only ones are frontend.yml's.
   pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'LICENSE'
+      - 'THIRD-PARTY-NOTICES'
+      - '.coderabbit.yaml'
+      - 'web/**'
+      - 'tests/web_*.test.mjs'
+      - 'benchmarks/**'
   workflow_dispatch:
 # A newer push to a pull request cancels its older run; pushes to main queue instead, so every
 # main commit gets its build.
@@ -21,6 +34,7 @@ permissions:
   contents: read
 jobs:
   kernel-traps:
+    name: kernel trap stubs ci
     # src/cuda/README.md's rule, checked without a compiler or a GPU: every arch-guarded kernel
     # body ends in `#else __trap();` (or NO_DEVICE_CODE), so a launch on a target without that
     # code stops with an error instead of leaving its output unwritten. Prints file:line of an
@@ -32,7 +46,7 @@ jobs:
       - name: arch-guarded kernel bodies trap elsewhere
         run: python3 scripts/check_kernel_traps.py
   build:
-    name: aarch64 CUDA 13 sm_121a (Spark-like)
+    name: aarch64 (GB10-like) CUDA13.0 ci
     # Self-hosted aarch64 box with the CUDA 13.0 toolkit and no GPU. Pull requests from forks
     # do not run here: a public repo must not run untrusted code on a self-hosted runner.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
@@ -44,6 +58,27 @@ jobs:
       - uses: actions/checkout@v5
       - name: ggml submodule
         run: git submodule update --init --depth 1 third_party/ggml
+      # sccache (installed on the runner) caches compiles by content. A fresh checkout gives every
+      # file a new mtime, so without it CMake rebuilds all of ggml's CUDA kernels on every run.
+      # RUSTC_WRAPPER covers the Rust crates and, through the cc crate, our own nvcc builds;
+      # the CMake launchers cover ggml. Skipped when the runner has no sccache.
+      - name: sccache
+        run: |
+          s=$(command -v sccache || ls "$HOME"/.cargo/bin/sccache /usr/local/bin/sccache 2>/dev/null | head -1 || true)
+          if [ -n "$s" ]; then
+            {
+              echo "RUSTC_WRAPPER=$s"
+              echo "CMAKE_C_COMPILER_LAUNCHER=$s"
+              echo "CMAKE_CXX_COMPILER_LAUNCHER=$s"
+              echo "CMAKE_CUDA_COMPILER_LAUNCHER=$s"
+              echo "SCCACHE_DIR=$HOME/.cache/sccache"
+              echo "SCCACHE_CACHE_SIZE=30G"
+            } >> "$GITHUB_ENV"
+            "$s" --start-server || true
+            "$s" --zero-stats || true
+          else
+            echo "no sccache on this runner"
+          fi
       # A smoke test of the CPU release build: serve a tiny random-weight Gemma 4 31B checkpoint
       # (the real model's layout at toy sizes, 66 MB, pinned revision, cached on the runner) and
       # ask for 16 tokens. The weights are random, so only loading, the chat template and
@@ -94,9 +129,10 @@ jobs:
           # CMake's compiler check). A bits/mathcalls.h ahead of glibc's declares glibc's two
           # under other names; device code keeps CUDA's. Not needed where glibc is older (the
           # GB10 boxes) or CUDA's header has the fix.
-          shim=$(mktemp -d)
-          trap 'rm -rf "$shim"' EXIT
-          mkdir "$shim/bits"
+          # A fixed path, not mktemp: the path is part of every nvcc command line, and sccache
+          # keys its cache on that line.
+          shim=$HOME/.cache/ci-glibc-c23-shim
+          mkdir -p "$shim/bits"
           {
             echo '#define rsqrt __glibc_c23_rsqrt'
             echo '#define rsqrtf __glibc_c23_rsqrtf'
@@ -109,7 +145,9 @@ jobs:
           } > "$shim/bits/mathcalls.h"
           export NVCC_PREPEND_FLAGS="-isystem $shim"
           cargo build --release --features cuda
+          [ -z "${RUSTC_WRAPPER:-}" ] || "$RUSTC_WRAPPER" --show-stats
   x86-cuda12-sm70:
+    name: x86_64 (V100 PCIe-like) CUDA12.4 ci
     # An x86 box with V100s (sm_70) on PCIe: CUDA 13 dropped sm_70, so such a build needs CUDA
     # 12.x. GitHub's hosted x86_64 runner in the CUDA 12.4.1 devel image (no GPU): compiles and
     # links the CUDA build for sm_70 only, never runs it.
@@ -121,12 +159,26 @@ jobs:
       CMAKE_CUDA_ARCHITECTURES: "70"
       LIBRARY_PATH: /usr/local/cuda/lib64/stubs
       DEBIAN_FRONTEND: noninteractive
+      # ccache keeps ggml's and our kernels' objects between runs in GitHub's cache (content
+      # hashed, so a fresh checkout's mtimes do not matter); same setup as the ppc64le job.
+      CCACHE_MAXSIZE: 4G
+      CCACHE_COMPILERCHECK: content
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      CMAKE_CUDA_COMPILER_LAUNCHER: ccache
     steps:
       - name: build tools
         run: |
           apt-get update
           apt-get install -y --no-install-recommends git ca-certificates curl cmake \
-            build-essential pkg-config clang libclang-dev
+            build-essential pkg-config clang libclang-dev ccache
+          echo "CCACHE_DIR=$RUNNER_TEMP/ccache" >> "$GITHUB_ENV"
+          # build.rs calls $NVCC for our kernels: put ccache in front of it too.
+          w="$RUNNER_TEMP/nvcc-ccache"
+          mkdir -p "$w"
+          printf '#!/bin/sh\nexec ccache /usr/local/cuda/bin/nvcc "$@"\n' > "$w/nvcc"
+          chmod +x "$w/nvcc"
+          echo "NVCC=$w/nvcc" >> "$GITHUB_ENV"
       - uses: actions/checkout@v5
       - name: ggml submodule
         run: |
@@ -136,7 +188,29 @@ jobs:
         run: |
           curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: ccache restore
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: x86-sm70-ccache-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: x86-sm70-ccache-
       - name: release build with --features cuda (sm_70)
         run: |
           export PATH=/usr/local/cuda/bin:$PATH
+          ccache --zero-stats
           cargo build --release --features cuda
+          ccache --show-stats
+      # The CUDA-only tests are never built by the other jobs, so without this a change of an API
+      # they use goes unseen. --release: the same profile as the build above, so build.rs and its
+      # kernels are not built a second time; only the Rust code is checked.
+      - name: every test target compiles with --features cuda
+        run: |
+          export PATH=/usr/local/cuda/bin:$PATH
+          cargo check --release --tests --features cuda
+      # Not on a cancelled run: that would save an empty or partial cache as the newest one.
+      - name: ccache save
+        if: success() || failure()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: x86-sm70-ccache-${{ github.run_id }}-${{ github.run_attempt }}

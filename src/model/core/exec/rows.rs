@@ -128,6 +128,17 @@ impl DeferredRows {
         self.pending = rest;
     }
 
+    /// The step ended after its first `run` micro-chunks (none after them started a copy).
+    pub(super) fn cut(&mut self, run: usize, hidden: &mut [Vec<(usize, Vec<f32>)>]) {
+        if run < self.tokens.len() {
+            self.join(None, hidden);
+            self.tokens.truncate(run);
+            if let Some(d) = &mut self.direct {
+                d.placed.truncate(run);
+            }
+        }
+    }
+
     /// Captured layer `layer`'s rows of every micro-chunk, one after another, taking them out
     /// of `hidden`: the vector the copies filled in place, completed with the rows that were
     /// not deferred. `None` when no copy went in place for the layer. Joins every copy first.
@@ -166,8 +177,8 @@ impl DeferredRows {
                 **r = Vec::new();
             }
             // SAFETY: every micro-chunk's place was written (in place, joined above, or just
-            // now), and the places tile the capacity.
-            unsafe { d.buf.set_len(d.buf.capacity()) };
+            // now), and the places tile the first `width * Σ tokens` floats of the capacity.
+            unsafe { d.buf.set_len(d.width * self.tokens.iter().sum::<usize>()) };
             return Some(d.buf);
         }
         // Rows of an unexpected size: one after another, in place or not.

@@ -1,6 +1,6 @@
 // Image attachments for vision models: paperclip button, paste and drag-and-drop.
-// The paperclip only shows while the selected model's /v1/models entry lists "vision" in
-// `capabilities`. Pending images appear as thumbnails above the textarea (max 16, each
+// The paperclip only shows while the selected model's /v1/models entry has
+// `capabilities.image_input.supported`. Pending images appear as thumbnails above the textarea (max 16, each
 // <= 20 MiB, png/jpeg/webp/gif); on send chat.js takes them as {mime, blob, dataUrl} items
 // and stores {mime, blob} on the message record (store.js), so stored bubbles keep them.
 // The pure helpers are tested by node --test tests/web_attach.test.mjs.
@@ -23,9 +23,10 @@ export function validateImage(file, pending) {
   return null;
 }
 
-// Whether a /v1/models entry (see GET /v1/models) accepts images.
+// Whether a /v1/models entry (see GET /v1/models) accepts images: Anthropic's
+// capabilities.image_input.supported.
 export function isVisionModel(model) {
-  return (model?.capabilities ?? []).includes("vision");
+  return model?.capabilities?.image_input?.supported === true;
 }
 
 // The user-message content for the API: one image_url part per {mime, dataUrl} item,

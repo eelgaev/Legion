@@ -9,6 +9,8 @@ one file, the MTP layer included).
 ## Legion, MTP
 
 ```sh
+hf download eelgaev/Qwen4-35B-A3B-MTP-1207 --local-dir Qwen4-35B-A3B-MTP-1207
+
 legion serve \
   --model Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf \
   --port 8090 \
@@ -16,10 +18,41 @@ legion serve \
   --max-seqs 16 \
   --ctx-size 131072 \
   --prefix-cache-states 0 \
-  --spec mtp
+  --spec mtp \
+  --spec-draft Qwen4-35B-A3B-MTP-1207 \
+  --spec-draft-vocab-list builtin --spec-draft-vocab-conv on --spec-pad-longest on --spec-chain-stop on
 ```
 
-Without drafting: the same without `--spec mtp`.
+Without drafting: skip the download and drop the last three lines (and the `\` after `--prefix-cache-states 0`).
+
+This file (made 2026-12-05) carries Qwen's first MTP head, whose drafts fall off after the third. Qwen's
+2026-12-07 update keeps going, so the command takes it with `--spec-draft` from a head-only checkpoint
+(`eelgaev/Qwen4-35B-A3B-MTP-1207`, the downloaded snapshot); a current RadixArk or Qwen snapshot or a Basalt pack
+works too, and the file's own MTP layer is then not loaded. The four drafting flags are opt-in (see the
+[NVFP4 page](qwen4-35b-a3b-nvfp4-1x.md#what-each-flag-does)). With the file's own head, drop `--spec-draft` and the
+flags, skip the download and end the command at `--spec mtp` (no trailing `\`).
+
+Head-to-head of the two heads (one Spark, 2026-12-19, the #1394 drafting study's harness: 256 tokens per prompt, median of 1-3 servers, so the cells differ a little from the README-suite table below), 1 user unless noted (tok/s):
+
+| | count / json | lru / ipv4 | cache / story | 3 chats | 4 / 16 users |
+|--|--|--|--|--|--|
+| `--spec mtp` (the file's head) | 99.5 / 80.4 | 74.3 / 82.1 | 69.1 / 61.3 | 72.1 / 76.3 / 71.5 | 138.0 / 257.1 |
+| **12-07 head + the four flags** | **186.6 / 135.0** | **104.6 / 129.5** | 83.4 / 70.7 | 80.2 / 108.7 / 96.9 | 141.8 / 266.6 |
+
+Prefill is the same (8K: 3,184 / 3,191 tok/s). At a fixed width (`--spec-fixed --spec-k 3 --spec-p-min 0`) the
+text is the same with either head.
+
+A smaller copy of the head: `legion st mtp-nvfp4 Qwen4-35B-A3B-MTP-1207 OUT_DIR` writes it with only the routed
+experts in NVFP4 (as RadixArk's NVFP4 checkpoint keeps the trunk's; everything else stays BF16), 0.56 GB instead of
+1.72, and the load reports 26.01 GiB of weights instead of 27.09. Give `--spec-draft OUT_DIR`. One Spark,
+2026-12-19, two servers each, with the four flags above:
+
+| `--spec-draft` | count / json | lru / ipv4 | cache / story | 3 chats | 4 users | 16 users |
+|--|--|--|--|--|--:|--:|
+| the BF16 head | 187.4 / 133.4 | 101.2 / 129.3 | 82.5 / 66.1 | 83.2 / 108.7 / 92.2 | 140.2 | 259.3 |
+| its NVFP4 copy | 190.5 / 129.6 | 100.3 / 128.9 | 83.6 / 71.1 | 81.7 / 109.6 / 87.3 | 143.5 | 266.1 |
+
+At the fixed width the text is the same with either (all 9 replies checked).
 
 ### Images
 
@@ -58,7 +91,15 @@ Both engines got the same requests: temperature 0, thinking off, OpenAI chat API
 - **Prefill:** a 2K warm-up, then one request each of 8,037, 32,001 and 119,729 tokens; prompt tokens over the time
   to the first token.
 
-Legion (2026-12-15, main `1e65d154`, the README rows; the mean of two servers each):
+Legion (2026-12-19, the README rows; main `a208bc59`, the mean of three servers each). MTP takes Qwen's 2026-12-07 head
+from the head-only checkpoint with the four drafting flags (the MTP command above):
+
+| | 3 chats | 4 users | 16 users | 8K | 32K | 123K | accepted length, 1 / 4 / 16 users |
+|--|--|--:|--:|--:|--:|--:|--|
+| no drafting | 56.7 / 56.8 / 57.1 | 119.4 | 225.2 | 3,288 | 3,163 | 3,085 | |
+| `--spec mtp --spec-draft` 12-07 head + the four flags | 67.2 / 124.8 / 79.0 | 149.9 | 298.1 | 3,256 | 3,130 | 3,067 | 1.9-5.0 / 1.7-2.0 / 1.9-2.1 |
+
+Legion (2026-12-15, main `1e65d154`, the mean of two servers each):
 
 | | 3 chats | 4 users | 16 users | 8K | 32K | 123K | accepted length, 1 / 4 / 16 users |
 |--|--|--:|--:|--:|--:|--:|--|
@@ -109,7 +150,9 @@ llama.cpp (2026-12-07, two servers each, the median): without drafting 52.2 (50.
 - `--max-seqs` (`16`): How many requests are decoded at once (continuous batching). Set to the highest concurrency the benchmark uses.
 - `--ctx-size` (`131072`): Maximum tokens per sequence (prompt plus output). The KV cache is shared, so short requests do not reserve it.
 - `--prefix-cache-states` (`0`): Saved recurrent states for prefix caching; `0` turns prefix caching off. Measurement only, so repeated benchmark prompts are not answered from the cache. Drop it for normal use.
-- `--spec` (`mtp`): Speculative decoding with the model's own multi-token-prediction layer, read from the same file. The draft depth follows the measured step times. Every draft is verified by the full model.
+- `--spec` (`mtp`): Speculative decoding with a multi-token-prediction head. The draft depth follows the measured step times. Every draft is verified by the full model.
+- `--spec-draft` (`Qwen4-35B-A3B-MTP-1207`): where the MTP head comes from: Qwen's 2026-12-07 head from a head-only checkpoint (BF16, Apache-2.0) instead of the file's own first head, which is then not loaded.
+- `--spec-draft-vocab-list builtin`, `--spec-draft-vocab-conv on`, `--spec-pad-longest on`, `--spec-chain-stop on`: the four drafting flags, opt-in; see the [NVFP4 page](qwen4-35b-a3b-nvfp4-1x.md#what-each-flag-does).
 - `--mmproj` (`mmproj-Qwen4-35B-A3B-BF16.gguf`, opt-in above): The vision projector (`qwen3vl_merger`), so requests may carry images. Loading it does not change text-only requests.
 
 ## Optional

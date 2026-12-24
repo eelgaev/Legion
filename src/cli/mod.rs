@@ -1,10 +1,12 @@
 //! The `legion` command line. One file per subcommand; flags for a server feature go in
 //! `serve.rs` as their own `#[command(flatten)]` group or as fields of `ServerArgs`.
 
+mod activations;
 mod bench;
 mod chat;
 mod comm_bench;
 mod completions;
+mod control_vector;
 mod cpu_bench;
 mod dense_mv_bench;
 mod ep_place;
@@ -15,6 +17,7 @@ mod fp8_sliced_bench;
 mod gdn_bench;
 mod gguf;
 mod hc_down_bench;
+mod hc_fp8_bench;
 mod hc_lazy_bench;
 mod hc_mix_bench;
 mod hc_mv1_check;
@@ -27,15 +30,18 @@ mod lin_bench;
 mod logging;
 mod mla_bench;
 mod mmid_group_bench;
+mod mmq_few_bench;
 mod mmq_ids_bench;
 mod model_path;
 mod nvfp4_a4_bench;
+mod nvfp4_check;
 mod nvfp4_gemm_bench;
 mod nvfp4_mv_bench;
 mod nvfp4_mvq_bench;
 mod nvfp4_once_bench;
 mod paged_qm_bench;
 mod paged_split_bench;
+mod pair_sum_bench;
 mod q4k_head_bench;
 mod q4k_mv_bench;
 mod q8_group_check;
@@ -45,11 +51,13 @@ mod q8_mv_bench;
 mod q_small_m_bench;
 mod qsa_bench;
 mod report;
+mod router_tf32_bench;
 mod run;
 mod serve;
 mod ssd_replay;
 mod st;
 mod statusline;
+mod template_caps;
 mod tokenize;
 mod top;
 mod version;
@@ -90,7 +98,12 @@ enum Command {
     Top(top::TopArgs),
     /// Generate once from a local GGUF and print the result, without a server.
     Run(Box<run::RunArgs>),
-    /// Benchmark a server: TTFT, inter-token latency and throughput per concurrency level.
+    /// Measure how fast a running server answers: speed and waiting times for 1 to many users.
+    #[command(
+        long_about = bench::help::ABOUT,
+        after_help = bench::help::SHORT,
+        after_long_help = bench::help::LONG
+    )]
     Bench(bench::BenchArgs),
     /// Interactive terminal chat against an OpenAI-compatible server.
     Chat(chat::ChatArgs),
@@ -104,11 +117,18 @@ enum Command {
     Info(info::InfoArgs),
     /// Show a model's token ids and pieces for some text (tokenizer only, no weights).
     Tokenize(tokenize::TokenizeArgs),
+    /// Show what a model's chat template can do, as the server publishes it (headers only, no
+    /// tensor data, no GPU).
+    TemplateCaps(template_caps::TemplateCapsArgs),
     /// Print a shell completion script to stdout.
     Completions(completions::CompletionsArgs),
     /// Build a --tp-moe-ep-place expert placement from router choices that `serve
     /// --moe-route-record` wrote, and report the max-over-ranks expert count per layer.
     EpPlace(ep_place::EpPlaceArgs),
+    /// Record what each layer writes to the residual stream at the end of a list of prompts
+    /// (development).
+    #[command(hide = true)]
+    Activations(activations::ActivationsArgs),
     /// Replay an SSD expert tier routing trace under several slot policies (development).
     #[command(hide = true)]
     SsdReplay(ssd_replay::SsdReplayArgs),
@@ -128,6 +148,9 @@ enum Command {
     /// Check and time the Q4_K / Q5_1 expert-grid op against ggml's MMQ (development).
     #[command(hide = true)]
     MmqIdsBench(mmq_ids_bench::MmqIdsBenchArgs),
+    /// Check and time the few-row MMQ expert op against ggml's mul_mat_id (development).
+    #[command(hide = true)]
+    MmqFewBench(mmq_few_bench::MmqFewBenchArgs),
     /// Check and time the grouped Q4_K / Q5_K / Q6_K prompt-step expert op against ggml's
     /// mul_mat_id (development).
     #[command(hide = true)]
@@ -138,6 +161,10 @@ enum Command {
     /// Check and time the NVFP4 prefill expert GEMM's tiles and stages (development).
     #[command(hide = true)]
     Nvfp4GemmBench(nvfp4_gemm_bench::Nvfp4GemmBenchArgs),
+    /// Check the NVFP4 matmul ops against a host reference of the decoded weights, and time
+    /// them (development).
+    #[command(hide = true)]
+    Nvfp4Check(nvfp4_check::Nvfp4CheckArgs),
     /// Check and time the dense W4A4 NVFP4 GEMM's TMA-fed tiles at prefill shapes
     /// (development).
     #[command(hide = true)]
@@ -160,6 +187,12 @@ enum Command {
     /// Check and time qwen4exp's hyper-connection mixer op in its kernel variants (development).
     #[command(hide = true)]
     HcMixBench(hc_mix_bench::HcMixBenchArgs),
+    /// Times --hc-fp8's mixer kernels against --hc-fp8-mma's on one GPU (#1467).
+    #[command(hide = true)]
+    HcFp8Bench(hc_fp8_bench::HcFp8BenchArgs),
+    /// Check and time the all-reduce of `--tp 2`'s two ranks between GPUs 0 and 1 (development).
+    #[command(hide = true)]
+    PairSumBench(pair_sum_bench::PairSumBenchArgs),
     /// Check and time qwen4exp's mixer down matmul with xn rebuilt from BF16 streams against
     /// the norm's BF16 xn and cuBLAS (development).
     #[command(hide = true)]
@@ -200,6 +233,10 @@ enum Command {
     /// argmax (development).
     #[command(hide = true)]
     HeadMmBench(head_mm_bench::HeadMmBenchArgs),
+    /// Check and time the F32 MoE router's prompt-step TF32 chain against ggml's cuBLAS matmul
+    /// (development).
+    #[command(hide = true)]
+    RouterTf32Bench(router_tf32_bench::RouterTf32BenchArgs),
     /// Compare the grouped Q8_0 matvec op's bits with ggml's `mul_mat` (development).
     #[command(hide = true)]
     Q8GroupCheck(q8_group_check::Q8GroupCheckArgs),
@@ -285,7 +322,10 @@ pub fn main() -> anyhow::Result<()> {
 
 async fn run(cli: Cli, numa: Option<legion::hw::numa_bind::Placement>) -> anyhow::Result<()> {
     let term = report::TermEnv::from_env();
-    if matches!(cli.command, Command::Run(_) | Command::Completions(_)) {
+    if matches!(
+        cli.command,
+        Command::Run(_) | Command::Completions(_) | Command::TemplateCaps(_)
+    ) {
         logging::init_stderr(
             cli.log_format,
             cli.color.use_color(std::io::stderr().is_terminal(), term),
@@ -307,17 +347,21 @@ async fn run(cli: Cli, numa: Option<legion::hw::numa_bind::Placement>) -> anyhow
         Command::St(cmd) => st::run(cmd),
         Command::Info(args) => info::run(args),
         Command::Tokenize(args) => tokenize::run(args),
+        Command::TemplateCaps(args) => template_caps::run(args),
         Command::Completions(args) => completions::run(args),
         Command::EpPlace(args) => ep_place::run(args),
+        Command::Activations(args) => activations::run(args),
         Command::SsdReplay(args) => ssd_replay::run(args),
         Command::CpuBench(args) => cpu_bench::run(args),
         Command::ExpertCpuProof(args) => expert_cpu_proof::run(args),
         Command::CommBench(args) => comm_bench::run(args),
         Command::ExpertMvPtxBench(args) => expert_mv_ptx_bench::run(args),
         Command::MmqIdsBench(args) => mmq_ids_bench::run(args),
+        Command::MmqFewBench(args) => mmq_few_bench::run(args),
         Command::MmidGroupBench(args) => mmid_group_bench::run(args),
         Command::Nvfp4MvBench(args) => nvfp4_mv_bench::run(args),
         Command::Nvfp4GemmBench(args) => nvfp4_gemm_bench::run(args),
+        Command::Nvfp4Check(args) => nvfp4_check::run(args),
         Command::Nvfp4A4Bench(args) => nvfp4_a4_bench::run(args),
         Command::GdnBench(args) => gdn_bench::run(args),
         Command::DenseMvBench(args) => dense_mv_bench::run(args),
@@ -325,7 +369,9 @@ async fn run(cli: Cli, numa: Option<legion::hw::numa_bind::Placement>) -> anyhow
         Command::QSmallMBench(args) => q_small_m_bench::run(args),
         Command::Q8HeadBench(args) => q8_head_bench::run(args),
         Command::HcMixBench(args) => hc_mix_bench::run(args),
+        Command::HcFp8Bench(args) => hc_fp8_bench::run(args),
         Command::HcDownBench(args) => hc_down_bench::run(args),
+        Command::PairSumBench(args) => pair_sum_bench::run(args),
         Command::I8MmBench(args) => i8_mm_bench::run(args),
         Command::HcUpMixBench(args) => hc_up_mix_bench::run(args),
         Command::HcLazyBench(args) => hc_lazy_bench::run(args),
@@ -336,6 +382,7 @@ async fn run(cli: Cli, numa: Option<legion::hw::numa_bind::Placement>) -> anyhow
         Command::Q4kHeadBench(args) => q4k_head_bench::run(args),
         Command::Q4kMvBench(args) => q4k_mv_bench::run(args),
         Command::HeadMmBench(args) => head_mm_bench::run(args),
+        Command::RouterTf32Bench(args) => router_tf32_bench::run(args),
         Command::Q8GroupCheck(args) => q8_group_check::run(args),
         Command::HcMv1Check(args) => hc_mv1_check::run(args),
         Command::Q8MmqCheck(args) => q8_mmq_check::run(args),

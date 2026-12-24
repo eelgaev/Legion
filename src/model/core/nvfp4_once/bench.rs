@@ -11,8 +11,8 @@
 //! on the GPU box).
 
 use super::{
-    Family, Hybrid, One, QK, TILES, Warp, force_family, force_iters, force_matmul_family,
-    force_one, force_own_plan, force_tile, mul_mat_id, swiglu_id,
+    Family, Hybrid, One, QK, Ring, TILES, Warp, force_family, force_iters, force_matmul_family,
+    force_one, force_own_plan, force_tile, mul_mat_id, rings, swiglu_id,
 };
 use crate::ggml::{Backend, ComputeAllocator, Context, Graph, Tensor, ffi, types};
 
@@ -334,8 +334,21 @@ fn family_name(f: Family) -> String {
         Family::Tiles => "tiles".to_string(),
         Family::Warp(w) => w.name(),
         Family::Hybrid(h) => h.name(),
+        Family::Ring(r) => r.name(),
     }
 }
+
+const fn ring(slot_kib: u32, ctas: u32) -> Family {
+    Family::Ring(Ring { slot_kib, ctas })
+}
+
+/// The (SwiGLU, down) ring pairs the bench times besides every ring on both ops (#1394).
+const BENCH_RING_PAIRS: [(Family, Family); 4] = [
+    (ring(32, 1), ring(16, 1)),
+    (ring(16, 1), ring(32, 1)),
+    (ring(8, 2), ring(16, 1)),
+    (ring(16, 1), ring(8, 2)),
+];
 
 /// The kernel families the bench times on both ops: the best of #836's warp kernels at 2-4
 /// tokens (one pair a pass, decoded once, 7 CTAs an SM) and at 5-8 (two pairs, 7 CTAs), and
@@ -424,6 +437,17 @@ fn variants(n_tok: usize, k: usize, m: usize) -> Vec<(String, Forced)> {
             .iter()
             .map(|&f| (family_name(f), families(Some(f), None))),
     );
+    v.extend(
+        rings()
+            .into_iter()
+            .map(|r| (r.name(), families(Some(Family::Ring(r)), None))),
+    );
+    v.extend(BENCH_RING_PAIRS.iter().map(|&(g, d)| {
+        (
+            format!("{}/{}", family_name(g), family_name(d)),
+            families(Some(g), Some(d)),
+        )
+    }));
     v.extend(BENCH_PAIRS.iter().map(|&(g, d)| {
         (
             format!("{}/{}", family_name(g), family_name(d)),

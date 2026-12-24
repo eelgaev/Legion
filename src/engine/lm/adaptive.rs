@@ -39,6 +39,12 @@ impl Seq<'_> {
         )
     }
 
+    /// Whether the sequence can draft up to `k` tokens now ([`Self::depth_cap`] leaves `k`).
+    pub(super) fn runs_depth(&self, k: usize, max_ctx: usize) -> bool {
+        let a = &self.active;
+        !a.constrained() && draft_cap(k, a.max_tokens, a.generated, max_ctx, self.n_past) == k
+    }
+
     /// The cap for depth `k` chosen for the whole batch ([`crate::spec::depth`]); grammar
     /// constrained sequences do not draft.
     pub(super) fn depth_cap(&mut self, k: usize, max_ctx: usize, depths: &mut StepDepth) -> usize {

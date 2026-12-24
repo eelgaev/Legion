@@ -1,6 +1,6 @@
 # Gemma 4 31B NVFP4 (RedHatAI): 2x DGX Spark (tensor parallel)
 
-[Back to the performance tables](../../../README.md#performance). How these runs were measured: [docs/run/README.md](../README.md).
+[Back to the performance tables](../../../README.md#performance). How these runs were measured: [docs/run/README.md](../README.md). Send in your own numbers: [two machines](../../bench.md#two-machines).
 
 `--model` is the downloaded snapshot of `RedHatAI/gemma-4-31B-it-NVFP4`, `--spec-draft` the downloaded snapshot of
 `RedHatAI/gemma-4-31B-it-speculator.dflash2` (both read as shipped), on each Spark. One process per Spark. Rank 0

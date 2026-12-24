@@ -8,7 +8,7 @@ bitwise, so the NVFP4 pack decodes at (close to) the UD pack's rate.
 Note on switch names: the record below was measured while the switches were environment
 variables. They are `legion serve` flags now: `LEGION_NVFP4_CACHE=1` is `--nvfp4-cache`,
 `LEGION_NVFP4_STAGE=1` is `--nvfp4-stage`, `LEGION_LEND_AUDIT=1|2` is `--lend-audit 1|2`
-(`LEGION_NVFP4_FUSED` belongs to the fused-GEMM line, not to this change).
+(`LEGION_NVFP4_FUSED=1`, now `--nvfp4-fused`, belongs to the fused-GEMM line, not to this change).
 
 Implementation notes (what the code survey added to the design):
 
@@ -482,7 +482,7 @@ appear to disagree about what `pp` means.
 **1. The gap was the arm, not the silicon.** `MoeKernel::Auto` gives UD the fused expert op on every
 CUDA step at or over `MOE_FUSED_MIN_TOKENS` (`src/model/core.rs:2065`), while a scaled (NVFP4) stack
 was turned away by `moe_ffn::supported` until the fused scale pool existed - so every NVFP4 number
-in this file up to now compared *unbatched* NVFP4 against *batched* UD. With `LEGION_NVFP4_FUSED=1`
+in this file up to now compared *unbatched* NVFP4 against *batched* UD. With `--nvfp4-fused`
 the same staged boot nearly doubles: 32K cold prefill 386 to 770 tok/s (+98 %), four concurrent 11.5K
 rows 4.78 to 9.20 aggregate tok/s (+90 %). At 32K that is **above** the UD reference of 710 tok/s
 (r5j, same lane, same fixture), so the Phase-2-replay conclusion - "staged NVFP4 moves fewer bytes
@@ -535,7 +535,7 @@ almost all prefill.
 
 **3. No new hazards**: zero error lines, `/health` 200, `Xid` 13 to 13, in both arms.
 
-**Adoption state.** `LEGION_NVFP4_CACHE=1 LEGION_NVFP4_STAGE=1 LEGION_NVFP4_FUSED=1` with
+**Adoption state.** `--nvfp4-cache --nvfp4-stage --nvfp4-fused` with
 `--prefill-keep-cache 0 --prefill-staging-reuse true`, on the NVFP4 checkpoint, is a candidate for a
 4-card paired A/B at the production shape - which needs a production window - and the checkpoint
 change UD -> NVFP4 still owes its own full chain run on the boot that would serve traffic. Two watch

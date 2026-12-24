@@ -809,3 +809,155 @@ fn row_map_param_is_off_without_a_map() {
     assert_eq!(crate::ggml::external_params(p)[P_PAD], 0);
     assert_eq!(crate::ggml::external_params(q)[P_PAD], 4);
 }
+
+/// DeepSeek-V4.1-Flash's down rows of 2304 values (#1408) are only 2-byte aligned in the IQ
+/// formats (IQ2_XS 666 bytes, IQ2_XXS 594): the IQ types' tiles of them are still whole 16-byte
+/// loads, and their dot products read 2 bytes at a time, so the launch guard takes them; a type
+/// whose dot products read 4-byte words (Q8_0, the K-quants) keeps the 4-byte rule.
+#[test]
+fn ds41_iq_rows_two_byte_aligned() {
+    assert_eq!(rows_per_cta(666, 1), 16);
+    assert_eq!(rows_per_cta(1000, 2), 8);
+    assert!(rows_ok(types::IQ2_XS, 666));
+    assert!(rows_ok(types::IQ2_XXS, 594));
+    assert!(rows_ok(types::IQ3_XXS, 882));
+    assert!(rows_ok(types::IQ1_S, 1000));
+    assert!(!rows_ok(types::Q8_0, 666));
+    assert!(!rows_ok(types::Q2_K, 666));
+    assert!(!rows_ok(types::IQ2_XS, 667));
+    let check = |o: &Operands| {
+        let mats = if o.w2.is_null() { 1 } else { 2 };
+        let r = rows_per_cta(o.w_nb[1], mats);
+        launch_check(o, r, mats * (r * o.w_nb[1]).next_multiple_of(16))
+    };
+    let iq2xs_down = |ty| {
+        let mut o = operands(0x1000, 0, 2304, 5120);
+        o.ty = ty;
+        o.w_nb = [74, 666, 666 * 5120, 666 * 5120 * 4];
+        o
+    };
+    check(&iq2xs_down(types::IQ2_XS)).unwrap();
+    let e = check(&iq2xs_down(types::Q8_0)).unwrap_err();
+    assert!(e.contains("stride"), "{e}");
+    assert!(ds41_type(types::IQ1_S) && ds41_type(types::IQ2_XS) && ds41_type(types::IQ2_S));
+    assert!(!maya_type(types::IQ1_S) && !maya_type(types::IQ2_XS));
+}
+
+/// Random blocks of an IQ format with every F16 scale (at the block's start) 0.01: any codes
+/// are valid.
+fn iq_blocks(bytes: usize, n_blocks: usize, seed: u64) -> Vec<u8> {
+    let mut r = seed | 1;
+    (0..bytes * n_blocks)
+        .map(|i| {
+            r ^= r << 13;
+            r ^= r >> 7;
+            r ^= r << 17;
+            if i % bytes < 2 {
+                [0x1f, 0x21][i % bytes]
+            } else {
+                r as u8
+            }
+        })
+        .collect()
+}
+
+/// DeepSeek-V4.1-Flash's path (#1408): IQ1_S gate/up and IQ2_XS down, the SwiGLU clamped, over
+/// two ranks' shares of the experts ([`glu_share_clamped`], [`mul_mat_id_share`]). Each pair's
+/// rows are the whole stack's (through [`glu_tiered_clamped`] and [`mul_mat_id`]) on the rank
+/// that holds its expert, bit for bit, and 0 on the other; and the clamp is applied.
+#[test]
+fn cpu_ds41_shares_clamped() {
+    let (k, n_ff, n_expert, n_used, n_tok) = (512usize, 256usize, 6usize, 3usize, 2usize);
+    let (gq, uq) = (
+        iq_blocks(50, k / 256 * n_ff * n_expert, 3),
+        iq_blocks(50, k / 256 * n_ff * n_expert, 5),
+    );
+    let dq = iq_blocks(74, n_ff / 256 * k * n_expert, 7);
+    let xs: Vec<f32> = (0..k * n_tok)
+        .map(|i| ((i * 13 % 29) as f32 - 14.0) / 0.73)
+        .collect();
+    let ids = [5i32, 0, 2, 1, 4, 3];
+    let limit = 0.5f32;
+    let run = |which: &[usize], share: bool, limit: f32| {
+        let mut b = Backend::cpu().unwrap();
+        b.set_threads(2);
+        let n = which.len();
+        let slice = |q: &[u8]| {
+            let per = q.len() / n_expert;
+            which
+                .iter()
+                .flat_map(|&e| &q[e * per..][..per])
+                .copied()
+                .collect::<Vec<u8>>()
+        };
+        let weights = Context::new(3, 0);
+        let g = weights.new_tensor(types::IQ1_S, &[k as i64, n_ff as i64, n as i64]);
+        let u = weights.new_tensor(types::IQ1_S, &[k as i64, n_ff as i64, n as i64]);
+        let d = weights.new_tensor(types::IQ2_XS, &[n_ff as i64, k as i64, n as i64]);
+        weights.alloc_tensors(b.buffer_type()).unwrap();
+        g.set_bytes(&slice(&gq));
+        u.set_bytes(&slice(&uq));
+        d.set_bytes(&slice(&dq));
+        let ctx = Context::new(8, 32);
+        let x = ctx.new_tensor(types::F32, &[k as i64, 1, n_tok as i64]);
+        let it = ctx.new_tensor(types::I32, &[n_used as i64, n_tok as i64]);
+        ctx.alloc_tensors(b.buffer_type()).unwrap();
+        x.set_f32(&xs);
+        it.set_i32(&ids);
+        let (act, out) = if share {
+            let s = Share {
+                first: which[0],
+                map: None,
+            };
+            let act = glu_share_clamped(&ctx, g, u, x, it, s, limit);
+            (act, mul_mat_id_share(&ctx, d, act, it, s))
+        } else {
+            let act = glu_tiered_clamped(&ctx, g, u, x, it, 0, limit);
+            (act, mul_mat_id(&ctx, d, act, it))
+        };
+        let mut gr = ctx.new_graph(32);
+        gr.expand(out);
+        ctx.alloc_graph(&gr, ComputeAllocator::new(b.buffer_type()))
+            .unwrap();
+        b.compute(&gr).unwrap();
+        (act.to_f32(), out.to_f32())
+    };
+    let all: Vec<usize> = (0..n_expert).collect();
+    let (whole_act, whole) = run(&all, false, limit);
+    let (free_act, _) = run(&all, false, 0.0);
+    // The clamp bites: some SwiGLU row differs from the unclamped one, none is past what the
+    // clamped gate and up allow (|silu| at most silu(limit) or its minimum, -0.2785, times
+    // limit).
+    assert!(whole_act.iter().zip(&free_act).any(|(a, b)| a != b));
+    let bound = (limit / (1.0 + (-limit).exp())).max(0.2785) * limit;
+    assert!(whole_act.iter().all(|v| v.abs() <= bound + 1e-6));
+    let (a, b) = (run(&all[..3], true, limit).1, run(&all[3..], true, limit).1);
+    for (pair, &e) in ids.iter().enumerate() {
+        let rows = |v: &[f32]| v[pair * k..][..k].to_vec();
+        let (own, other) = if e < 3 { (&a, &b) } else { (&b, &a) };
+        assert!(rows(&whole).iter().any(|&v| v != 0.0), "pair {pair}");
+        assert_eq!(rows(own), rows(&whole), "pair {pair} (expert {e})");
+        assert!(rows(other).iter().all(|&v| v == 0.0), "pair {pair}");
+    }
+}
+
+/// #1408: a DeepSeek-V4.1 DSpark drafter's MXFP4 experts take the op by their weights and shapes
+/// alone ([`ds41_drafter_fits`], not the target's switches); mismatched stacks do not.
+#[test]
+fn ds41_drafter_experts_fit_by_shape() {
+    let (k, n_ff, n_expert, n_used, n_tok) = (4096i64, 2048i64, 8i64, 2i64, 5i64);
+    let weights = Context::new(8, 0);
+    let gate = weights.new_tensor(types::MXFP4, &[k, n_ff, n_expert]);
+    let up = weights.new_tensor(types::MXFP4, &[k, n_ff, n_expert]);
+    let down = weights.new_tensor(types::MXFP4, &[n_ff, k, n_expert]);
+    let other = weights.new_tensor(types::Q8_0, &[k, n_ff, n_expert]);
+    let narrow = weights.new_tensor(types::MXFP4, &[n_ff, n_ff, n_expert]);
+    let ctx = Context::new(4, 0);
+    let x = ctx.new_tensor(types::F32, &[k, 1, n_tok]);
+    let ids = ctx.new_tensor(types::I32, &[n_used, n_tok]);
+    assert!(ds41_drafter_shape_ok(gate, up, down, x, ids, 8));
+    // Gate and up of different types, a down stack of the wrong width, too many tokens.
+    assert!(!ds41_drafter_shape_ok(gate, other, down, x, ids, 8));
+    assert!(!ds41_drafter_shape_ok(gate, up, narrow, x, ids, 8));
+    assert!(!ds41_drafter_shape_ok(gate, up, down, x, ids, 4));
+}

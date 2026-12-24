@@ -32,8 +32,9 @@ With `--spec-k 2` and without `--spec-draft-vocab` (every row of the MTP head): 
   About 90K tokens of KV cache fit in VRAM next to the weights; the rest is a KV host tier in pinned memory on
   the GPUs' NUMA node (the startup log says how large). llama.cpp's `-np 16 -kvu -c 262144` (see
   [other engines](../other-engines.md)) is 262,144 tokens in all, shared by its 16 slots.
-- `--tp` supports dense Gemma 4 only, so this model runs as a layer split (`--gpus 2`): at one user the two GPUs
-  take turns. llama.cpp splits every layer over both GPUs (`-sm tensor`).
+- These rows are a layer split (`--gpus 2`): at one user the two GPUs take turns. `--tp 2` instead of `--gpus 2`
+  makes both work on every layer: 92 tok/s at one user (median) against 69 on 2026-11-15. See
+  [tensor-parallelism.md](../../tensor-parallelism.md).
 
 ## What each flag does
 

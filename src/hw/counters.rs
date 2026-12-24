@@ -9,8 +9,8 @@
 
 pub mod live;
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nvml_wrapper::enum_wrappers::device::{Clock, PcieUtilCounter};
@@ -22,8 +22,6 @@ pub use live::GpuInfo;
 /// NVML's NVLink data counters (KiB since the driver loaded; one per link, `scopeId`).
 const NVLINK_DATA_TX: u32 = 138;
 const NVLINK_DATA_RX: u32 = 139;
-/// NVML never reports more NVLink links per GPU than this.
-const MAX_NVLINKS: u32 = 18;
 
 /// One GPU's counters since sampling started.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -47,6 +45,9 @@ pub struct GpuSample {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GpuLive {
     pub index: u32,
+    /// Whether the engine runs on this GPU. NVML also shows cards the process leaves alone;
+    /// those carry their own counters and no Legion attribution.
+    pub held: bool,
     pub info: GpuInfo,
     pub totals: GpuSample,
     /// Whether NVML's PCIe throughput counters answer on this GPU.
@@ -68,7 +69,7 @@ pub struct GpuLive {
     pub gpm_dram_pct: Option<f64>,
 }
 
-/// Sums ([`GpuSample`]'s fields first) and gauges, as f64 bits.
+/// Sums ([`GpuSample`]'s fields first).
 const S_NVLINK_TX: usize = 0;
 const S_NVLINK_RX: usize = 1;
 const S_PCIE_TX: usize = 2;
@@ -97,34 +98,63 @@ const G_C2C_SEEN: usize = 8;
 const G_PCIE_SEEN: usize = 9;
 const N_GAUGES: usize = 10;
 
+/// One read of a GPU's counters: the sums so far and the last gauges. Published whole, so the
+/// bytes and the seconds they were counted over ([`GpuSample::seconds`]) always belong together.
+#[derive(Debug, Clone, Copy)]
+struct Reading {
+    sums: [f64; N_SUMS],
+    gauges: [f64; N_GAUGES],
+}
+
+impl Default for Reading {
+    fn default() -> Self {
+        Self {
+            sums: [0.0; N_SUMS],
+            gauges: [f64::NAN; N_GAUGES],
+        }
+    }
+}
+
 /// One watched GPU.
 #[derive(Debug)]
 struct Gpu {
     /// NVML index (PCI order).
     index: u32,
+    /// The engine runs on this GPU (`CUDA_VISIBLE_DEVICES` names it). NVML sees every card on
+    /// the host, so the sampler watches them all and marks the rest: the dashboard can show
+    /// what the machine holds beyond the lane.
+    held: bool,
     /// Its NVLink links (0 without).
     links: u32,
     info: GpuInfo,
-    sums: [AtomicU64; N_SUMS],
-    gauges: [AtomicU64; N_GAUGES],
+    last: Mutex<Reading>,
 }
 
 impl Gpu {
-    fn add(&self, i: usize, v: f64) {
-        let cur = f64::from_bits(self.sums[i].load(Ordering::Relaxed));
-        self.sums[i].store((cur + v).to_bits(), Ordering::Relaxed);
+    fn reading(&self) -> Reading {
+        *self.last.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn publish(&self, r: Reading) {
+        *self.last.lock().unwrap_or_else(|e| e.into_inner()) = r;
+    }
+}
+
+impl Reading {
+    fn add(&mut self, i: usize, v: f64) {
+        self.sums[i] += v;
     }
 
     fn get(&self, i: usize) -> f64 {
-        f64::from_bits(self.sums[i].load(Ordering::Relaxed))
+        self.sums[i]
     }
 
-    fn set_gauge(&self, i: usize, v: Option<f64>) {
-        self.gauges[i].store(v.unwrap_or(f64::NAN).to_bits(), Ordering::Relaxed);
+    fn set_gauge(&mut self, i: usize, v: Option<f64>) {
+        self.gauges[i] = v.unwrap_or(f64::NAN);
     }
 
     fn gauge(&self, i: usize) -> Option<f64> {
-        Some(f64::from_bits(self.gauges[i].load(Ordering::Relaxed))).filter(|v| !v.is_nan())
+        Some(self.gauges[i]).filter(|v| !v.is_nan())
     }
 
     fn sample(&self) -> GpuSample {
@@ -149,8 +179,12 @@ pub struct HwCounters {
 }
 
 impl HwCounters {
-    /// Starts sampling every `interval` the GPUs `CUDA_VISIBLE_DEVICES` names (all without
-    /// it). `Err` when NVML is unavailable or sees none of them.
+    /// Starts sampling every `interval` every GPU NVML sees; the ones `CUDA_VISIBLE_DEVICES`
+    /// names (all without it) are `held`, the rest ride along so the dashboard can show the
+    /// host's other cards. The held cards come first, in the engine's own order: a scrambled
+    /// `CUDA_VISIBLE_DEVICES=1,0` puts physical GPU1 at CUDA0, and the dashboard attributes
+    /// stage N to the Nth held card, so the sampler's order is that attribution's contract.
+    /// `Err` when NVML is unavailable or sees none.
     pub fn start(interval: Duration) -> Result<Self, String> {
         let nvml = Nvml::init().map_err(|e| format!("NVML: {e}"))?;
         let count = nvml.device_count().map_err(|e| format!("NVML: {e}"))?;
@@ -162,10 +196,12 @@ impl HwCounters {
             })
             .collect();
         let spec = std::env::var("CUDA_VISIBLE_DEVICES").ok();
-        let indices = visible_gpus(spec.as_deref(), &uuids);
-        if indices.is_empty() {
+        let engine = visible_gpus(spec.as_deref(), &uuids);
+        if engine.is_empty() {
             return Err("no GPU visible to NVML".into());
         }
+        let mut indices: Vec<u32> = engine.clone();
+        indices.extend((0..count).filter(|i| !engine.contains(i)));
         let bus_ids: Vec<String> = (0..count)
             .map(|i| {
                 nvml.device_by_index(i)
@@ -178,21 +214,17 @@ impl HwCounters {
             .iter()
             .map(|&index| {
                 let device = nvml.device_by_index(index).ok();
-                let links = device.as_ref().map_or(0, |d| {
-                    (0..MAX_NVLINKS)
-                        .take_while(|&l| d.link_wrapper_for(l).is_active().is_ok())
-                        .count() as u32
-                });
+                let links = device.as_ref().map_or(0, live::link_count);
                 let info = device
                     .as_ref()
                     .map(|d| live::probe(&nvml, d, links, &bus_ids))
                     .unwrap_or_default();
                 Gpu {
                     index,
+                    held: engine.contains(&index),
                     links,
                     info,
-                    sums: Default::default(),
-                    gauges: std::array::from_fn(|_| AtomicU64::new(f64::NAN.to_bits())),
+                    last: Mutex::default(),
                 }
             })
             .collect();
@@ -219,7 +251,10 @@ impl HwCounters {
 
     /// `(NVML index, counters since start)` per watched GPU.
     pub fn snapshot(&self) -> Vec<(u32, GpuSample)> {
-        self.gpus.iter().map(|g| (g.index, g.sample())).collect()
+        self.gpus
+            .iter()
+            .map(|g| (g.index, g.reading().sample()))
+            .collect()
     }
 
     /// Every watched GPU's state for the dashboard.
@@ -227,23 +262,25 @@ impl HwCounters {
         self.gpus
             .iter()
             .map(|g| {
-                let seen = |i| g.gauge(i).is_some_and(|v| v > 0.0);
+                let r = g.reading();
+                let seen = |i| r.gauge(i).is_some_and(|v| v > 0.0);
                 GpuLive {
                     index: g.index,
+                    held: g.held,
                     info: g.info.clone(),
-                    totals: g.sample(),
+                    totals: r.sample(),
                     pcie_counted: seen(G_PCIE_SEEN),
-                    nvlink_cpu: (g.get(S_CPU_TX), g.get(S_CPU_RX)),
-                    nvlink_peer: (g.get(S_PEER_TX), g.get(S_PEER_RX)),
-                    c2c: seen(G_C2C_SEEN).then(|| (g.get(S_C2C_TX), g.get(S_C2C_RX))),
-                    power_w: g.gauge(G_POWER_W),
-                    sm_clock_mhz: g.gauge(G_SM_MHZ).map(|v| v as u32),
-                    mem_clock_mhz: g.gauge(G_MEM_MHZ).map(|v| v as u32),
-                    vram_used: g.gauge(G_VRAM_USED).map(|v| v as u64),
-                    vram_total: g.gauge(G_VRAM_TOTAL).map(|v| v as u64),
-                    mem_util_pct: g.gauge(G_MEM_UTIL),
-                    sm_util_pct: g.gauge(G_SM_UTIL),
-                    gpm_dram_pct: g.gauge(G_GPM_DRAM),
+                    nvlink_cpu: (r.get(S_CPU_TX), r.get(S_CPU_RX)),
+                    nvlink_peer: (r.get(S_PEER_TX), r.get(S_PEER_RX)),
+                    c2c: seen(G_C2C_SEEN).then(|| (r.get(S_C2C_TX), r.get(S_C2C_RX))),
+                    power_w: r.gauge(G_POWER_W),
+                    sm_clock_mhz: r.gauge(G_SM_MHZ).map(|v| v as u32),
+                    mem_clock_mhz: r.gauge(G_MEM_MHZ).map(|v| v as u32),
+                    vram_used: r.gauge(G_VRAM_USED).map(|v| v as u64),
+                    vram_total: r.gauge(G_VRAM_TOTAL).map(|v| v as u64),
+                    mem_util_pct: r.gauge(G_MEM_UTIL),
+                    sm_util_pct: r.gauge(G_SM_UTIL),
+                    gpm_dram_pct: r.gauge(G_GPM_DRAM),
                 }
             })
             .collect()
@@ -284,11 +321,12 @@ pub fn visible_gpus(spec: Option<&str>, uuids: &[String]) -> Vec<u32> {
     out
 }
 
-/// A KiB counter's increase, `None` on a reset (the driver reloaded) or before a first value.
+/// A KiB counter's increase, `None` on a reset (the driver reloaded), before a first value and
+/// after a read that failed: what moved meanwhile belongs to an interval already counted, and
+/// adding it to this one would read as twice the traffic.
 fn increase(last: &mut Option<u64>, now: Option<u64>) -> Option<u64> {
-    let now = now?;
-    let prev = last.replace(now)?;
-    now.checked_sub(prev)
+    let prev = std::mem::replace(last, now)?;
+    now?.checked_sub(prev)
 }
 
 fn sample_loop(nvml: &Nvml, gpus: &[Gpu], stop: &AtomicBool, interval: Duration) {
@@ -305,16 +343,31 @@ fn sample_loop(nvml: &Nvml, gpus: &[Gpu], stop: &AtomicBool, interval: Duration)
         .iter()
         .map(|g| g.info.gpm.then(|| live::Gpm::new(nvml, g.info.has_c2c())))
         .collect();
-    let mut last = Instant::now();
+    // Per GPU: when its counters were last read. NVML's PCIe throughput alone takes tens of
+    // milliseconds a GPU, so with several GPUs a round is well over `interval`, and each GPU's
+    // time is taken at its own read.
+    let mut last_read = vec![Instant::now(); gpus.len()];
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(interval);
-        let dt = last.elapsed().as_secs_f64();
-        last = Instant::now();
-        for (((g, d), prev), gpm) in gpus.iter().zip(&devices).zip(&mut last_link).zip(&mut gpm) {
+        for ((((gpu, d), prev), gpm), last_read) in gpus
+            .iter()
+            .zip(&devices)
+            .zip(&mut last_link)
+            .zip(&mut gpm)
+            .zip(&mut last_read)
+        {
             let Some(d) = d else { continue };
-            if let Some(per_link) = nvlink_kib(nvml, d, g.links) {
+            let mut g = gpu.reading();
+            let per_link = nvlink_kib(nvml, d, gpu.links);
+            let now = Instant::now();
+            let dt = now.saturating_duration_since(*last_read).as_secs_f64();
+            *last_read = now;
+            if per_link.is_none() {
+                prev.fill((None, None));
+            }
+            if let Some(per_link) = per_link {
                 for (l, ((tx, rx), prev)) in per_link.into_iter().zip(prev.iter_mut()).enumerate() {
-                    let peer = g.info.nvlinks.get(l) == Some(&LinkClass::Peer);
+                    let peer = gpu.info.nvlinks.get(l) == Some(&LinkClass::Peer);
                     let (stx, srx) = if peer {
                         (S_PEER_TX, S_PEER_RX)
                     } else {
@@ -357,7 +410,7 @@ fn sample_loop(nvml: &Nvml, gpus: &[Gpu], stop: &AtomicBool, interval: Duration)
             );
             g.set_gauge(G_SM_MHZ, d.clock_info(Clock::SM).ok().map(f64::from));
             g.set_gauge(G_MEM_MHZ, d.clock_info(Clock::Memory).ok().map(f64::from));
-            let mem = (!g.info.unified).then(|| d.memory_info().ok()).flatten();
+            let mem = (!gpu.info.unified).then(|| d.memory_info().ok()).flatten();
             g.set_gauge(G_VRAM_USED, mem.as_ref().map(|m| m.used as f64));
             g.set_gauge(G_VRAM_TOTAL, mem.as_ref().map(|m| m.total as f64));
             if let Some(gpm) = gpm {
@@ -369,6 +422,7 @@ fn sample_loop(nvml: &Nvml, gpus: &[Gpu], stop: &AtomicBool, interval: Duration)
                     g.set_gauge(G_C2C_SEEN, Some(1.0));
                 }
             }
+            gpu.publish(g);
         }
     }
 }

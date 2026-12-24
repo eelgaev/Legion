@@ -97,6 +97,37 @@ pub(crate) fn exec_steal_ms() -> u64 {
     EXEC_STEAL_MS.load(Ordering::Relaxed)
 }
 
+/// An external op whose kernels wait on the GPU for another GPU's of the same op, launched by
+/// another thread ([`set_meeting`]).
+pub struct Meeting {
+    /// The op's name.
+    pub op: &'static str,
+    /// Called with a captured piece's first node of the op and how many it holds, before the
+    /// piece is launched.
+    pub before: unsafe fn(&ffi::ggml_tensor, u64) -> Result<(), String>,
+    /// The same after the launch, and whether it succeeded (not where the piece's nodes launch
+    /// one by one instead).
+    pub after: unsafe fn(&ffi::ggml_tensor, u64, bool) -> Result<(), String>,
+}
+
+static MEETING: OnceLock<&'static Meeting> = OnceLock::new();
+
+/// Sets the op whose captured launches meet another GPU's thread (the first call wins).
+pub fn set_meeting(m: &'static Meeting) {
+    let _ = MEETING.set(m);
+}
+
+thread_local! {
+    /// Whether this thread is recording a capture.
+    static CAPTURING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether this thread is recording a stage graph's capture: an op's launcher then enqueues its
+/// kernels only, which run when the capture is launched.
+pub fn capturing() -> bool {
+    CAPTURING.get()
+}
+
 /// Which external ops a capture may hold (see [`set_safe_ops`]).
 static SAFE: OnceLock<SafeOp> = OnceLock::new();
 
@@ -124,6 +155,38 @@ pub fn set_safe_ops(f: SafeOp) {
 
 fn safe_op(op: &ExternalOp, node: &ffi::ggml_tensor) -> bool {
     SAFE.get().is_some_and(|f| f(op, node))
+}
+
+/// For a node that waits for work an earlier node put on a side stream: that earlier node
+/// ([`set_fork_of`]).
+pub type ForkOf = fn(op: &ExternalOp, node: &ffi::ggml_tensor) -> Option<*const ffi::ggml_tensor>;
+
+static FORK_OF: OnceLock<ForkOf> = OnceLock::new();
+
+/// Sets which nodes wait for which node's side stream (the first call wins). A capture holds
+/// such a pair only whole ([`bonded`]): CUDA refuses a capture that ends with a forked stream
+/// unjoined, and a graph with one refused capture runs without any from then on (#1456).
+pub fn set_fork_of(f: ForkOf) {
+    let _ = FORK_OF.set(f);
+}
+
+/// Called with the stream as each capture begins and before it ends ([`set_capture_edge`]).
+pub type CaptureEdge = fn(stream: *mut std::os::raw::c_void);
+
+static EDGE: OnceLock<CaptureEdge> = OnceLock::new();
+
+/// Sets what runs on the stream as a capture begins and before it ends (the first call wins):
+/// the model layer joins the side lanes its ops forked and have not joined yet (the decode
+/// read-ahead, #1427), so no capture ends with a forked stream left unjoined.
+pub fn set_capture_edge(f: CaptureEdge) {
+    let _ = EDGE.set(f);
+}
+
+/// Runs [`set_capture_edge`]'s function on `stream`, if one is set.
+pub(crate) fn capture_edge(stream: *mut std::os::raw::c_void) {
+    if let Some(f) = EDGE.get() {
+        f(stream);
+    }
 }
 
 /// One step of a graph's compute on CUDA, in order.
@@ -188,17 +251,23 @@ pub(crate) enum Piece {
 
 /// Groups `units` into pieces: each run of consecutive units that `capturable` allows becomes
 /// one capture, unless it is a single external op (a capture of one kernel saves nothing).
+#[cfg(test)]
 pub(crate) fn pieces(units: &[Unit], capturable: impl Fn(&Unit) -> bool) -> Vec<Piece> {
+    pieces_at(units, |i| capturable(&units[i]))
+}
+
+/// [`pieces`] with `capturable` by a unit's index.
+fn pieces_at(units: &[Unit], capturable: impl Fn(usize) -> bool) -> Vec<Piece> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < units.len() {
-        if !capturable(&units[i]) {
+        if !capturable(i) {
             out.push(Piece::Direct(i));
             i += 1;
             continue;
         }
         let start = i;
-        while i < units.len() && capturable(&units[i]) {
+        while i < units.len() && capturable(i) {
             i += 1;
         }
         if i - start == 1 && matches!(units[start], Unit::External(_)) {
@@ -215,6 +284,12 @@ pub(crate) fn pieces(units: &[Unit], capturable: impl Fn(&Unit) -> bool) -> Vec<
 /// (`MMQ_DP4A_MAX_BATCH_SIZE`, mmq.cuh: `ggml_cuda_should_use_mmq` is true below it whatever
 /// architectures ggml was compiled for).
 pub(crate) const MMQ_IDS_MAX_TOKENS: i64 = 64;
+
+/// Most tokens of an NVFP4 `mul_mat_id` that ggml-cuda runs on mmvq, which never synchronizes
+/// (`ggml_cuda_mul_mat_id_needs_sync`), on compute capability 7.5+ (`get_mmvq_mmid_max_batch`,
+/// mmvq.cu: 8 for NVFP4 from Turing on, `MMVQ_MAX_BATCH_SIZE` from Ada on): a Basalt pack's
+/// verify steps of 5-8 tokens (#1394), whose routed experts ran directly between captures.
+pub(crate) const NVFP4_MMVQ_IDS_MAX_TOKENS: i64 = 8;
 
 /// Whether ggml-cuda's MMQ takes weights of type `t` (`ggml_cuda_should_use_mmq`, mmq.cu; the
 /// types of its list that Legion loads).
@@ -252,8 +327,9 @@ pub(crate) fn mmq_type(t: ffi::ggml_type) -> bool {
 /// tokens (mmvq on every architecture), or, with `mmq_ids` (the device takes MMQ for any
 /// expert batch under [`MMQ_IDS_MAX_TOKENS`]: see `run.rs`), weights of an [`mmq_type`] and
 /// fewer than [`MMQ_IDS_MAX_TOKENS`] tokens: mmvq or MMQ then, neither of which synchronizes
-/// (`ggml_cuda_mul_mat_id_needs_sync`). Anything else may take the path that reads the expert
-/// ids on the host, so it stays out (#827: on a GB10 every 9-token MTP verify step's MoE
+/// (`ggml_cuda_mul_mat_id_needs_sync`); with `mmq_ids` too, NVFP4 weights of up to
+/// [`NVFP4_MMVQ_IDS_MAX_TOKENS`] tokens (mmvq). Anything else may take the path that reads the
+/// expert ids on the host, so it stays out (#827: on a GB10 every 9-token MTP verify step's MoE
 /// segments ran directly, ~1,000 kernel gaps of 2 µs a step).
 ///
 /// # Safety
@@ -279,6 +355,9 @@ pub(crate) unsafe fn ggml_capturable(node: *const ffi::ggml_tensor, mmq_ids: boo
                         && mmq_type((*w).type_)
                         && (*x).ne[2] < MMQ_IDS_MAX_TOKENS
                         && n.ne[2] < MMQ_IDS_MAX_TOKENS)
+                    || (mmq_ids
+                        && (*w).type_ == ffi::ggml_type_GGML_TYPE_NVFP4
+                        && n.ne[2] <= NVFP4_MMVQ_IDS_MAX_TOKENS)
             }
             ffi::ggml_op_GGML_OP_CUSTOM => false,
             _ => true,
@@ -553,12 +632,60 @@ unsafe fn unit_capturable(g: *mut ffi::ggml_cgraph, u: &Unit, mmq_ids: bool) -> 
 /// As for [`props`].
 pub(crate) unsafe fn plan(g: *mut ffi::ggml_cgraph, units: &[Unit], mmq_ids: bool) -> Vec<Piece> {
     // SAFETY: the caller's.
-    let p = pieces(units, |u| unsafe { unit_capturable(g, u, mmq_ids) });
+    let bonds = unsafe { bonds(g, units) };
+    // SAFETY: the caller's.
+    let ok = (units.iter())
+        .map(|u| unsafe { unit_capturable(g, u, mmq_ids) })
+        .collect();
+    let p = bonded_pieces(units, ok, &bonds);
     if split_enabled() {
-        split_heads(p, units)
+        split_heads(p, units, &bonds)
     } else {
         p
     }
+}
+
+/// The pairs of `units` of `g`, by index, whose second waits for the first's side stream
+/// ([`set_fork_of`]).
+///
+/// # Safety
+/// As for [`props`].
+unsafe fn bonds(g: *mut ffi::ggml_cgraph, units: &[Unit]) -> Vec<(usize, usize)> {
+    let Some(fork_of) = FORK_OF.get() else {
+        return Vec::new();
+    };
+    // SAFETY: the caller's; node indices in range.
+    let node = |u: &Unit| match *u {
+        Unit::External(i) => Some(unsafe { ffi::ggml_graph_node(g, i) }),
+        _ => None,
+    };
+    let mut out = Vec::new();
+    for (j, u) in units.iter().enumerate() {
+        let Some(n) = node(u) else { continue };
+        // SAFETY: a node of the caller's graph.
+        let fork = unsafe { op_of(n).and_then(|op| fork_of(op, &*n)) };
+        if let Some(f) = fork
+            && let Some(i) = (0..j).rfind(|&i| node(&units[i]).is_some_and(|m| m as *const _ == f))
+        {
+            out.push((i, j));
+        }
+    }
+    out
+}
+
+/// The pieces ([`pieces_at`]) of `units` with `ok` saying which may be captured, less both units of every pair
+/// of `bonds` that a unit in between keeps apart: these run directly, in every run.
+pub(crate) fn bonded_pieces(
+    units: &[Unit],
+    mut ok: Vec<bool>,
+    bonds: &[(usize, usize)],
+) -> Vec<Piece> {
+    while let Some(&(i, j)) =
+        (bonds.iter()).find(|&&(i, j)| (ok[i] || ok[j]) && !ok[i..=j].iter().all(|&c| c))
+    {
+        (ok[i], ok[j]) = (false, false);
+    }
+    pieces_at(units, |k| ok[k])
 }
 
 /// Whether big captures are launched as a short head and the rest ([`split_heads`]; on by
@@ -588,6 +715,17 @@ pub fn set_early(on: bool) {
 /// Whether the graphs computed now belong to a small step ([`EarlyScope`]).
 static SMALL_STEP: AtomicBool = AtomicBool::new(false);
 
+thread_local! {
+    /// This thread's own mark, where it has one ([`own_small_step`]).
+    static OWN_SMALL_STEP: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Gives this thread a mark of its own: rank 1 of a GPU pair (`--tp 2`) runs its steps beside
+/// rank 0's, and two scopes that overlap would each put back the other's mark.
+pub fn own_small_step() {
+    OWN_SMALL_STEP.set(Some(false));
+}
+
 /// Marks the graphs computed while it lives as a small step's (a decode, verify or MTP draft
 /// pass: a few tokens a sequence) or not; the mark before it comes back when it is dropped.
 /// Only a small step's graphs are captured early ([`capture_early`]): a prompt's graphs run
@@ -596,20 +734,33 @@ pub struct EarlyScope(bool);
 
 impl EarlyScope {
     pub fn enter(small: bool) -> Self {
-        Self(SMALL_STEP.swap(small, Ordering::Relaxed))
+        Self(set_small_step(small))
     }
 }
 
 impl Drop for EarlyScope {
     fn drop(&mut self) {
-        SMALL_STEP.store(self.0, Ordering::Relaxed);
+        set_small_step(self.0);
+    }
+}
+
+/// Sets the calling thread's mark, or the process's; the one before.
+fn set_small_step(small: bool) -> bool {
+    match OWN_SMALL_STEP.get() {
+        Some(before) => {
+            OWN_SMALL_STEP.set(Some(small));
+            before
+        }
+        None => SMALL_STEP.swap(small, Ordering::Relaxed),
     }
 }
 
 /// Whether the graphs computed now belong to a small step ([`EarlyScope`]): for ops that a
 /// capture may hold in small steps only ([`SafeOp`]).
 pub fn small_step() -> bool {
-    SMALL_STEP.load(Ordering::Relaxed)
+    OWN_SMALL_STEP
+        .get()
+        .unwrap_or_else(|| SMALL_STEP.load(Ordering::Relaxed))
 }
 
 /// Whether a graph's first run after a change (run directly) also captures it at once, so that
@@ -642,7 +793,7 @@ fn early_now(mmq_ids: bool, fresh: bool, last_same: u32) -> bool {
     !reuse_marked()
         && capture_early(
             EARLY.load(Ordering::Relaxed),
-            SMALL_STEP.load(Ordering::Relaxed),
+            small_step(),
             mmq_ids,
             fresh,
             last_same,
@@ -718,7 +869,7 @@ pub(crate) fn capture_on_reuse(
 fn second_now(mmq_ids: bool, same: u32, has_set: bool, refused: bool, cond: bool) -> bool {
     capture_on_reuse(
         EARLY.load(Ordering::Relaxed),
-        SMALL_STEP.load(Ordering::Relaxed),
+        small_step(),
         mmq_ids,
         reuse_marked(),
         same,
@@ -749,8 +900,13 @@ fn unit_nodes(u: &Unit) -> i32 {
 /// a Qwen3.8-Flash-Next decode step's capture after the late n-gram fill (~3,400 kernels) began
 /// 1.1-1.9 ms into its `cudaGraphLaunch` (#836), with the GPU idle. A short head starts at
 /// once, and the rest is launched while it runs. The same units in the same order on the same
-/// stream, so the same kernels with the same arguments: the same bits.
-pub(crate) fn split_heads(pieces: Vec<Piece>, units: &[Unit]) -> Vec<Piece> {
+/// stream, so the same kernels with the same arguments: the same bits. A head that would end
+/// between the two units of a pair of `bonds` ([`bonds`]) goes on to its end.
+pub(crate) fn split_heads(
+    pieces: Vec<Piece>,
+    units: &[Unit],
+    bonds: &[(usize, usize)],
+) -> Vec<Piece> {
     let mut out = Vec::with_capacity(pieces.len() + 2);
     for p in pieces {
         let Piece::Captured(r) = &p else {
@@ -768,6 +924,9 @@ pub(crate) fn split_heads(pieces: Vec<Piece>, units: &[Unit]) -> Vec<Piece> {
         while end < r.end && acc < want {
             acc += unit_nodes(&units[end]);
             end += 1;
+        }
+        while let Some(&(_, j)) = bonds.iter().find(|&&(i, j)| i < end && end <= j) {
+            end = j + 1;
         }
         if end < r.end {
             out.push(Piece::Captured(r.start..end));

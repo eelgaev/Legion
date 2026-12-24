@@ -54,6 +54,15 @@
 //! `--no-q8-group` none. The CPU
 //! implementation is the reference (the same quantization, F32 sums of each block's products
 //! in row order).
+//!
+//! Q4_0 weights take [`mul_mat`] too ([`takes_q40`], [`PART_Q40`], #1359): ggml's
+//! `mul_mat_vec_q<Q4_0, n>` for every weight in one launch (`mv_q40` in `src/cuda/q8_group.cu`,
+//! the kernel [`meta`] runs on a meta device) over one quantization of the input, on compute
+//! capability 7.x only (the V100 table, where it was measured). Gemma 4 QAT GGUFs, every
+//! matmul weight Q4_0, run a decode or verify step's attention Q, K and V that way, and at 2-8
+//! columns the FFN's gate and up (at one column ggml fuses those two with their GeGLU); on by
+//! default for Gemma 4 ([`Mode::Default`]) in stage graphs off a meta device (one GPU, a
+//! `--gpus` layer split; `--tp 2 --tp-per-gpu` runs without stage graphs, so ggml's pairs).
 
 #[cfg(feature = "cuda")]
 use std::os::raw::c_void;
@@ -152,6 +161,19 @@ pub const PART_SHEXP_DOWN: u8 = 64;
 pub const DEFAULT_PARTS: u8 =
     PART_DELTA | PART_DELTA_AB | PART_ATTN | PART_SHEXP | PART_HC | PART_EXPERTS | PART_SHEXP_DOWN;
 
+/// Q4_0 matvecs of one input ([`takes_q40`], #1359): Gemma 4's attention Q, K and V, and its
+/// FFN's gate and up at 2-8 columns.
+pub const PART_Q40: u8 = 128;
+
+/// The parts [`Mode::Default`] runs on Gemma 4 (`gemma4`; its greedy text and log
+/// probabilities were checked with them).
+pub const GEMMA4_PARTS: u8 = PART_Q40;
+
+/// The parts [`Mode::Default`] runs on NemoChonk (`nemochonk`, #1414; its greedy text was
+/// checked with them): a DeltaProduct layer's q, k, v and gate, and its alpha and beta, as two
+/// ops over one quantization of the layer's input.
+pub const NEMOCHONK_PARTS: u8 = PART_ATTN;
+
 /// Slots of [`swiglu_down`]'s Q8_1 blocks on each GPU (`src/cuda/q8_group.cu`'s device
 /// globals): one per layer (its index modulo this), so that two layers' pairs never share one.
 pub const SLOTS: usize = 64;
@@ -199,27 +221,64 @@ pub fn mode() -> Mode {
 }
 
 /// Whether part `bit` runs in a model of architecture `arch` ([`crate::model::core::Arch`]'s
-/// name) under `mode` with the [`set_parts`] mask `mask` ([`NO_MASK`]: none).
+/// name) under `mode` with the [`set_parts`] mask `mask` ([`NO_MASK`]: none): the mask picks
+/// among the parts `mode` runs on `arch`.
 pub fn part_in(mode: Mode, mask: u8, arch: &str, bit: u8) -> bool {
     let parts = match mode {
         Mode::Off => 0,
         Mode::All => u8::MAX,
         Mode::Default if arch == "qwen4exp" => DEFAULT_PARTS,
+        Mode::Default if arch == "gemma4" => GEMMA4_PARTS,
+        Mode::Default if arch == "nemochonk" => NEMOCHONK_PARTS,
         Mode::Default => 0,
     };
-    let parts = if mask == NO_MASK || mode == Mode::Off || parts == 0 {
-        parts
-    } else {
-        mask
-    };
+    let parts = if mask == NO_MASK { parts } else { parts & mask };
     parts & bit != 0
 }
 
 /// Whether part `bit` of the op runs in a model of architecture `arch` ([`part_in`] with the
 /// current [`Mode`] and mask), on compute capability 12.x without [`GB10_NO_PARTS`].
+/// Under [`Mode::Default`] a 12.x GPU runs parts only for NemoChonk on a GB10
+/// ([`default_on_sm12x`]).
 pub fn part(arch: &str, bit: u8) -> bool {
     part_in(mode(), PARTS.load(Ordering::Relaxed), arch, bit)
         && !((bit & GB10_NO_PARTS) != 0 && sm12x())
+        && (mode() != Mode::Default || !sm12x() || default_on_sm12x(arch, gb10()))
+}
+
+/// Whether [`Mode::Default`] runs its parts of architecture `arch` on a compute capability 12.x
+/// GPU that is a GB10 (`gb10`) or not: NemoChonk's on a GB10 only (#1414: its DeltaProduct
+/// layers' six projections of one input and its attention's four, each input quantized once, at
+/// one column where ggml's GB10 launch is its generic one, [`gb10_generic_one_col`]; ggml's
+/// bits). The rest stay on ggml there (#311, #994: flat).
+pub fn default_on_sm12x(arch: &str, gb10: bool) -> bool {
+    gb10 && arch == "nemochonk"
+}
+
+/// Whether ggml-cuda's one-column Q8_0 mmvq of rows of `k` values on a GB10 is its generic
+/// launch (4 warps, one row per CTA: what the op runs), not the 8-warp one it takes where that
+/// halves the K loop without leaving much of its last trip idle (`should_halve_iters` in
+/// mmvq.cu: 2 x the trips of 64 blocks less the trips of 32, times 8, at most 2 x the former).
+pub fn gb10_generic_one_col(k: i64) -> bool {
+    let blocks = k / GROUP;
+    let per_iter = ggml_warps(1) * BLOCKS_PER_WARP_STEP;
+    let iters = (blocks + per_iter - 1) / per_iter;
+    let wide = (blocks + 2 * per_iter - 1) / (2 * per_iter);
+    let idle = wide * 2 - iters;
+    idle * 8 > wide * 2
+}
+
+/// Whether the op runs `n` columns of every weight of `ws` as ggml's mmvq does on the current
+/// GPU ([`ws_on`]).
+fn device_takes_ws(ws: &[Tensor<'_>], n: i64) -> bool {
+    ws_on(gb10(), ws, n)
+}
+
+/// Whether the op runs `n` columns of every weight of `ws` as ggml's mmvq does on a GPU that is
+/// a GB10 (`gb10`) or not: [`cols_on`], and on a GB10 one column too where every weight's launch
+/// there is ggml's generic one ([`gb10_generic_one_col`]).
+fn ws_on(gb10: bool, ws: &[Tensor<'_>], n: i64) -> bool {
+    cols_on(gb10, n) || (n == 1 && gb10 && ws.iter().all(|w| gb10_generic_one_col(w.ne()[0])))
 }
 
 /// The parts compute capability 12.x (the GB10, #311; RTX 50, #1200) never runs: its
@@ -317,17 +376,18 @@ pub fn takes(ws: &[Tensor<'_>], x: Tensor<'_>) -> bool {
     fits_all(ws, x)
         && ws.iter().all(|w| !w.is_host() && !w.is_meta())
         && enabled()
-        && device_takes_cols(x.ne()[1])
+        && device_takes_ws(ws, x.ne()[1])
 }
 
 /// Whether graphs built now may take the op where the shapes fit (and [`part`] runs): not
 /// [`Mode::Off`], inside stage graphs, and a GPU of compute capability 7.x or 8.x, or a 12.x
-/// (GB10, RTX 50) under [`Mode::All`] ([`device_supported`], [`mode_on_device`]).
+/// (GB10, RTX 50) under [`Mode::All`] ([`device_supported`], [`mode_on_device`]), or a GB10
+/// under [`Mode::Default`], whose [`part`] then runs NemoChonk's only ([`default_on_sm12x`]).
 pub fn enabled() -> bool {
     cfg!(feature = "cuda")
         && crate::ggml::stage_graph::enabled()
         && device_supported()
-        && mode_on_device(mode(), sm12x())
+        && (mode_on_device(mode(), sm12x()) || (mode() == Mode::Default && gb10()))
 }
 
 /// Whether `mode` runs the op on a device (compute capability 12.x, `sm12x`, or not): never
@@ -346,6 +406,74 @@ pub fn mode_on_device(mode: Mode, sm12x: bool) -> bool {
 /// Whether [`fits`] takes every weight of `ws` ([`MIN_WEIGHTS`] to [`MAX_WEIGHTS`]) with `x`.
 pub fn fits_all(ws: &[Tensor<'_>], x: Tensor<'_>) -> bool {
     (MIN_WEIGHTS..=MAX_WEIGHTS).contains(&ws.len()) && ws.iter().all(|&w| fits(w, x))
+}
+
+/// [`fits`] for a Q4_0 weight `w` (#1359): the op computes `w @ x` as ggml-cuda's Q4_0 mmvq
+/// would ([`meta::fits`]'s rules: whole Q4_0 blocks between rows, `rows` a multiple of
+/// [`ggml_rows_per_block`], one column only where ggml would not take its small-K variant).
+pub fn fits_q40(w: Tensor<'_>, x: Tensor<'_>) -> bool {
+    let [xk, n, x2, x3] = x.ne();
+    let xnb = x.nb();
+    let [wk, rows, w2, w3] = w.ne();
+    let wnb = w.nb();
+    x.ty() == types::F32
+        && x2 == 1
+        && x3 == 1
+        && xnb[0] == 4
+        && xnb[1].is_multiple_of(4)
+        && w.ty() == types::Q4_0
+        && w2 == 1
+        && w3 == 1
+        && wk == xk
+        && xk > 0
+        && xk % GROUP == 0
+        && xk <= i32::MAX as i64
+        && rows > 0
+        && rows <= i32::MAX as i64
+        && (1..=MAX_TOKENS).contains(&n)
+        && rows % ggml_rows_per_block(n) == 0
+        && (n > 1 || xk / GROUP >= ggml_warps(1) * meta::Q4_0_BLOCKS_PER_WARP_STEP)
+        && wnb[0] == meta::Q4_0_BYTES
+        && wnb[1].is_multiple_of(meta::Q4_0_BYTES)
+        && wnb[1] >= xk as usize / GROUP as usize * meta::Q4_0_BYTES
+}
+
+/// Whether [`fits_q40`] takes every weight of `ws` ([`MIN_WEIGHTS`] to [`MAX_WEIGHTS`]) with
+/// `x`.
+pub fn fits_all_q40(ws: &[Tensor<'_>], x: Tensor<'_>) -> bool {
+    (MIN_WEIGHTS..=MAX_WEIGHTS).contains(&ws.len()) && ws.iter().all(|&w| fits_q40(w, x))
+}
+
+/// Whether `w @ x` for every Q4_0 weight of `ws` takes one [`mul_mat`] op (#1359):
+/// [`fits_all_q40`], weights in one GPU's memory, [`enabled`], and a GPU of compute capability
+/// 7.x (the V100 table of ggml's Q4_0 mmvq the kernel copies).
+pub fn takes_q40(ws: &[Tensor<'_>], x: Tensor<'_>) -> bool {
+    fits_all_q40(ws, x)
+        && ws.iter().all(|w| !w.is_host() && !w.is_meta())
+        && enabled()
+        && q40_device()
+}
+
+/// Whether the current GPU runs the Q4_0 kernel as ggml's mmvq: compute capability 7.x.
+pub fn q40_device() -> bool {
+    #[cfg(feature = "cuda")]
+    {
+        launch::compute_capability().is_some_and(q40_cc)
+    }
+    #[cfg(not(feature = "cuda"))]
+    false
+}
+
+/// [`q40_device`] for compute capability `cc` (`10 * major + minor`).
+pub fn q40_cc(cc: i32) -> bool {
+    (70..80).contains(&cc)
+}
+
+/// Whether a node made by [`mul_mat`] holds Q4_0 weights.
+#[cfg(feature = "cuda")]
+fn is_q40(dst: &ffi::ggml_tensor) -> bool {
+    // SAFETY: a node made by `mul_mat`: src[2] its first weight.
+    !dst.src[2].is_null() && unsafe { (*dst.src[2]).type_ } == types::Q4_0
 }
 
 /// Whether the current GPU runs the op as ggml's mmvq: NVIDIA compute capability 7.x or 8.x
@@ -408,10 +536,11 @@ pub fn set_quantized<'a>(ctx: &'a Context, x: Tensor<'a>, q: Tensor<'a>) {
     ctx.set_shared_node(x, Q8_1_KEY, q);
 }
 
-/// `w @ x` for each weight of `ws` (each [`fits`] with `x`, [`MIN_WEIGHTS`] to [`MAX_WEIGHTS`])
-/// in one op: F32 `[rows_i, n]` results, contiguous views of one node.
+/// `w @ x` for each weight of `ws` (each [`fits`] with `x`, or each [`fits_q40`],
+/// [`MIN_WEIGHTS`] to [`MAX_WEIGHTS`]) in one op: F32 `[rows_i, n]` results, contiguous views
+/// of one node.
 pub fn mul_mat<'a>(ctx: &'a Context, ws: &[Tensor<'a>], x: Tensor<'a>) -> Vec<Tensor<'a>> {
-    assert!(fits_all(ws, x), "q8_group: shapes");
+    assert!(fits_all(ws, x) || fits_all_q40(ws, x), "q8_group: shapes");
     let n = x.ne()[1];
     let mut args = vec![x, quantized(ctx, x)];
     args.extend_from_slice(ws);
@@ -443,7 +572,7 @@ pub fn takes_each(ctx: &Context, ws: &[Tensor<'_>], x: Tensor<'_>) -> bool {
             .iter()
             .all(|&w| fits(w, x) && !w.is_host() && !w.is_meta())
         && enabled()
-        && device_takes_cols(x.ne()[1])
+        && device_takes_ws(ws, x.ne()[1])
         && has_quantized(ctx, x)
 }
 
@@ -499,7 +628,7 @@ pub fn swiglu<'a>(ctx: &'a Context, gate: Tensor<'a>, up: Tensor<'a>, x: Tensor<
 }
 
 /// Whether [`swiglu_down`] takes `gate`, `up` and `down` with `x`: [`takes_swiglu`], and `down`
-/// [`fits`] the SwiGLU's `[rows, n]` output in one GPU's memory, its Q8_1 blocks within a slot.
+/// takes the SwiGLU's `[rows, n]` output ([`down_on`]) in one GPU's memory.
 pub fn takes_swiglu_down(
     gate: Tensor<'_>,
     up: Tensor<'_>,
@@ -507,10 +636,16 @@ pub fn takes_swiglu_down(
     x: Tensor<'_>,
 ) -> bool {
     let (m, n) = (gate.ne()[1], x.ne()[1]);
-    takes_swiglu(gate, up, x)
-        && weight_fits(down, m, n)
-        && !down.is_host()
-        && !down.is_meta()
+    takes_swiglu(gate, up, x) && down_on(gb10(), down, m, n) && !down.is_host() && !down.is_meta()
+}
+
+/// Whether the op runs the down projection `down` of a SwiGLU output of `n` columns of `m`
+/// values as ggml's mmvq does on a GPU that is a GB10 (`gb10`) or not: it [`fits`], its own
+/// launch is one the op has ([`ws_on`]: its rows are as long as gate's and up's are many, so
+/// theirs says nothing about it), and the Q8_1 blocks fit a slot.
+fn down_on(gb10: bool, down: Tensor<'_>, m: i64, n: i64) -> bool {
+    weight_fits(down, m, n)
+        && ws_on(gb10, &[down], n)
         && m / GROUP <= SLOT_ROW_BLOCKS
         && m / GROUP * n <= SLOT_BLOCKS
 }
@@ -675,9 +810,37 @@ unsafe fn cpu_q8_group(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                 xq[t * k + b * 32..t * k + b * 32 + 32].copy_from_slice(&q);
             }
         }
+        // Q4_0 (#1359): ggml's vec_dot_q4_0_q8_1, `d4 * (sumi * d8 - 8 * s8)` a block, s8 the
+        // Q8_1 block's F16 sum of its values.
+        let xs: Vec<f32> = (0..n * blocks)
+            .map(|i| {
+                let (t, b) = (i / blocks, i % blocks);
+                let col = std::slice::from_raw_parts(
+                    (x.data as *const u8).add(t * x.nb[1]) as *const f32,
+                    k,
+                );
+                let s: f32 = col[b * 32..b * 32 + 32].iter().sum();
+                ffi::ggml_fp16_to_fp32(ffi::ggml_fp32_to_fp16(s))
+            })
+            .collect();
         let dot = |w: &ffi::ggml_tensor, r: usize, t: usize| {
             let row = (w.data as *const u8).add(r * w.nb[1]);
             let mut s = 0f32;
+            if w.type_ == types::Q4_0 {
+                for b in 0..blocks {
+                    let wb = row.add(b * meta::Q4_0_BYTES);
+                    let dw = ffi::ggml_fp16_to_fp32(u16::from_le_bytes([*wb, *wb.add(1)]));
+                    let mut idot = 0i32;
+                    for v in 0..16 {
+                        let byte = *wb.add(2 + v);
+                        idot += i32::from(byte & 15) * xq[t * k + b * 32 + v] as i32;
+                        idot += i32::from(byte >> 4) * xq[t * k + b * 32 + 16 + v] as i32;
+                    }
+                    let i = t * blocks + b;
+                    s += dw * (idot as f32 * xd[i] - 8.0 * xs[i]);
+                }
+                return s;
+            }
             for b in 0..blocks {
                 let wb = row.add(b * Q8_0_BYTES);
                 let dw = ffi::ggml_fp16_to_fp32(u16::from_le_bytes([*wb, *wb.add(1)]));
@@ -747,6 +910,10 @@ mod launch {
         GluQ8Out,
         /// The matvec reading its input's Q8_1 blocks from slot `slot`.
         SlotIn,
+        /// Each Q4_0 weight's matvec from `xq` (`meta`, #1359).
+        Q40,
+        /// [`Io::Q40`] from a meta slot that [`quantize_lane`] wrote.
+        Q40Lane,
     }
 
     /// `dim3`.
@@ -782,8 +949,12 @@ mod launch {
     unsafe extern "C" {
         /// The kernels as the CUDA runtime knows them (their host stubs): the quantization,
         /// then the matvec of 1-8 columns, then the same with the SwiGLU, with the SwiGLU
-        /// writing its Q8_1 blocks to a slot, and reading the input's blocks from a slot.
-        static legion_q8_group_kernels: [*const c_void; 33];
+        /// writing its Q8_1 blocks to a slot, reading the input's blocks from a slot, and the
+        /// Q4_0 matvec of 1-8 columns.
+        static legion_q8_group_kernels: [*const c_void; 50];
+        /// The meta groups' Q8_1 slots (`meta_xq`, a device symbol: its host shadow).
+        static legion_q8_group_meta_xq: *const c_void;
+        fn cudaGetSymbolAddress(dev_ptr: *mut *mut c_void, symbol: *const c_void) -> c_int;
         fn cudaLaunchKernelExC(
             config: *const LaunchConfig,
             func: *const c_void,
@@ -871,8 +1042,59 @@ mod launch {
         }
     }
 
+    /// The current device's address of slot `slot` of the meta groups' Q8_1 blocks
+    /// (`meta_xq` in `src/cuda/q8_group.cu`: [`META_SLOTS`] slots of [`META_SLOT_BLOCKS`]).
+    pub(super) fn meta_slot(slot: usize) -> Option<*mut c_void> {
+        if slot >= META_SLOTS {
+            return None;
+        }
+        let mut base: *mut c_void = std::ptr::null_mut();
+        // SAFETY: the address of a device symbol of this binary on the current device.
+        unsafe {
+            if cudaGetSymbolAddress(&mut base, legion_q8_group_meta_xq) != 0 || base.is_null() {
+                cudaGetLastError();
+                return None;
+            }
+            Some((base as *mut u8).add(slot * META_SLOT_BLOCKS * super::Q8_1_BYTES) as *mut c_void)
+        }
+    }
+
+    /// The current device.
+    pub(super) fn device() -> Option<i32> {
+        let mut dev: c_int = 0;
+        // SAFETY: a plain query.
+        unsafe {
+            if cudaGetDevice(&mut dev) != 0 {
+                cudaGetLastError();
+                return None;
+            }
+        }
+        Some(dev)
+    }
+
+    /// Slots of the meta groups' Q8_1 blocks per device (`META_SLOTS` in the kernels).
+    pub(super) const META_SLOTS: usize = 4;
+
+    /// Q8_1 blocks of a slot (`META_SLOT_BLOCKS`): 8 columns of 16,384 values.
+    pub(super) const META_SLOT_BLOCKS: usize = 8 * 512;
+
     /// Enqueues the quantization of `p.x` (`n` columns) into `p.xq` on `stream`.
     pub(super) fn quantize(p: &mut Params, n: i64, stream: *mut c_void) -> Result<(), String> {
+        quantize_into(p, n, false, stream)
+    }
+
+    /// [`quantize`] into a meta slot in the lane order [`Io::Q40Lane`] reads (`quantize_lane`
+    /// in `src/cuda/q8_group.cu`: the blocks' values, then their `ds` words).
+    pub(super) fn quantize_lane(p: &mut Params, n: i64, stream: *mut c_void) -> Result<(), String> {
+        quantize_into(p, n, true, stream)
+    }
+
+    fn quantize_into(
+        p: &mut Params,
+        n: i64,
+        lane: bool,
+        stream: *mut c_void,
+    ) -> Result<(), String> {
         let k = p.k as i64;
         let grid = Dim3 {
             x: ((k + QUANTIZE_THREADS - 1) / QUANTIZE_THREADS) as u32,
@@ -884,7 +1106,8 @@ mod launch {
             y: 1,
             z: 1,
         };
-        launch(0, grid, block, p, stream)
+        // The table's quantization (0) and its lane-ordered variant (last).
+        launch(if lane { 49 } else { 0 }, grid, block, p, stream)
     }
 
     /// Enqueues the matvecs of `n` columns from `p.xq` on `stream` as `io` says (with a SwiGLU:
@@ -918,6 +1141,8 @@ mod launch {
             Io::Glu => 1,
             Io::GluQ8Out => 2,
             Io::SlotIn => 3,
+            Io::Q40 => 4,
+            Io::Q40Lane => 5,
         };
         let kernel = n as usize + range * super::MAX_TOKENS as usize;
         launch(kernel, grid, block, p, stream)
@@ -963,7 +1188,21 @@ unsafe fn cuda_q8_group(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(
             KIND_SWIGLU => launch::Io::Glu,
             KIND_SWIGLU_Q8 => launch::Io::GluQ8Out,
             KIND_SLOT_IN => launch::Io::SlotIn,
+            _ if is_q40(dst) => launch::Io::Q40,
             _ => launch::Io::Plain,
+        };
+        let block_bytes = if io == launch::Io::Q40 {
+            static FIRST: std::sync::Once = std::sync::Once::new();
+            FIRST.call_once(|| {
+                tracing::info!(
+                    matvecs = nw,
+                    columns = x.ne[1],
+                    "Q4_0 matvecs of one input run as one q8_group launch"
+                );
+            });
+            meta::Q4_0_BYTES
+        } else {
+            Q8_0_BYTES
         };
         let mut p = params(x, (*dst.src[1]).data);
         p.nw = nw as i32;
@@ -973,7 +1212,7 @@ unsafe fn cuda_q8_group(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(
         for i in 0..nw {
             let w = &*dst.src[2 + i];
             p.w[i] = w.data as *const c_void;
-            p.w_ld[i] = (w.nb[1] / Q8_0_BYTES) as i64;
+            p.w_ld[i] = (w.nb[1] / block_bytes) as i64;
             p.dst[i] = (dst.data as *mut u8).add(out_offset(dst, i)) as *mut f32;
             p.rows[i] = w.ne[1] as i32;
         }
@@ -992,6 +1231,7 @@ unsafe fn cuda_q8_group(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(
 }
 
 pub mod check;
+pub mod meta;
 
 #[cfg(test)]
 mod tests;

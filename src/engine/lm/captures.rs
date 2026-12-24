@@ -16,9 +16,9 @@
 //! `--prefix-state-digests` logs saved and resumed states' digests to compare runs.
 
 use super::{Seq, Worker};
-use crate::engine::saved_states::Kind as SaveKind;
+use crate::engine::saved_states::{self, Kind as SaveKind};
 use crate::model::core::capture;
-use crate::model::core::{Pool, StateCapture, fnv1a};
+use crate::model::core::{Group, KV_BLOCK, Pool, StateCapture, fnv1a};
 
 impl Worker {
     /// Whether `seq`'s spaced save points are saved inside its prompt steps.
@@ -130,6 +130,7 @@ impl Worker {
                         slot: seq.slot,
                         at,
                         saved: s.slot,
+                        between: false,
                     });
                 }
             }
@@ -138,6 +139,48 @@ impl Worker {
             self.exec.set_state_captures(asked.clone());
         }
         asked
+    }
+
+    /// The end of a long prompt read in one big step over several stages (#1434): no step ends
+    /// inside it ([`saved_states::step_save_due`]), so its states are saved between its last
+    /// micro-chunks, which run as they would anyway. `chunk`: the prompt's tokens in the step,
+    /// whose groups are `groups`. Adds to `asked` ([`Self::ask_captures`]).
+    pub(super) fn ask_inside_saves(
+        &mut self,
+        seq: &Seq<'_>,
+        chunk: usize,
+        groups: &[Group<'_>],
+        asked: &mut Vec<StateCapture>,
+    ) {
+        let len = seq.prompt.len();
+        // The chunk that ends the prompt, or ends at its last full block.
+        let ends = len - (seq.n_past + chunk) < KV_BLOCK;
+        if self.radix.is_none()
+            || !self.saved.saves_steps()
+            || !ends
+            || len < saved_states::INSIDE_SAVE_MIN
+            || seq.media().is_some()
+        {
+            return;
+        }
+        let starts = self.exec.copy_points(groups);
+        let resumed = seq.active.cached as usize;
+        let points = saved_states::inside_saves(&starts, len, resumed, KV_BLOCK);
+        let before = asked.len();
+        for at in points {
+            let kept = &seq.cache_key()[..at];
+            if let Some(s) = self.saved.store(kept, SaveKind::Step, None) {
+                asked.push(StateCapture {
+                    slot: seq.slot,
+                    at,
+                    saved: s.slot,
+                    between: true,
+                });
+            }
+        }
+        if asked.len() > before {
+            self.exec.set_state_captures(asked.clone());
+        }
     }
 
     /// After the step: forgets the asked saves the step did not take (or all of them when it

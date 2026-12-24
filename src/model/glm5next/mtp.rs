@@ -54,6 +54,7 @@ impl Model {
             tap: Tap {
                 ctx,
                 on: false,
+                last: None,
                 taps: Default::default(),
             },
             kv,
@@ -73,6 +74,8 @@ impl Model {
             exclusive: false,
             split: None,
             mtp: false,
+            final_norm: Default::default(),
+            steer: None,
         };
         let w = |name: &str| self.lw(il, name);
         let tok = ctx.reshape_2d(

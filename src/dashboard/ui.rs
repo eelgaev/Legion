@@ -17,7 +17,7 @@ use ratatui::widgets::{Block, Cell, Clear, Paragraph, Row, Sparkline, Table, Wra
 
 use super::gauge::{self, ColorDepth, LinkGauge};
 use super::logs::{LogLine, level_rank};
-use super::snapshot::{LinkKind, LinkSnap, Rates, Snapshot};
+use super::snapshot::{LinkKind, LinkSnap, Rates, RequestRow, SlotSnap, Snapshot};
 use super::speedo::{MAX, Speedo, gb};
 
 /// Log lines kept on the client (the server's ring size).
@@ -52,12 +52,13 @@ pub enum Panel {
     Spec,
     Kv,
     Moe,
+    Conv,
     Steps,
     Latency,
     Logs,
 }
 
-pub const PANELS: [Panel; 11] = [
+pub const PANELS: [Panel; 12] = [
     Panel::Requests,
     Panel::Throughput,
     Panel::Links,
@@ -66,6 +67,7 @@ pub const PANELS: [Panel; 11] = [
     Panel::Spec,
     Panel::Kv,
     Panel::Moe,
+    Panel::Conv,
     Panel::Steps,
     Panel::Latency,
     Panel::Logs,
@@ -74,7 +76,7 @@ pub const PANELS: [Panel; 11] = [
 impl Panel {
     pub fn title(self) -> &'static str {
         match self {
-            Panel::Requests => "Requests",
+            Panel::Requests => "Slots",
             Panel::Throughput => "Throughput",
             Panel::Links => "Links",
             Panel::Memory => "Memory bandwidth",
@@ -82,6 +84,7 @@ impl Panel {
             Panel::Spec => "Speculative decoding",
             Panel::Kv => "KV cache",
             Panel::Moe => "MoE experts",
+            Panel::Conv => "Conv tier",
             Panel::Steps => "Step breakdown",
             Panel::Latency => "Latency (5 min)",
             Panel::Logs => "Logs",
@@ -215,11 +218,59 @@ impl PrefillRate {
     }
 }
 
+/// The decode rate looks back at least this far (seconds of server time).
+pub const DECODE_WINDOW_S: f64 = 1.0;
+
+/// Generated tokens per second of wall time, measured from one landing of tokens to another at
+/// least [`DECODE_WINDOW_S`] later. A step's tokens land together, and next to a long prompt a
+/// step takes seconds, so tokens per snapshot interval read 0.0 most of the time and a spike when
+/// they land. A stall longer than the time measured pulls the rate down as it goes on.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DecodeRate {
+    /// `(uptime, generated)`: the last idle snapshot, then every one with new tokens. Empty
+    /// after attaching to a server inside a step: when that step began is unknown, so the first
+    /// tokens only start the clock.
+    landed: VecDeque<(f64, u64)>,
+    /// Generated tokens at the last snapshot.
+    seen: u64,
+    pub tok_s: f64,
+}
+
+impl DecodeRate {
+    fn update(&mut self, s: &Snapshot, first: bool) {
+        let (now, n) = (s.uptime_s, s.engine.generated_tokens);
+        let was = std::mem::replace(&mut self.seen, n);
+        if first || n < was {
+            self.landed.clear();
+        }
+        if !first && n > was {
+            self.landed.push_back((now, n));
+            while self.landed.len() > 2 && now - self.landed[1].0 >= DECODE_WINDOW_S {
+                self.landed.pop_front();
+            }
+        } else if s.engine.decoding == 0 {
+            self.landed = VecDeque::from([(now, n)]);
+        }
+        let (Some(&(t0, n0)), Some(&(t1, n1))) = (self.landed.front(), self.landed.back()) else {
+            self.tok_s = 0.0;
+            return;
+        };
+        let seconds = (t1 - t0).max(now - t1);
+        self.tok_s = if n1 > n0 && seconds > 0.0 {
+            (n1 - n0) as f64 / seconds
+        } else {
+            0.0
+        };
+    }
+}
+
 pub struct App {
     pub snap: Option<Snapshot>,
     pub rates: Option<Rates>,
     /// The prefill figure shown (see `PrefillRate`).
     pub prefill: PrefillRate,
+    /// The decode figure shown (see [`DecodeRate`]).
+    pub decode: DecodeRate,
     anchor: Option<Anchor>,
     pub history: VecDeque<Point>,
     peaks: HashMap<PeakOf, Hold>,
@@ -251,6 +302,7 @@ impl App {
             snap: None,
             rates: None,
             prefill: PrefillRate::default(),
+            decode: DecodeRate::default(),
             anchor: None,
             history: VecDeque::new(),
             peaks: HashMap::new(),
@@ -286,13 +338,18 @@ impl App {
             self.rates = None;
         }
         if let Some(prev) = &self.snap {
-            let rates = Rates::between(prev, &snap);
+            let rates = Rates::after(self.rates.as_ref(), prev, &snap);
             let now = snap.uptime_s;
             for (g, links) in snap.gpus.iter().zip(&rates.links) {
                 for (i, r) in links.iter().enumerate() {
                     self.hold(PeakOf::Rx(g.key(), i), r.rx_gb_s, now);
                     self.hold(PeakOf::Tx(g.key(), i), r.tx_gb_s, now);
-                    self.hold(PeakOf::Legion(g.key(), i), Some(r.legion_gb_s), now);
+                    // Legion's bytes stand only on rank 0 and never on peer copies, so a
+                    // remote rank's link holds no history rather than a false zero floor -
+                    // the same bound the gauge column draws with.
+                    let legion = (g.rank == 0 && g.links[i].kind != LinkKind::NvlinkPeer)
+                        .then_some(r.legion_gb_s);
+                    self.hold(PeakOf::Legion(g.key(), i), legion, now);
                 }
             }
             for (g, m) in snap.gpus.iter().zip(&rates.memory) {
@@ -303,11 +360,14 @@ impl App {
                 self.hold(PeakOf::NetRx, Some(n.legion_rx_gb_s), now);
                 self.hold(PeakOf::NetTx, Some(n.legion_tx_gb_s), now);
             }
-            self.hold(PeakOf::Decode, Some(rates.decode_tok_s), now);
             self.rates = Some(rates);
         }
         self.prefill.update(&snap, self.snap.is_none());
+        self.decode.update(&snap, self.snap.is_none());
         let now = snap.uptime_s;
+        if self.snap.is_some() {
+            self.hold(PeakOf::Decode, Some(self.decode.tok_s), now);
+        }
         self.hold(PeakOf::Prefill, Some(self.prefill.tok_s), now);
         for g in &snap.gpus {
             self.hold(PeakOf::Sm(g.key()), g.sm_busy_pct, now);
@@ -553,7 +613,10 @@ impl App {
         }
     }
 
-    /// Every memory dial: GPUs with GPM or unified memory.
+    /// Every memory dial: GPUs with GPM (the measured needle), and this machine's GPUs without
+    /// it: Legion's own bytes per second, an estimate from the bytes its steps read, over the
+    /// memory's peak (NVML's busy figure is the share of time the memory was busy, not of its
+    /// bandwidth: only a note).
     pub fn memory_dials(&self) -> Vec<Speedo> {
         let Some(s) = &self.snap else {
             return Vec::new();
@@ -564,7 +627,7 @@ impl App {
             let m = &g.memory;
             let mr = rates.and_then(|r| r.memory.get(gi));
             // Another rank's Legion bytes are not counted: its dial needs GPM.
-            if (g.unified && g.rank == 0) || m.gpm_dram_pct.is_some() {
+            if g.rank == 0 || m.gpm_dram_pct.is_some() {
                 let gpm = m.gpm_dram_pct.is_some();
                 let mem_of: fn(u32) -> PeakOf = if gpm {
                     PeakOf::MemMeasured
@@ -575,7 +638,13 @@ impl App {
                     title: format!(
                         "{} memory{}",
                         g.label(),
-                        if gpm { " (GPM)" } else { " (Legion bytes)" }
+                        if gpm {
+                            " (GPM)"
+                        } else if g.unified {
+                            " (model bytes)"
+                        } else {
+                            " (est. model bytes)"
+                        }
                     ),
                     full_scale: m.peak_gb_s,
                     measured: mr.and_then(|r| r.measured_gb_s),
@@ -584,7 +653,7 @@ impl App {
                     peak: self.peak(mem_of(g.key())),
                     max: self.max(mem_of(g.key())),
                     note: (!gpm).then(|| match g.mem_busy_pct {
-                        Some(p) => format!("busy {p:.0}%"),
+                        Some(p) => format!("busy {p:.0}% of time"),
                         None => "no GPM".into(),
                     }),
                 });
@@ -731,24 +800,47 @@ fn draw_full(f: &mut Frame, area: Rect, app: &App, mode: Mode) {
     ])
     .areas(area);
     draw_header(f, h, app);
-    let [req, right] =
-        Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)]).areas(row1);
-    draw_requests(f, req, app);
+    let halves = Layout::horizontal([Constraint::Percentage(55), Constraint::Percentage(45)]);
+    let [mut req, right] = halves.areas(row1);
     let [tp, lat] = Layout::vertical([Constraint::Min(5), Constraint::Length(4)]).areas(right);
     draw_throughput(f, tp, app, mode.sparklines);
     draw_latency(f, lat, app);
-    draw_bandwidth(f, bandwidth, app);
-    let [gpu, spec, kv, moe] = Layout::horizontal([
-        Constraint::Percentage(34),
-        Constraint::Percentage(24),
-        Constraint::Percentage(21),
-        Constraint::Percentage(21),
-    ])
-    .areas(row3);
-    draw_gpus(f, gpu, app);
-    draw_spec(f, spec, app, mode.sparklines);
-    draw_kv(f, kv, app);
-    draw_moe(f, moe, app);
+    if app.focus != Panel::Links && links_silent(app) {
+        // Nothing to read off the links: the requests take the row's left half too.
+        let [_, right] = halves.areas(bandwidth);
+        req.height += bandwidth.height;
+        draw_silent_links(f, right, app);
+    } else {
+        draw_bandwidth(f, bandwidth, app);
+    }
+    draw_requests(f, req, app);
+    // With Conv focused, the MoE cell becomes the conv-tier panel: the full layout otherwise
+    // never draws it, so Tab had no effect on this row. Three cells share the row instead.
+    if app.focus == Panel::Conv {
+        let [gpu, spec, kv, conv] = Layout::horizontal([
+            Constraint::Percentage(34),
+            Constraint::Percentage(24),
+            Constraint::Percentage(21),
+            Constraint::Percentage(21),
+        ])
+        .areas(row3);
+        draw_gpus(f, gpu, app);
+        draw_spec(f, spec, app, mode.sparklines);
+        draw_kv(f, kv, app);
+        draw_conv(f, conv, app);
+    } else {
+        let [gpu, spec, kv, moe] = Layout::horizontal([
+            Constraint::Percentage(34),
+            Constraint::Percentage(24),
+            Constraint::Percentage(21),
+            Constraint::Percentage(21),
+        ])
+        .areas(row3);
+        draw_gpus(f, gpu, app);
+        draw_spec(f, spec, app, mode.sparklines);
+        draw_kv(f, kv, app);
+        draw_moe(f, moe, app);
+    }
     if mode.step_bar {
         draw_steps(f, steps, app);
     }
@@ -801,6 +893,7 @@ pub fn draw_panel(f: &mut Frame, area: Rect, app: &App, panel: Panel, mode: Mode
         Panel::Spec => draw_spec(f, area, app, mode.sparklines),
         Panel::Kv => draw_kv(f, area, app),
         Panel::Moe => draw_moe(f, area, app),
+        Panel::Conv => draw_conv(f, area, app),
         Panel::Steps => draw_steps(f, area, app),
         Panel::Latency => draw_latency(f, area, app),
         Panel::Logs => draw_logs(f, area, app),
@@ -867,28 +960,44 @@ pub fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         conn_span(app),
         Span::raw(format!("  up {}", duration(s.uptime_s))),
     ]);
-    let line2 = Line::styled(
+    let line2 = |devices: bool, version: &str| {
+        let devices = if devices {
+            format!(" [{}]", h.devices.join(", "))
+        } else {
+            String::new()
+        };
         format!(
-            "{} GPU {layout} [{}]  ctx {}  seqs {}  spec {spec}  {}",
+            "{} GPU {layout}{devices}  ctx {}  seqs {}  spec {spec}  {version}",
             h.gpus,
-            h.devices.join(", "),
             tokens(u64::from(h.ctx_size)),
             h.max_seqs,
-            h.version
-        ),
-        dim(),
-    );
+        )
+    };
+    // Too narrow for all of it: the version keeps its commit only, then the devices go.
+    let short = short_version(&h.version);
+    let fits = |l: &String| l.chars().count() <= usize::from(area.width);
+    let line2 = [line2(true, &h.version), line2(true, &short)]
+        .into_iter()
+        .find(fits)
+        .unwrap_or_else(|| line2(false, &short));
+    let line2 = Line::styled(line2, dim());
     f.render_widget(Paragraph::new(vec![line1, line2]), area);
 }
 
+/// `0.1.0 (abc1234)` of `0.1.0 (abc1234, ggml 1a2b3c4, cuda on)`.
+pub fn short_version(v: &str) -> String {
+    match v.split_once(", ") {
+        Some((head, _)) if head.contains('(') => format!("{head})"),
+        _ => v.to_string(),
+    }
+}
+
 fn draw_summary(f: &mut Frame, area: Rect, app: &App) {
-    let (Some(s), r) = (&app.snap, app.rates.as_ref()) else {
-        return;
-    };
+    let Some(s) = &app.snap else { return };
     let e = &s.engine;
     let line = Line::from(vec![
         Span::styled(
-            format!("decode {:.1} tok/s  ", r.map_or(0.0, |r| r.decode_tok_s)),
+            format!("decode {:.1} tok/s  ", app.decode.tok_s),
             Style::default().fg(Color::Green),
         ),
         Span::styled(
@@ -896,20 +1005,226 @@ fn draw_summary(f: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(Color::Cyan),
         ),
         Span::raw(format!(
-            "active {} queued {}  TTFT p50 {}",
+            "active {} queued {}{}  TTFT p50 {}",
             e.running,
             e.waiting,
+            queue_age(e.waiting_oldest_ms),
             ms(s.latency.ttft_p50_ms)
         )),
     ]);
     f.render_widget(Paragraph::new(line), area);
 }
 
+/// `6.1K`, `850`: a token count in a few characters.
+pub fn short_tokens(n: u32) -> String {
+    if n >= 100_000 {
+        format!("{}K", n / 1000)
+    } else if n >= 1000 {
+        format!("{:.1}K", f64::from(n) / 1e3)
+    } else {
+        n.to_string()
+    }
+}
+
+/// `5,840`.
+pub fn thousands(n: u32) -> String {
+    let d = n.to_string();
+    let mut out = String::new();
+    for (i, c) in d.chars().enumerate() {
+        if i > 0 && (d.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A slot's context bar: `width` cells, `tokens` of `ctx` filled.
+pub fn context_bar(tokens: u32, ctx: u32, width: usize) -> String {
+    let frac = if ctx > 0 {
+        (f64::from(tokens) / f64::from(ctx)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let mut full = (frac * width as f64).round() as usize;
+    if tokens > 0 && ctx > 0 && full == 0 {
+        full = 1;
+    }
+    let full = full.min(width);
+    format!("{}{}", "█".repeat(full), "░".repeat(width - full))
+}
+
+/// The slots panel's title: `Slots (4: 1 busy, 1 warm, 2 free)`, with the replica count
+/// when there are several engines.
+pub fn slots_title(s: &Snapshot) -> String {
+    let count = |st: &[&str]| {
+        s.slots
+            .iter()
+            .filter(|x| st.contains(&x.state.as_str()))
+            .count()
+    };
+    let groups = s.slots.iter().map(|x| x.group).max().map_or(0, |g| g + 1);
+    let of = if groups > 1 {
+        format!("{} in {groups} replicas", s.slots.len())
+    } else {
+        s.slots.len().to_string()
+    };
+    format!(
+        "Slots ({of}: {} busy, {} warm, {} free)",
+        count(&["prefill", "decode"]),
+        count(&["warm"]),
+        count(&["free"])
+    )
+}
+
+/// One row per `--max-seqs` slot (the engine's slots view, #1406), the queued requests under it.
+fn draw_slots(f: &mut Frame, area: Rect, app: &App, s: &Snapshot) {
+    let block = panel_block(app, Panel::Requests, slots_title(s));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let [table, foot] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(inner);
+    let groups = s.slots.iter().any(|x| x.group > 0);
+    // Narrow panels drop the bar and TTFT first, then the prompt and the rate.
+    let keep: &[usize] = match table.width {
+        72.. => &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+        53.. => &[0, 1, 2, 4, 5, 6, 7, 9],
+        _ => &[0, 1, 2, 4, 6, 9],
+    };
+    let pick = |cells: Vec<Cell<'static>>| -> Vec<Cell<'static>> {
+        let mut cells: Vec<Option<Cell>> = cells.into_iter().map(Some).collect();
+        keep.iter()
+            .map(|&i| cells[i].take().unwrap_or_default())
+            .collect()
+    };
+    let mut names = [
+        "slot", "state", "req", "context", "", "prompt", "gen", "tok/s", "TTFT", "age",
+    ];
+    if !keep.contains(&3) {
+        names[4] = "ctx";
+    }
+    let header = Row::new(pick(names.iter().map(|n| Cell::from(*n)).collect())).style(dim());
+    let state_style = |st: &str| match st {
+        "decode" => Style::default().fg(Color::Green),
+        "prefill" => Style::default().fg(Color::Cyan),
+        "warm" => Style::default().fg(Color::Yellow),
+        _ => dim(),
+    };
+    let ctx = s.header.ctx_size;
+    let shown = usize::from(table.height.saturating_sub(1));
+    let slots = slots_by_need(&s.slots, shown);
+    let rows: Vec<Row> = slots
+        .iter()
+        .map(|x| {
+            let slot = Cell::from(if groups {
+                format!("r{}:{}", x.group, x.slot)
+            } else {
+                x.slot.to_string()
+            });
+            let st = Cell::from(x.state.clone()).style(state_style(&x.state));
+            if x.state == "free" {
+                let mut cells = vec![slot, st];
+                cells.resize(names.len(), Cell::default());
+                return Row::new(pick(cells)).style(dim());
+            }
+            let req = Cell::from(na(x.request, |r| format!("#{r}")));
+            let bar =
+                Cell::from(context_bar(x.context_tokens, ctx, 10)).style(state_style(&x.state));
+            let held = Cell::from(short_tokens(x.context_tokens));
+            let age = Cell::from(na(x.age_ms, |a| duration(a as f64 / 1e3)));
+            let cells = if x.state == "warm" {
+                vec![
+                    slot,
+                    st,
+                    req,
+                    bar,
+                    held,
+                    Cell::from("(cached)").style(dim()),
+                    Cell::default(),
+                    Cell::default(),
+                    Cell::default(),
+                    age,
+                ]
+            } else {
+                vec![
+                    slot,
+                    st,
+                    req,
+                    bar,
+                    held,
+                    Cell::from(na(x.prompt_tokens, thousands)),
+                    Cell::from(na(x.generated, |g| g.to_string())),
+                    Cell::from(na(x.tok_s, |t| format!("{t:.1}"))),
+                    Cell::from(ms(x.ttft_ms.map(|t| t as f64))),
+                    age,
+                ]
+            };
+            Row::new(pick(cells))
+        })
+        .collect();
+    let all = [if groups { 5 } else { 4 }, 7, 5, 10, 5, 8, 5, 6, 7, 6];
+    let widths: Vec<Constraint> = keep.iter().map(|&i| Constraint::Length(all[i])).collect();
+    f.render_widget(
+        Table::new(rows, widths).header(header).column_spacing(1),
+        table,
+    );
+    let queued = s.requests.iter().filter(|r| r.state == "queued").count() as u32;
+    let mut line = vec![Span::styled(
+        format!("queued: {}", queued.max(s.engine.waiting)),
+        if queued.max(s.engine.waiting) > 0 {
+            Style::default().fg(Color::Yellow)
+        } else {
+            dim()
+        },
+    )];
+    if let Some(hidden) = slots.get(shown..).filter(|h| !h.is_empty()) {
+        line.push(Span::styled(format!("  {}", not_shown(hidden)), dim()));
+    }
+    f.render_widget(Paragraph::new(Line::from(line)), foot);
+}
+
+/// The slots in the order the panel draws them: by number where all `rows` fit, else the ones
+/// worth seeing first: reading a prompt, decoding, warm, free, the longest prompt first in each
+/// (a prompt's length does not change, so the rows stay put).
+pub fn slots_by_need(slots: &[SlotSnap], rows: usize) -> Vec<&SlotSnap> {
+    let mut out: Vec<&SlotSnap> = slots.iter().collect();
+    if out.len() > rows {
+        out.sort_by_key(|x| {
+            let prompt = x.prompt_tokens.unwrap_or(0);
+            (state_order(&x.state), std::cmp::Reverse(prompt))
+        });
+    }
+    out
+}
+
+fn state_order(state: &str) -> usize {
+    ["prefill", "decode", "warm", "queued", "free"]
+        .iter()
+        .position(|s| *s == state)
+        .unwrap_or(5)
+}
+
+/// `+6 not shown (2 decode, 4 free)`.
+pub fn not_shown(hidden: &[&SlotSnap]) -> String {
+    let parts: Vec<String> = ["prefill", "decode", "warm", "free"]
+        .iter()
+        .filter_map(|st| {
+            let n = hidden.iter().filter(|x| x.state == *st).count();
+            (n > 0).then(|| format!("{n} {st}"))
+        })
+        .collect();
+    format!("+{} not shown ({})", hidden.len(), parts.join(", "))
+}
+
 pub fn draw_requests(f: &mut Frame, area: Rect, app: &App) {
     let Some(s) = &app.snap else {
-        f.render_widget(panel_block(app, Panel::Requests, "Requests".into()), area);
+        f.render_widget(panel_block(app, Panel::Requests, "Slots".into()), area);
         return;
     };
+    if !s.slots.is_empty() {
+        draw_slots(f, area, app, s);
+        return;
+    }
+    // A server without the slots view: its request rows.
     let active = s.requests.iter().filter(|r| r.state != "queued").count() as u32;
     let queued = s.requests.len() as u32 - active;
     let block = panel_block(
@@ -925,9 +1240,16 @@ pub fn draw_requests(f: &mut Frame, area: Rect, app: &App) {
         "queued" => Style::default().fg(Color::Yellow),
         _ => dim(),
     };
-    let mut rows: Vec<Row> = s
-        .requests
-        .iter()
+    let mut requests: Vec<&RequestRow> = s.requests.iter().collect();
+    // The border and the header take three rows; past them, as `slots_by_need`.
+    if requests.len() > usize::from(area.height.saturating_sub(3)) {
+        requests.sort_by_key(|r| {
+            let prompt = r.prompt_tokens.unwrap_or(0);
+            (state_order(&r.state), std::cmp::Reverse(prompt))
+        });
+    }
+    let mut rows: Vec<Row> = requests
+        .into_iter()
         .map(|r| {
             Row::new(vec![
                 Cell::from(r.id.to_string()),
@@ -970,8 +1292,7 @@ pub fn draw_throughput(f: &mut Frame, area: Rect, app: &App, sparklines: bool) {
     f.render_widget(block, area);
     let Some(s) = &app.snap else { return };
     let e = &s.engine;
-    let r = app.rates.as_ref();
-    let decode = r.map_or(0.0, |r| r.decode_tok_s);
+    let decode = app.decode.tok_s;
     let prefill = app.prefill.tok_s;
     let decoding: Vec<f64> = s
         .requests
@@ -1019,8 +1340,12 @@ pub fn draw_throughput(f: &mut Frame, area: Rect, app: &App, sparklines: bool) {
             na(per_prefill, |v| format!("{v:.0}")),
         ),
         Line::raw(format!(
-            "active {} (prefill {}, decode {})  queued {}",
-            e.running, e.prefilling, e.decoding, e.waiting
+            "active {} (prefill {}, decode {})  queued {}{}",
+            e.running,
+            e.prefilling,
+            e.decoding,
+            e.waiting,
+            queue_age(e.waiting_oldest_ms)
         )),
     ];
     let text_h = (lines.len() as u16).min(inner.height);
@@ -1125,7 +1450,50 @@ pub fn bandwidth_height(app: &App, width: u16, max: u16) -> u16 {
         let p = gauge::plan(&links, inner_w, max.saturating_sub(2));
         (p.rows() + 2).min(max.max(3))
     };
-    if memory.is_empty() { h } else { h.max(DIAL_H) }
+    // A dial wants DIAL_H rows; short of them it draws smaller (or as bars).
+    if memory.is_empty() {
+        h
+    } else {
+        h.max(DIAL_H.min(max.max(3)))
+    }
+}
+
+/// Whether no link has anything to show: no hardware counter, and none of Legion's bytes went
+/// over one since the server started (a single GB10: one memory, and no C2C counter).
+pub fn links_silent(app: &App) -> bool {
+    let Some(s) = &app.snap else { return false };
+    let mut links = s.gpus.iter().flat_map(|g| &g.links).peekable();
+    hw_missing(app).is_none()
+        && s.network.is_none()
+        && links.peek().is_some()
+        && links.all(|l| {
+            l.tx_bytes.is_none()
+                && l.rx_bytes.is_none()
+                && l.legion_rx_bytes + l.legion_tx_bytes == 0.0
+        })
+}
+
+/// The bandwidth row's right half where the links are silent ([`links_silent`]): the memory
+/// dials, and the links in what is left when that is wide enough to say why.
+fn draw_silent_links(f: &mut Frame, area: Rect, app: &App) {
+    const MIN_LINKS: u16 = 30;
+    let memory = app.memory_dials();
+    let fit = memory.len().min(usize::from(area.width / DIAL_W));
+    if fit == 0 {
+        draw_links(f, area, app);
+        return;
+    }
+    let left = area.width - fit as u16 * DIAL_W;
+    let left = if left < MIN_LINKS { 0 } else { left };
+    let [links, dials] =
+        Layout::horizontal([Constraint::Length(left), Constraint::Min(0)]).areas(area);
+    if left > 0 {
+        draw_links(f, links, app);
+    }
+    let cells = Layout::horizontal(vec![Constraint::Ratio(1, fit as u32); fit]).split(dials);
+    for (d, r) in memory.iter().zip(cells.iter()) {
+        d.render(f, *r, app.focus == Panel::Memory);
+    }
 }
 
 /// The full layout's row: the link gauges, then the memory dials on the right.
@@ -1186,7 +1554,7 @@ pub fn draw_memory_bars(f: &mut Frame, area: Rect, app: &App) {
     let mut lines = Vec::new();
     if dials.is_empty() {
         lines.push(Line::styled(
-            "no gauge: needs GPM (Hopper and newer) or unified memory",
+            "no gauge: another machine's GPU needs GPM (Hopper and newer)",
             dim(),
         ));
         if let Some(s) = &app.snap {
@@ -1254,7 +1622,7 @@ pub fn draw_gpus(f: &mut Frame, area: Rect, app: &App) {
     // `pk`: the SM utilization's and the power's 10 s peaks; `max`: their highest since the
     // dashboard started (or `r`). The third field is the drop rank: when the panel is narrow
     // the highest rank goes first (the clocks, then the maxes); rank 0 always stays.
-    const COLUMNS: [(&str, u16, u8); 11] = [
+    const COLUMNS: [(&str, u16, u8); 12] = [
         ("GPU", 3, 0),
         ("SM", 4, 0),
         ("pk", 3, 0),
@@ -1264,8 +1632,9 @@ pub fn draw_gpus(f: &mut Frame, area: Rect, app: &App) {
         ("W", 4, 0),
         ("pk", 4, 0),
         ("max", 4, 2),
-        ("SM MHz", 6, 3),
-        ("mem MHz", 7, 4),
+        ("NUMA", 5, 3),
+        ("SM MHz", 6, 4),
+        ("mem MHz", 7, 5),
     ];
     let inner_w = usize::from(block.inner(area).width);
     let mut keep = [true; COLUMNS.len()];
@@ -1278,7 +1647,7 @@ pub fn draw_gpus(f: &mut Frame, area: Rect, app: &App) {
             .sum::<usize>()
             .saturating_sub(1)
     };
-    for rank in (1..=4).rev() {
+    for rank in (1..=5).rev() {
         if width(&keep) <= inner_w {
             break;
         }
@@ -1320,6 +1689,7 @@ pub fn draw_gpus(f: &mut Frame, area: Rect, app: &App) {
                     .style(dim()),
                 Cell::from(na(app.max(PeakOf::Power(g.key())), |w| format!("{w:.0}")))
                     .style(max_style),
+                Cell::from(g.numa_node.map_or("-".into(), |n| n.to_string())),
                 Cell::from(na(g.sm_clock_mhz, |m| m.to_string())),
                 Cell::from(na(g.mem_clock_mhz, |m| m.to_string())),
             ];
@@ -1356,6 +1726,13 @@ pub fn draw_spec(f: &mut Frame, area: Rect, app: &App, sparklines: bool) {
     }
     let live = app.rates.as_ref().and_then(|r| r.accepted_per_step);
     let total = (sp.steps > 0).then(|| sp.accepted as f64 / sp.steps as f64);
+    // What the steps drafted. The policy's own depth (`mean_k`) starts at its cap before it
+    // has seen a single draft.
+    let drafted = app
+        .rates
+        .as_ref()
+        .and_then(|r| r.drafted_per_step)
+        .or_else(|| (sp.steps > 0).then(|| sp.drafted as f64 / sp.steps as f64));
     let positions: Vec<String> = sp
         .by_position
         .iter()
@@ -1370,10 +1747,10 @@ pub fn draw_spec(f: &mut Frame, area: Rect, app: &App, sparklines: bool) {
         .collect();
     let mut lines = vec![
         Line::raw(format!(
-            "{} depth {} (mean {:.1})",
+            "{} depth {} (mean {})",
             h.spec,
             spec_depth(h.spec_k),
-            sp.mean_k
+            na(drafted, |v| format!("{v:.1}"))
         )),
         Line::from(vec![
             Span::raw("accepted/step "),
@@ -1439,8 +1816,9 @@ pub fn draw_kv(f: &mut Frame, area: Rect, app: &App) {
             tokens(e.prefix_cache_hit_tokens)
         )),
         Line::raw(format!(
-            "types {}  warm n/a",
-            h.kv_types.as_deref().unwrap_or("n/a")
+            "types {}  warm {}",
+            h.kv_types.as_deref().unwrap_or("n/a"),
+            na(e.warm, |w| w.to_string())
         )),
     ];
     f.render_widget(Paragraph::new(lines).block(block), area);
@@ -1482,8 +1860,91 @@ pub fn draw_moe(f: &mut Frame, area: Rect, app: &App) {
             pct(total)
         )),
         Line::raw(format!(
-            "streamed {} GB/s",
+            "read {} GB/s (model)",
             gb(r.map_or(0.0, |r| r.expert_stream_gb_s))
+        )),
+    ];
+    f.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+/// The cold-tier panel: what a revive gave back from disk, and the tier's index against its cap.
+/// The held/cap bar turns red at the cap, where the trim is due.
+pub fn draw_conv(f: &mut Frame, area: Rect, app: &App) {
+    let block = panel_block(app, Panel::Conv, "Conv tier".into());
+    let Some(s) = &app.snap else {
+        f.render_widget(block, area);
+        return;
+    };
+    let Some(c) = &s.engine.conv_tier else {
+        f.render_widget(
+            Paragraph::new(Line::styled("tier off (--conv-disk unset)", dim())).block(block),
+            area,
+        );
+        return;
+    };
+    let r = app.rates.as_ref().and_then(|r| r.conv);
+    let cap_frac = (c.cap_bytes > 0).then(|| c.held_bytes as f64 / c.cap_bytes as f64);
+    let over = cap_frac.is_some_and(|x| x >= 1.0);
+    let all = c.state_cache_hit + c.state_cache_miss;
+    let hit_rate = (all > 0).then(|| c.state_cache_hit as f64 * 100.0 / all as f64);
+    let hydrated_gb = format!("{:.1}", c.bytes_hydrated as f64 / 1e9);
+    let cache_held_gib = format!("{:.1}", c.state_cache_bytes as f64 / (1u64 << 30) as f64);
+    let lines = vec![
+        Line::from(vec![
+            Span::raw("index  "),
+            Span::styled(
+                format!(
+                    "{} / {} GiB ({})",
+                    gib(c.held_bytes),
+                    gib(c.cap_bytes),
+                    pct(cap_frac.map(|x| x * 100.0))
+                ),
+                if over {
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                },
+            ),
+        ]),
+        Line::raw(format!(
+            "revives {}  gave back {} tok ({} GB)",
+            c.walks,
+            tokens(c.tokens_hydrated),
+            hydrated_gb
+        )),
+        Line::raw(format!(
+            "hydrate {}  ({} / walk)",
+            na(r.map(|r| r.hydrate_gb_s), |v| format!("{v:.2} GB/s")),
+            na(r.and_then(|r| r.hydrate_bytes_per_walk), |v| format!(
+                "{} MiB",
+                (v / (1u64 << 20) as f64).round() as u64
+            ))
+        )),
+        Line::raw(format!(
+            "state cache {} (all {}), {} GiB held",
+            // draw_moe's order: the interval rate first, the lifetime one in the `all` slot.
+            pct(r.and_then(|r| r.state_cache_hit_rate).map(|v| v * 100.0)),
+            pct(hit_rate),
+            cache_held_gib
+        )),
+        Line::raw(format!(
+            "disk {} {} {}",
+            s.header.conv_disk_desc.as_deref().unwrap_or("unseen"),
+            na(r.and_then(|r| r.disk_read_gb_s), |v| format!(
+                "{} GB/s read",
+                (v * 10.0).round() / 10.0
+            )),
+            na(r.and_then(|r| r.disk_write_gb_s), |v| format!(
+                "{} GB/s write (whole device)",
+                (v * 10.0).round() / 10.0
+            ))
+        )),
+        Line::raw(format!(
+            "chain-present {}  pending {}  fails {}/{}",
+            pct((c.walks > 0).then(|| c.chains_present as f64 * 100.0 / c.walks as f64)),
+            gib(c.pending_bytes) + " GiB",
+            c.alloc_fails + c.upload_fails,
+            c.revive_aborts
         )),
     ];
     f.render_widget(Paragraph::new(lines).block(block), area);
@@ -1521,7 +1982,11 @@ pub fn draw_steps(f: &mut Frame, area: Rect, app: &App) {
     if r.step_us.is_empty() || total <= 0.0 {
         f.render_widget(
             Paragraph::new(Line::styled(
-                "n/a: no steps timed yet (the engine times them while a dashboard is attached)",
+                if app.snap.as_ref().is_some_and(|s| s.engine.steps > 0) {
+                    "waiting for the next step to end"
+                } else {
+                    "n/a: no steps timed yet (the engine times them while a dashboard is attached)"
+                },
                 dim(),
             )),
             inner,
@@ -1635,21 +2100,27 @@ pub const HELP: &[&str] = &[
     "  decays (a server restart keeps it), r resets it. Narrow panels drop max before pk.",
     "Memory dial needles: measured cyan, Legion's own bytes yellow; the red tick: the peak,",
     "  the white tick: the max.",
-    "Legion bytes are model bytes (what the steps must read), not measured traffic.",
+    "Model bytes (L) are what the steps must read, re-reads included, over the time the steps",
+    "  took: not measured traffic, so they can pass a link's or the memory's speed.",
     "",
     "Why n/a",
     "  hardware panels: NVML is missing or sees no GPU (the reason shows in place).",
     "  PCIe TX/RX: NVML has no PCIe throughput counter on this GPU (GB10).",
     "  C2C TX/RX: no NVML C2C counter (GPM); the bar shows Legion's bytes.",
     "  memory gauge: measured = GPM DRAM bandwidth x peak; without GPM NVML only",
-    "    reports the time memory was busy, not its bandwidth. GB10: no GPM, and NVML's",
+    "    reports the time memory was busy, not its bandwidth (busy 20% is not 20% of",
+    "    peak), so the dial shows Legion's bytes: an estimate from what its steps read,",
+    "    over the peak (bus width x memory clock). GB10: no GPM, and NVML's",
     "    memory busy reads 0 under any load (mem n/a); no CPU DRAM PMU either, so the",
     "    shared memory's traffic is not counted. The dial shows Legion's bytes only.",
     "  VRAM: unified memory (GB10) has no VRAM of its own.",
     "  quant: the model's file name does not say.",
-    "  warm sequences: not counted by the engine yet.",
+    "  warm: an older server without the slots view (it shows its request rows instead).",
     "  step bar: attention and the TP exchange are inside `step` (no device timers).",
     "  TP net: RX/TX are Legion's own frames each way (no NIC counters); scale from the NIC speed.",
+    "",
+    "Access: legion top sends --admin-key (LEGION_ADMIN_KEY); a server without --admin-key",
+    "  answers only callers on its own machine. The web UI's Dashboard shows the same panels.",
 ];
 
 fn draw_help(f: &mut Frame, area: Rect) {
@@ -1669,4 +2140,14 @@ fn draw_help(f: &mut Frame, area: Rect) {
             .alignment(Alignment::Left),
         r,
     );
+}
+
+/// The waiting queue's oldest age for the header lines: empty queue or a fresh boot says
+/// nothing, a waited-on queue says how long (`s` to one decimal under a minute).
+fn queue_age(ms: Option<f64>) -> String {
+    match ms {
+        Some(v) if v >= 100.0 && v < 60_000.0 => format!(" (wait {:.1}s)", v / 1e3),
+        Some(v) if v >= 60_000.0 => format!(" (wait {:.0}m)", v / 60e3),
+        _ => String::new(),
+    }
 }

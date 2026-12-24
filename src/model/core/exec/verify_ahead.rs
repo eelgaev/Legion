@@ -28,7 +28,7 @@
 //! graph recorded on the same stream, so the same bits.
 
 use super::{Executor, Group, GroupShape, KV_BLOCK, ModelError, SeqInput};
-use super::{batch_shape, verify_kept, with_kv};
+use super::{batch_shape, verify_kept, verify_lane, with_kv, with_steer};
 
 #[cfg(test)]
 mod tests;
@@ -123,7 +123,10 @@ impl Executor {
         }
         let ahead = advanced(groups, table)?;
         let arch = &*self.model.hp.arch;
-        let next = with_kv(batch_shape(&ahead, table, Some(arch)), &ahead, &st.kv);
+        let next = with_steer(
+            with_kv(batch_shape(&ahead, table, Some(arch)), &ahead, &st.kv),
+            &st.rec,
+        );
         (pools_moved(shape, &next) && st.kept(&next).is_none()).then_some(next)
     }
 
@@ -146,12 +149,18 @@ impl Executor {
         AHEAD.with(|a| a.set(true));
         let r: Result<(), ModelError> = self.build_kept(s, next);
         AHEAD.with(|a| a.set(false));
+        let shared = self.verify_shared;
         let st = &mut self.stages[s];
         st.mixed.push(kept);
         // Over the verify graphs' own limit by the one set aside: the oldest other one goes.
         let limit = verify_kept::kept();
         let verify: Vec<usize> = (0..st.mixed.len())
-            .filter(|&j| verify_kept::is_verify(&st.mixed[j].0))
+            .filter(|&j| {
+                let x = &st.mixed[j].0;
+                // Sharing graphs keep their number apart by kind (`verify_lane`).
+                let kind = !shared || verify_lane::class(x) == verify_lane::class(next);
+                verify_kept::is_verify(x) && kind
+            })
             .collect();
         if verify.len() > limit {
             st.mixed.remove(verify[0]);

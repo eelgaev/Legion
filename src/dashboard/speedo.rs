@@ -92,7 +92,12 @@ impl Speedo {
             ));
         }
         spans.push(Span::styled(
-            format!("L {}", gb(self.legion)),
+            // Next to a measured figure there is room for the letter only.
+            if self.measured.is_some() {
+                format!("L {}", gb(self.legion))
+            } else {
+                format!("model {}", gb(self.legion))
+            },
             Style::default().fg(LEGION),
         ));
         spans.extend(self.peak_spans());

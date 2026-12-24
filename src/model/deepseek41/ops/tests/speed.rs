@@ -191,6 +191,7 @@ fn ds4_kernel_speed() {
         let none = In::I32(vec![0]);
         let (iq_ne, w_ne) = ([IDX_D as i64, IDX_H as i64, ng], [IDX_H as i64, ng]);
         let (score_ne, one) = ([nc as i64, ng], [1i64]);
+        let cand_ne = [(nc as i64 + BS as i64 - 1) / BS as i64, ng];
         let cache_ne = [ROW as i64, cells as i64];
         let pos_ne = [ng];
         let mut report = |op: &str, (us, bytes): (f64, Vec<u8>)| {
@@ -214,7 +215,7 @@ fn ds4_kernel_speed() {
                 (&one, &none),
             ];
             if let Some(m) = mask {
-                inputs.push((&score_ne, m));
+                inputs.push((&cand_ne, m));
             }
             time_op(gpu, &inputs, |ctx, t| {
                 index_scores(
@@ -224,7 +225,7 @@ fn ds4_kernel_speed() {
                     t[2],
                     t[3],
                     t[4],
-                    t.get(6).copied(),
+                    t.get(6).map(|&m| (m, BS)),
                     ng,
                     c.ratio,
                     2 * D as i64,

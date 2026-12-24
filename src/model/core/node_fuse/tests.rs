@@ -520,3 +520,120 @@ fn one_bf16_cast_of_a_layers_input() {
         }
     }
 }
+
+/// A MoE tail over the BF16 rows of grouped NVFP4 experts read back as F32, half of them another
+/// rank's (`--tp-moe-ep`: ids of -1, router weights 0), on the CPU: the tail's values, with
+/// `fuse` made by [`Graph::fuse_tail`] in a graph planned again. `a4`: the W4A4 ops, else the
+/// W4A16 ones. `reader`: something else reads the experts' rows too. Checks what the rewrite did.
+fn ep_tail_of_bf16_rows(a4: bool, reader: bool, fuse: bool) -> Vec<f32> {
+    use crate::model::nvfp4_a4;
+    use crate::model::nvfp4_mm::{self, Act};
+    let (e, m, n_expert, k, n) = (128i64, 64i64, 8i64, 4i64, 6i64);
+    let mut backend = Backend::cpu().unwrap();
+    backend.set_threads(4);
+    let weights = Context::new(4, 0);
+    let [wg, wu, wd] =
+        [(e, m), (e, m), (m, e)].map(|(a, b)| weights.new_tensor(types::NVFP4, &[a, b, n_expert]));
+    weights.alloc_tensors(backend.buffer_type()).unwrap();
+    for (seed, w) in [wg, wu, wd].into_iter().enumerate() {
+        let bytes: Vec<u8> = (0..w.nbytes() / 36)
+            .flat_map(|i| {
+                let mut b = [0u8; 36];
+                b[..4].copy_from_slice(&[0x30, 0x38, 0x28, 0x34]);
+                for (j, v) in b[4..].iter_mut().enumerate() {
+                    *v = (((i + 5 * seed) * 7 + j * 13) % 251) as u8;
+                }
+                b
+            })
+            .collect();
+        w.set_bytes(&bytes);
+    }
+    let ctx = Context::new(256, 256);
+    let x = ctx.new_tensor(types::F32, &[e, 1, n]).as_input();
+    let ids = ctx.new_tensor(types::I32, &[k, n]).as_input();
+    let w = ctx.new_tensor(types::F32, &[1, k, n]).as_input();
+    let sh = ctx.new_tensor(types::F32, &[e, n]).as_input();
+    let g = ctx.new_tensor(types::F32, &[1, n]).as_input();
+    let (glu, rows) = if a4 {
+        let glu = nvfp4_a4::swiglu_id_quantized(&ctx, wg, wu, x, ids, None, None);
+        let glu = nvfp4_mm::skips(glu);
+        let rows = nvfp4_a4::mul_mat_id_quantized(&ctx, wd, glu, ids, None, Act::Bf16);
+        (glu, nvfp4_mm::skips(rows))
+    } else {
+        let glu = nvfp4_mm::skips(nvfp4_mm::swiglu_id(&ctx, wg, wu, x, ids, None, None));
+        let rows = nvfp4_mm::mul_mat_id_act(&ctx, wd, glu, ids, None, Act::Bf16);
+        (glu, nvfp4_mm::skips(rows))
+    };
+    let mut graph = ctx.new_graph(256);
+    if reader {
+        graph.expand(ctx.cont(rows).as_output());
+    }
+    let cast = ctx.cast(rows, types::F32);
+    let weighted = ctx.mul(cast, w);
+    let nb = weighted.nb();
+    let view = |j: i64| ctx.view_2d(weighted, [e, n], nb[2], j as usize * nb[1]);
+    let mut sum = ctx.add(view(0), view(1));
+    for j in 2..k {
+        sum = ctx.add(sum, view(j));
+    }
+    let out = ctx.add(sum, ctx.mul(sh, ctx.sigmoid(g))).as_output();
+    graph.expand(out);
+    let allocator = ComputeAllocator::new(backend.buffer_type());
+    let allocator = if fuse {
+        allocator.with_relayout(fold::FUSE_TAIL_RELAYOUT)
+    } else {
+        allocator
+    };
+    ctx.alloc_graph(&graph, allocator).unwrap();
+    // SAFETY: the graph's nodes are valid tensors.
+    unsafe {
+        let node = |t: crate::ggml::Tensor<'_>| (*t.raw()).view_src;
+        let unread = |t| nvfp4_mm::unread(&*node(t));
+        if fuse {
+            assert_eq!(op_of(out.raw()).map(|o| o.name), Some("moe_sum_gate"));
+            assert_eq!(
+                (*out.raw()).src[0],
+                rows.raw(),
+                "the op reads the BF16 rows"
+            );
+            for t in [cast, weighted, sum] {
+                assert_eq!((*t.raw()).op, ffi::ggml_op_GGML_OP_NONE);
+                assert!((*t.raw()).src.iter().all(|s| s.is_null()));
+            }
+            assert_eq!((unread(rows), unread(glu)), (!reader, !reader));
+        } else {
+            assert_eq!((*cast.raw()).op, ffi::ggml_op_GGML_OP_CPY);
+            assert!(!unread(rows) && !unread(glu));
+        }
+    }
+    x.set_f32(&noise((e * n) as usize, 51));
+    let own = |i: usize| i % 2 == 0;
+    let slots: Vec<i32> = (0..(k * n) as usize)
+        .map(|i| if own(i) { (i % 7) as i32 } else { -1 })
+        .collect();
+    ids.set_i32(&slots);
+    // Powers of two: a product is exact, so ggml's rounded one and the op's FMA agree bit for bit.
+    let wv: Vec<f32> = (0..(k * n) as usize)
+        .map(|i| if own(i) { [0.25, 0.5, 2.0][i % 3] } else { 0.0 })
+        .collect();
+    w.set_f32(&wv);
+    sh.set_f32(&noise((e * n) as usize, 52));
+    g.set_f32(&noise(n as usize, 53));
+    backend.compute(&graph).unwrap();
+    out.to_f32()
+}
+
+/// #1456: under `--tp-moe-ep` the fused tail over BF16 expert rows reads them itself, their cast
+/// to F32 goes, the experts' nodes are marked as leaving the other rank's rows unwritten, and the
+/// values are those of the graph as built. With another reader of the rows nothing is marked.
+#[test]
+fn ep_tail_reads_bf16_rows_and_marks_the_unread_ones() {
+    for a4 in [false, true] {
+        let want = ep_tail_of_bf16_rows(a4, false, false);
+        assert!(want.iter().all(|v| v.is_finite()) && want.iter().any(|&v| v != 0.0));
+        for reader in [false, true] {
+            let got = ep_tail_of_bf16_rows(a4, reader, true);
+            assert!(same_bits(&got, &want), "a4 {a4}, another reader {reader}");
+        }
+    }
+}

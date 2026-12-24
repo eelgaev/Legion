@@ -28,6 +28,55 @@ pub struct ModelMeta {
     pub file_name: Option<String>,
     /// The chat template the server renders with (`--chat-template-file` or the model's).
     pub chat_template: Option<String>,
+    /// What that template can do, probed at load (`/props`' `chat_template_caps`, #1421).
+    pub template_caps: Option<crate::chat_template::caps::Caps>,
+    /// The model's reasoning and its efforts (`/v1/models`' `capabilities`, #1421).
+    pub reasoning: Reasoning,
+    /// The control vector the server steers replies with (`--control-vector`), if any.
+    pub control_vector: Option<ControlVector>,
+}
+
+/// A loaded control vector, as `/props` and `/v1/models` show it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ControlVector {
+    /// The file's name, never a path.
+    pub file: String,
+    /// `add` or `project`.
+    pub mode: String,
+    pub scale: f64,
+    /// Whether requests without a `control_vector` field are steered: `on` or `off`.
+    pub default: String,
+    /// The first and last layer it applies to.
+    pub layers: [usize; 2],
+    /// It is part of the weights (`--control-vector-override`): no request can turn it off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fixed: bool,
+}
+
+/// What a model's reasoning takes (#1421), from its chat format and its template's probe.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Reasoning {
+    /// The model writes reasoning the server separates, and a thinking budget can end.
+    pub thinking: bool,
+    /// Efforts give the model different reasoning.
+    pub effort: bool,
+    /// `low` ... `max`, then the template's own `none` / `minimal` when it has them, then
+    /// `off`. Empty: none is supported.
+    pub levels: Vec<EffortLevel>,
+    /// The level a request without an effort runs at, when it is one of them.
+    pub default: Option<String>,
+}
+
+/// One effort a request may send.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffortLevel {
+    pub name: String,
+    /// A request with it is taken and does what the level says.
+    pub supported: bool,
+    /// It renders like this other level.
+    pub maps_to: Option<String>,
+    /// `off` on a template without one: the engine closes the reasoning as soon as it opens.
+    pub by_engine: bool,
 }
 
 impl ModelMeta {
@@ -57,6 +106,9 @@ impl ModelMeta {
             ftype: is_gguf.then(|| g.get_u64("general.file_type")).flatten(),
             file_name: file_name(path),
             chat_template: None,
+            template_caps: None,
+            reasoning: Reasoning::default(),
+            control_vector: None,
         }
     }
 }

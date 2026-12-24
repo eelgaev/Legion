@@ -220,6 +220,24 @@ impl Context {
         self.wrap(unsafe { ffi::ggml_pad(self.raw(), a.raw(), p[0], p[1], p[2], p[3]) })
     }
 
+    /// Puts `before[i]` zeros before and `after[i]` zeros after dim `i` (F32).
+    pub fn pad_ext<'a>(&'a self, a: Tensor<'a>, before: [i32; 4], after: [i32; 4]) -> Tensor<'a> {
+        self.wrap(unsafe {
+            ffi::ggml_pad_ext(
+                self.raw(),
+                a.raw(),
+                before[0],
+                after[0],
+                before[1],
+                after[1],
+                before[2],
+                after[2],
+                before[3],
+                after[3],
+            )
+        })
+    }
+
     pub fn sigmoid<'a>(&'a self, a: Tensor<'a>) -> Tensor<'a> {
         self.wrap(unsafe { ffi::ggml_sigmoid(self.raw(), a.raw()) })
     }

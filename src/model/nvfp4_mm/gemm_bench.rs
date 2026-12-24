@@ -57,6 +57,9 @@ pub struct Variant {
     /// [`super::L1_W`] / [`super::L1_X`] the weights / activations through L1): the same sums.
     /// -1: the default copies.
     pub l1: i32,
+    /// The default with its weights' L2 prefetch on Ada ([`super::set_ada_prefetch`], #1467; the
+    /// other variants run without it): the same sums, the default itself on other GPUs.
+    pub ada: bool,
 }
 
 /// The prefetch runs [`variants`] tries on each op's default GEMM.
@@ -101,6 +104,7 @@ impl Variant {
             && self.diag == 0
             && self.pf == 0
             && self.l1 < 0
+            && !self.ada
     }
 
     /// The kernel family this variant runs on at `per` pairs per expert.
@@ -117,6 +121,9 @@ impl Variant {
             Op::Glu => "glu",
             Op::Down => "down",
         };
+        if self.ada {
+            return format!("{op} ada-pf");
+        }
         if self.exact {
             return format!("{op} exact");
         }
@@ -154,7 +161,7 @@ const TUNES: [(i32, i32); 5] = [(3, 1), (2, 1), (2, 2), (3, 2), (4, 1)];
 
 /// The variants: each op's default first, then its tiles in every tune, then (#836) the GEMM's
 /// own choice and its small tiles at any size and the mv kernel at each widest token tile; each
-/// default's exact grid right after it.
+/// default's exact grid right after it, and its prefetch on Ada (#1467) further on.
 pub fn variants() -> Vec<Variant> {
     let tune = |(stages, ctas): (i32, i32)| {
         Some(GemmTune {
@@ -172,6 +179,11 @@ pub fn variants() -> Vec<Variant> {
         diag: 0,
         pf: 0,
         l1: -1,
+        ada: false,
+    };
+    let ada = |op| Variant {
+        ada: true,
+        ..v(op, None, None, Family::Default)
     };
     let with_pf = |op, pf| Variant {
         pf,
@@ -195,6 +207,7 @@ pub fn variants() -> Vec<Variant> {
             out.push(v(Op::Glu, Some((2, nt)), tune(t), Family::Default));
         }
     }
+    out.push(ada(Op::Glu));
     out.push(v(Op::Glu, None, None, Family::Gemm));
     out.push(v(Op::Glu, Some((2, 4)), tune((3, 1)), Family::Gemm));
     for nt in [1, 2, 4] {
@@ -205,6 +218,7 @@ pub fn variants() -> Vec<Variant> {
     out.extend(L1S.map(|l| with_l1(Op::Glu, l)));
     out.push(v(Op::Down, None, None, Family::Default));
     out.push(exact(Op::Down));
+    out.push(ada(Op::Down));
     out.extend(PFS.map(|p| with_pf(Op::Down, p)));
     out.extend(L1S.map(|l| with_l1(Op::Down, l)));
     for (mi, nt) in [(1, 8), (1, 16), (2, 8), (2, 16)] {
@@ -540,6 +554,7 @@ fn hash(bytes: &[u8]) -> u64 {
 
 fn force(v: Option<&Variant>) {
     force_grouped_tiles(None, None);
+    super::set_ada_prefetch(v.is_some_and(|v| v.ada));
     // A GEMM tile or tune, or the GEMM family: the GEMM at any size; the mv family: the mv
     // kernel at any size.
     let (mv_max, mv_nt) = match v {

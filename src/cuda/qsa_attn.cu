@@ -58,7 +58,7 @@ struct legion_qsa_select {
     int32_t * dst;
     int64_t dst_nb1;
     int32_t n_top, kpool, row_len, n_tok;
-    int32_t sort_n;  // power of two >= n_top, <= 1024
+    int32_t sort_n;  // power of two >= n_top, <= 2048
     uint32_t block;
     // select_all (the indexer's early exit, after upstream Strata's #783 series, MIT): each
     // token's visible pools [first, end), at most n_top, instead of top and score; null for
@@ -323,10 +323,13 @@ __global__ void pool_mask_kernel(legion_qsa_pool_mask p) {
 
 // One CTA per token: the live pools (finite score) sorted by first member, ties by pool index
 // (a bitonic sort of (first, pool) pairs in shared memory), their members, then the tail.
+// CAP: the most picks a token sorts (sort_n <= CAP); 1024 for qwen4exp's pools, 2048 for
+// NemoChonk's DSA picks of one position each (32 KB of keys, still static shared memory on sm_70).
+template <int CAP>
 __global__ void select_kernel(legion_qsa_select p) {
     pdl_enter();
-    __shared__ long long key[1024];
-    __shared__ long long merged[1024];
+    __shared__ long long key[CAP];
+    __shared__ long long merged[CAP];
     __shared__ int n_live;
     __shared__ int n_out;
     __shared__ int n_desc, brk;
@@ -3845,13 +3848,17 @@ int legion_qsa_pool_mask_launch(const legion_qsa_pool_mask * p, void * stream) {
 }
 
 int legion_qsa_select_launch(const legion_qsa_select * p, void * stream) {
-    if (p->sort_n > 1024) {
+    if (p->sort_n > 2048) {
         return 1;
     }
     if (p->n_tok == 0) {
         return 0;
     }
-    launch_pdl(select_kernel, dim3(p->n_tok), p->block, 0, (cudaStream_t) stream, *p);
+    if (p->sort_n <= 1024) {
+        launch_pdl(select_kernel<1024>, dim3(p->n_tok), p->block, 0, (cudaStream_t) stream, *p);
+    } else {
+        launch_pdl(select_kernel<2048>, dim3(p->n_tok), p->block, 0, (cudaStream_t) stream, *p);
+    }
     return cudaGetLastError() == cudaSuccess ? 0 : 2;
 }
 

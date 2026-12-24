@@ -4,6 +4,8 @@ import { listModels } from "./api.js";
 import { initAttach } from "./attach.js";
 import { emit, on } from "./bus.js";
 import { initChat } from "./chat.js";
+import { initControlVector } from "./cvec.js";
+import { initDashboard } from "./dashboard.js";
 import { initEmpty } from "./empty.js";
 import { getSettings, initSettings } from "./settings.js";
 import { initSidebar } from "./sidebar.js";
@@ -30,8 +32,10 @@ const loadModels = () =>
 initChat();
 initEmpty();
 initAttach();
+initControlVector();
 initSettings();
 initSidebar();
+initDashboard();
 loadModels();
 
 // A new API key can unlock /v1/models, so reload the list when it changes.

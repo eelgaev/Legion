@@ -26,9 +26,12 @@
 //! is advanced by the kept tokens only ([`Executor::commit`]).
 
 mod adaptive;
+mod arrivals;
+mod auto_recover;
 mod bandwidth;
 mod captures;
 mod chat_format;
+pub mod conv_tier;
 mod draft_defer;
 mod early_commit;
 mod even;
@@ -40,10 +43,12 @@ mod host_time;
 mod kv_fit;
 mod kv_vmm;
 mod layout;
+mod load_cache;
 mod mtp_ngram;
 mod node;
 mod pair_tp;
 mod pipe;
+mod pipe_auto;
 pub mod pipe_split;
 mod plan;
 mod preempt;
@@ -55,11 +60,13 @@ mod slo;
 mod slot_backing;
 mod spec;
 mod ssd_tier;
+mod steering;
 mod stream;
 mod take_in_later;
 mod think_budget;
 mod tp_node;
 pub mod tp_pair;
+mod verify_warmup;
 mod vision;
 mod vram;
 mod vram_trace;
@@ -80,7 +87,7 @@ use super::model_meta::ModelMeta;
 use super::queue::{Scheduling, SchedulingPolicy, Ticket, WaitQueue};
 use super::ring_checkpoints::{self, RingCheckpoints};
 use super::sampling::Sampler;
-use super::saved_states::{Kind as SaveKind, SavedStates, save_points};
+use super::saved_states::{Kind as SaveKind, SavedStates, save_points, step_save_due};
 use super::stop::StopMatcher;
 use super::{
     Engine, EngineError, EngineStats, FinishReason, GenerateRequest, ModelInfo, Prompt, Role,
@@ -88,7 +95,8 @@ use super::{
 };
 use crate::chat_template::ChatTemplate;
 use crate::gguf::GgufFile;
-use crate::kv::{BlockPool, BlockTable, radix::RadixCache};
+use crate::kv::radix::{PrefixMatch, RadixCache};
+use crate::kv::{BlockId, BlockPool, BlockTable};
 use crate::model::core::{
     Executor, Group, KV_BLOCK, KvPool, KvRing, Logits, Media, Model, PROMPT_GRAPHS, Pool,
     PromptNext, SeqInput, SpecPool, StatePool,
@@ -135,6 +143,26 @@ pub const GRAMMAR_THREADS: usize = 2;
 /// the same speed with twice the step buffers. Greedy output differs from 1024-token steps
 /// for prompts longer than a chunk (other step sums).
 pub const MAX_BATCH_TOKENS_INTEGRATED: usize = 4096;
+
+/// `LEGION_DEBUG_DRAFT_LOG=<file>` (debug): one line per lone block window (`B`: the block's
+/// stated chances and what the window weighed) and per verified draft run (`W`: drafts,
+/// accepted, step ms), to read beside Basalt's `--draft-log`.
+fn draft_log(line: impl FnOnce() -> String) {
+    use std::io::Write;
+    static LOG: std::sync::OnceLock<Option<Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    let log = LOG.get_or_init(|| {
+        let path = std::env::var_os("LEGION_DEBUG_DRAFT_LOG")?;
+        (std::fs::OpenOptions::new().create(true).append(true))
+            .open(path)
+            .ok()
+            .map(Mutex::new)
+    });
+    if let Some(f) = log
+        && let Ok(mut f) = f.lock()
+    {
+        let _ = writeln!(f, "{}", line());
+    }
+}
 
 /// `--max-batch-tokens` when none is given; `integrated`: the engine's GPU shares the host's
 /// memory ([`integrated_gpu`]).
@@ -215,6 +243,15 @@ fn spills(_: crate::ggml::Device) -> bool {
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 fn cuda_index(dev: crate::ggml::Device) -> Option<usize> {
     dev.name().strip_prefix("CUDA")?.parse().ok()
+}
+
+/// Each stage's CUDA device: CUDA0, CUDA1, ... in order, but for a rank of a GPU pair
+/// (`--tp 2`), whose one stage is on the pair's first or second GPU. (The stage's number off
+/// CUDA, where nothing asks.)
+fn stage_cuda(layout: &layout::Layout) -> Vec<usize> {
+    (layout.stages.iter().enumerate())
+        .map(|(s, (d, _))| d.and_then(cuda_index).unwrap_or(s))
+        .collect()
 }
 
 /// Refuses a layout with a GPU this binary has no code of its architecture's level for
@@ -506,17 +543,30 @@ pub(crate) fn mtp_window_check(
 /// qwen35 / qwen35moe drafting with their MTP head on an integrated GPU draft up to 8 too: the
 /// verify step of the dense Qwen3.8-27B reads its 21 GB whatever its rows, so deep drafts are
 /// cheap there (GB10, k=4 -> 8: code 37.2 -> 44.6, recall 45.1 -> 73.2 tok/s, prose flat).
+///
+/// qwen4exp's MTP head on two GPUs without peer access (`far_pair`, `--tp 2`) drafts up to 4: on two
+/// L40S 166.3 tok/s for one user, against 162.0 at 2 and 161.2 at 6 (medians of three starts, #1467).
 pub(crate) fn default_spec_k(
     arch: &str,
     arch_default: Option<usize>,
     integrated: bool,
     mtp: bool,
+    far_pair: bool,
 ) -> usize {
     if integrated && (arch == "qwen4exp" || (mtp && matches!(arch, "qwen35" | "qwen35moe"))) {
         8
+    } else if far_pair && mtp && arch == "qwen4exp" {
+        4
     } else {
         arch_default.unwrap_or(4)
     }
+}
+
+/// Whether `auto` gives an MTP head smaller copies of its 16-bit matrices to draft with
+/// ([`draft_head_copy`], [`mtp_lm_head`]): on an integrated GPU, and for qwen4exp heads where the two
+/// ranks of `--tp 2` have no peer access (`far_pair`, #1467: how Flash-Next NVFP4 is measured on two L40S).
+pub(crate) fn drafts_on_copies(arch: &str, integrated: bool, far_pair: bool) -> bool {
+    integrated || (far_pair && arch == "qwen4exp")
 }
 
 /// Whether the MTP head drafts with Q8_0 copies of its wide matrices: `--spec-draft-head-type`,
@@ -689,6 +739,63 @@ pub(crate) fn default_max_batch(
 /// [`default_max_batch`] for Muse Glimmer's DFlash drafter.
 pub(crate) const MUSE_DFLASH_MAX_BATCH: usize = 11;
 
+/// `--spec-max-batch` where it is not given for a DeepSeek-V4.1-Flash target's DSpark drafter
+/// (`dspark`, #1408): [`DS41_DSPARK_MAX_BATCH`], drafts only while one sequence decodes. A
+/// verify step of 2+ sequences leaves the experts' matvec range (8 rows): on two GB10s under
+/// tensor parallelism 4 users decoded 23.9 tok/s drafting and 55.6 without, 1 user 24.2
+/// drafting and 22.5 without. `--spec-fixed` (and `--deterministic`) still draft at every
+/// batch size, as the gate leaves fixed depths.
+pub(crate) fn default_dspark_max_batch(arch: &str, dspark: bool) -> Option<usize> {
+    (arch == crate::model::deepseek41::ARCH && dspark).then_some(DS41_DSPARK_MAX_BATCH)
+}
+
+/// [`default_dspark_max_batch`]'s gate.
+pub(crate) const DS41_DSPARK_MAX_BATCH: usize = 2;
+
+/// `--spec-max-batch` where it is not given for NemoChonk's MTP head (`mtp`, #1414):
+/// [`NEMOCHONK_MTP_MAX_BATCH`], drafts only while one sequence decodes, at every batch size
+/// (no `gate_until`, [`nemochonk_mtp_gated_everywhere`]). On 2 V100s (layer split, expert
+/// cache) MTP's verify steps leave the matvec range of the 512-expert MoE: 4 users decoded
+/// 72.1 tok/s drafting and 81.6 without, 16 users 47.3 and 75.9, 1 user 65-75 drafting and
+/// 55-57 without. `--spec-fixed` (and `--deterministic`) still draft at every batch size.
+pub(crate) fn default_nemochonk_mtp_max_batch(arch: &str, mtp: bool) -> Option<usize> {
+    (arch == crate::model::nemochonk::ARCH && mtp).then_some(NEMOCHONK_MTP_MAX_BATCH)
+}
+
+/// [`default_nemochonk_mtp_max_batch`]'s gate.
+pub(crate) const NEMOCHONK_MTP_MAX_BATCH: usize = 2;
+
+/// Whether the `--spec-max-batch` gate stops an `arch` target's MTP drafts at every batch size
+/// from it on by default, not only up to the matvec steps' 8 sequences
+/// (`vram::mtp_gate_until_default`): NemoChonk's (#1414; 16 users lost 38% drafting past 8).
+pub(crate) fn nemochonk_mtp_gated_everywhere(arch: &str) -> bool {
+    arch == crate::model::nemochonk::ARCH
+}
+
+/// Whether a NemoChonk target's MTP head drafts its whole ceiling (`--spec-k`, the model's 2 by
+/// default) every step below its gate ([`default_nemochonk_mtp_max_batch`]) rather than the
+/// depth the cost model picks: not with `--spec-fixed`, which drafts it at every batch size.
+/// 2 V100s, 1 user, the three bench chats at 384 tokens (#1414): 85 tok/s under the cost model
+/// with `--spec-k 2`, 90 at a fixed 2, 72 at a fixed 3, 78.6 under the cost model up to 4.
+pub(crate) fn nemochonk_mtp_fixed_below_gate(arch: &str, mtp: bool, fixed: bool) -> bool {
+    arch == crate::model::nemochonk::ARCH && mtp && !fixed
+}
+
+/// The depth a DeepSeek-V4.1-Flash target's DSpark drafter (`dspark`, #1408) drafts at every
+/// step below its gate ([`default_dspark_max_batch`]) where `--spec-k` is not given, if the
+/// model has one: [`DS41_DSPARK_K`]. Not with a fixed depth (`--spec-fixed`,
+/// `--deterministic`), which drafts it at every batch size anyway. Acceptance alone
+/// (`--spec-p-floor`) drafted 2+ on only about half the steps (2.35 tokens a step against 2.55
+/// at a fixed 3), while 3 drafts cost little more than 1 to verify: on two GB10s under tensor
+/// parallelism 1 user decoded 24 tok/s that way and 30.5-31 at a fixed 3 (22.5 without
+/// drafting). Elsewhere `None`: the depth follows acceptance.
+pub(crate) fn default_dspark_fixed_k(arch: &str, dspark: bool, fixed: bool) -> Option<usize> {
+    (arch == crate::model::deepseek41::ARCH && dspark && !fixed).then_some(DS41_DSPARK_K)
+}
+
+/// [`default_dspark_fixed_k`]'s depth.
+pub(crate) const DS41_DSPARK_K: usize = 3;
+
 /// `--spec-gated-depth` where it is not given, if the model has a default of its own (#1377):
 /// where [`default_max_batch`] has one (a Muse Glimmer target's DFlash drafter in one pass, not
 /// at a fixed depth, on one integrated GPU). Two drafts per sequence still pay at 12 and 16
@@ -733,6 +840,17 @@ pub(crate) fn draft_vocab_unused(
         ))
     } else {
         None
+    }
+}
+
+/// Whether a DFlash drafter of a hyper-connection target reads its layers as the mean of their
+/// residual streams (`--spec-draft-taps`; `own`: what its checkpoint says).
+fn stream_mean_taps(flag: crate::spec::DraftTaps, own: crate::spec::dflash::Taps) -> bool {
+    use crate::spec::{DraftTaps, dflash::Taps};
+    match flag {
+        DraftTaps::Auto => own == Taps::StreamMean,
+        DraftTaps::NextBlock => false,
+        DraftTaps::StreamMean => true,
     }
 }
 
@@ -801,12 +919,160 @@ pub fn drafts_with_mtp_head(spec: &SpecConfig) -> bool {
         && spec.token_drafter.is_none()
 }
 
+/// The MTP head `--spec-draft` names for `--spec mtp`: a head GGUF of its own, a Basalt pack's
+/// MTP layer (#1394), or a safetensors checkpoint's `mtp.*` head (a whole checkpoint or a
+/// head-only one). These heads share the target's embeddings and output head, so one head can
+/// draft for another file of the same model: Qwen4-35B-A3B's 2026-12-07 MTP update for a GGUF
+/// made before it, whose first head loses its chain past the third draft.
+///
+/// For a qwen4exp `target` the head is checked first ([`named_head_problem`]).
+pub(crate) fn open_mtp_draft(
+    path: &std::path::Path,
+    cfg: &LmConfig,
+    target: &crate::model::core::Hparams,
+) -> Result<GgufFile, LoadError> {
+    let head = if path.is_dir() {
+        let hf = crate::hf::OpenOptions {
+            fp8: cfg.hf_fp8,
+            mtp_sparse_head: cfg.mtp_sparse_head,
+            ..Default::default()
+        };
+        crate::hf::open_mtp(path, &hf)?
+    } else if crate::basalt::is_pack(path) {
+        crate::basalt::open_mtp(path, cfg.mtp_sparse_head)?
+    } else {
+        GgufFile::open(path)?
+    };
+    if target.arch.name() == "qwen4exp"
+        && let Some(why) = named_head_problem(
+            head.tensors().iter().map(|t| t.name.as_str()),
+            target.n_layer,
+        )
+    {
+        return Err(LoadError::Device(format!(
+            "--spec-draft {}: {why}",
+            path.display()
+        )));
+    }
+    Ok(head)
+}
+
+/// The tensors a qwen4exp head named by `--spec-draft` may carry besides its MTP block
+/// (`blk.{n_layer}`): the shared ones a head file may bring along.
+pub(crate) const NAMED_HEAD_SHARED: &[&str] =
+    &["token_embd.weight", "output.weight", "output_norm.weight"];
+
+/// Why a qwen4exp `--spec-draft` head with tensors `names` cannot replace the model's own
+/// (#1394), if it cannot: only its one MTP block and [`NAMED_HEAD_SHARED`] tensors, the forms
+/// Basalt packs, safetensors `mtp.*` heads (whole or head-only) and head GGUFs take. A lower
+/// or later block's tensor would load on the head's stage and rank while placement and the
+/// host tier plan it elsewhere (or not at all), so the load refuses it, naming the tensor.
+pub(crate) fn named_head_problem<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    n_layer: usize,
+) -> Option<String> {
+    let mut any = false;
+    for n in names {
+        let block = n
+            .strip_prefix("blk.")
+            .and_then(|r| r.split('.').next())
+            .and_then(|l| l.parse::<usize>().ok());
+        match block {
+            Some(l) if l == n_layer => any = true,
+            None if NAMED_HEAD_SHARED.contains(&n) => {}
+            _ => {
+                return Some(format!(
+                    "`{n}` is not part of an MTP head for this model (block {n_layer}, plus {})",
+                    NAMED_HEAD_SHARED.join(", ")
+                ));
+            }
+        }
+    }
+    (!any).then(|| format!("no MTP block (blk.{n_layer}.*) in the file"))
+}
+
 /// The safetensors checkpoint options of a load. Over two nodes with the MTP head drafting
 /// (#560), GLM-5.3-Flash's BF16 MTP experts load as NVFP4 (~10 GiB less on rank 1, so the split
 /// MTP off takes fits with the head): only the drafter reads them, and greedy verify keeps the
 /// target's tokens. Under tensor parallelism over machines too: each rank then holds its rows of
 /// the NVFP4 experts (~3.4 GiB less per rank on two Sparks than its rows in BF16).
 /// `LEGION_DEBUG_NODE_MTP_BF16=1` keeps them BF16, for A/B.
+/// The chat template a model renders with: `--chat-template-file` (`file`) before the
+/// checkpoint's own `tokenizer.chat_template`.
+fn template_source(
+    gguf: &GgufFile,
+    file: Option<&std::path::Path>,
+) -> Result<Option<String>, LoadError> {
+    match file {
+        Some(path) => std::fs::read_to_string(path).map(Some).map_err(|e| {
+            LoadError::Device(format!("--chat-template-file {}: {e}", path.display()))
+        }),
+        None => Ok(gguf.get_str("tokenizer.chat_template")),
+    }
+}
+
+/// `src` compiled with the model's BOS and EOS texts.
+fn compile_template(src: &str, tokenizer: &Tokenizer) -> Result<ChatTemplate, LoadError> {
+    let text = |id: Option<u32>| {
+        id.and_then(|i| tokenizer.token_text(i))
+            .unwrap_or_default()
+            .to_string()
+    };
+    Ok(ChatTemplate::new(
+        src,
+        &text(tokenizer.bos_id()),
+        &text(tokenizer.eos_id()),
+    )?)
+}
+
+/// The template's probe ([`crate::chat_template::caps`]), the effort switch it gives and what
+/// `/v1/models` says about the model's reasoning.
+fn probe_template(
+    template: Option<&ChatTemplate>,
+    chat_format: &ChatFormat,
+) -> (
+    Option<crate::chat_template::caps::Caps>,
+    think_budget::Switch,
+    crate::engine::model_meta::Reasoning,
+) {
+    let caps = template.map(crate::chat_template::caps::probe);
+    let switch = think_budget::Switch::of(caps.as_ref());
+    let reasoning =
+        think_budget::reasoning(&switch, caps.as_ref(), chat_format.think_marks().is_some());
+    (caps, switch, reasoning)
+}
+
+/// What `legion template-caps` prints for a checkpoint.
+pub struct TemplateReport {
+    /// The template the server renders with.
+    pub source: Option<String>,
+    pub caps: Option<crate::chat_template::caps::Caps>,
+    pub reasoning: crate::engine::model_meta::Reasoning,
+}
+
+/// A checkpoint's chat template capabilities and reasoning, as the server would publish them
+/// (`legion template-caps`): the checkpoint's headers only (no tensor data), no GPU. `file` is a
+/// `--chat-template-file`.
+pub fn template_report(
+    model: &std::path::Path,
+    file: Option<&std::path::Path>,
+) -> Result<TemplateReport, LoadError> {
+    let gguf = GgufFile::open(model)?;
+    let tokenizer = Tokenizer::from_gguf(&gguf)?;
+    let chat_format = ChatFormat::detect(&tokenizer).for_arch(gguf.architecture().as_deref());
+    let source = template_source(&gguf, file)?;
+    let template = source
+        .as_deref()
+        .map(|src| compile_template(src, &tokenizer))
+        .transpose()?;
+    let (caps, _, reasoning) = probe_template(template.as_ref(), &chat_format);
+    Ok(TemplateReport {
+        source,
+        caps,
+        reasoning,
+    })
+}
+
 fn hf_options(cfg: &LmConfig) -> crate::hf::OpenOptions {
     let bf16 = std::env::var_os("LEGION_DEBUG_NODE_MTP_BF16").is_some_and(|v| v == "1");
     let split = cfg.node.is_some() || cfg.tp_net.is_some();
@@ -824,27 +1090,28 @@ fn hf_options(cfg: &LmConfig) -> crate::hf::OpenOptions {
 
 /// `--dense-fp8` runs on one device per layer, or under tensor parallelism over machines
 /// (`--tp-rank`, #1183), where each rank copies its share of the weights with the whole rows'
-/// scales ([`crate::tp_net::shard::qwen4::copy_piece`]). Not over one machine's GPUs: `--tp`'s
-/// meta device splits weights by its own rules, which would cut the copies' rows from their
-/// per-row scales, and `--tp-per-gpu` (the same shares in one process) is untried with them.
+/// scales ([`crate::tp_net::shard::qwen4::copy_piece`]), or `--tp-per-gpu` (the same shares in
+/// one process, #1467), whose check says for which models. Not on `--tp`'s meta device: it
+/// splits weights by its own rules, which would cut the copies' rows from their per-row scales.
 fn check_dense_fp8(cfg: &LmConfig) -> Result<(), String> {
-    // (A `--tp-per-gpu` rank loads with --tp 1 and its pair: `tp_pair::check` refuses first.)
-    if cfg.dense_fp8 && (cfg.tp > 1 || cfg.tp_pair.is_some()) {
+    if cfg.dense_fp8 && cfg.tp > 1 {
         return Err(
             "--dense-fp8 does not run under tensor parallelism over one machine's GPUs yet \
              (--tp; over machines, --tp-rank, it does)"
                 .into(),
         );
     }
-    // `--head-fp8`: one machine only. Tensor parallelism over machines shards the dense copies
-    // by rows ([`crate::tp_net::shard::qwen4::copy_piece`]) but not the head's copy, and a model
-    // split over machines checks only the dense copies' mode between ranks.
-    if cfg.head_fp8 && (cfg.tp_net.is_some() || cfg.node.is_some()) {
-        return Err("--head-fp8 does not run with --tp-rank or a model split over machines".into());
+    // `--head-fp8`: a model split over machines checks only the dense copies' mode between
+    // ranks. Under tensor parallelism over machines every rank holds the head, and so its copy,
+    // whole, and reads its share of the rows (`--tp-head-split`, #1418).
+    if cfg.head_fp8 && cfg.node.is_some() {
+        return Err("--head-fp8 does not run with a model split over machines".into());
     }
-    // `--hc-fp8`: the same, for the mixers' copies (not sharded either).
-    if cfg.hc_fp8 && (cfg.tp_net.is_some() || cfg.node.is_some()) {
-        return Err("--hc-fp8 does not run with --tp-rank or a model split over machines".into());
+    // `--hc-fp8`: under tensor parallelism over machines every rank holds the mixers, and so
+    // their copies, whole (#1418; the ranks check that they agree). A model split over machines
+    // compares no such setting between its ranks.
+    if cfg.hc_fp8 && cfg.node.is_some() {
+        return Err("--hc-fp8 does not run with a model split over machines".into());
     }
     Ok(())
 }
@@ -911,6 +1178,69 @@ pub(crate) fn unused_mtp_tensors<'a>(
         .collect()
 }
 
+/// The tensors of a qwen4exp GGUF's own MTP layer (`blk.{n_layer}.*`) that a load leaves
+/// unread because `--spec-draft` names the head that drafts (`replaced`, #1394): without this
+/// the model's own head would load and the named one would be ignored.
+pub(crate) fn replaced_mtp_tensors<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    arch: &str,
+    n_layer: usize,
+    replaced: bool,
+) -> Vec<String> {
+    if !replaced || arch != "qwen4exp" {
+        return Vec::new();
+    }
+    names
+        .into_iter()
+        .filter(|n| {
+            n.strip_prefix("blk.")
+                .and_then(|r| r.split('.').next())
+                .and_then(|l| l.parse::<usize>().ok())
+                .is_some_and(|l| l >= n_layer)
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `tensors` without the model's own MTP layer when a `--spec-draft` head replaces it
+/// (`replaced`, as the load skips it, [`replaced_mtp_tensors`]; qwen4exp only).
+pub(crate) fn without_replaced_head(
+    tensors: Vec<crate::gguf::TensorInfo>,
+    arch: &str,
+    n_layer: usize,
+    replaced: bool,
+) -> Vec<crate::gguf::TensorInfo> {
+    let skipped = replaced_mtp_tensors(
+        tensors.iter().map(|t| t.name.as_str()),
+        arch,
+        n_layer,
+        replaced,
+    );
+    tensors
+        .into_iter()
+        .filter(|t| !skipped.contains(&t.name))
+        .collect()
+}
+
+/// The tensors of the head `--spec-draft` names, as [`Model::load_mtp`] loads them (every
+/// tensor of the file, shared ones such as an `output.weight` included; this rank's share
+/// under tensor parallelism over machines, [`tp_node::mtp_share`]), when `--spec mtp` drafts
+/// with it on a qwen4exp model (#1394). Only for the machine that loads the head: the caller
+/// keeps rank 0 of a node split, whose head runs on rank 1, from reading the file.
+///
+/// [`Model::load_mtp`]: crate::model::core::Model::load_mtp
+pub(crate) fn named_mtp_head(
+    cfg: &LmConfig,
+    hp: &crate::model::core::Hparams,
+) -> Result<Option<Vec<crate::gguf::TensorInfo>>, LoadError> {
+    Ok(match &cfg.spec.draft {
+        Some(path) if drafts_with_mtp_head(&cfg.spec) && hp.arch.name() == "qwen4exp" => {
+            Some(tp_node::mtp_share(cfg, open_mtp_draft(path, cfg, hp)?, hp)?.tensors())
+        }
+        _ => None,
+    })
+}
+
 /// Whether prefix caching's saved states go to pinned host memory (#441): with the expert cache
 /// (`cache`, which takes the VRAM they would) on discrete GPUs, for a model with recurrent state
 /// and saved slots, without tensor parallelism, unless `--prefix-states-vram` (`vram`).
@@ -946,15 +1276,16 @@ pub(crate) fn saved_states_make_room(
         && without().is_some_and(|f| f >= need)
 }
 
+/// A prompt of at least this many tokens that reuses nothing, and an eviction of as many cached
+/// tokens, is logged with its reason: a few seconds of reading.
+const LONG_MISS: usize = 4096;
+
 /// Recurrent-state slots for sequences being prefilled, above the decode slots: at most this
 /// many prompts prefill at once ([`LmConfig::prefill_slots`]'s default).
 pub const PREFILL_SLOTS: usize = 4;
 
 /// [`LmConfig::stream_thread_seqs`]'s default.
 pub const STREAM_THREAD_SEQS: usize = 8;
-
-/// [`LmConfig::prompt_fold_min`]'s default ([`grid::FOLD_MIN_TOKENS`]).
-pub const PROMPT_FOLD_MIN: usize = grid::FOLD_MIN_TOKENS;
 
 /// Device memory left free for compute buffers when the KV pool is sized automatically, per
 /// GPU stage (`--compute-headroom`'s default, [`LmConfig::compute_headroom`]). A round figure
@@ -1369,6 +1700,24 @@ pub(crate) fn uma_step_graph_bytes(max_batch_tokens: usize, chunked: bool) -> us
     }
 }
 
+/// What the KV fit on a device of `kind` charges for an architecture's context-long prompt
+/// step bytes (#1410, [`crate::model::core::arch::Arch::step_context_bytes`]): `per_buffer`
+/// for each of the `kept` prompt graphs' buffers (clamped as [`kv_headroom_step`] does) on a
+/// GPU sharing the host's memory, whose buffers come out of the OS's memory; none on discrete
+/// GPUs, whose fixed headroom and measurements stand.
+pub(crate) fn ctx_step_reserve(
+    kind: crate::ggml::DeviceKind,
+    kept: usize,
+    per_buffer: usize,
+) -> usize {
+    match kind {
+        crate::ggml::DeviceKind::IntegratedGpu => {
+            kept.clamp(1, PROMPT_GRAPHS).saturating_mul(per_buffer)
+        }
+        _ => 0,
+    }
+}
+
 /// Prompt graphs each stage keeps (#1183): [`PROMPT_GRAPHS`], unless steps are `big` (over
 /// [`LEAN_STEP_TOKENS`] on one GPU sharing the host's memory, see [`lean_steps`]) and the KV
 /// pool does not fit beside the step buffers of that many: then the most of fewer, down to
@@ -1391,6 +1740,28 @@ pub(crate) fn lean_prompt_graphs(big: bool, fits: impl Fn(usize) -> bool) -> usi
 /// (`shared`, one stage, no tensor parallelism), where the KV pool's reserve counts them.
 pub(crate) fn lean_steps(shared: bool, stages: usize, tp: usize, max_batch_tokens: usize) -> bool {
     shared && stages == 1 && tp <= 1 && max_batch_tokens > LEAN_STEP_TOKENS
+}
+
+/// Whether a load may fall back from the big steps' default to the default steps, or keep
+/// fewer prompt graphs ([`lean_prompt_graphs`]), when the KV pool does not fit beside the big
+/// steps' buffers: not with a tensor-parallel pair (`tp_pair`) or a host KV tier
+/// (`kv_host_tokens` above 0). With the expert cache too (#1404): its kept prompt graphs
+/// each hold a buffer of their own, as the fit charges them, and the executor keeps no more
+/// than [`crate::model::core::Executor::set_prompt_graphs`] says while the cache is not lent
+/// (one while it is). Before, such a load (a GB10 with `--experts cache`, 16,384-token steps)
+/// was refused instead. The big steps' default goes back to the default steps there rather
+/// than keep fewer graphs ([`big_step_graphs`]); a `--max-batch-tokens` given keeps fewer.
+pub(crate) fn lean_allowed(tp_pair: bool, kv_host_tokens: Option<usize>) -> bool {
+    !tp_pair && kv_host_tokens.is_none_or(|t| t == 0)
+}
+
+/// The fewest kept prompt graphs the big steps' default (#1375) keeps before a load falls back
+/// to the default steps: one, or with the expert cache (`cache`) all [`PROMPT_GRAPHS`] (#1404).
+/// With the cache, Flash-Next NVFP4 on a GB10 (tiered pool, 40,960-token pool) prefilled 8K
+/// at 1,656 tok/s and 32K at 1,937 with two kept graphs at 16,384-token steps against
+/// 1,969-1,997 and 2,085-2,269 at the default 4,096-token steps, the same output.
+pub(crate) fn big_step_graphs(cache: bool) -> usize {
+    if cache { PROMPT_GRAPHS } else { 1 }
 }
 
 /// Whether the vision tower loads before the KV pool is sized (#1195): when the first stage
@@ -1599,6 +1970,11 @@ pub struct LmConfig {
     /// its free memory before every automatic budget (KV pool, expert cache, lends). 0 by
     /// default. Not on a GPU sharing the host's memory (`uma_free` is that share there).
     pub keep_vram_free: usize,
+    /// `--auto-recover-memory` (#1397): after this long idle, the steps' compute buffers go
+    /// back to the GPU ([`auto_recover`]). `None` (the default): kept, as before.
+    pub auto_recover_memory: Option<std::time::Duration>,
+    /// `--control-vector` ([`crate::model::core::cvec`]); `None`: no vector.
+    pub control_vector: Option<crate::model::core::cvec::Options>,
     /// Where the KV cache lives ([`KvMemory`]).
     pub kv_memory: KvMemory,
     /// KV cache tokens past what fits in device memory, in a host tier (#352): pinned memory on
@@ -1619,6 +1995,23 @@ pub struct LmConfig {
     /// attention, so the host part crosses the link once per layer rather than once per tile
     /// of query rows (#1153; the same bits). 0: attention reads the slot in place.
     pub kv_slot_stage_rows: usize,
+    /// Conversation cold tier: `--conv-disk`, content-addressed KV blocks and state
+    /// checkpoints on NVMe ([`conv_tier`]); `None`: the tier is off.
+    pub conv_disk: Option<conv_tier::ConvDiskCfg>,
+    /// Cold-tier hydrate: pool blocks one `place()` uploads before handing the step
+    /// back (`--conv-disk-hydrate-budget`). The disk reads and sha checks run ahead of the
+    /// engine on the task's producer, so this bounds only the engine-thread stall.
+    pub conv_hydrate_budget: usize,
+    /// Cold-tier hydrate: at most this many conversations hydrating at once
+    /// (`--conv-disk-hydrate-tasks`); the rest place on memory alone, as before.
+    pub conv_hydrate_tasks: usize,
+    /// Cold-tier hydrate: one staging thread per pipeline stage for a revive's uploads
+    /// (`--conv-disk-hydrate-fan`, [`Executor::conv_hydrate_blocks`]); off: one thread walks
+    /// the stages in turn. The same bytes land either way.
+    pub conv_hydrate_fan: bool,
+    /// For tests: `--kv-vmm-keep`'s bookkeeping with this many kept tokens over pools that keep
+    /// their memory, so it runs without a GPU ([`kv_vmm::KvLend::dry`]).
+    pub kv_lend_dry: Option<usize>,
     /// Saved recurrent states for prefix caching; 0 turns prefix caching off.
     pub prefix_cache_states: usize,
     /// With prefix caching on a model with recurrent state: also save the state every this
@@ -1638,6 +2031,9 @@ pub struct LmConfig {
     /// `--undeclared-tool-calls call`: a well-formed call naming a tool the request did not
     /// declare is handed to the client instead of being left in the reply's text.
     pub undeclared_tool_calls: bool,
+    /// `--tool-grammar`: every tool call of a request with tools (and a `tool_choice` other
+    /// than `none`) is constrained by the call grammar, not only strict tools' calls.
+    pub tool_grammar: bool,
     /// `--stop-on-reasoning-close`: a chat reply ends on its format's reasoning close when no
     /// reasoning is open ([`reasoning_stop`]).
     pub stop_on_reasoning_close: bool,
@@ -1752,17 +2148,25 @@ pub struct LmConfig {
     /// for none (the default).
     pub prompt_grid: usize,
     /// On a grid where the fold runs: the fewest tokens of a prompt's last part past the
-    /// whole cells that run in their step (`--prompt-fold-min`, [`grid::fold_min_with`];
-    /// default [`grid::FOLD_MIN_TOKENS`], the same output as the grid's steps).
-    pub prompt_fold_min: usize,
+    /// whole cells that run in their step (`--prompt-fold-min`, [`grid::fold_min_with`]).
+    /// `None` (the default): the model's exact floor
+    /// ([`crate::model::core::Model::exact_fold_min`], #1375), else [`grid::FOLD_MIN_TOKENS`];
+    /// either gives the same output as the grid's steps.
+    pub prompt_fold_min: Option<usize>,
     /// None of `max_batch_tokens`, `prefill_chunk` and `prompt_grid` was given (the serve
     /// defaults): the loader may take [`grid::BIG_STEP`]-token steps on a
     /// [`MAX_BATCH_TOKENS_INTEGRATED`] grid where they keep the default steps' bits
     /// ([`grid::big_steps_default`], #1375).
     pub prompt_steps_auto: bool,
     /// A prompt's first chunk takes at most this many tokens ([`grid::first_take`]; 0: no
-    /// cap). Set by [`grid::big_steps_default`]: one grid cell.
+    /// cap). Set by [`grid::big_steps_default`]: one grid cell; 0 where the n-gram rows are
+    /// resident ([`grid::first_cell_kept`]).
     pub prompt_first_cell: usize,
+    /// A step shared with decoding rows or other prompts takes at most this many tokens
+    /// ([`grid::shared_step_cap`]; 0: no cap). Set by [`grid::big_steps_default`]: one grid
+    /// cell, kept when [`Self::prompt_first_cell`] is lifted, so shared steps cut prompts where
+    /// the default steps do.
+    pub prompt_shared_cell: usize,
     /// With sliding-window rings: the most prompt tokens a sequence takes per step (its rings
     /// hold the window plus one step). `None`: `max_batch_tokens` on a GPU sharing memory with
     /// the host (GB10: room for the bigger rings, and whole steps prefill faster), else
@@ -1778,6 +2182,10 @@ pub struct LmConfig {
     /// per step rather than once per chunk (0: steps of a chunk). Each micro-chunk's graph is
     /// at most `pipeline_micro` tokens (with rings at most their step), whatever this is.
     pub pipeline_prompt: usize,
+    /// `--pipeline-auto` (#1467): with several stages that hold every routed expert, a prompt
+    /// prefilling alone takes steps of up to [`pipe_auto::STEP`] tokens in micro-chunks sized
+    /// by its length ([`pipe_auto::micro`]), instead of the two sizes above.
+    pub pipeline_auto: bool,
     /// The first layer of every stage after the first (empty: an even split by bytes over
     /// `gpus` stages). On the CPU it makes stages of their own backends, for tests.
     pub layer_split: Vec<usize>,
@@ -1818,8 +2226,13 @@ pub struct LmConfig {
     /// (`--tp-per-gpu`, [`tp_pair`]): each GPU its own executor, graphs and launch thread over
     /// its share of the model, the layers' partial sums added over NVLink.
     pub tp_per_gpu: bool,
+    /// How `--tp 2` computes the routed experts of long prompts (`--tp-prefill`).
+    pub tp_prefill: TpPrefill,
     /// Set by `--tp-per-gpu` for each of its ranks' loads (not a setting).
     pub tp_pair: Option<tp_pair::TpPairRank>,
+    /// `--tp-head-split` for the two ranks of one process (over machines:
+    /// [`crate::tp_net::TpNetConfig::head_split`]).
+    pub tp_pair_head_split: bool,
     /// GLM-5.3-Flash over several GPUs: every GPU works on every token (attention by heads,
     /// dense and shared FFNs by rows, routed experts expert-parallel, the LM head by rows; one
     /// all-reduce per sublayer; [`crate::model::glm5next::par`]) instead of one pipeline stage
@@ -1872,7 +2285,8 @@ pub struct LmConfig {
     /// Paged prefill attention (and speculative verify steps) on sm_70 GPUs through the m8n8k4
     /// one-pass kernel instead of the WMMA one (other GPUs keep their default). Greedy output
     /// differs from the default by rounding order (P rounded to F16 against the running max,
-    /// one pass, 64-wide MMA chains against WMMA's 16-wide).
+    /// one pass, 64-wide MMA chains against WMMA's 16-wide). Over q8_0 / q4_0 caches too with
+    /// `paged_quant_prefill` (#1398).
     pub paged_prefill_m884: bool,
     /// Prompt attention on Turing GPUs without tensor cores through the one-pass FP32 FMA
     /// kernel instead of the WMMA one (other GPUs keep their default). Greedy output can differ
@@ -1985,6 +2399,9 @@ pub struct LongPrompts {
     /// The dataflow hand-off without host waits, and launch-ahead (`--long-dataflow-async`,
     /// see [`Executor::set_dataflow_async`]).
     pub dataflow_async: bool,
+    /// The most tokens a lent step takes, whatever `--max-batch-tokens` says
+    /// ([`Self::cap_lent_steps`]; `usize::MAX`: no cap).
+    pub lent_step_cap: usize,
 }
 
 impl Default for LongPrompts {
@@ -2002,6 +2419,7 @@ impl Default for LongPrompts {
             dataflow: false,
             dataflow_peer: false,
             dataflow_async: false,
+            lent_step_cap: usize::MAX,
         }
     }
 }
@@ -2126,6 +2544,28 @@ fn lean_short_lend() -> bool {
 }
 
 impl LongPrompts {
+    /// Lent steps of at most `cap` tokens: the long steps' sizes and the final lent step
+    /// budget ([`Self::lent_budget`]), which `--max-batch-tokens` would otherwise raise.
+    pub fn cap_lent_steps(&mut self, cap: usize) {
+        self.batch_tokens = self.batch_tokens.min(cap);
+        self.alone_tokens = self.alone_tokens.min(cap);
+        self.lent_step_cap = self.lent_step_cap.min(cap);
+    }
+
+    /// On a pair's ranks (`--tp 2`, #1439) prompts borrow the cache from [`PAIR_LONG_PROMPT`]
+    /// tokens, unless `--long-prompt-tokens` set another number than the default.
+    pub fn pair_min_tokens(&mut self) {
+        if self.min_tokens == Self::default().min_tokens {
+            self.min_tokens = PAIR_LONG_PROMPT;
+        }
+    }
+
+    /// A lent step's token budget: `planned` (the long steps' size or the default steps',
+    /// whichever is bigger, or a host tier pass), at most [`Self::lent_step_cap`].
+    pub fn lent_budget(&self, planned: usize) -> usize {
+        planned.min(self.lent_step_cap)
+    }
+
     /// [`Self::short_min_tokens`] when it is set and below [`Self::min_tokens`].
     pub fn short_from(&self) -> Option<usize> {
         self.short_min_tokens
@@ -2193,11 +2633,18 @@ impl LmConfig {
             compute_headroom_given: false,
             compute_headroom_auto: false,
             keep_vram_free: 0,
+            auto_recover_memory: None,
+            control_vector: None,
             kv_memory: KvMemory::Device,
             kv_host_tokens: None,
             kv_stage_tokens: 16384,
             kv_slots: KvSlots::Auto,
             kv_slot_stage_rows: KV_SLOT_STAGE_ROWS,
+            conv_disk: None,
+            conv_hydrate_budget: 256,
+            conv_hydrate_tasks: 4,
+            conv_hydrate_fan: false,
+            kv_lend_dry: None,
             prefix_cache_states: 8,
             prefix_cache_interval: 0,
             ring_checkpoints: None,
@@ -2205,6 +2652,7 @@ impl LmConfig {
             ring_checkpoint_span: RING_CHECKPOINT_SPAN,
             ring_checkpoint_log: false,
             undeclared_tool_calls: false,
+            tool_grammar: false,
             stop_on_reasoning_close: false,
             deterministic_gather: None,
             admit_gather: None,
@@ -2244,12 +2692,14 @@ impl LmConfig {
             prefill_chunk: PREFILL_CHUNK,
             prefill_even: false,
             prompt_grid: 0,
-            prompt_fold_min: PROMPT_FOLD_MIN,
+            prompt_fold_min: None,
             prompt_steps_auto: false,
             prompt_first_cell: 0,
+            prompt_shared_cell: 0,
             ring_step: None,
             pipeline_micro: PREFILL_CHUNK,
             pipeline_prompt: PIPELINE_PROMPT,
+            pipeline_auto: false,
             layer_split: Vec::new(),
             attention: Default::default(),
             moe_kernel: Default::default(),
@@ -2262,7 +2712,9 @@ impl LmConfig {
             node: None,
             tp_net: None,
             tp_per_gpu: false,
+            tp_prefill: TpPrefill::Rows,
             tp_pair: None,
+            tp_pair_head_split: false,
             glm_parallel_decode: false,
             pair_tp: false,
             glm_exchange_peer: Default::default(),
@@ -2336,6 +2788,8 @@ pub struct LmEngine {
     grammars: Mutex<GrammarCache>,
     /// `--undeclared-tool-calls call` (the strict-call grammar and the reply's parser).
     undeclared_tool_calls: bool,
+    /// `--tool-grammar` ([`LmConfig::tool_grammar`]).
+    tool_grammar: bool,
     ctx_size: usize,
     /// The KV pool's blocks and the drafts per verify step, as the worker's admission counts
     /// them ([`kv_fit`]): a request that can never fit is refused before it queues.
@@ -2348,17 +2802,34 @@ pub struct LmEngine {
     /// [`stream::Outbox::live`].
     live: Arc<AtomicUsize>,
     stats: Arc<Mutex<EngineStats>>,
+    /// The dashboard's slots view, written by the worker ([`super::slot_board`]).
+    board: Arc<super::slot_board::SlotBoard>,
     /// `None` only while dropping.
     submit: Option<std::sync::mpsc::Sender<Job>>,
+    /// Requests sent and taken in (`--pipeline-auto`'s steps end early when one waits).
+    arrived: Arc<arrivals::Arrivals>,
     worker: Option<std::thread::JoinHandle<()>>,
+    /// `--tp 2` with one rank per GPU: what the ranks sum through, the worker's.
+    pair: Option<std::sync::Weak<crate::model::core::pair::sum::PairSum>>,
     load_report: report::LoadReport,
     /// `--pipeline-mtp-split`'s measurements, shared with the worker (#765).
     split_probe: Option<Arc<Mutex<pipe_split::Probe>>>,
+    /// The loaded control vector, as requests see it ([`steering`]).
+    control_vector: Option<steering::Vector>,
+    /// The conversation cold tier's handle, shared with the worker: `/health`'s counters.
+    conv_tier: Option<conv_tier::ConvTier>,
     /// An automatic KV host tier's place in the process's plan (#1163): dropped after the
     /// worker (and the tier with it).
     _tier_plan: Option<host_tier::Reservation>,
     /// [`Engine::set_warming`], shared with the worker.
     warming: Arc<AtomicBool>,
+    /// [`Engine::set_verify_warmup`], shared with the worker, and what [`Engine::verify_warmup`]
+    /// asks for.
+    verify_warming: Arc<AtomicBool>,
+    verify_warmup: Option<super::VerifyWarmup>,
+    /// [`Engine::refits_cache`]; [`Engine::refit_after_warmup`], shared with the worker.
+    refits_cache: bool,
+    refit_go: Arc<AtomicBool>,
 }
 
 impl Drop for LmEngine {
@@ -2379,8 +2850,12 @@ struct Job {
     /// The call grammar of strict tools ([`LmEngine::compile_strict_tools`]).
     tool_grammar: Option<crate::grammar::Grammar>,
     prompt: Vec<u32>,
-    /// The prompt's images ([`vision`]), and its prefix-cache key with them.
-    media: Option<(Arc<Media>, Vec<u32>)>,
+    /// The prompt's images ([`vision`]).
+    media: Option<Arc<Media>>,
+    /// What the prefix cache knows the prompt by, when not its tokens ([`Seq::cache_key`]).
+    key: Option<Vec<u32>>,
+    /// Its control-vector setting.
+    steering: steering::Steering,
     sampling: SamplingParams,
     max_tokens: u32,
     stop: Vec<String>,
@@ -2398,8 +2873,15 @@ struct Job {
     sched: Scheduling,
     /// When `generate` queued it (its queue wait ends at admission).
     queued_at: Instant,
+    /// The server's request number ([`crate::dashboard::hub::current_request`]), 0 without.
+    request: u64,
     /// Held while the job waits; dropped when it is admitted or discarded.
     _queued: QueueSlot,
+    /// The live cold-tier hydration ([`conv_tier::HydrateTask`]): spawned by the first
+    /// `place()` that finds a plan, carried across its `Wait` retries, cleared when the
+    /// extension lands or aborts. A job that dies parked keeps its uploaded blocks until
+    /// the step-head sweep returns them.
+    hydrate: Option<Arc<conv_tier::HydrateTask>>,
 }
 
 /// One place in the waiting queue; frees itself when dropped.
@@ -2414,6 +2896,89 @@ impl Drop for QueueSlot {
 /// VRAM the expert cache leaves beside the measured step compute buffers, for the steps that
 /// need a little more than measured.
 pub(crate) const COMPUTE_MARGIN: usize = 256 << 20;
+
+/// The most tokens a step of a long prompt's lend takes on one GPU for a model whose routed
+/// experts have no gate (NemoChonk): a 4,096-token step's buffer and ggml's scratch fit a
+/// V100's lent cache (17K and 62K prompts at ~1,070 tok/s on one V100, no spill).
+const GATELESS_LENT_STEP: usize = 4096;
+
+/// [`GATELESS_LENT_STEP`] for each rank of a GPU pair (`--tp 2`, #1439), whose experts, and so
+/// their buffers, are half as wide. On a V100 ggml's `mul_mat_id` launches a few kernels per
+/// routed expert in such a step, a cost every rank pays for every layer whatever its rows:
+/// bigger steps pay it less often. On two V100s a 34K prompt read at 1,213 tok/s in steps of
+/// 4,096 tokens, 1,336 at 8,192 and 1,360 at 16,384, whose buffers (4.7 GiB) left part of the
+/// KV pool's tail no VRAM.
+const PAIR_LENT_STEP: usize = 8192;
+
+/// [`LongPrompts::min_tokens`]' default on a pair's ranks. Below it a prompt reads the experts
+/// its cache misses in place, over the host link, for every layer on both GPUs. On two V100s
+/// (NemoChonk, two runs) borrowed from 512 tokens a 0.6K prompt read in 0.85 s instead of 1.0, a
+/// 1K one in 1.35 instead of 1.55, a 1.7K one in 1.85 instead of 2.5.
+const PAIR_LONG_PROMPT: usize = 512;
+
+/// Shared memory ggml-cuda's `mul_mat_id` keeps a token of a step in: its MMQ and MMF paths
+/// group the tokens by expert first (`mm_ids_helper`, 4 bytes a token) and abort when the
+/// step's tokens do not fit what one block may opt into (#1430).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+const MMID_BYTES_PER_TOKEN: usize = 4;
+
+/// [`mmid_token_cap`] rounds down to whole multiples of this many tokens.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+const MMID_CAP_STEP: usize = 1024;
+
+/// The most tokens one ggml-cuda `mul_mat_id` takes on a GPU with `smem` bytes of opt-in
+/// shared memory a block, in whole [`MMID_CAP_STEP`]s: 24,576 on an RTX 4090 or a GB10
+/// (99 KiB) and on a V100 (96 KiB).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn mmid_token_cap(smem: usize) -> usize {
+    smem / MMID_BYTES_PER_TOKEN / MMID_CAP_STEP * MMID_CAP_STEP
+}
+
+/// Steps whose graphs hand ggml's `mul_mat_id` at most `cap` tokens (#1430), for a model
+/// with routed experts on it ([`crate::model::moe_ffn::ggml_layers`]). On one stage (a whole
+/// step per graph): a long prompt's lent steps and the plain steps. Over several stages: the
+/// pipeline micro-chunks and `--max-batch-tokens` (micro-chunks split a lone prompt only, so a
+/// step of several prompts is one graph), and with `--pipeline-micro 0` (a plain step is one
+/// graph) everything one stage caps. Only sizes over `cap` change. Whether anything changed.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn cap_mmid_steps(cfg: &mut LmConfig, stages: usize, cap: usize) -> bool {
+    let sizes = |cfg: &LmConfig| {
+        (
+            cfg.long_prompts,
+            cfg.max_batch_tokens,
+            cfg.prefill_chunk,
+            cfg.pipeline_micro,
+        )
+    };
+    let before = sizes(cfg);
+    cfg.max_batch_tokens = cfg.max_batch_tokens.min(cap);
+    if stages > 1 {
+        cfg.long_prompts.micro = cfg.long_prompts.micro.min(cap);
+        cfg.pipeline_micro = cfg.pipeline_micro.min(cap);
+    }
+    if stages <= 1 || cfg.pipeline_micro == 0 {
+        cfg.long_prompts.cap_lent_steps(cap);
+        cfg.prefill_chunk = cfg.prefill_chunk.min(cap);
+    }
+    before != sizes(cfg)
+}
+
+/// [`cap_mmid_steps`]' `cap` for `layout`'s GPUs and the layers of `gguf` whose routed experts
+/// run on ggml's `mul_mat_id` (how many): `None` without such layers or GPUs.
+#[cfg(feature = "cuda")]
+fn mmid_cap(cfg: &LmConfig, gguf: &GgufFile, layout: &layout::Layout) -> Option<(usize, usize)> {
+    let smem = layout_gpus(layout)
+        .filter_map(cuda_index)
+        .map(crate::hw::per_device::smem_optin)
+        .filter(|&s| s > 0)
+        .min()?;
+    let arch = gguf.architecture().unwrap_or_default();
+    let own = crate::model::moe_ffn::own_expert_dispatch(&arch);
+    let graph = cfg.moe_kernel == crate::model::core::MoeKernel::Graph;
+    let layers = crate::model::moe_ffn::ggml_layers(gguf, own, graph).len();
+    let cap = mmid_token_cap(smem as usize);
+    (layers > 0 && cap > 0).then_some((cap, layers))
+}
 
 /// How long the engine idles before the expert cache takes back the VRAM a long prompt's lend
 /// left without slots (#1194, [`Worker::recv_idle`]): back-to-back long prompts (a client's
@@ -3129,6 +3694,16 @@ pub enum KvMemory {
     Managed,
 }
 
+/// How the two GPUs of `--tp 2` share out the routed experts in long prompts (#1465).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum TpPrefill {
+    /// As in every step: half of every expert's rows on each GPU.
+    #[default]
+    Rows,
+    /// Half of the experts on each GPU, whole ([`crate::residency::whole`]).
+    Experts,
+}
+
 /// Per-sequence KV slots under tensor parallelism.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum KvSlots {
@@ -3807,21 +4382,21 @@ fn register_host_experts(_: &mut Model, _: &layout::Layout) -> Result<(), LoadEr
     Ok(())
 }
 
-/// The host arenas for the routed experts of a model on CUDA0..`n_gpus`, one per stage: pinned
+/// The host arenas for the routed experts of a model on the CUDA devices `gpus`, one per stage: pinned
 /// memory on the stage GPU's NUMA node, readable by every GPU of that node (`(buffer type,
 /// node)`), so each GPU reads its own layers' experts from its own socket's memory. Without
 /// them (no CUDA build, or a driver that cannot place host memory through VMM) the experts
 /// stay mapped from the file, and the cache mode falls back to reading them in place.
 fn expert_arenas(
     mode: &mut ExpertMode,
-    n_gpus: usize,
+    gpus: &[usize],
     split: &mut Option<usize>,
     shares: &[u32],
 ) -> Option<Vec<(crate::ggml::BufferType, u32)>> {
     #[cfg(feature = "cuda")]
     {
-        let nodes: Vec<u32> = (0..n_gpus.max(1))
-            .map(|d| {
+        let nodes: Vec<u32> = (gpus.iter())
+            .map(|&d| {
                 crate::residency::cuda::caps(d).map_or(0, |c| {
                     // No host NUMA node: host memory of no node (`Caps::host_node`).
                     c.host_node.unwrap_or(c.host_numa_id.max(0) as u32)
@@ -3837,8 +4412,7 @@ fn expert_arenas(
             let by_expert: Vec<u32> = (0..n_expert as u32)
                 .map(|e| nodes[crate::model::glm5next::par::expert_owner(&bounds, e)])
                 .collect();
-            let devs: Vec<usize> = (0..nodes.len()).collect();
-            match crate::residency::cuda::host_arena_split(&by_expert, &devs) {
+            match crate::residency::cuda::host_arena_split(&by_expert, gpus) {
                 Ok(b) => {
                     tracing::info!(
                         ?nodes,
@@ -3855,7 +4429,10 @@ fn expert_arenas(
         let made: Result<Vec<_>, String> = nodes
             .iter()
             .map(|&node| {
-                let devs: Vec<usize> = (0..nodes.len()).filter(|&d| nodes[d] == node).collect();
+                let devs: Vec<usize> = (gpus.iter().zip(&nodes))
+                    .filter(|&(_, &n)| n == node)
+                    .map(|(&d, _)| d)
+                    .collect();
                 crate::residency::cuda::host_arena(node, &devs).map(|b| (b, node))
             })
             .collect();
@@ -3866,7 +4443,7 @@ fn expert_arenas(
     }
     #[cfg(not(feature = "cuda"))]
     {
-        let _ = (n_gpus, shares);
+        let _ = (gpus, shares);
         *split = None;
     }
     if *mode == ExpertMode::Cache {
@@ -4164,6 +4741,10 @@ fn open_lookup_table(
 /// step's compute buffer, measured, for what a lend must free (empty: lends every slot).
 /// `pinned`: per stage, what of `compute` stays allocated once taken (ggml's pool copy of the
 /// LM head, `vram::head_pool_bytes`), which a lend does not find free.
+/// `fit`: per stage, empty at load; the refit's rebuild ([`Refit`]) gives the
+/// free VRAM the load measured before the first cache (what a lend's need is reckoned
+/// from) and the budget measured after the warmup. Returns the per-stage budgets.
+#[allow(clippy::too_many_arguments)]
 fn build_expert_cache(
     exec: &mut Executor,
     layout: &layout::Layout,
@@ -4173,16 +4754,21 @@ fn build_expert_cache(
     compute: &[usize],
     long: &[usize],
     pinned: &[usize],
-) -> Result<(), LoadError> {
+    fit: &[Option<(usize, u64)>],
+) -> Result<Vec<u64>, LoadError> {
     use crate::residency::experts::{ExpertResidency, LayerPlace};
     let hp = exec.hp().clone();
     let gpu = layout.stages[0].0.is_some();
+    let fit_of = |i: usize| fit.get(i).copied().flatten();
     // Per stage's GPU: the asked size, if it fits, or all that the step buffers leave.
     let budgets = layout
         .stages
         .iter()
         .enumerate()
         .map(|(i, (d, _))| {
+            if let Some((_, budget)) = fit_of(i) {
+                return Ok(budget);
+            }
             d.map_or(Ok(0), |dev| {
                 // Measured: the two biggest prompt steps' buffers and a margin; otherwise the
                 // fixed headroom.
@@ -4221,16 +4807,18 @@ fn build_expert_cache(
     }
     // The MTP head (layer n_layer) takes long prompts in as K/V only: no staging.
     cfg.stage_below = Some(hp.n_layer);
+    let stage_cuda = stage_cuda(layout);
     if cfg.lend_keep.is_empty() && !long.is_empty() {
-        cfg.lend_need = layout
+        let need: Vec<u64> = layout
             .stages
             .iter()
             .enumerate()
             .map(|(i, (d, _))| {
-                // `--keep-vram-free` is not the cache's to lend.
+                // `--keep-vram-free` is not the cache's to lend. A refit reckons from the
+                // free VRAM of the first build: what is in use since then is not the cache's.
                 let free = d.map_or(0, |dev| {
-                    dev.memory()
-                        .0
+                    fit_of(i)
+                        .map_or_else(|| dev.memory().0, |(free, _)| free)
                         .saturating_sub(reserve_on(dev.kind(), keep_vram_free))
                 }) as u64;
                 let beside = free.saturating_sub(budgets[i]);
@@ -4240,9 +4828,20 @@ fn build_expert_cache(
                 (need as u64 + cfg.lend_reserve.unwrap_or(cfg.cache_reserve)).saturating_sub(beside)
             })
             .collect();
+        // The cache looks it up by CUDA device.
+        cfg.lend_need = vec![0; stage_cuda.iter().max().map_or(0, |&d| d + 1)];
+        for (&d, n) in stage_cuda.iter().zip(need) {
+            cfg.lend_need[d] = n;
+        }
     }
     // GLM's parallel decode: every GPU caches its own experts of every layer, in an entry per
     // (layer, GPU) beside the owner's ([`crate::model::glm5next::par::ep_layers`]).
+    // Gateless routed experts (NemoChonk): slots with a stand-in gate. The host's share runs
+    // SwiGLU experts, so not those.
+    if !hp.arch.routed_gate() {
+        cfg.gateless = true;
+        cfg.cpu_share.share = 0.0;
+    }
     let ep_cuda = exec.model().glm_par.as_ref().map(|par| {
         let (ep, cuda) = crate::model::glm5next::par::ep_layers(&par.plan, hp.n_layer + 1);
         cfg.ep = Some(ep);
@@ -4278,10 +4877,11 @@ fn build_expert_cache(
         .as_ref()
         .map_or_else(|| (0..=hp.n_layer).collect(), |e| e.real.clone());
     let cfg = &cfg;
-    // CUDA index of a stage's device: stages run on CUDA0, CUDA1, ... in order.
     let budget = |cuda: Option<usize>| -> u64 {
         match cuda {
-            Some(i) => budgets.get(i).copied().unwrap_or(0),
+            Some(d) => (stage_cuda.iter().position(|&s| s == d))
+                .and_then(|i| budgets.get(i).copied())
+                .unwrap_or(0),
             None => cfg.cache_bytes.unwrap_or(0),
         }
     };
@@ -4317,7 +4917,7 @@ fn build_expert_cache(
             None => layout.host,
         };
         Some(LayerPlace {
-            cuda: gpu.then_some(stage),
+            cuda: gpu.then(|| stage_cuda[stage]),
             buft,
         })
     };
@@ -4398,8 +4998,172 @@ fn build_expert_cache(
             stage_peers(&r, &nodes)?;
         }
     }
+    // A cache on another GPU than its stage's would hand the kernels addresses their GPU does
+    // not map: an MMU fault in the first step.
+    if gpu
+        && let Some((d, _)) = (r.slot_bytes_by_cuda().iter()).find(|(d, _)| !stage_cuda.contains(d))
+    {
+        return Err(LoadError::Device(format!(
+            "expert cache: slots on CUDA{d}, the stages run on {stage_cuda:?}"
+        )));
+    }
     exec.set_experts(Some(r));
-    Ok(())
+    Ok(budgets)
+}
+
+/// The expert cache's refit (#1194): what the load built the expert cache from, to build it
+/// again once the server's startup warmup has run the steps that allocate on first use. At load
+/// the cache leaves `--expert-cache-reserve-mib` free beside the measured step buffers for
+/// those allocations (ggml-cuda's pool, cuBLAS workspaces, Legion's kernel scratch), a fixed
+/// guess: on two V100s with Qwen3.8-Flash-Next ~0.4-0.6 GiB of the 1 GiB stayed free under 16
+/// users. The refit measures instead, and keeps [`vram::REFIT_KEEP`] free for what the warmup
+/// did not run (pool growth past it is refused before it aborts, [`crate::ggml::pool_room`]).
+pub(super) struct Refit {
+    layout: layout::Layout,
+    cfg: crate::residency::ResidencyConfig,
+    headroom: usize,
+    keep_vram_free: usize,
+    compute: Vec<usize>,
+    /// The MTP head's full-batch draft and take-in buffers that [`Self::compute`]'s last stage
+    /// already holds (`--spec-gate-cost-model off`, else 0).
+    mtp_head: usize,
+    /// Per stage: one prompt step's compute buffer that `--expert-cache-fill-prompt-room` gave
+    /// the cache at load (0 where it did not): the refit keeps it free, so that a short
+    /// prompt's steps (no lend) run in VRAM as beside the reserve.
+    prompt: Vec<usize>,
+    /// Per stage: what the kept step graphs' buffers hold at most after the refit
+    /// ([`Executor::set_compute_budget`]): the measured steps with one prompt step, so that
+    /// the next prompt step's buffer still finds VRAM before the oldest is dropped.
+    step_budget: Vec<usize>,
+    long: Vec<usize>,
+    pinned: Vec<usize>,
+    /// Per stage: the free VRAM the first build saw (`None`: the CPU).
+    free_before: Vec<Option<usize>>,
+    /// Per stage: the first build's budget.
+    budgets: Vec<u64>,
+}
+
+impl Refit {
+    /// Per stage: what stays free beside the cache for the step compute buffers, as at load
+    /// (the measured buffers and their margin, or the fixed headroom), one prompt step's room
+    /// ([`Self::prompt`]), the MTP head's pass buffers on the last stage as the warmup grew
+    /// them (`mtp`; the rebuild frees them) past what the load's room already held of them
+    /// ([`Self::mtp_head`]), `--keep-vram-free` and [`vram::REFIT_KEEP`], without the reserve.
+    fn keep(&self, i: usize, d: crate::ggml::Device, mtp: usize) -> usize {
+        let last = i + 1 == self.layout.stages.len();
+        self.compute
+            .get(i)
+            .map_or(self.headroom, |&b| b + COMPUTE_MARGIN)
+            + self.prompt.get(i).copied().unwrap_or(0)
+            + if last {
+                vram::refit_mtp_extra(self.mtp_head, mtp)
+            } else {
+                0
+            }
+            + reserve_on(d.kind(), self.keep_vram_free)
+            + vram::REFIT_KEEP
+    }
+
+    /// Builds the cache again at what each stage's GPU has free beside the step compute
+    /// buffers, now that the warmup's steps took what they allocate on first use. First an
+    /// estimate with the cache in place (free VRAM, the cache's slots and the kept step
+    /// graphs' and MTP passes' buffers, all of which the rebuild frees): no rebuild when no
+    /// GPU's budget would move by [`vram::REFIT_MIN`]. Returns whether it rebuilt.
+    fn run(&self, exec: &mut Executor) -> Result<bool, String> {
+        let Some(old) = exec.model().experts().map(|x| x.stats()) else {
+            return Ok(false);
+        };
+        // The MTP head's pass buffers as the warmup's passes grew them (their buffers grow to
+        // the biggest pass and stay): kept free on the last stage.
+        let mtp = exec.mtp_buffer_bytes();
+        let last = self.layout.stages.len().saturating_sub(1);
+        let slot_bytes = exec
+            .model()
+            .experts()
+            .map(|x| x.slot_bytes_by_cuda())
+            .unwrap_or_default();
+        let stage_gpu = |i: usize| self.layout.stages.get(i).and_then(|(d, _)| *d);
+        let estimate: Vec<Option<u64>> = (0..self.layout.stages.len())
+            .map(|i| {
+                let d = stage_gpu(i)?;
+                let cuda = cuda_index(d)?;
+                let slots = (slot_bytes.iter())
+                    .find(|&&(c, _)| c == cuda)
+                    .map_or(0, |&(_, b)| b) as usize;
+                let free = d.memory().0
+                    + slots
+                    + exec.kept_buffer_bytes(i)
+                    + if i == last { mtp } else { 0 };
+                Some(vram::refit_budget(free, self.keep(i, d, mtp)))
+            })
+            .collect();
+        let hp = exec.hp();
+        let all = old.slots >= old.layers * hp.n_expert.max(0) as usize;
+        if !vram::refit_worth(&self.budgets, &estimate, all) {
+            tracing::info!(
+                budget_mib = ?self.budgets.iter().map(|&b| b >> 20).collect::<Vec<_>>(),
+                estimate_mib = ?estimate.iter().map(|b| b.map(|b| b >> 20)).collect::<Vec<_>>(),
+                "expert cache refit: the measured budget is the load's, the cache stays"
+            );
+            return Ok(false);
+        }
+        let t0 = std::time::Instant::now();
+        exec.quiesce().map_err(|e| e.to_string())?;
+        // Frees the cache's VRAM and the kept step graphs' and MTP passes' buffers (they are
+        // built again).
+        exec.set_experts(None);
+        let fit: Vec<Option<(usize, u64)>> = (0..self.layout.stages.len())
+            .map(|i| {
+                let d = stage_gpu(i)?;
+                let before = self.free_before.get(i).copied().flatten()?;
+                Some((
+                    before,
+                    vram::refit_budget(d.memory().0, self.keep(i, d, mtp)),
+                ))
+            })
+            .collect();
+        let build = |exec: &mut Executor, fit: &[Option<(usize, u64)>]| {
+            build_expert_cache(
+                exec,
+                &self.layout,
+                &self.cfg,
+                self.headroom,
+                self.keep_vram_free,
+                &self.compute,
+                &self.long,
+                &self.pinned,
+                fit,
+            )
+        };
+        let budgets = match build(exec, &fit) {
+            Ok(b) => b,
+            // The old cache is gone: one more at the smaller of the load's budget and the
+            // measured one less the reserve, so that the server keeps a cache.
+            Err(e) => {
+                tracing::warn!(error = %e, "expert cache refit: rebuild failed, once more smaller");
+                let reserve = self.cfg.cache_reserve;
+                let fit: Vec<_> = (fit.iter().zip(&self.budgets))
+                    .map(|(f, &load)| f.map(|(b, m)| (b, load.min(m.saturating_sub(reserve)))))
+                    .collect();
+                build(exec, &fit).map_err(|e| e.to_string())?
+            }
+        };
+        // The kept step graphs within the room the cache left them (see `Self::step_budget`).
+        exec.set_compute_budget(self.step_budget.clone());
+        let new = exec.model().experts().map(|x| x.stats());
+        tracing::info!(
+            load_budget_mib = ?self.budgets.iter().map(|&b| b >> 20).collect::<Vec<_>>(),
+            budget_mib = ?budgets.iter().map(|&b| b >> 20).collect::<Vec<_>>(),
+            prompt_room_mib = ?self.prompt.iter().map(|&b| b >> 20).collect::<Vec<_>>(),
+            mtp_mib = mtp >> 20,
+            step_budget_mib = ?self.step_budget.iter().map(|&b| b >> 20).collect::<Vec<_>>(),
+            slots_before = old.slots,
+            slots = new.map_or(0, |s| s.slots),
+            ms = t0.elapsed().as_secs_f64() * 1e3,
+            "expert cache refit: built again at the VRAM measured after the warmup"
+        );
+        Ok(true)
+    }
 }
 
 /// Each stage GPU's host NUMA node (`None` when unknown).
@@ -4537,6 +5301,9 @@ struct LoadFacts<'a> {
     compute: &'a [usize],
     /// Whether the KV fit charged chunked step scores ([`paged_step_scores`]).
     chunked_scores: bool,
+    /// The context-long bytes the KV fit charged each kept prompt graph's buffer
+    /// ([`ctx_step_reserve`], #1410).
+    ctx_step_bytes: usize,
     /// Whether the KV fit charged the kept prompt graphs' shared buffers
     /// ([`crate::model::core::prompt_buffers`], #836).
     prompt_buffers_shared: bool,
@@ -4594,7 +5361,8 @@ fn load_report(
                     cfg.uma_free,
                     prompt_graphs,
                     chunked,
-                ) + tower_kv_reserve(f.mode, d.kind(), si, f.vision_scratch)
+                ) + ctx_step_reserve(d.kind(), prompt_graphs, f.ctx_step_bytes)
+                    + tower_kv_reserve(f.mode, d.kind(), si, f.vision_scratch)
                     + reserve_on(d.kind(), cfg.keep_vram_free);
                 s.kv_reserve_bytes = Some(kv_reserve as u64);
                 if f.mode == ExpertMode::Cache && cfg.residency.cache_bytes.is_none() {
@@ -4632,6 +5400,8 @@ fn load_report(
             n_expert: hp.n_expert as usize,
             n_used: hp.n_expert_used.max(0) as usize,
             fetch,
+            on_disk: exec.model().ssd_experts().is_some() || exec.model().host_tier().is_some(),
+            ssd_slots: exec.model().ssd_experts().map(|s| s.n_slots()),
             ..Default::default()
         };
         if let Some(r) = exec.experts_mut() {
@@ -5096,10 +5866,36 @@ impl LmEngine {
     }
 
     fn load_once(mut cfg: LmConfig) -> Result<Self, LoadError> {
+        let refused = tp_pair::pair_only_refused(&cfg).or_else(|| tp_pair::whole_refused(&cfg));
+        if let Some(why) = refused {
+            return Err(LoadError::Device(why));
+        }
         // A dense qwen35 has no meta-device split: `--tp 2` runs it as two ranks (#1163).
         if !cfg.tp_per_gpu && tp_pair::implied(&cfg) {
-            tracing::info!("--tp 2 on a dense qwen35 model: one rank per GPU (as --tp-per-gpu)");
+            tracing::info!("--tp 2 on this architecture: one rank per GPU (as --tp-per-gpu)");
             cfg.tp_per_gpu = true;
+        }
+        // `--auto-recover-memory` (#1397) releases this rank's compute buffers only; refused
+        // before any rank connects (a missing peer would keep the load waiting).
+        if cfg.auto_recover_memory.is_some()
+            && let Some(why) = auto_recover::refuse_ranks(
+                cfg.tp_per_gpu || cfg.tp_pair.is_some() || cfg.tp_net.is_some(),
+                cfg.node.is_some(),
+            )
+        {
+            return Err(LoadError::Device(why));
+        }
+        // Tensor parallel ranks get every sequence's factor with the step
+        // ([`crate::node::WireSeq::steer`]); a GPU pair's meta device, the nodes of a model
+        // split by layers and GLM's shared experts of a decode step do not steer.
+        if cfg.control_vector.is_some()
+            && ((cfg.tp > 1 && !cfg.tp_per_gpu) || cfg.node.is_some() || cfg.glm_parallel_decode)
+        {
+            return Err(LoadError::Device(
+                "--control-vector does not run with this architecture's --tp (one executor over \
+                 the GPUs), --glm-parallel-decode or a model split over machines by layers yet"
+                    .into(),
+            ));
         }
         // BF16 delta-rule states (#1375) are measured on one GPU's pool; tensor parallel ranks
         // (one machine's GPUs or several machines') keep F32.
@@ -5163,9 +5959,25 @@ impl LmEngine {
                  paged-out memory stays local"
             );
         }
-        let gguf = GgufFile::open_with(&cfg.model_path, &hf_options(&cfg))?;
+        let mut gguf = GgufFile::open_with(&cfg.model_path, &hf_options(&cfg))?;
+        if cfg.control_vector.is_some()
+            && cfg.tp_net.is_some()
+            && gguf.architecture().as_deref() == Some("glm5-next")
+        {
+            return Err(LoadError::Device(
+                "--control-vector with --tp-rank is not tested for GLM-5.3-Flash yet: run it on \
+                 one GPU or with --gpus"
+                    .into(),
+            ));
+        }
         // `/v1/models`' meta (#1395): the whole checkpoint's, before a rank takes its share.
         let mut model_meta = ModelMeta::from_gguf(&gguf, &cfg.model_path, None);
+        // `--control-vector-override`: in the weights, before anything plans or cuts them.
+        let fixed_vector = (cfg.control_vector.as_ref())
+            .filter(|o| o.override_weights)
+            .map(|o| steering::override_weights(&mut gguf, o, cfg.fp16))
+            .transpose()
+            .map_err(LoadError::Device)?;
         // Tensor parallelism over machines (#619): this rank's share of every layer, and the
         // connections to the other ranks.
         let (gguf, mut tp_start) = tp_node::start(&cfg, gguf)?;
@@ -5188,34 +6000,24 @@ impl LmEngine {
         }
         let sampling = crate::engine::sampling_defaults::ModelSampling::from_gguf(&gguf);
         let tokenizer = Arc::new(Tokenizer::from_gguf(&gguf)?);
-        let chat_format = ChatFormat::detect(&tokenizer).for_arch(gguf.architecture().as_deref());
-        // `--chat-template-file` before the model's own.
-        let template_src = match &cfg.chat_template_file {
-            Some(path) => Some(std::fs::read_to_string(path).map_err(|e| {
-                LoadError::Device(format!("--chat-template-file {}: {e}", path.display()))
-            })?),
-            None => gguf.get_str("tokenizer.chat_template"),
-        };
+        let chat_format = ChatFormat::detect(&tokenizer)
+            .for_arch(gguf.architecture().as_deref())
+            .with_tool_quirks(crate::engine::tool_parser::ToolQuirks::from_gguf(
+                &gguf,
+                &cfg.model_path,
+            ));
+        let template_src = template_source(&gguf, cfg.chat_template_file.as_deref())?;
         model_meta.n_vocab = Some(tokenizer.vocab_size() as u64).filter(|&n| n > 0);
         model_meta.chat_template = template_src.clone();
-        let effort_switch = template_src
-            .as_deref()
-            .map_or(think_budget::Switch::None, think_budget::Switch::of);
-        let template = match template_src {
-            Some(src) => {
-                let text = |id: Option<u32>| {
-                    id.and_then(|i| tokenizer.token_text(i))
-                        .unwrap_or_default()
-                        .to_string()
-                };
-                Some(ChatTemplate::new(
-                    &src,
-                    &text(tokenizer.bos_id()),
-                    &text(tokenizer.eos_id()),
-                )?)
-            }
-            None => None,
-        };
+        let template = template_src
+            .map(|src| compile_template(&src, &tokenizer))
+            .transpose()?;
+        // What the template can do, probed once (#1421): `/props`, `/v1/models` and the
+        // request's `reasoning_effort` read it.
+        let (template_caps, effort_switch, reasoning) =
+            probe_template(template.as_ref(), &chat_format);
+        model_meta.template_caps = template_caps;
+        model_meta.reasoning = reasoning;
         let id = model_id(&cfg, &gguf);
         // Bigger prompt steps on the default steps' grid where they keep those steps' bits
         // (#1375): `--max-batch-tokens`, `--prefill-chunk` or `--prompt-step-grid` keep theirs.
@@ -5237,6 +6039,7 @@ impl LmEngine {
             cfg.prefill_chunk = grid::BIG_STEP;
             cfg.prompt_grid = MAX_BATCH_TOKENS_INTEGRATED;
             cfg.prompt_first_cell = MAX_BATCH_TOKENS_INTEGRATED;
+            cfg.prompt_shared_cell = MAX_BATCH_TOKENS_INTEGRATED;
             crate::model::core::set_router_cell(cfg.prompt_grid);
             tracing::info!(
                 max_batch_tokens = cfg.max_batch_tokens,
@@ -5247,18 +6050,99 @@ impl LmEngine {
             );
         }
 
+        // NemoChonk past its indexer's budget on the gather path (`--attention gather`, tensor
+        // parallelism, `--device cpu`, a cache or heads the kernels do not take): prompt steps
+        // whose dense scores fit. Paged steps score in chunks.
+        let nc_cap = |hp: &crate::model::core::Hparams| {
+            let paged = cfg.tp <= 1
+                && crate::model::nemochonk::steps_page(
+                    hp,
+                    cfg.attention,
+                    matches!(cfg.device, DeviceChoice::Cuda),
+                    cfg.cache_types,
+                    cfg.paged_quant_prefill,
+                );
+            crate::model::nemochonk::prompt_step_cap(hp, cfg.ctx_size, paged)
+        };
+        if cfg.prompt_steps_auto
+            && let Some(cap) = nc_cap(&crate::model::core::Hparams::from_gguf(&gguf)?)
+            && cap < cfg.max_batch_tokens
+        {
+            cfg.max_batch_tokens = cap;
+            cfg.prefill_chunk = cfg.prefill_chunk.min(cap);
+            tracing::info!(
+                max_batch_tokens = cap,
+                ctx_size = cfg.ctx_size,
+                "prompt steps: NemoChonk's long-context attention scores fit (--max-batch-tokens \
+                 chooses)"
+            );
+        }
+
         let layout = layout::Layout::plan(&cfg, &gguf)?;
+        // Gateless routed experts (NemoChonk) run on ggml's `mul_mat_id`, whose scratch comes
+        // from ggml-cuda's pool as the graph runs, outside the step buffer. On one GPU a long
+        // prompt's lend has no pipeline micro-chunk to bound its steps: a 16.8K-token step's
+        // 5.4 GiB buffer spilled into host memory beside the expert cache and left the pool no
+        // VRAM (an abort on a V100). Steps of at most `GATELESS_LENT_STEP` tokens there.
+        if layout.stages.len() == 1
+            && layout.stages[0].0.is_some()
+            && !crate::model::core::Hparams::from_gguf(&gguf)?
+                .arch
+                .routed_gate()
+        {
+            let cap = match &cfg.tp_pair {
+                // A drafter model on the first rank's GPU leaves no room for the bigger step
+                // (NemoChonk with DFlash 2 on two V100s: ggml-cuda's pool ran out and aborted).
+                Some(_) if cfg.spec.kind != crate::spec::SpecKind::Dflash => PAIR_LENT_STEP,
+                _ => GATELESS_LENT_STEP,
+            };
+            cfg.long_prompts.cap_lent_steps(cap);
+            if cfg.tp_pair.is_some() {
+                cfg.long_prompts.pair_min_tokens();
+            }
+        } else if cfg.tp_pair.is_some() && layout.mode == ExpertMode::Cache {
+            // A rank has one stage, so no pipeline micro-chunk bounds its steps (#1443): a 32K
+            // prompt's one step of Qwen4-35B-A3B took 9 GiB and spilled out of a 16 GB V100.
+            cfg.long_prompts.cap_lent_steps(PAIR_LENT_STEP);
+        }
+        // Routed experts on ggml-cuda's `mul_mat_id` (types the fused op does not take, such as
+        // the IQ4_XS layers of a UD-Q4_K_M GGUF): its tokens-by-expert grouping holds a step in
+        // shared memory, and a lone long prompt's one big step aborted (#1430).
+        #[cfg(feature = "cuda")]
+        if let Some((cap, layers)) = mmid_cap(&cfg, &gguf, &layout)
+            && cap_mmid_steps(&mut cfg, layout.stages.len(), cap)
+        {
+            tracing::info!(
+                max_tokens = cap,
+                layers,
+                "prompt steps: at most what ggml's expert matmul (mul_mat_id) takes, for the \
+                 layers whose routed experts run on it"
+            );
+        }
         // A GPU this binary has no code of its architecture for fails here, before any weight
         // is read, not mid-serve (#1201).
         #[cfg(feature = "cuda")]
         check_gpu_code(&layout)?;
         let mode = layout.mode;
+        // `--meta-co-init` on a meta device unless told otherwise (#1361), before any kept
+        // graph is made (a graph registers itself only while it is on). A load without a meta
+        // device leaves it as it is: only `--no-meta-co-init` turns it off.
+        crate::ggml::co_init::apply_default(
+            cfg.switches.meta_co_init,
+            !layout.tp_devices.is_empty(),
+        );
         // Gemma 4's split argmax and norm ops on a meta device unless told otherwise (#1361):
         // set before the meta backend is made, which takes the external ops then.
         crate::model::gemma4::meta_ops::apply_defaults(
             gguf.architecture().as_deref().unwrap_or_default(),
             cfg.switches.meta_argmax,
             cfg.switches.meta_norm_add,
+        );
+        // Q4_0 matvecs of one input as one launch on a meta device unless told otherwise
+        // (#1359): set before the meta backend is made, too.
+        crate::model::core::q8_group::meta::apply_default(
+            gguf.architecture().as_deref().unwrap_or_default(),
+            cfg.switches.meta_group_mv,
         );
         let mut backends = layout.backends()?;
         for b in &mut backends {
@@ -5393,6 +6277,13 @@ impl LmEngine {
             mtp_layer,
             drafting_mtp,
         ));
+        // A qwen4exp GGUF's own MTP layer when `--spec-draft` names the head that drafts (#1394).
+        skip.extend(replaced_mtp_tensors(
+            gguf.tensors().iter().map(|t| t.name.as_str()),
+            hp_file.arch.name(),
+            hp_file.n_layer,
+            drafting_mtp && cfg.spec.draft.is_some(),
+        ));
         // DeepSeek-V4.1-Flash's Engram tables: read through a lookup table, never mapped (or
         // read ahead) as weights (#591).
         let engram = crate::model::deepseek41::engram::lookup_table(&gguf, &hp_file);
@@ -5470,12 +6361,22 @@ impl LmEngine {
         if drop_cache {
             gguf.release_page_cache();
         }
+        // And while the load reads, wherever little memory is left (#1456).
+        let mut cache_watch = drop_cache.then(|| {
+            let files = gguf.file_cache();
+            load_cache::Watch::start(load_cache::mem_free, move || files.release())
+        });
         let mut model = Model::load_converted(&gguf, place, &opts, cfg.fp16)?;
         if let Some(s) = &tp_start {
             s.set_sums(&mut model);
         }
         if let Some((rank, ranks, place)) = tp_node::moe_ep(&cfg) {
             model.set_tp_moe_ep(rank, ranks, place)?;
+        } else if let Some(t) = &cfg.tp_net
+            && crate::model::deepseek41::params(&model.hp).is_some()
+        {
+            // DeepSeek-V4.1-Flash's shares hold whole experts ([`tp_net::shard::deepseek41`]).
+            model.set_tp_moe_ep(t.rank, t.n_ranks(), None)?;
         }
         if let Some(layers) = &ssd_layers {
             let tier = ssd_tier::build(&cfg, &gguf, &layout, &model.hp, layers)?;
@@ -5546,6 +6447,36 @@ impl LmEngine {
                 model.hp.arch.default_spec_k(),
                 integrated,
                 cfg.spec.kind == crate::spec::SpecKind::Mtp,
+                cfg.tp_pair.as_ref().is_some_and(|p| p.sum.over_host()),
+            );
+        }
+        // A DSpark drafter of DeepSeek-V4.1-Flash drafts a fixed depth below its gate (#1408):
+        // `--spec-k` where given, else the model's.
+        if let Some(k) = default_dspark_fixed_k(
+            model.hp.arch.name(),
+            cfg.spec.kind == crate::spec::SpecKind::Dspark,
+            cfg.spec.fixed,
+        ) {
+            if !k_given {
+                cfg.spec.k = k;
+            }
+            cfg.spec.fixed_below_gate = true;
+            tracing::info!(
+                k = cfg.spec.k,
+                "the model's DSpark depth: drafts this many every step below --spec-max-batch \
+                 decoding sequences (--spec-k N sets it)"
+            );
+        }
+        if nemochonk_mtp_fixed_below_gate(
+            model.hp.arch.name(),
+            cfg.spec.kind == crate::spec::SpecKind::Mtp,
+            cfg.spec.fixed,
+        ) {
+            cfg.spec.fixed_below_gate = true;
+            tracing::info!(
+                k = cfg.spec.k,
+                "NemoChonk MTP: drafts this many every step below --spec-max-batch decoding \
+                 sequences (--spec-k N sets it)"
             );
         }
         if let Some((plan, _)) = &glm_plan {
@@ -5561,7 +6492,10 @@ impl LmEngine {
             )?;
         }
         let ngram = if device.is_some() || ngram_gathered {
-            open_ngram_table(&mut model, &gguf, &layout, topo.as_ref(), &cfg.ngram)?
+            let pair = cfg.tp_pair.as_ref().map(|p| &*p.table);
+            tp_pair::one_table(pair, &mut model, |model| {
+                open_ngram_table(model, &gguf, &layout, topo.as_ref(), &cfg.ngram)
+            })?
         } else {
             None
         };
@@ -5622,6 +6556,9 @@ impl LmEngine {
             crate::model::glm5next::ops::set_gb10_linear(true);
         }
         crate::model::glm5next::ops::set_gb10_gemv(!(volta || ampere));
+        // #1405: BF16 weights still take the BF16 decode GEMV on V100 (~3.4x the plain one at
+        // 1 token, ~3.8x at 4; the same bits)
+        crate::model::glm5next::ops::set_bf16_mv(volta);
         // #594: long prompt steps' Q6_K products through F16 weights and linear_tc (sm_80+, the
         // same bits)
         crate::model::glm5next::ops::set_q6k_f16(cc_major.is_some_and(|m| m >= 8));
@@ -5631,6 +6568,7 @@ impl LmEngine {
         crate::model::qwen4::set_xn16_gpu(cc);
         crate::model::core::mmq_preq::set_gpu(cc_major);
         crate::model::core::mmq_ids::set_gpu(cc);
+        crate::model::core::mmq_few::set_gpu(cc);
         crate::model::core::mmid_group::set_gpu(cc);
         crate::model::core::nvfp4_once::set_gpu(cc);
         crate::model::core::nvfp4_mvq::set_gpu(cc);
@@ -5693,13 +6631,35 @@ impl LmEngine {
             .mtp_window
             .unwrap_or_else(|| default_mtp_window(model.hp.arch.name(), mtp, integrated));
         // Before the executor reads them.
-        if let Some((m, v)) = default_kept_graphs(model.hp.arch.name(), mtp) {
+        // On a pair DFlash's verify steps too: its depth moves from round to round, and three
+        // shared slots rebuilt the step's graph on both GPUs each time (#1467).
+        let pair_dflash = cfg.tp_pair.is_some() && cfg.spec.kind == crate::spec::SpecKind::Dflash;
+        if let Some((m, v)) = default_kept_graphs(model.hp.arch.name(), mtp || pair_dflash) {
             if cfg.switches.mtp_kept_graphs.is_none() {
                 crate::model::core::set_mtp_kept_graphs(m);
             }
             if cfg.switches.verify_kept_graphs.is_none() {
                 crate::model::core::set_verify_kept_graphs(v);
             }
+        }
+        // `--verify-warmup` (#1467): one sequence's verify graphs before the first request, and its
+        // listed pools padded so that they last. Every rank alike: the shapes must agree.
+        let verify_warm = model.hp.arch.name() == "qwen4exp"
+            && (mtp || cfg.spec.kind == crate::spec::SpecKind::Dflash)
+            && crate::model::core::verify_kept_graphs() > 0
+            // Measured on two GPUs without peer access only.
+            && (cfg.switches.verify_warmup)
+                .unwrap_or(cfg.tp_pair.as_ref().is_some_and(|p| p.sum.over_host()));
+        crate::model::qwen4::set_one_seq_pool_pad(if verify_warm {
+            verify_warmup::POOL_PAD
+        } else {
+            0
+        });
+        // Several sequences' listed pools padded too (`--qsa-pool-pad-steps`), or a full batch's
+        // verify graphs change shape every few steps: 16 users who get 256 tokens each at 1-6 drafts
+        // go through ~100 shapes at 64 pools, 10 at 64 steps (#1467). Masked: the same bits.
+        if verify_warm && cfg.switches.qsa_pool_pad_steps.is_none() {
+            crate::model::qwen4::set_step_pool_steps(verify_warmup::SEVERAL_PAD_STEPS);
         }
         // `--spec-gate-cost-model` not given: the MTP head's cost model, not the gate, decides
         // its drafts at large batches where that is the default (#1374), before anything
@@ -5834,7 +6794,7 @@ impl LmEngine {
         if mtp && !head_on_peer && !model.has_mtp() {
             // The head's GGUF, else a safetensors checkpoint's own head (`mtp.*`), as shipped.
             let head = match cfg.spec.draft.as_ref() {
-                Some(path) => GgufFile::open(path)?,
+                Some(path) => open_mtp_draft(path, &cfg, &model.hp)?,
                 None if cfg.model_path.is_dir() => {
                     let hf = crate::hf::OpenOptions {
                         fp8: cfg.hf_fp8,
@@ -5867,8 +6827,42 @@ impl LmEngine {
         if device.is_some() {
             register_host_experts(&mut model, &layout)?;
         }
+        // `--control-vector`: next to the layers it applies to, before the caches are sized.
+        let control_vector = match (&cfg.control_vector, &fixed_vector) {
+            (Some(o), Some(v)) => {
+                model_meta.control_vector = Some(steering::describe(&o.path, v, true));
+                Some(steering::Vector::new(v, true))
+            }
+            (Some(o), None) => {
+                let v = crate::model::core::cvec::ControlVector::open(
+                    o,
+                    &model.hp,
+                    gguf.architecture().as_deref().unwrap_or_default(),
+                )
+                .map_err(LoadError::Device)?;
+                model.set_control_vector(Some(&v))?;
+                let info = steering::describe(&o.path, &v, false);
+                tracing::info!(
+                    file = %info.file,
+                    mode = %info.mode,
+                    scale = info.scale,
+                    default = %info.default,
+                    layers = ?v.layers().collect::<Vec<_>>(),
+                    rank = v.rank(),
+                    "control vector loaded: {}",
+                    if v.default_on {
+                        "every reply is steered unless its request says \"control_vector\": false"
+                    } else {
+                        "only requests with \"control_vector\": true (or a factor) are steered"
+                    }
+                );
+                model_meta.control_vector = Some(info);
+                Some(steering::Vector::new(&v, false))
+            }
+            (None, _) => None,
+        };
         // The MoE routers' BF16 copies (#836) before the caches take the memory left.
-        model.prepare_router_bf16();
+        model.prepare_router_bf16(&mut backends);
         // What the load read out of the way of the KV cache and the step buffers.
         if drop_cache {
             gguf.release_page_cache();
@@ -5917,7 +6911,13 @@ impl LmEngine {
         let image_step = largest_image(&cfg, hp.arch.image_tokens_bidirectional());
         let max_seqs = cfg.max_seqs.max(1);
         let prefill_slots = cfg.prefill_slots.max(1);
-        let saved_slots = cfg.prefix_cache_states;
+        // And slots for the ends of a long prompt's last steps (#1434).
+        let step_slots = match cfg.prefix_cache_states {
+            0 => 0,
+            _ if !hp.has_slot_state() => 0,
+            _ => super::saved_states::STEP_SLOTS,
+        };
+        let saved_slots = cfg.prefix_cache_states + step_slots;
         // With the expert cache on discrete GPUs the saved states live in pinned host memory:
         // their VRAM goes to expert slots (#441). Also when a context does not fit beside them
         // in VRAM (`saved_states_make_room`, below).
@@ -5972,12 +6972,24 @@ impl LmEngine {
                 cfg.spec.fixed,
                 integrated && one_gpu,
             )
+            .or_else(|| {
+                default_dspark_max_batch(
+                    hp.arch.name(),
+                    cfg.spec.kind == crate::spec::SpecKind::Dspark,
+                )
+            })
+            .or_else(|| {
+                default_nemochonk_mtp_max_batch(
+                    hp.arch.name(),
+                    cfg.spec.kind == crate::spec::SpecKind::Mtp,
+                )
+            })
         {
             cfg.spec.max_batch = n;
             tracing::info!(
                 max_batch = n,
-                "the model's --spec-max-batch default on this integrated GPU: DFlash drafts \
-                 below this many decoding sequences (--spec-max-batch N sets it)"
+                "the model's --spec-max-batch default: its drafter drafts below this many \
+                 decoding sequences (--spec-max-batch N sets it)"
             );
         }
         // `--spec-gated-depth` not given: the model's default where it has one (#1377).
@@ -6010,8 +7022,23 @@ impl LmEngine {
                     list: dflash_list.take(),
                     conv: cfg.draft_vocab_conv,
                 };
-                Drafting::new(&cfg.spec, &target, vocab, share, auto_q4)
-                    .map_err(LoadError::Device)?
+                // The drafter sits on the first GPU of a pair, beside half of the target (#1467): its
+                // embeddings' VRAM goes to the target (NemoChonk with DFlash 2 on two V100s: 1,576
+                // cached experts there instead of 1,067, decode 5-7% faster).
+                let embd_host = cfg.tp_pair.is_some()
+                    && !integrated
+                    && target.gpu
+                    && model.w("output.weight").is_ok();
+                Drafting::new(
+                    &cfg.spec,
+                    &target,
+                    vocab,
+                    share,
+                    auto_q4,
+                    !integrated,
+                    embd_host,
+                )
+                .map_err(LoadError::Device)?
             }
         };
         // `--spec-gated-depth` and `--spec-gate-queued` are for model drafters (#1377):
@@ -6025,6 +7052,23 @@ impl LmEngine {
         // (the depth policy picks less where verify rows cost).
         if let (false, Some(n)) = (k_given, drafting.block_drafts()) {
             cfg.spec.k = n;
+        }
+        // A rank of `--tp 2` on V100s with a split DFlash drafter: its sequences' blocks stay below the
+        // rows at which each GPU needs an F16 copy of the whole head (#1437).
+        if let Some(n) = rank_max_rows(
+            cfg.tp_pair.is_some()
+                && tp_node::splits_drafter(&cfg)
+                && any_volta(&crate::ggml::devices()),
+            drafting.block_drafts(),
+            &cfg.spec,
+            max_seqs,
+        ) {
+            cfg.spec.max_rows = n;
+            tracing::info!(
+                max_rows = n,
+                "verify steps stay below the rows a V100 runs over an F16 copy of the output \
+                 head, whose room goes to the KV cache (--spec-max-rows N sets it)"
+            );
         }
         // `--spec-gate-cost-model` not given: a qwen4exp target's block drafter's cost model,
         // not the gate, decides its depth at many users on one integrated GPU (#1373).
@@ -6049,6 +7093,27 @@ impl LmEngine {
         } else {
             0
         };
+        // What a DFlash drafter of a hyper-connection target reads at its layers (#1418): every
+        // rank of `--tp-rank` sets it, also the ones that leave the drafting to rank 0.
+        if let (true, Some(path)) = (dflash, cfg.spec.draft.as_deref()) {
+            let (own, layers) = crate::spec::dflash::taps_of(path)
+                .map_err(|e| LoadError::Device(format!("--spec-draft: {e}")))?;
+            let mean = stream_mean_taps(cfg.spec.draft_taps, own);
+            if qwen4exp {
+                tracing::info!(
+                    ?layers,
+                    stream_mean = mean,
+                    "the DFlash drafter's reads of the target's layers (--spec-draft-taps)"
+                );
+                model.set_draft_taps(layers, mean);
+            } else if cfg.spec.draft_taps != crate::spec::DraftTaps::Auto {
+                tracing::warn!(
+                    "--spec-draft-taps applies to hyper-connection targets (qwen4exp) only, not \
+                     {}: ignored",
+                    hp.arch.name()
+                );
+            }
+        }
         if matches!(drafting, Drafting::Model(_)) && !hp.arch.external_drafters() {
             return Err(LoadError::Device(format!(
                 "external model drafters are not supported for {} models",
@@ -6210,6 +7275,14 @@ impl LmEngine {
         // The prompt step the fits charge: `--max-batch-tokens`, or a smaller one the big
         // steps' default falls back to (`small_steps`, below).
         let step_tokens = std::cell::Cell::new(cfg.max_batch_tokens);
+        // The context the fits charge context-long step buffers at (#1410,
+        // [`ctx_step_reserve`]): `--ctx-size`, or a smaller one while the largest that fits is
+        // searched for.
+        let fit_ctx = std::cell::Cell::new(cfg.ctx_size);
+        let ctx_step = || {
+            hp.arch
+                .step_context_bytes(&hp, fit_ctx.get(), step_tokens.get())
+        };
         // `--compute-headroom auto` (#1396): the pool starts at one block, the steps' buffers
         // are measured beside it and the pool is then sized to what they leave
         // ([`fit_auto_headroom`]). Until then the fits below keep only the margin free.
@@ -6232,6 +7305,53 @@ impl LmEngine {
         } else {
             cfg.compute_headroom
         };
+        // `--tp-per-gpu` (#1131) and `--tp` over a meta device (the head mirrored, #1159): each
+        // GPU holds the whole LM head, which a step of 64+ rows on a V100 runs as cuBLAS over
+        // ggml's F16 copy of it (`vram::head_pool_bytes`, 2.6 GiB for Gemma 4's). A spilled
+        // decode state leaves that room beside the reserve (`--tp-per-gpu`) or beside the
+        // measured compute buffers (`fit_tp_cache`).
+        let head_pool = if cfg.tp_pair.is_some() || cfg.tp > 1 {
+            // A fixed depth (`--deterministic`) drafts at every batch size too.
+            let ungated = cfg.spec.fixed
+                || (crate::spec::adaptive::cost_model_ungated_large(max_seqs, &cfg.spec)
+                    && matches!(drafting, Drafting::Mtp(_) | Drafting::Model(_)));
+            let rows = vram::max_head_rows(
+                max_seqs,
+                spec_k,
+                ungated,
+                cfg.spec.max_batch,
+                depth_policy_max_rows(&cfg.spec, &drafting),
+            )
+            // `--spec-gated-depth`: every sequence may draft that deep past the gate (#1377).
+            .max(gated_depth_rows(&cfg.spec, &drafting, max_seqs, spec_k));
+            let head = ["output.weight", "token_embd.weight"]
+                .into_iter()
+                .find_map(|n| model.w(n).ok());
+            match head {
+                // A meta tensor's shape is each device's: the head is mirrored (`tp::split_of`),
+                // and the meta device's GPUs are what runs it.
+                Some(w) if !w.is_host() => vram::head_pool_bytes(
+                    volta || any_volta(&layout.tp_devices),
+                    // SAFETY: a type query.
+                    unsafe { crate::ggml::ffi::ggml_is_quantized(w.ty()) },
+                    w.elements(),
+                    w.ne()[0] as usize,
+                    rows,
+                ),
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        let pair_head_pool = if cfg.tp_pair.is_some() { head_pool } else { 0 };
+        // The KV pool leaves that room too on a pair that splits its DFlash drafter: at a fixed
+        // depth (`--deterministic`) 4 sequences' blocks reach 64 rows, and the first such step ran
+        // out of memory (#1437).
+        let split_head_pool = if tp_node::splits_drafter(&cfg) {
+            pair_head_pool
+        } else {
+            0
+        };
         // `buffers`: the prompt graphs' compute buffers each stage is charged for, one per kept
         // graph ([`lean_prompt_graphs`]) or the shared ones (`charged`).
         let fit_with = |ring: Option<KvRing>, log: bool, buffers: usize| {
@@ -6249,8 +7369,10 @@ impl LmEngine {
                         cfg.uma_free,
                         buffers,
                         chunked,
-                    ) + tower_kv_reserve(mode, dev.kind(), si, early_scratch)
-                        + reserve_on(dev.kind(), cfg.keep_vram_free);
+                    ) + ctx_step_reserve(dev.kind(), buffers, ctx_step())
+                        + tower_kv_reserve(mode, dev.kind(), si, early_scratch)
+                        + reserve_on(dev.kind(), cfg.keep_vram_free)
+                        + split_head_pool;
                     let free = layout.free_for_split(si, 0);
                     let room = layout
                         .free_for_split(si, reserve)
@@ -6319,10 +7441,9 @@ impl LmEngine {
         let stage_ring_bytes = |layers: &std::ops::Range<usize>| ring_bytes_with(layers, ring);
         // Prompt steps over 4,096 tokens on a GPU sharing the host's memory (#1183): when the
         // pool (as given, else a context) does not fit beside three kept prompt graphs' buffers,
-        // the stage keeps fewer, down to one; smaller steps keep three as before.
-        let lean_ok = mode != ExpertMode::Cache
-            && cfg.tp_pair.is_none()
-            && cfg.kv_host_tokens.is_none_or(|t| t == 0);
+        // the stage keeps fewer, down to one; smaller steps keep three as before. With the
+        // expert cache too (#1404, [`lean_allowed`]).
+        let lean_ok = lean_allowed(cfg.tp_pair.is_some(), cfg.kv_host_tokens);
         let pool_need = cfg
             .kv_cache_tokens
             .map_or(ctx_blocks, |t| t.div_ceil(KV_BLOCK));
@@ -6331,11 +7452,17 @@ impl LmEngine {
         // the default steps, as without the big steps, instead of refusing the load. A pool
         // that fits keeps the big step. Smaller steps on the grid were tried: 12,288 with one
         // kept graph left the same output but cost 5% at 32K (graph builds no longer hidden).
+        // With the expert cache already where three kept graphs do not fit ([`big_step_graphs`]).
         let mut back_to_small = false;
         if let Some((small, _)) = small_steps
             && ring.is_none()
             && lean_ok
-            && fit_with(ring, false, charged(1)).is_some_and(|f| f.0 < pool_need)
+            && fit_with(
+                ring,
+                false,
+                charged(big_step_graphs(mode == ExpertMode::Cache)),
+            )
+            .is_some_and(|f| f.0 < pool_need)
         {
             step_tokens.set(small);
             back_to_small = true;
@@ -6386,13 +7513,16 @@ impl LmEngine {
             cfg.prefill_chunk = chunk;
             cfg.prompt_grid = 0;
             cfg.prompt_first_cell = 0;
+            cfg.prompt_shared_cell = 0;
             crate::model::core::set_router_cell(0);
             tracing::info!(
                 max_batch_tokens = cfg.max_batch_tokens,
                 big_step = big,
                 kv_tokens = pool_need * KV_BLOCK,
-                "prompt steps: the default steps, the KV pool does not fit beside one kept \
-                 prompt graph's buffer at the big step"
+                kept_graphs = big_step_graphs(mode == ExpertMode::Cache),
+                "prompt steps: the default steps, the KV pool does not fit beside the big \
+                 step's kept prompt graphs' buffers (kept_graphs of them; three with the \
+                 expert cache)"
             );
         }
         if prompt_graphs < PROMPT_GRAPHS {
@@ -6492,6 +7622,22 @@ impl LmEngine {
                     reserve_most_ctx(f, host_blocks, spec_k)
                 )));
             }
+            // A context that does not fit on a GPU sharing the host's memory, with step
+            // buffers that grow with the context (#1410): the error names the largest context
+            // that fits beside its own buffers, not the room left beside this one's.
+            let floor_blocks = ctx_blocks.saturating_sub(host_blocks).max(1);
+            if shared && n_blocks < floor_blocks && ctx_step() > 0 {
+                let fits = |tokens: usize| {
+                    fit_ctx.set(tokens);
+                    let blocks = tokens.div_ceil(KV_BLOCK);
+                    Ok::<_, std::convert::Infallible>(
+                        fit_with(ring, false, charged(prompt_graphs)).is_none_or(|f| f.0 >= blocks),
+                    )
+                };
+                let Ok(most) = largest_fitting(floor_blocks * KV_BLOCK, KV_BLOCK, fits);
+                n_blocks = most / KV_BLOCK;
+                fit_ctx.set(cfg.ctx_size);
+            }
             n_blocks = kv_floor(
                 n_blocks,
                 ctx_blocks.saturating_sub(host_blocks).max(1),
@@ -6501,45 +7647,27 @@ impl LmEngine {
                 types,
             )?;
         }
-        // `--tp-per-gpu` (#1131) and `--tp` over a meta device (the head mirrored, #1159): each
-        // GPU holds the whole LM head, which a step of 64+ rows on a V100 runs as cuBLAS over
-        // ggml's F16 copy of it (`vram::head_pool_bytes`, 2.6 GiB for Gemma 4's). A spilled
-        // decode state leaves that room beside the reserve (`--tp-per-gpu`) or beside the
-        // measured compute buffers (`fit_tp_cache`).
-        let head_pool = if cfg.tp_pair.is_some() || tp_fit {
-            // A fixed depth (`--deterministic`) drafts at every batch size too.
-            let ungated = cfg.spec.fixed
-                || (crate::spec::adaptive::cost_model_ungated_large(max_seqs, &cfg.spec)
-                    && matches!(drafting, Drafting::Mtp(_) | Drafting::Model(_)));
-            let rows = vram::max_head_rows(
-                max_seqs,
-                spec_k,
-                ungated,
-                cfg.spec.max_batch,
-                depth_policy_max_rows(&cfg.spec, &drafting),
-            )
-            // `--spec-gated-depth`: every sequence may draft that deep past the gate (#1377).
-            .max(gated_depth_rows(&cfg.spec, &drafting, max_seqs, spec_k));
-            let head = ["output.weight", "token_embd.weight"]
-                .into_iter()
-                .find_map(|n| model.w(n).ok());
-            match head {
-                // A meta tensor's shape is each device's: the head is mirrored (`tp::split_of`),
-                // and the meta device's GPUs are what runs it.
-                Some(w) if !w.is_host() => vram::head_pool_bytes(
-                    volta || any_volta(&layout.tp_devices),
-                    // SAFETY: a type query.
-                    unsafe { crate::ggml::ffi::ggml_is_quantized(w.ty()) },
-                    w.elements(),
-                    w.ne()[0] as usize,
-                    rows,
-                ),
-                _ => 0,
+        // `--tp-per-gpu`: the pools of both ranks the same size, the smaller one (#1475).
+        let mut pair_tier = false;
+        if let Some(p) = &cfg.tp_pair {
+            let host = host_tokens.div_ceil(KV_BLOCK);
+            let mine = tp_pair::pool::Size {
+                device: n_blocks,
+                host,
+            };
+            let (size, agreed) = p.pool.agree(p.rank, mine);
+            pair_tier = agreed.tier;
+            if size != mine {
+                tracing::info!(
+                    rank = p.rank,
+                    kv_tokens = agreed.total * KV_BLOCK,
+                    alone = (n_blocks + host) * KV_BLOCK,
+                    "KV pool: as large as the other GPU's"
+                );
+                n_blocks = size.device;
+                host_tokens = size.host * KV_BLOCK;
             }
-        } else {
-            0
-        };
-        let pair_head_pool = if cfg.tp_pair.is_some() { head_pool } else { 0 };
+        }
         // Per stage: where its decode state goes when it does not fit beside the weights (#1131).
         let kv_spill: Vec<Option<crate::ggml::BufferType>> = layout
             .stages
@@ -6554,7 +7682,8 @@ impl LmEngine {
                     cfg.uma_free,
                     charged(prompt_graphs),
                     chunked,
-                ) + pair_head_pool
+                ) + ctx_step_reserve(dev.kind(), charged(prompt_graphs), ctx_step())
+                    + pair_head_pool
                     + reserve_on(dev.kind(), cfg.keep_vram_free);
                 let spill = state_spill(
                     &layout,
@@ -6757,10 +7886,12 @@ impl LmEngine {
             Drafting::Mtp(_) if head_on_peer => {}
             Drafting::Mtp(_) => {
                 let wide_head = mtp_head_wide(exec.model());
+                let far = cfg.tp_pair.as_ref().is_some_and(|p| p.sum.over_host());
+                let copies = drafts_on_copies(hp.arch.name(), integrated, far);
                 exec.set_mtp_head_copy(draft_head_copy(
                     cfg.draft_head_type,
                     hp.arch.name(),
-                    integrated,
+                    copies,
                     wide_head,
                 ));
                 let wide_output = exec
@@ -6772,7 +7903,7 @@ impl LmEngine {
                     None => exec.set_mtp_lm_head(mtp_lm_head(
                         cfg.spec.draft_lm_head,
                         hp.arch.name(),
-                        integrated,
+                        copies,
                         wide_output,
                     )),
                 }
@@ -6920,15 +8051,16 @@ impl LmEngine {
         let kv_auto = spill_default
             && cfg.switches.kv_vmm.is_none()
             && mode == ExpertMode::Cache
-            && layout.stages.len() == 2
+            // Or over the two ranks of `--tp 2` (#1439), each with the whole KV cache.
+            && (layout.stages.len() == 2 && tp_start.is_none() || cfg.tp_pair.is_some())
             && !tp_fit
-            && tp_start.is_none()
             && layout.node.is_none()
             && host_tokens == 0;
         // `--spec-gate-cost-model` not given: where MTP drafts pay again past the matvec
         // steps, the gate ends there (#814), before the MTP head's full-batch buffers and the
         // LM head's pool are sized below.
         if !cfg.spec.gate_cost_model_given
+            && !nemochonk_mtp_gated_everywhere(hp.arch.name())
             && let Some(until) = vram::mtp_gate_until_default(
                 matches!(drafting, Drafting::Mtp(_)),
                 cfg.spec.fixed,
@@ -7126,6 +8258,8 @@ impl LmEngine {
         // compute buffers, and the prompt steps' room the cache took (may spill to host).
         let mut planned_compute: Vec<usize> = Vec::new();
         let mut compute_spill: Vec<usize> = Vec::new();
+        // The expert cache's refit (#1194): what the worker builds the cache again from.
+        let mut refit: Option<Refit> = None;
         if mode == ExpertMode::Cache {
             // The cache takes the VRAM the compute buffers leave: measure what the longest
             // prompt steps (a full chunk at the end of the context) need on each stage. A
@@ -7188,10 +8322,15 @@ impl LmEngine {
                 let long = if cfg.residency.staging
                     && cfg.residency.lend_keep.is_empty()
                     && cfg.long_prompts.min_tokens > 0
-                    && (layout.stages.len() > 1 || tier || whole)
+                    && (layout.stages.len() > 1 || tier || whole || cfg.tp_pair.is_some())
                 {
                     let tokens = if tier || whole {
                         ssd_tier::HOST_TIER_PASS.min(cfg.ctx_size / 2)
+                    } else if layout.stages.len() == 1 {
+                        // A pair's rank (#1439) runs a whole step per graph, no micro-chunks.
+                        let l = &cfg.long_prompts;
+                        l.lent_budget(l.alone_tokens.max(l.batch_tokens))
+                            .min(cfg.ctx_size / 2)
                     } else {
                         cfg.long_prompts.micro
                     };
@@ -7224,9 +8363,11 @@ impl LmEngine {
             };
             // The MTP head's passes at a full batch, on the last stage, when nothing gates its
             // drafts there (`vram::mtp_full_batch`): its draft and take-in buffers, measured.
+            // A fixed depth (`--spec-fixed`, `--deterministic`) drafts at every batch size too.
             let mtp_head = match vram::mtp_full_batch(
                 gpu && matches!(drafting, Drafting::Mtp(_)) && !head_on_peer && spec_k > 0,
-                !crate::spec::adaptive::cost_model_ungated_large(max_seqs, &cfg.spec),
+                !cfg.spec.fixed
+                    && !crate::spec::adaptive::cost_model_ungated_large(max_seqs, &cfg.spec),
                 max_seqs,
             ) {
                 Some(n) => {
@@ -7267,8 +8408,12 @@ impl LmEngine {
             // last stage (`vram::head_pool_bytes`): kept free of the cache, and not counted as
             // room a long prompt's lend finds free.
             let head_pool = if gpu {
-                let ungated = crate::spec::adaptive::cost_model_ungated_large(max_seqs, &cfg.spec)
-                    && matches!(drafting, Drafting::Mtp(_) | Drafting::Model(_));
+                // A fixed depth drafts at every batch size: with `--spec-fixed --spec-k 3` at 16
+                // sequences a verify step asks for 64 rows (NemoChonk's head, 1.5 GiB in F16,
+                // ran the last GPU out of memory after warmup, #1414).
+                let ungated = cfg.spec.fixed
+                    || (crate::spec::adaptive::cost_model_ungated_large(max_seqs, &cfg.spec)
+                        && matches!(drafting, Drafting::Mtp(_) | Drafting::Model(_)));
                 let rows = vram::max_head_rows(
                     max_seqs,
                     spec_k,
@@ -7304,7 +8449,11 @@ impl LmEngine {
             // and on the bounded host tier's machine and model with every routed expert in host
             // memory (`tier_whole`, #37 round 17): prompts of 2K and more lend the cache whole, so
             // only short ones' buffers may spill; ~120 more slots on a 24 GB card.
-            let fill_prompt_room = cfg.residency.fills_prompt_room(spill_default || tier_whole);
+            // Not on a pair's rank (#1439), whose cache no refit builds again with a prompt step's
+            // room free: its short prompts' buffers went to host memory step after step (a 1.6K
+            // prompt read in 6.1 s, 2.4 s in VRAM).
+            let fill_prompt_room = (cfg.residency)
+                .fills_prompt_room((spill_default && cfg.tp_pair.is_none()) || tier_whole);
             if fill_prompt_room && layout.stages.iter().any(|(d, _)| d.is_some_and(spills)) {
                 tracing::info!(
                     "expert cache takes the prompt steps' compute room (prompt buffers may spill \
@@ -7356,9 +8505,11 @@ impl LmEngine {
             let mut long = long;
             if let Some(tokens) = kv_keep {
                 let plain = hbm_blocks == n_blocks
+                    // Both ranks of a pair lend their tails or neither.
+                    && !pair_tier
                     && exec.kv_slot_blocks() == 0
                     && layout.node.is_none()
-                    && tp_start.is_none()
+                    && (tp_start.is_none() || cfg.tp_pair.is_some())
                     && cfg.long_prompts.min_tokens > 0
                     // No measured long step with every expert in host memory on one GPU: a
                     // lend there frees every slot, the tail's bytes among them.
@@ -7372,6 +8523,8 @@ impl LmEngine {
                         n_blocks,
                         kv_tier,
                         cfg.keep_vram_free,
+                        // Each rank of a pair keeps the same blocks.
+                        if cfg.tp_pair.is_some() { 2 } else { 1 },
                     )? {
                         for (l, b) in long.iter_mut().zip(&bytes) {
                             *l += b;
@@ -7387,7 +8540,45 @@ impl LmEngine {
                     );
                 }
             }
-            build_expert_cache(
+            // The refit (#1194): a plain layer split over discrete GPUs, its cache sized by the
+            // reserve now, is built again after the server's warmup at what that measured.
+            let refits = cfg.residency.refit
+                && gpu
+                && layout
+                    .stages
+                    .iter()
+                    .all(|(d, _)| d.is_some_and(|d| d.kind() == crate::ggml::DeviceKind::Gpu))
+                && cfg.residency.cache_bytes.is_none()
+                && cfg.residency.ep.is_none()
+                && exec.model().host_tier().is_none()
+                && exec.model().pair_tp().is_none()
+                && !layout.glm_par
+                && layout.node.is_none()
+                && tp_start.is_none();
+            // Then Legion's kernels this model can launch take their code's VRAM now, not on
+            // first use after the cache took what was free.
+            #[cfg(feature = "cuda")]
+            if refits {
+                let cuda: std::collections::BTreeSet<usize> =
+                    layout_gpus(&layout).filter_map(cuda_index).collect();
+                let mut types: Vec<_> =
+                    (exec.model().weights().tensors()).map(|t| t.ty()).collect();
+                types.sort_unstable();
+                types.dedup();
+                let filter = crate::model::core::kernel_preload::Filter {
+                    arch: exec.hp().arch.name().to_string(),
+                    types,
+                    gb10: false,
+                };
+                crate::model::core::kernel_preload::all(
+                    &cuda.into_iter().collect::<Vec<_>>(),
+                    &filter,
+                );
+            }
+            let free_before: Vec<Option<usize>> = (layout.stages.iter())
+                .map(|(d, _)| d.map(|d| d.memory().0))
+                .collect();
+            let budgets = build_expert_cache(
                 &mut exec,
                 &layout,
                 &cfg.residency,
@@ -7396,7 +8587,32 @@ impl LmEngine {
                 &cache_compute,
                 &long,
                 &pinned,
+                &[],
             )?;
+            if refits && (exec.model().experts()).is_some_and(|x| x.host_tier().is_none()) {
+                // A prompt step's room the cache took on GPUs whose prompt buffers may spill
+                // (`--expert-cache-fill-prompt-room`): the reserve kept it free in practice.
+                // The refit keeps one prompt step's (short prompts run in VRAM) and holds the
+                // kept step graphs to it.
+                let prompt: Vec<usize> = (compute_spill.iter()).map(|&s| s / 2).collect();
+                let step_budget = (compute.iter().zip(&compute_spill).zip(&prompt))
+                    .map(|((&c, &s), &p)| c - s + p)
+                    .collect();
+                refit = Some(Refit {
+                    layout: layout.clone(),
+                    cfg: cfg.residency.clone(),
+                    headroom: cfg.compute_headroom,
+                    keep_vram_free: cfg.keep_vram_free,
+                    compute: cache_compute.clone(),
+                    mtp_head,
+                    prompt,
+                    step_budget,
+                    long: long.clone(),
+                    pinned: pinned.clone(),
+                    free_before,
+                    budgets,
+                });
+            }
             // The kept step graphs stay within what the cache left them (#430).
             exec.set_compute_budget(compute.iter().map(|&b| b + COMPUTE_MARGIN).collect());
             measured_compute = compute;
@@ -7455,13 +8671,19 @@ impl LmEngine {
                 tokens = tokens.min(cfg.pipeline_micro);
             }
             let n_past = cfg.ctx_size.saturating_sub(tokens);
-            let reserved = exec.reserve_prompt_buffers(tokens, n_past).map_err(|e| {
-                LoadError::Device(format!("cannot build a {tokens}-token prompt step: {e}"))
-            })?;
+            // What the KV fit charged each kept graph on a GPU sharing the host's memory
+            // ([`uma_step_graph_bytes`], at 64K depth). Plus the context-long part an
+            // architecture's steps hold (#1410). The buffers take all of it: a smaller step
+            // early in the context can need more than the full one at its end.
+            let charged =
+                shared.then(|| uma_step_graph_bytes(cfg.max_batch_tokens, chunked) + ctx_step());
+            let room = charged.unwrap_or(0);
+            let reserved = exec
+                .reserve_prompt_buffers(tokens, n_past, room)
+                .map_err(|e| {
+                    LoadError::Device(format!("cannot build a {tokens}-token prompt step: {e}"))
+                })?;
             if reserved.iter().any(|&(n, _)| n > 0) {
-                // What the KV fit charged each kept graph on a GPU sharing the host's memory
-                // ([`uma_step_graph_bytes`], at 64K depth), beside what the step took here.
-                let charged = shared.then(|| uma_step_graph_bytes(cfg.max_batch_tokens, chunked));
                 tracing::info!(
                     tokens,
                     n_past,
@@ -7531,6 +8753,9 @@ impl LmEngine {
                 "kept verify graphs' budget per stage (--verify-kept-mib)"
             );
             exec.set_verify_budget(budget);
+            // One buffer for all of them where two GPUs without peer access run the ranks (#1467).
+            let far = cfg.tp_pair.as_ref().is_some_and(|p| p.sum.over_host());
+            exec.set_verify_shared(cfg.switches.verify_shared_buffer.unwrap_or(far));
         }
         tracing::info!(
             model = %id,
@@ -7650,9 +8875,23 @@ impl LmEngine {
             );
             exec.set_remote(remote);
         }
+        if let Some(tokens) = cfg.kv_lend_dry
+            && kv_lend.is_none()
+        {
+            let keep = crate::residency::kv_vmm::keep_blocks(tokens, KV_BLOCK, n_blocks);
+            kv_lend = kv_vmm::KvLend::dry(&exec, keep, n_blocks);
+        }
         // Tensor parallelism over machines (#619): the ranks above 0 run rank 0's steps from
         // here on; rank 0 connects to them, and every rank keeps the fewest KV blocks.
         let mut tp_buffer_bytes = 0u64;
+        if let Some(p) = &cfg.tp_pair
+            && cfg.tp_prefill == TpPrefill::Experts
+        {
+            // The pair's GPUs are neighbours: rank 0's, then rank 1's.
+            let peer = p.cuda + 1 - 2 * p.rank;
+            (p.halves.tell(&exec, p.rank, peer))
+                .map_err(|e| LoadError::Device(format!("--tp-prefill experts: {e}")))?;
+        }
         if let Some(start) = tp_start.take() {
             // `--tp-per-gpu`'s ranks keep host tiers of their own (#1131): each reads its own
             // blocks past the device's in its steps, as one GPU alone does.
@@ -7663,20 +8902,40 @@ impl LmEngine {
                     Drafting::Model(d) => Some(d),
                     _ => None,
                 };
+                if cache_watch.take().is_some_and(|w| w.finish() > 0) {
+                    load_cache::gather_free();
+                }
                 return Err(tp_node::follow(
                     exec,
                     start,
                     n_blocks,
                     ring_save_bufts(&layout),
                     drafter,
+                    kv_lend,
                     cfg.gpus,
                 ));
             }
-            let (blocks, presized, misses) = tp_node::lead(&mut exec, start, n_blocks)?;
+            let splits = tp_node::PairSplits {
+                drafter: tp_node::splits_drafter(&cfg),
+                head: cfg.tp_pair_head_split,
+            };
+            let (blocks, presized, misses) =
+                tp_node::lead(&mut exec, start, n_blocks, kv_lend.as_ref(), splits)?;
+            // Every rank has loaded. One that reads the checkpoint over the network from this
+            // machine has filled the page cache here again since the release above (21 GiB with
+            // two DGX Sparks), and with little free memory left the kernel compacts it while
+            // requests run (#1456).
+            if drop_cache {
+                gguf.release_page_cache();
+            }
             peer_router_miss.extend(misses);
             tp_buffer_bytes = presized.map_or(0, |p| p.bytes as u64);
             n_blocks = n_blocks.min(blocks);
             hbm_blocks = hbm_blocks.min(blocks);
+        }
+
+        if cache_watch.take().is_some_and(|w| w.finish() > 0) {
+            load_cache::gather_free();
         }
 
         // #1401: the slots' shared VRAM takes all each GPU has left once the biggest steps ran
@@ -7744,6 +9003,7 @@ impl LmEngine {
                 state_bytes: &stage_state_bytes,
                 compute: &measured_compute,
                 chunked_scores: chunked,
+                ctx_step_bytes: ctx_step(),
                 prompt_buffers_shared: buffers_shared,
                 vision_scratch,
                 ngram,
@@ -7768,9 +9028,33 @@ impl LmEngine {
             },
         );
 
+        // Every rank has its weights (a pair's second one too): nothing pushes the table out now.
+        if let Some(table) = exec.model().ngram_table()
+            && let Some(r) = table.refill(|t| {
+                if let Some(c) = gguf.checkpoint() {
+                    c.release_pages();
+                }
+                gguf.shard_paths().for_each(|p| t.release_others(p));
+            })
+        {
+            let gib = |b: Option<u64>| b.map(|b| b as f64 / (1u64 << 30) as f64);
+            tracing::info!(
+                missing_gib = ?gib(r.missing_before),
+                missing_after_gib = ?gib(r.missing_after),
+                checkpoint_cache_dropped = r.released,
+                too_little_memory = r.skipped,
+                seconds = r.seconds,
+                "n-gram table not locked: its reclaimed pages read again after the load"
+            );
+        }
+
         let (submit, rx) = std::sync::mpsc::channel();
+        let arrived = Arc::new(arrivals::Arrivals::default());
         let warming = Arc::new(AtomicBool::new(false));
+        let refits_cache = refit.is_some();
+        let refit_go = Arc::new(AtomicBool::new(false));
         let expert_stats = exec.experts_mut().map(|experts| experts.stats());
+        let board = Arc::new(super::slot_board::SlotBoard::new(max_seqs.max(1)));
         let stats = Arc::new(Mutex::new(EngineStats {
             rooflines: bandwidth::stage_rooflines(&layout),
             // Lazily backed slots (#1131): what the pool hands out at once.
@@ -7785,20 +9069,51 @@ impl LmEngine {
         // A head with its own cache takes in every step's positions even when nothing is drafted;
         // a block drafter drafts any depth in one pass.
         let block = drafting.block_drafts().is_some();
-        let depth =
-            ((matches!(drafting, Drafting::Mtp(_)) || block) && !cfg.spec.fixed).then(|| {
-                let holds = matches!(&drafting, Drafting::Model(d) if d.holds_take_ins());
-                if block && holds {
-                    crate::spec::depth::DepthModel::block_holding()
-                } else if block {
-                    crate::spec::depth::DepthModel::block()
-                } else {
-                    crate::spec::depth::DepthModel::new(!exec.mtp_shares_kv())
-                        .pad_longest(cfg.spec.pad_longest && cfg.spec.row_cost)
-                        .steady_prices(exec.meta_co_init())
-                        .fast_climb(cfg.spec.fast_climb)
-                }
-            });
+        let make_depth = {
+            let policy = (matches!(drafting, Drafting::Mtp(_)) || block) && !cfg.spec.fixed;
+            let holds = matches!(&drafting, Drafting::Model(d) if d.holds_take_ins());
+            let (take_in, steady) = (!exec.mtp_shares_kv(), exec.meta_co_init());
+            let pad_longest = cfg.spec.pad_longest && cfg.spec.row_cost;
+            let fast_climb = cfg.spec.fast_climb;
+            move || {
+                policy.then(|| {
+                    if block && holds {
+                        crate::spec::depth::DepthModel::block_holding()
+                    } else if block {
+                        crate::spec::depth::DepthModel::block()
+                    } else {
+                        crate::spec::depth::DepthModel::new(take_in)
+                            .pad_longest(pad_longest)
+                            .steady_prices(steady)
+                            .fast_climb(fast_climb)
+                    }
+                })
+            }
+        };
+        let depth = make_depth();
+        let (warm_depths, verify_warmup) = verify_warm
+            .then(|| {
+                let qsa = crate::model::qwen4::params(&hp).and_then(|p| p.qsa.as_ref());
+                verify_warmup::plan(
+                    spec_k.min(cfg.spec.k),
+                    block,
+                    crate::model::core::verify_kept_graphs(),
+                    qsa.map_or((0, 0), |q| (q.top_k, q.kpool)),
+                    cfg.ctx_size,
+                )
+            })
+            .flatten()
+            .map(|(combos, requests)| {
+                let worker = verify_warmup::WarmDepths {
+                    combos,
+                    now: None,
+                    on: false,
+                    fresh: Box::new(make_depth),
+                };
+                (worker, requests)
+            })
+            .unzip();
+        let verify_warming = Arc::new(AtomicBool::new(false));
         // Sequence slots (`--kv-slots`): one per admitted sequence, its blocks in order.
         let slot_blocks = exec.kv_slot_blocks();
         // Prefix caching where the radix tree cannot serve (rings, slots): warm sequences,
@@ -7889,6 +9204,56 @@ impl LmEngine {
             Vec::new()
         };
         let long_past = cfg.ctx_size.saturating_sub(long_micro).max(1);
+        // Prompts pipelined over several GPUs that hold every expert (#1467).
+        let resident = pipeline_prompt > 0
+            && layout.node.is_none()
+            && ring.is_none()
+            && layout.stages.iter().all(|(d, _)| d.is_some())
+            && exec.model().experts().is_none();
+        let mut pipe_auto = 0;
+        if resident {
+            let free: Vec<usize> = (layout.stages.iter())
+                .map(|(d, _)| {
+                    d.map_or(0, |d| {
+                        let kept = reserve_on(d.kind(), cfg.keep_vram_free);
+                        d.memory().0.saturating_sub(kept)
+                    })
+                })
+                .collect();
+            let (ctx, graphs) = (cfg.ctx_size, exec.prompt_graphs());
+            let mut measure = |tokens: usize| {
+                let tokens = tokens.min(ctx).max(1);
+                (exec.measure_prompt_step(tokens, ctx.saturating_sub(tokens)))
+                    .map_err(|e| tracing::warn!(error = %e, tokens, "prompt step not measured"))
+                    .ok()
+            };
+            // `--pipeline-auto`: the largest micro-chunk the memory left on each GPU holds.
+            let mut floor = None;
+            if cfg.pipeline_auto {
+                if let Some((tokens, bytes)) = pipe_auto::cap(&free, graphs, &mut measure) {
+                    pipe_auto = tokens;
+                    floor = Some(bytes);
+                }
+                tracing::info!(
+                    max_micro = pipe_auto,
+                    step = pipe_auto::STEP,
+                    "--pipeline-auto: micro-chunks sized by the prompt (0: no room, the default's)"
+                );
+            }
+            // Every kept prompt graph's buffer as big as the largest micro-chunk's, so that none
+            // is freed and allocated again while a GPU runs.
+            let floor =
+                floor.or_else(|| measure(micro).filter(|b| pipe_auto::fits(b, &free, graphs)));
+            if let Some(bytes) = floor {
+                tracing::debug!(?bytes, graphs, "prompt graphs' buffers: the least size");
+                exec.set_prompt_floor(bytes);
+            }
+        } else if cfg.pipeline_auto {
+            tracing::info!(
+                "--pipeline-auto: off (it needs several GPUs of this machine that hold every \
+                 expert, and no sliding-window rings)"
+            );
+        }
         // The bounded host tier (one GPU): the pass step measured at load, which caps a
         // lend's passes to the VRAM it left free.
         let tier_step = match (&measured_long[..], &layout.stages[..]) {
@@ -7912,10 +9277,18 @@ impl LmEngine {
         let router_miss = (cfg.prompt_grid > 0)
             .then(|| grid::router_miss(exec.model().grid_router_miss(), &peer_router_miss))
             .flatten();
-        let prompt_grid_fold = grid::fold_min_with(
-            cfg.prompt_grid > 0 && router_miss.is_none(),
-            cfg.prompt_fold_min,
-        );
+        // The fold's floor: `--prompt-fold-min`, else the model's exact floor on one machine
+        // (#1375: the largest token count where its prompt kernels switch path), else
+        // FOLD_MIN_TOKENS. Ranks over machines keep FOLD_MIN_TOKENS (their own paths unknown here).
+        let fold_floor = cfg.prompt_fold_min.unwrap_or_else(|| {
+            peer_router_miss
+                .is_empty()
+                .then(|| exec.model().exact_fold_min())
+                .flatten()
+                .unwrap_or(grid::FOLD_MIN_TOKENS)
+        });
+        let prompt_grid_fold =
+            grid::fold_min_with(cfg.prompt_grid > 0 && router_miss.is_none(), fold_floor);
         if prompt_grid_fold > 0 {
             tracing::info!(
                 grid = cfg.prompt_grid,
@@ -7929,6 +9302,149 @@ impl LmEngine {
                 grid = cfg.prompt_grid,
                 "prompt steps: a prompt's last part past the grid's cells runs alone: {why}"
             );
+        }
+        // The conversation cold tier (`--conv-disk`): whole prompt blocks and
+        // block-aligned saved states land on NVMe behind the engine, and revive a
+        // conversation after a restart without recomputing it. It needs the radix
+        // tree's block identity and host tiers the writer can address; slots, rings,
+        // or a tensor-parallel tier keep it off.
+        let conv = match cfg.conv_disk.clone() {
+            None => None,
+            Some(_) if slot_blocks > 0 || ring.is_some() => {
+                tracing::warn!("conv tier: needs the radix block cache, no slots or rings: off");
+                None
+            }
+            Some(_) if !exec.conv_tiers_addressable() => {
+                tracing::warn!(
+                    "conv tier: --conv-disk does not work with tensor parallelism yet: off"
+                );
+                None
+            }
+            // A rank above 0 keeps its own stage pools on its own machine: the dumps this
+            // engine writes cover only the leader's stages, and `conv_hydrate_blocks` places
+            // them there. A revived prefix would then be whole on the leader and stale on the
+            // remote stage, whose layers read blocks no one wrote - wrong output with nothing
+            // logged. Until the tier carries a rank's own blocks, the split runs without it.
+            Some(_) if exec.has_remote() => {
+                tracing::warn!(
+                    "conv tier: a model split across nodes restores only the leader's stages: off"
+                );
+                None
+            }
+            Some(disk) => {
+                let sig = conv_tier::Signature {
+                    model: cfg
+                        .model_name
+                        .clone()
+                        .unwrap_or_else(|| cfg.model_path.display().to_string()),
+                    pack: conv_tier::pack_fingerprint(&cfg.model_path),
+                    // Packed pool keys are dumped from `pkey - 1` rows into the block
+                    // (`KvPool::pkey_shift`); blobs of the older layout, from the block's
+                    // first row, carry another digest and stay foreign. So do blocks of the
+                    // one-step plan a lone lent prompt ran before its cut (`conv_tier::plan_tag`).
+                    digest: {
+                        let cells = exec
+                            .kv_cell_tensor_bytes()
+                            .iter()
+                            .map(|b| b.to_string())
+                            .collect::<Vec<_>>()
+                            .join("-");
+                        let cells = match exec.kv_pkey_rows() {
+                            0 => cells,
+                            k => format!("{cells}-pk{k}"),
+                        };
+                        let plan =
+                            conv_tier::plan_tag(cfg.long_prompts.min_tokens, cfg.prefill_even);
+                        // `--deterministic`: its own blocks, under its own step settings.
+                        let det = conv_tier::det_tag(
+                            cfg.residency.deterministic,
+                            &format!(
+                                "{} {} {} {} {} {} {} {} {:?}{}",
+                                cfg.max_batch_tokens.max(1),
+                                cfg.prefill_chunk.max(1),
+                                cfg.prompt_grid,
+                                prompt_grid_fold,
+                                cfg.prompt_first_cell,
+                                cfg.prompt_shared_cell,
+                                micro,
+                                pipeline_prompt,
+                                long_prompts,
+                                // Nothing without the flag: the blocks kept before stay valid.
+                                match pipe_auto {
+                                    0 => String::new(),
+                                    n => format!(" auto {n}"),
+                                },
+                            ),
+                        );
+                        format!("{cells}{plan}{det}")
+                    },
+                    quant: format!("{:?}", exec.kv_types()),
+                    block_bytes: exec.kv_block_bytes() as u64,
+                    block_tokens: KV_BLOCK as u32,
+                };
+                let (blocks, foreign, st) = conv_tier::scan(&disk, Some(&sig));
+                let restore = disk.restore;
+                let foreign_count = foreign.count();
+                let tier = conv_tier::ConvTier::start(disk, blocks, foreign, sig);
+                // Said only once the directory is ours: `take_writer` warns and runs the boot
+                // without the cold tier when a second engine is still writing it.
+                if tier.is_some() {
+                    let disk_desc = tier
+                        .as_ref()
+                        .and_then(|t| t.disk_desc())
+                        .unwrap_or_else(|| "no block device".into());
+                    tracing::info!(
+                        "conv tier: live {} blocks {} states {:.1} GiB ({} missing, {} foreign entries {:.1} GiB held to the cap, {} stranded, {} v3 migrated), restore {}, disk {}",
+                        st.blocks,
+                        st.states,
+                        st.bytes as f64 / (1u64 << 30) as f64,
+                        st.missing,
+                        foreign_count,
+                        st.foreign_bytes as f64 / (1u64 << 30) as f64,
+                        st.stranded,
+                        st.migrated,
+                        if restore { "on" } else { "off" },
+                        disk_desc,
+                    );
+                }
+                tier
+            }
+        };
+        let conv_handle = conv.clone();
+        let conv_tmpl = if conv.is_some() {
+            exec.conv_block_template()
+        } else {
+            Vec::new()
+        };
+        // `--auto-recover-memory` (#1397): on one stage without pipelined groups a prompt step
+        // whose buffer does not fit fails before it runs, and runs again in smaller steps; so
+        // such steps no longer spill into host memory past the smallest one.
+        let auto_recover = cfg.auto_recover_memory.map(|idle| {
+            let smaller_steps = exec.n_stages() == 1 && pipeline_groups <= 1;
+            if smaller_steps {
+                exec.set_spill_max_tokens(auto_recover::MIN_STEP);
+            }
+            tracing::info!(
+                idle_s = idle.as_secs_f64(),
+                smaller_steps,
+                "--auto-recover-memory: the steps' compute buffers go back to the GPU after \
+                 this long idle"
+            );
+            auto_recover::AutoRecover::new(idle, smaller_steps)
+        });
+        // The first-cell cap is for n-gram rows read from the SSD; with the rows resident a
+        // prompt's first chunk takes a whole step, on the same grid cuts (#1375). Shared steps
+        // keep their one-cell limit (`prompt_shared_cell`).
+        let first_cell =
+            grid::first_cell_kept(cfg.prompt_first_cell, exec.model().ple_rows_resident());
+        if first_cell != cfg.prompt_first_cell {
+            tracing::info!(
+                first_cell = cfg.prompt_first_cell,
+                "prompt steps: the n-gram rows are resident, a prompt's first chunk takes a \
+                 whole step (the same cuts on the grid, the same output; shared steps stay \
+                 one cell)"
+            );
+            cfg.prompt_first_cell = first_cell;
         }
         let worker = Worker {
             exec,
@@ -7958,6 +9474,8 @@ impl LmEngine {
                 pool
             },
             kv_lend,
+            refit,
+            refit_go: refit_go.clone(),
             // A prefix hit would need the sliding-window layers' ring at the cut point, or
             // a sequence's slot to hold another's blocks: off.
             radix: (saved_slots > 0 && ring.is_none() && slot_blocks == 0)
@@ -7992,8 +9510,18 @@ impl LmEngine {
             ring_ckpt_span: cfg.ring_checkpoint_span,
             ring_ckpts_log: cfg.ring_checkpoint_log,
             call_undeclared: cfg.undeclared_tool_calls,
-            saved: SavedStates::new(saved_slots),
+            saved: SavedStates::with_steps(saved_slots - step_slots, step_slots),
+            conv,
+            conv_tmpl,
+            conv_saves: Vec::new(),
             prefix_interval: cfg.prefix_cache_interval,
+            hydrate_budget: cfg.conv_hydrate_budget,
+            hydrate_tasks: cfg.conv_hydrate_tasks,
+            hydrate_fan: cfg.conv_hydrate_fan,
+            conv_det: cfg.residency.deterministic,
+            conv_alone: false,
+            parked: std::collections::HashMap::new(),
+            dropped: Vec::new(),
             gather: cfg.deterministic_gather,
             admit_gather: cfg.admit_gather,
             capture_cut: cfg.prefix_capture_cut,
@@ -8011,11 +9539,15 @@ impl LmEngine {
             prompt_grid: cfg.prompt_grid,
             prompt_grid_fold,
             prompt_first_cell: cfg.prompt_first_cell,
+            prompt_shared_cell: cfg.prompt_shared_cell,
             ring_step,
             image_step,
             max_ctx: cfg.ctx_size,
             reserved: 0,
             stats: stats.clone(),
+            board: board.clone(),
+            board_sig: [usize::MAX; 5],
+            board_at: Instant::now(),
             // A block drafter's new sequences start from its recent chains (#1373,
             // `--spec-draft-shared-prior`).
             seq_prior: (block && depth.is_some() && cfg.spec.draft_shared_prior == Some(true))
@@ -8031,6 +9563,9 @@ impl LmEngine {
             long: long_prompts,
             micro,
             pipeline_prompt,
+            pipe_auto,
+            arrived: arrived.clone(),
+            steady_steps: cfg.residency.deterministic,
             pipeline_groups,
             pipeline_min_group: cfg.pipeline_min_group.max(1),
             split_probe: split_probe.clone(),
@@ -8046,6 +9581,8 @@ impl LmEngine {
             long_cap: 0,
             long_reserve: 0,
             keep_vram_free: cfg.keep_vram_free,
+            auto_recover,
+            last_prompt_step: 0,
             kv_tier,
             kv_tail_used: Instant::now(),
             kv_use: kv_vmm::TierUse {
@@ -8058,8 +9595,11 @@ impl LmEngine {
             tier_fresh: false,
             warming: warming.clone(),
             warming_seen: false,
+            warm_depths,
+            verify_warming: verify_warming.clone(),
             clock: Default::default(),
             outbox: stream::Outbox::new(tokenizer.clone(), cfg.stream_thread_seqs),
+            step_scores: None,
         };
         let live = worker.outbox.live();
         let (kv_blocks, spec_k) = (worker.pool_blocks(), worker.spec_k);
@@ -8101,6 +9641,7 @@ impl LmEngine {
             effort_switch,
             grammars: Mutex::new(GrammarCache::default()),
             undeclared_tool_calls: cfg.undeclared_tool_calls,
+            tool_grammar: cfg.tool_grammar,
             ctx_size: cfg.ctx_size,
             kv_blocks,
             spec_k,
@@ -8108,13 +9649,44 @@ impl LmEngine {
             queued: Arc::new(AtomicUsize::new(0)),
             live,
             stats,
+            board,
             submit: Some(submit),
+            arrived,
             worker: Some(worker),
+            pair: cfg.tp_pair.as_ref().map(|p| Arc::downgrade(&p.sum)),
             load_report,
             split_probe,
+            control_vector,
+            conv_tier: conv_handle,
             _tier_plan: tier_plan,
             warming,
+            verify_warming,
+            verify_warmup,
+            refits_cache,
+            refit_go,
         })
+    }
+
+    /// A pair's next step fails on rank 0.
+    #[cfg(test)]
+    pub(crate) fn fail_next_step(&self) {
+        let sum = self
+            .pair
+            .as_ref()
+            .and_then(|p| p.upgrade())
+            .expect("a pair");
+        sum.fail_step.store(true, Ordering::Release);
+    }
+
+    /// Rank `rank` of a pair fails its next KV block copy.
+    #[cfg(test)]
+    pub(crate) fn fail_next_copy(&self, rank: usize) {
+        let sum = self
+            .pair
+            .as_ref()
+            .and_then(|p| p.upgrade())
+            .expect("a pair");
+        sum.fail_copy[rank].store(true, Ordering::Release);
     }
 
     /// `--pipeline-mtp-split` (#765): what the decoding groups' rounds measured so far and the
@@ -8141,12 +9713,30 @@ impl LmEngine {
             return Err(EngineError::ModelNotFound(req.model.clone()));
         }
         let (text, reasoning) = self.render(req)?;
+        // An off the engine enforces answers like the template's own: without the blank line
+        // its close ends in.
+        let close_space =
+            || (self.chat_format.think_marks()).is_some_and(|m| m.ends_in_space(&self.tokenizer));
         let start = ReplyStart {
             reasoning,
             trim_content: matches!(req.prompt, Prompt::Chat { .. })
-                && self.chat_format.trims_content(&text),
+                && (self.chat_format.trims_content(&text)
+                    || (self.engine_off(req) && close_space())),
         };
-        let tokens = self.tokenizer.encode_with(&text, true, true);
+        // A template that writes the BOS token itself (NemoChonk) gets no second one.
+        let bos_in_text = matches!(req.prompt, Prompt::Chat { .. })
+            && self.chat_format.template_bos()
+            && self.tokenizer.add_bos()
+            && self
+                .tokenizer
+                .bos_id()
+                .and_then(|b| self.tokenizer.token_text(b))
+                .is_some_and(|b| !b.is_empty() && text.starts_with(b));
+        let mut tokens = self.tokenizer.encode_with(&text, !bos_in_text, true);
+        // Only the BOS is dropped: a tokenizer that appends EOS still gets it.
+        if bos_in_text && self.tokenizer.add_eos() {
+            tokens.extend(self.tokenizer.eos_id());
+        }
         let images: Vec<&super::ImageInput> = match &req.prompt {
             Prompt::Chat { messages, .. } => messages.iter().flat_map(|m| &m.images).collect(),
             Prompt::Text(_) => Vec::new(),
@@ -8179,16 +9769,15 @@ impl LmEngine {
                 if let Some(on) = req.response_format.as_ref().map(|_| false).or(req.thinking) {
                     kwargs.insert("enable_thinking".into(), Value::Bool(on));
                 }
-                // The effort as the template's own switch takes it, if not `enable_thinking`
-                // (Inkling-2, GLM-5.3, Muse Glimmer); the client's kwargs win.
+                // The effort as the template's own `reasoning_effort`, if it reads one (#1421);
+                // the client's kwargs win, and an effort the template raises on is a 400.
                 let effort = kwargs.remove(super::EFFORT_KWARG);
                 kwargs.remove(super::BUDGET_KWARG);
-                think_budget::effort_kwargs(
-                    &mut kwargs,
-                    effort,
-                    self.effort_switch,
-                    self.chat_format.framed(),
-                );
+                let off = kwargs.remove(super::OFF_KWARG) == Some(Value::Bool(true));
+                kwargs.remove(super::CONTROL_VECTOR_KWARG);
+                kwargs.remove(super::TOOL_CHOICE_KWARG);
+                think_budget::effort_kwargs(&mut kwargs, effort, off, &self.effort_switch)
+                    .map_err(EngineError::InvalidRequest)?;
                 // Qwen templates only accept a system message first. Later ones (Claude Code
                 // sends system turns mid-conversation) become user turns at their position,
                 // which keeps the conversation's earlier prefix (and its cache) unchanged.
@@ -8212,13 +9801,25 @@ impl LmEngine {
         }
     }
 
-    /// The request's thinking budget ([`think_budget`]): the one it sent, else for a template
+    /// Whether the request says no thinking and the template has no off, so the engine ends
+    /// the reasoning (#1454). Never under a response format, which has none.
+    fn engine_off(&self, req: &GenerateRequest) -> bool {
+        req.template_kwargs.get(super::OFF_KWARG) == Some(&Value::Bool(true))
+            && req.response_format.is_none()
+            && !self.effort_switch.turns_off()
+    }
+
+    /// The request's thinking budget ([`think_budget`]): 0 for an off the template does not have
+    /// ([`Self::engine_off`]), else the one it sent, else for a template
     /// without a reasoning switch of its own the one its `reasoning_effort` stands for.
     /// `None` without one, for a response format (its grammar decides every token) or a
     /// format without reasoning markers.
     fn thinking_budget(&self, req: &GenerateRequest) -> Result<Option<u32>, EngineError> {
         if req.response_format.is_some() || self.chat_format.think_marks().is_none() {
             return Ok(None);
+        }
+        if self.engine_off(req) {
+            return Ok(Some(0));
         }
         if let Some(v) = req.template_kwargs.get(super::BUDGET_KWARG) {
             return match v.as_u64() {
@@ -8259,6 +9860,11 @@ impl LmEngine {
             req.thinking = Some(false);
         }
         let budget = self.thinking_budget(&req)?;
+        let steering = steering::resolve(
+            self.control_vector.as_ref(),
+            req.template_kwargs.get(super::CONTROL_VECTOR_KWARG),
+        )
+        .map_err(EngineError::InvalidRequest)?;
         let (prompt, start, images) = self.prompt(&req)?;
         if prompt.is_empty() {
             return Err(EngineError::InvalidRequest("the prompt is empty".into()));
@@ -8280,13 +9886,20 @@ impl LmEngine {
             self.kv_blocks,
         )?;
         // The images through the vision tower, once the request is known to fit.
-        let media = match &self.vision {
-            Some(v) if !images.is_empty() => Some(v.encode(&prompt, images, || self.idle())?),
-            _ => None,
+        let (media, key) = match &self.vision {
+            Some(v) if !images.is_empty() => {
+                let (media, key) = v.encode(&prompt, images, || self.idle())?;
+                (Some(media), Some(key))
+            }
+            _ => (None, None),
         };
+        let key = steering.key(&prompt, key);
         let wave_key = self
             .deterministic_waves
             .then(|| Box::new(waves::RequestKey::new(&req, start, budget)));
+        // `tool_choice: "none"`: no `--tool-grammar` (strict tools stay as they were).
+        let all_tools = self.tool_grammar
+            && req.template_kwargs.get(super::TOOL_CHOICE_KWARG) != Some(&Value::from("none"));
         let tools = match req.prompt {
             Prompt::Chat { tools, .. } => tools,
             Prompt::Text(_) => Vec::new(),
@@ -8294,7 +9907,7 @@ impl LmEngine {
         // A response format already decides every token.
         let tool_grammar = grammar
             .is_none()
-            .then(|| self.compile_strict_tools(&tools))
+            .then(|| self.compile_strict_tools(&tools, all_tools))
             .flatten();
         Ok(Prepared {
             wave_key,
@@ -8302,6 +9915,8 @@ impl LmEngine {
             tool_grammar,
             prompt,
             media,
+            key,
+            steering,
             sampling: req.sampling,
             max_tokens: req.max_tokens,
             stop: req.stop,
@@ -8344,6 +9959,8 @@ impl LmEngine {
                 tool_grammar: p.tool_grammar,
                 prompt: p.prompt,
                 media: p.media,
+                key: p.key,
+                steering: p.steering,
                 sampling: p.sampling,
                 max_tokens: p.max_tokens,
                 stop: p.stop,
@@ -8356,11 +9973,14 @@ impl LmEngine {
                 cancel: p.cancel,
                 sched: p.sched,
                 queued_at: Instant::now(),
+                request: crate::dashboard::hub::current_request(),
                 _queued: queued,
+                hydrate: None,
             })
             .map_err(|_| {
                 Refused::Failed(EngineError::Internal("the model worker stopped".into()))
             })?;
+        self.arrived.sent();
         Ok(Box::pin(UnboundedReceiverStream::new(rx)))
     }
 }
@@ -8371,7 +9991,9 @@ pub struct Prepared {
     grammar: Option<crate::grammar::Grammar>,
     tool_grammar: Option<crate::grammar::Grammar>,
     prompt: Vec<u32>,
-    media: Option<(Arc<Media>, Vec<u32>)>,
+    media: Option<Arc<Media>>,
+    key: Option<Vec<u32>>,
+    steering: steering::Steering,
     sampling: SamplingParams,
     max_tokens: u32,
     stop: Vec<String>,
@@ -8414,6 +10036,21 @@ impl Engine for LmEngine {
         vec![self.info.clone()]
     }
 
+    fn conv_stats(&self) -> Option<conv_tier::ConvTierSnap> {
+        self.conv_tier.as_ref().map(|t| t.stats_snapshot())
+    }
+
+    fn stopped(&self) -> Option<String> {
+        match self.pair.as_ref()?.upgrade() {
+            Some(sum) => sum.error(),
+            None => Some("rank 0's thread ended".into()),
+        }
+    }
+
+    fn conv_disk_desc(&self) -> Option<String> {
+        self.conv_tier.as_ref().and_then(|t| t.disk_desc())
+    }
+
     fn check_response_format(
         &self,
         format: &super::ResponseFormat,
@@ -8434,11 +10071,35 @@ impl Engine for LmEngine {
     }
 
     fn stats(&self) -> EngineStats {
-        self.stats.lock().map(|s| *s).unwrap_or_default()
+        let mut s = self.stats.lock().map(|s| *s).unwrap_or_default();
+        // The cold tier's row rides along: the dashboard reads it from here, `/health` through
+        // [`Engine::conv_stats`] - the same numbers, taken at the same moment.
+        s.conv_tier = self.conv_stats();
+        s
+    }
+
+    fn slot_groups(&self) -> Vec<Vec<super::slot_board::SlotView>> {
+        vec![self.board.read(Instant::now())]
     }
 
     fn set_warming(&self, on: bool) {
         self.warming.store(on, Ordering::Release);
+    }
+
+    fn verify_warmup(&self) -> Option<super::VerifyWarmup> {
+        self.verify_warmup.clone()
+    }
+
+    fn set_verify_warmup(&self, on: bool) {
+        self.verify_warming.store(on, Ordering::Release);
+    }
+
+    fn refits_cache(&self) -> bool {
+        self.refits_cache
+    }
+
+    fn refit_after_warmup(&self) {
+        self.refit_go.store(true, Ordering::Release);
     }
 }
 
@@ -8454,8 +10115,36 @@ struct Worker {
     /// Prompt prefixes whose KV blocks are kept for reuse (`None`: prefix caching off).
     radix: Option<RadixCache>,
     saved: SavedStates,
+    /// The conversation cold tier (`--conv-disk`): whole blocks and block-aligned saved
+    /// states written behind the engine ([`conv_tier`]); `None`: off.
+    conv: Option<conv_tier::ConvTier>,
+    /// [`Executor::conv_block_template`], taken once at load: where a block id's bytes
+    /// live in every pool, block by block.
+    conv_tmpl: Vec<crate::model::core::ConvBlockBase>,
+    /// Saved-state stores whose copies the step has still to make; flushed after
+    /// [`Executor::copy_states`].
+    conv_saves: Vec<ConvSave>,
     /// [`LmConfig::prefix_cache_interval`].
     prefix_interval: usize,
+    /// [`LmConfig::conv_hydrate_budget`] / [`LmConfig::conv_hydrate_tasks`].
+    hydrate_budget: usize,
+    hydrate_tasks: usize,
+    /// [`LmConfig::conv_hydrate_fan`].
+    hydrate_fan: bool,
+    /// The cold tier under `--deterministic`: chains salted with the prompt's length
+    /// ([`conv_tier::det_salt`]), dumps only from lone prompt steps
+    /// ([`conv_tier::det_step_fit`]), revives only for a request admitted alone.
+    conv_det: bool,
+    /// Under [`Self::conv_det`]: the request being admitted is the only one (nothing decoding,
+    /// prefilling or waiting beside it), so it runs its prompt alone, as its cold run would.
+    conv_alone: bool,
+    /// Live hydrations: task address -> (handle for the step-head sweep, pool blocks
+    /// uploaded and parked between steps). Entries die with their task: finalized,
+    /// aborted, or swept after the job holding it vanished.
+    parked: std::collections::HashMap<usize, (std::sync::Weak<conv_tier::HydrateTask>, Vec<u32>)>,
+    /// Parked-task addresses whose job was dropped by this step's `retain`: the sweep at
+    /// the next step's head returns their blocks and stops their producers.
+    dropped: Vec<usize>,
     /// [`LmConfig::deterministic_gather`].
     gather: Option<std::time::Duration>,
     /// [`LmConfig::admit_gather`].
@@ -8490,6 +10179,8 @@ struct Worker {
     prompt_grid_fold: usize,
     /// [`LmConfig::prompt_first_cell`].
     prompt_first_cell: usize,
+    /// [`LmConfig::prompt_shared_cell`].
+    prompt_shared_cell: usize,
     /// With rings: the most prompt tokens a sequence takes per step ([`LmConfig::ring_step`]).
     ring_step: usize,
     /// The most tokens one image whose tokens see each other takes ([`largest_image`]; 0
@@ -8501,6 +10192,11 @@ struct Worker {
     /// blocks beyond these, so a running sequence never runs out.
     reserved: usize,
     stats: Arc<Mutex<EngineStats>>,
+    /// The dashboard's slots view ([`Self::publish_slots`]), what its sequences were at the
+    /// last publish, and when.
+    board: Arc<super::slot_board::SlotBoard>,
+    board_sig: [usize; 5],
+    board_at: Instant,
     drafting: Drafting,
     /// Max drafts per sequence and step (0: speculation off).
     spec_k: usize,
@@ -8555,6 +10251,12 @@ struct Worker {
     /// Tokens per step of a prompt prefilling alone over several stages
     /// ([`LmConfig::pipeline_prompt`]; 0: off).
     pipeline_prompt: usize,
+    /// The largest micro-chunk `--pipeline-auto` takes ([`pipe_auto::cap`]; 0: off).
+    pipe_auto: usize,
+    /// [`LmEngine::arrived`].
+    arrived: Arc<arrivals::Arrivals>,
+    /// `--deterministic`: no step's size depends on when requests arrive.
+    steady_steps: bool,
     /// Decoding groups in flight over the stages ([`LmConfig::pipeline_groups`]; below 2:
     /// off).
     pipeline_groups: usize,
@@ -8594,6 +10296,11 @@ struct Worker {
     /// `--keep-vram-free` (#1399): VRAM a lend's step buffers ([`Self::long_micro_cap`], the
     /// host tier's passes) never count free on a discrete GPU.
     keep_vram_free: usize,
+    /// `--auto-recover-memory` (#1397, [`auto_recover`]); `None`: off.
+    auto_recover: Option<auto_recover::AutoRecover>,
+    /// The largest prompt chunk of the last step whose target forward pass failed (0: none, or
+    /// the pass ran), for [`auto_recover::AutoRecover::shrink`].
+    last_prompt_step: usize,
     /// The KV tail is lent with no flag for the bounded host tier ([`kv_vmm::tier_default`]).
     kv_tier: bool,
     /// When the tail was last mapped for, or held by, a decoding sequence
@@ -8614,13 +10321,24 @@ struct Worker {
     /// ([`Self::warming_changed`]).
     warming: Arc<AtomicBool>,
     warming_seen: bool,
+    /// `--verify-warmup` ([`verify_warmup`]): the depths its requests draft at, and whether they run
+    /// ([`Engine::set_verify_warmup`]).
+    warm_depths: Option<verify_warmup::WarmDepths>,
+    verify_warming: Arc<AtomicBool>,
     /// `--kv-vmm-keep` (#814): the KV pools' tail, lent to the expert cache while no sequence
     /// needs it ([`kv_vmm::KvLend`]).
     kv_lend: Option<kv_vmm::KvLend>,
+    /// The expert cache's refit (#1194): built again once the server's startup warmup is over
+    /// ([`Self::warming_changed`]), when the server ran its full warmup (`refit_go`,
+    /// [`Engine::refit_after_warmup`]); taken then.
+    refit: Option<Refit>,
+    refit_go: Arc<AtomicBool>,
     /// The engine thread's time per step by phase (#47).
     clock: host_time::HostClock,
     /// Sequences' text on the stream thread ([`stream`]): the step's messages.
     outbox: stream::Outbox,
+    /// The prompt scores the running step's long tails give ([`prompt_lp::StepScores`]).
+    step_scores: Option<Arc<prompt_lp::StepScores>>,
 }
 
 /// A finished sequence's cache, kept for the next prompt that starts with its tokens (the next
@@ -8640,6 +10358,20 @@ struct Warm {
     /// Its last prompt's length (`tokens` goes on with the reply).
     prompt: usize,
     stamp: u64,
+    /// The sequence's [`SeqId`] and request number, and when it finished (the slots view).
+    seq: SeqId,
+    request: u64,
+    finished: Instant,
+}
+
+/// A saved state the cold tier snapshots once the step's copies ran.
+struct ConvSave {
+    slot: usize,
+    /// The slot's entry it is ([`SavedStates::holds`]).
+    id: u64,
+    /// The chain of its block-aligned prefix, and that prefix's tokens.
+    chain: String,
+    tokens: u64,
 }
 
 /// [`Worker::warm_match`]: the warm sequence's index, the tokens resumed, and the ring
@@ -8650,8 +10382,12 @@ type WarmMatch = (usize, usize, Option<(usize, usize)>);
 struct Seq<'t> {
     active: Active<'t>,
     prompt: Vec<u32>,
-    /// Its images ([`Media`]) and its prefix-cache key ([`Seq::cache_key`]), if it has any.
-    media: Option<(Arc<Media>, Vec<u32>)>,
+    /// Its images ([`Media`]), if it has any.
+    media: Option<Arc<Media>>,
+    /// Its prefix-cache key ([`Seq::cache_key`]), when not its prompt's tokens.
+    key: Option<Vec<u32>>,
+    /// Its control-vector setting ([`steering`]).
+    steering: steering::Steering,
     /// Tokens whose K/V and recurrent state are in the cache.
     n_past: usize,
     table: BlockTable,
@@ -8666,6 +10402,12 @@ struct Seq<'t> {
     next: u32,
     /// Prompt positions at which to save the recurrent state for prefix caching, ascending.
     saves: Vec<(usize, SaveKind)>,
+    /// A resumed preemption's live cold-tier hydration ([`Job::hydrate`]): a preempted
+    /// sequence re-places through [`Worker::resume`], which may still owe uploads.
+    hydrate: Option<Arc<conv_tier::HydrateTask>>,
+    /// Under `--deterministic`: a prompt step of this sequence was shared with other rows
+    /// ([`conv_tier::det_step_fit`]), so its blocks and states stay off the cold tier.
+    conv_shared: bool,
     started: Instant,
     /// The engine's model bytes when the sequence was admitted (#391): the request-done line
     /// reports the steps since.
@@ -8704,12 +10446,14 @@ struct Seq<'t> {
     stashed: Vec<take_in_later::StashedTakeIn>,
     /// A step took a chunk of its prompt ([`grid::first_take`]).
     stepped: bool,
+    /// The server's request number (`Job::request`).
+    request: u64,
 }
 
 impl Seq<'_> {
     /// Its images, for the model's steps.
     fn media(&self) -> Option<&Media> {
-        self.media.as_ref().map(|(m, _)| &**m)
+        self.media.as_deref()
     }
 
     /// What its prompt chunk of `len` tokens ending at `end` returns ([`prompt_lp::chunk_logits`]).
@@ -8725,9 +10469,9 @@ impl Seq<'_> {
     }
 
     /// What the prefix cache knows its prompt by: the prompt, each image's tokens told apart by
-    /// the image ([`vision`]).
+    /// the image ([`vision`]) and a steered sequence's by its setting ([`steering`]).
     fn cache_key(&self) -> &[u32] {
-        self.media.as_ref().map_or(&self.prompt, |(_, key)| key)
+        self.key.as_ref().unwrap_or(&self.prompt)
     }
 }
 
@@ -8790,8 +10534,25 @@ enum Admission<'t> {
     Failed(Job, String),
 }
 
+impl Drop for Worker {
+    /// The engine thread is leaving. Stop the cold tier's writer and wait for it *here*,
+    /// ahead of the field drops: `conv` would otherwise outlive `exec`, and a dump still in
+    /// its queue gathers KV bytes out of the freed arena (the SIGSEGV `dmesg` shows seconds
+    /// after every stop, and a blob written from memory the next tenant already owns).
+    fn drop(&mut self) {
+        if let Some(conv) = &self.conv {
+            conv.close();
+        }
+    }
+}
+
 impl Worker {
     fn run(mut self, rx: std::sync::mpsc::Receiver<Job>) {
+        use arrivals::Take as _;
+        let rx = arrivals::Counted {
+            rx,
+            arrivals: self.arrived.clone(),
+        };
         let tokenizer = self.tokenizer.clone();
         let mut waiting: WaitQueue<Waiting<'_>> = WaitQueue::new(self.scheduling);
         let queue = |waiting: &mut WaitQueue<Waiting<'_>>, job: Job| {
@@ -8816,6 +10577,8 @@ impl Worker {
         // Every block is free before the first request.
         self.kv_use.total = self.pool.free_blocks();
         loop {
+            // The dashboard's slots view, before a step or idling (#1406).
+            self.publish_slots(&prefilling, &decoding, &pipe);
             // The cache gets its VRAM back once no prompt is being read (before idling too).
             // `--kv-vmm-keep`: while the KV pools' tail holds some of the cache's VRAM, all but
             // that much (`restore_cache`).
@@ -8856,7 +10619,7 @@ impl Worker {
                     waves::order(
                         &mut held,
                         |j| waves::WaveKey {
-                            prompt: j.media.as_ref().map_or(&j.prompt, |(_, key)| key),
+                            prompt: j.key.as_ref().unwrap_or(&j.prompt),
                             max_tokens: j.max_tokens,
                             min_tokens: j.min_tokens,
                             ignore_eos: j.ignore_eos,
@@ -8906,8 +10669,30 @@ impl Worker {
                     }
                 }
             }
-            waiting.retain(|w| w.keep(&mut self.outbox));
+            waiting.retain(|w| {
+                let keep = w.keep(&mut self.outbox);
+                if !keep
+                    && let Waiting::New(job) = w
+                    && let Some(t) = &job.hydrate
+                {
+                    // A client that hangs up mid-hydrate: its parked blocks go back at the
+                    // sweep below and its producer stops at its next wake-up.
+                    self.dropped.push(Arc::as_ptr(t) as usize);
+                }
+                keep
+            });
+            for key in self.dropped.drain(..) {
+                if let Some((wk, ids)) = self.parked.remove(&key) {
+                    if let Some(t) = wk.upgrade() {
+                        t.abort();
+                    }
+                    for id in ids {
+                        self.pool.decref(BlockId(id));
+                    }
+                }
+            }
             self.warming_changed();
+            self.verify_warming_changed();
             // `on-demand`: room for the decoding sequences' next step, victims preempted.
             if self.on_demand()
                 && let Err(e) = self.make_room(&mut decoding, &mut prefilling, &mut waiting)
@@ -8922,6 +10707,14 @@ impl Worker {
             // `--deterministic` holds them for the next wave instead ([`waves`]).
             loop {
                 let mut short = false;
+                // The rows this wave carries past. A hydration `Wait` is not a
+                // capacity `Wait`: the row's producer is still reading, and trying the others
+                // loses nothing. Carrying the row aside (rather than putting it back) keeps it
+                // from being popped again *this* wave, where `place` would only repeat its
+                // upload; its turn comes at once in the next one. Putting it back instead let
+                // a first-in queue hand the same row out again as the next candidate, so one
+                // hydrating row held the whole wave.
+                let mut carried: Vec<(Waiting, Ticket)> = Vec::new();
                 while !waiting.is_empty()
                     && decoding.len() + pipe.len() + prefilling.len() < self.max_seqs
                     && prefilling.len() < self.prefill_slots
@@ -8935,6 +10728,13 @@ impl Worker {
                         .chain(prefilling.iter())
                         .map(|s| s.ticket.scheduling().share_key);
                     let (item, ticket) = waiting.pop(self.max_seqs, running).unwrap();
+                    // `--deterministic`: the cold tier revives only a request alone in its
+                    // wave ([`Worker::place`]).
+                    self.conv_alone = decoding.is_empty()
+                        && !pipe.is_active()
+                        && prefilling.is_empty()
+                        && waiting.is_empty()
+                        && carried.is_empty();
                     let admitted = match item {
                         Waiting::New(job) => match self.admit(&tokenizer, job, ticket, slot) {
                             Admission::Admitted(seq) => Ok(seq),
@@ -8953,11 +10753,32 @@ impl Worker {
                     match admitted {
                         Ok(seq) => prefilling.push(*seq),
                         Err(item) => {
-                            waiting.put_back(item, ticket);
-                            short = true;
-                            break;
+                            // Two different Waits come back from `admit`. A capacity Wait
+                            // ends the pass: nothing else fits either, and trying would only
+                            // thrash the pool. A hydration Wait does not: the row's producer
+                            // is still reading and verifying the cold tier, `place` parked
+                            // what it uploaded, and nothing is lost by letting the other
+                            // reviving rows start *their* reads in this same pass (on an
+                            // AC922, four full-window revivals otherwise hydrated one at a
+                            // time, 4.3 s apart,
+                            // and 17 s of a 35 s wall went before the fourth row entered,
+                            // while `--conv-disk-hydrate-tasks 4` asked for four and never
+                            // got one more than one).
+                            match item {
+                                Waiting::New(job) if job.hydrate.is_some() => {
+                                    carried.push((Waiting::New(job), ticket));
+                                }
+                                other => {
+                                    waiting.put_back(other, ticket);
+                                    short = true;
+                                    break;
+                                }
+                            }
                         }
                     }
+                }
+                for (item, ticket) in carried {
+                    waiting.put_back(item, ticket);
                 }
                 let room = decoding.len() + pipe.len() + prefilling.len() < self.max_seqs
                     && prefilling.len() < self.prefill_slots;
@@ -8982,14 +10803,43 @@ impl Worker {
                 prefilling.sort_by_key(|s| s.ticket.order());
             }
             if decoding.is_empty() && prefilling.is_empty() && !pipe.is_active() {
-                // Nothing admissible: only possible while the KV pool is short, which an idle
-                // engine never is. Wait for the next request rather than spin.
+                // Nothing admissible: the KV pool is short (for an idle engine, only while a
+                // cold-tier dump still holds blocks) or a cold-tier hydration waits on its
+                // producer. Neither ends with a new request, so the sleep is short in both cases.
+                // The rows wait here too (a cold-tier window, or a short pool): refresh
+                // the queue gauges, which the step path's block further down never reaches
+                // while this branch loops. Outside the non-empty test: when the last row
+                // leaves (a cancel during a hydration wait) the loop still passes here once
+                // before blocking idle, so an empty queue clears its count and age instead
+                // of leaving the last nonzero view up indefinitely.
+                if let Ok(mut s) = self.stats.lock() {
+                    let at = Instant::now();
+                    s.waiting = (waiting.len() + held.len()) as u32;
+                    s.waiting_oldest_ms = waiting
+                        .oldest_age(at, |w| match w {
+                            preempt::Waiting::New(job) => job.queued_at,
+                            preempt::Waiting::Preempted(_) => at,
+                        })
+                        .into_iter()
+                        .chain(
+                            held.iter()
+                                .map(|j| at.saturating_duration_since(j.queued_at)),
+                        )
+                        .max()
+                        .map(|d| d.as_secs_f64() * 1e3);
+                    s.waiting_classes = waiting.classes();
+                    s.waiting_keys = waiting.waiting_keys();
+                }
                 if !waiting.is_empty() {
                     self.outbox.flush();
-                    match rx.recv() {
+                    // Retry admission shortly instead of sleeping on `rx` until the next request:
+                    // the boot warmup's first revive has none to wake this up, and a chat that
+                    // waited for blocks here got no answer until someone else asked (#1451).
+                    match rx.recv_timeout(std::time::Duration::from_millis(5)) {
                         Ok(job) if self.gather.is_some() => held.push(job),
                         Ok(job) => queue(&mut waiting, job),
-                        Err(_) => open = false,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => open = false,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                     }
                 }
                 continue;
@@ -9014,8 +10864,16 @@ impl Worker {
                 slo.finished(t_step.elapsed(), stepped.is_ok());
             }
             let mut at = Instant::now();
+            if self.auto_recover.is_some() {
+                self.note_retake(t_step.elapsed(), stepped.is_ok());
+            }
             if let Err(e) = stepped {
-                self.fail_all(&e, &mut pipe, &mut decoding, &mut prefilling);
+                // `--auto-recover-memory`: a prompt step that did not fit runs again smaller.
+                match self.smaller_steps(&e, !prefilling.is_empty()) {
+                    Ok(true) => continue,
+                    Ok(false) => self.fail_all(&e, &mut pipe, &mut decoding, &mut prefilling),
+                    Err(e) => self.fail_all(&e, &mut pipe, &mut decoding, &mut prefilling),
+                }
             }
             // The expert cache's counters walk every layer: at the status line's pace only.
             let expert_stats = (experts_at.elapsed() >= EXPERT_STATS_EVERY)
@@ -9034,6 +10892,23 @@ impl Worker {
                 s.prefilling = prefilling.len() as u32;
                 s.decoding = (decoding.len() + pipe.len()) as u32;
                 s.waiting = (waiting.len() + held.len()) as u32;
+                // The age of the row that has waited longest, across the queue and the rows
+                // `--deterministic-gather-ms` holds back: those count as waiting here too.
+                let at = Instant::now();
+                s.waiting_oldest_ms = waiting
+                    // A preempted row re-enters the queue with its own history; the age gauge
+                    // is about fresh submissions waiting for a window, so it reads 0 for those.
+                    .oldest_age(at, |w| match w {
+                        preempt::Waiting::New(job) => job.queued_at,
+                        preempt::Waiting::Preempted(_) => at,
+                    })
+                    .into_iter()
+                    .chain(
+                        held.iter()
+                            .map(|j| at.saturating_duration_since(j.queued_at)),
+                    )
+                    .max()
+                    .map(|d| d.as_secs_f64() * 1e3);
                 s.waiting_classes = waiting.classes();
                 s.waiting_keys = waiting.waiting_keys();
                 s.kv_blocks_used = s.kv_blocks_total - self.pool.free_blocks();
@@ -9060,35 +10935,139 @@ impl Worker {
     /// an idle engine keeps its VRAM in the cache rather than several GiB free per GPU.
     fn recv_idle(
         &mut self,
-        rx: &std::sync::mpsc::Receiver<Job>,
+        rx: &impl arrivals::Take<Job>,
     ) -> Result<Job, std::sync::mpsc::RecvError> {
         // #1401: the slots' shared VRAM that a step needing more than the load measured took,
         // back while idle as far as the GPUs have room (nothing to do, no device query, when
         // none was taken).
         self.exec.refill_kv_slots();
-        let pending =
+        let idle_since = Instant::now();
+        // `--auto-recover-memory`: prompt steps cut down after running out of memory go back
+        // to their full size with the next request.
+        if let Some(a) = &mut self.auto_recover {
+            a.idle_reset();
+        }
+        let mut refill =
             !self.lent && (self.exec.model().experts()).is_some_and(|x| x.refill_pending());
-        if pending {
-            match rx.recv_timeout(IDLE_REFILL_AFTER) {
+        // `--auto-recover-memory` (#1397): after IDLE, the compute buffers go back to the GPU.
+        // Whichever of the refill and the release is due first runs first.
+        let mut release = self.auto_recover.is_some();
+        loop {
+            let release_left = (self.auto_recover.as_ref())
+                .filter(|_| release)
+                .and_then(|a| a.wait_left(idle_since.elapsed()));
+            let refill_left =
+                refill.then(|| IDLE_REFILL_AFTER.saturating_sub(idle_since.elapsed()));
+            let Some(left) = release_left.into_iter().chain(refill_left).min() else {
+                return rx.recv();
+            };
+            match rx.recv_timeout(left) {
                 Ok(job) => return Ok(job),
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     return Err(std::sync::mpsc::RecvError);
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    let t = Instant::now();
-                    match self.exec.refill_experts() {
-                        Ok(()) => tracing::info!(
-                            ms = t.elapsed().as_secs_f64() * 1e3,
-                            "expert cache refilled while idle"
-                        ),
-                        Err(e) => {
-                            tracing::warn!(error = %e, "could not refill the expert cache")
-                        }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if refill && idle_since.elapsed() >= IDLE_REFILL_AFTER {
+                refill = false;
+                let t = Instant::now();
+                match self.exec.refill_experts() {
+                    Ok(()) => tracing::info!(
+                        ms = t.elapsed().as_secs_f64() * 1e3,
+                        "expert cache refilled while idle"
+                    ),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "could not refill the expert cache")
                     }
                 }
             }
+            let due = (self.auto_recover.as_ref())
+                .and_then(|a| a.wait_left(idle_since.elapsed()))
+                .is_some_and(|l| l.is_zero());
+            if release && due {
+                // Once, released or not.
+                release = false;
+                self.release_compute(idle_since.elapsed());
+            }
         }
-        rx.recv()
+    }
+
+    /// `--auto-recover-memory` (#1397): the engine has idled for `idle`: gives the steps'
+    /// compute buffers back to the GPU ([`Executor::release_compute`]) and logs what it freed.
+    fn release_compute(&mut self, idle: std::time::Duration) {
+        let t = Instant::now();
+        match self.exec.release_compute() {
+            Ok(r) => {
+                let mib = |v: &[usize]| v.iter().map(|b| b >> 20).collect::<Vec<_>>();
+                tracing::info!(
+                    idle_s = idle.as_secs_f64(),
+                    released_mib = r.bytes >> 20,
+                    free_mib_before = ?mib(&r.free_before),
+                    free_mib_after = ?mib(&r.free_after),
+                    ms = t.elapsed().as_secs_f64() * 1e3,
+                    "--auto-recover-memory: idle, compute working memory given back to the GPU \
+                     (KV cache, weights and saved states kept)"
+                );
+                if let Some(a) = &mut self.auto_recover {
+                    a.note_released(r.bytes);
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "--auto-recover-memory: could not release the compute buffers")
+            }
+        }
+    }
+
+    /// `--auto-recover-memory` (#1397), after a step that took `step` and ended `ok`: the
+    /// first step after a release took the compute memory back; logs that and its time.
+    fn note_retake(&mut self, step: std::time::Duration, ok: bool) {
+        let Some(released) = self.auto_recover.as_mut().and_then(|a| a.take_released()) else {
+            return;
+        };
+        let free = (self.exec.stage_devices().iter())
+            .map(|d| d.memory().0 >> 20)
+            .collect::<Vec<_>>();
+        tracing::info!(
+            ok,
+            step_ms = step.as_secs_f64() * 1e3,
+            compute_mib = self.exec.compute_bytes_all() >> 20,
+            released_mib = released >> 20,
+            free_mib = ?free,
+            "--auto-recover-memory: the first step after the release took compute memory back \
+             (its time includes building its graphs and allocating their buffers again)"
+        );
+    }
+
+    /// `--auto-recover-memory` (#1397): whether a step that failed with `error` runs again in
+    /// smaller prompt steps (its compute buffer did not fit; [`auto_recover`]). `Err`: the
+    /// error to fail the requests with instead, when even the smallest step does not fit.
+    fn smaller_steps(&mut self, error: &str, prompts: bool) -> Result<bool, String> {
+        let tokens = self.last_prompt_step;
+        let Some(a) = self.auto_recover.as_mut() else {
+            return Ok(false);
+        };
+        // A step that ran some of its micro-chunks cannot run again as if none of it ran.
+        if !a.smaller_steps
+            || !prompts
+            || tokens == 0
+            || !auto_recover::is_step_oom(error)
+            || self.exec.step_partial()
+        {
+            return Ok(false);
+        }
+        match a.shrink(tokens) {
+            Some(cap) => {
+                tracing::warn!(
+                    tokens,
+                    step_tokens = cap,
+                    error,
+                    "--auto-recover-memory: a prompt step did not fit in GPU memory (another \
+                     program may hold it): running it again in smaller steps"
+                );
+                Ok(true)
+            }
+            None => Err(auto_recover::smallest_step_error(error, tokens)),
+        }
     }
 
     /// Admits `job` into prefill slot `slot`: matches its prompt against the prefix cache,
@@ -9097,7 +11076,7 @@ impl Worker {
     fn admit<'t>(
         &mut self,
         tokenizer: &'t Tokenizer,
-        job: Job,
+        mut job: Job,
         ticket: Ticket,
         slot: usize,
     ) -> Admission<'t> {
@@ -9114,6 +11093,8 @@ impl Worker {
             return Admission::Failed(job, e.to_string());
         }
         let take = self.admit_blocks(len, need);
+        // The hydration (if any) is `place()`'s to drive; a `Wait` hands it back with the job.
+        let mut hydrate = job.hydrate.take();
         let Placed {
             table,
             fresh,
@@ -9122,14 +11103,27 @@ impl Worker {
             ring,
             kv_slot,
         } = match self.place(
-            job.media.as_ref().map_or(&job.prompt, |(_, key)| key),
+            job.key.as_ref().unwrap_or(&job.prompt),
             take,
             slot,
+            &mut hydrate,
         ) {
             Placement::Placed(p) => p,
-            Placement::Wait => return Admission::Wait(job),
-            Placement::Failed(e) => return Admission::Failed(job, e),
+            Placement::Wait => {
+                job.hydrate = hydrate;
+                return Admission::Wait(job);
+            }
+            Placement::Failed(e) => {
+                if hydrate.is_some() {
+                    self.hydrate_abort(&mut hydrate, false);
+                }
+                return Admission::Failed(job, e);
+            }
         };
+        debug_assert!(
+            hydrate.is_none(),
+            "a placed sequence leaves no live hydration"
+        );
         let stateless = self.stateless();
         let mut seq = Seq {
             active: Active::new(
@@ -9171,21 +11165,26 @@ impl Worker {
             ngram: (self.spec_config.mtp_ngram > 0 && matches!(self.drafting, Drafting::Mtp(_)))
                 .then(|| crate::spec::mtp_ngram::MtpNgram::new(self.spec_config.mtp_ngram)),
             draft_ngram: None,
+            hydrate: None,
+            conv_shared: false,
             ticket,
             need,
             resuming: false,
             take_in: None,
             stashed: Vec::new(),
             stepped: false,
+            request: job.request,
             prompt: job.prompt,
             media: job.media,
+            key: job.key,
+            steering: job.steering,
         };
         self.next_id += 1;
         if self.drafting.is_on() {
             seq.active.spec = Some(SpecCounters::default());
         }
         // The MTP head takes in an image's rows at its positions, as the target does (#1195).
-        if let (Drafting::Mtp(d), Some((media, _))) = (&mut self.drafting, &seq.media) {
+        if let (Drafting::Mtp(d), Some(media)) = (&mut self.drafting, &seq.media) {
             d.set_media(seq.id, media.clone());
         }
         seq.active.cached = resumed as u32;
@@ -9198,10 +11197,38 @@ impl Worker {
         Admission::Admitted(Box::new(seq))
     }
 
+    /// Retire a live hydration: stop its producer, return every parked pool block,
+    /// forget the entry. `count` marks it as a failed revive (a tier-side fault); room
+    /// shortages give the plan up silently, exactly as the inline path never ran at all.
+    fn hydrate_abort(&mut self, hydrate: &mut Option<Arc<conv_tier::HydrateTask>>, count: bool) {
+        if let Some(t) = hydrate.take() {
+            let ids = self
+                .parked
+                .remove(&(Arc::as_ptr(&t) as usize))
+                .map(|(_, ids)| ids)
+                .unwrap_or_default();
+            for id in ids {
+                self.pool.decref(BlockId(id));
+            }
+            t.abort();
+            if count {
+                if let Some(tier) = &self.conv {
+                    tier.stats().revive_aborts.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
     /// Places `prompt` in prefill slot `slot`: matches it against the prefix cache and the
     /// warm sequences, reserves its `take` blocks (less those it resumes from), and sets up
     /// its ring, KV slot and recurrent state.
-    fn place(&mut self, prompt: &[u32], take: usize, slot: usize) -> Placement {
+    fn place(
+        &mut self,
+        prompt: &[u32],
+        take: usize,
+        slot: usize,
+        hydrate: &mut Option<Arc<conv_tier::HydrateTask>>,
+    ) -> Placement {
         let len = prompt.len();
         // Longest cached prefix with a saved state, block-aligned, leaving at least one prompt
         // token to compute (its logits start the reply). A model without recurrent state
@@ -9211,6 +11238,9 @@ impl Worker {
         let mut tail_from = None;
         let mut table = BlockTable::new();
         let stateless = self.stateless();
+        // The cached entries this prompt resumes, locked until its blocks are reserved: making
+        // room for them never drops them (#1451).
+        let mut own = None;
         if let Some(radix) = &mut self.radix {
             let m = radix.match_prefix(prompt);
             matched = m.num_tokens as usize;
@@ -9239,6 +11269,9 @@ impl Worker {
                 };
             }
             radix.unlock(&m);
+            if resumed >= KV_BLOCK {
+                own = Some(radix.match_prefix(&prompt[..resumed / KV_BLOCK * KV_BLOCK]));
+            }
         }
         // A warm sequence's cache: its blocks, ring (as it is, or put back from its save) and
         // slot.
@@ -9254,40 +11287,260 @@ impl Worker {
         } else if self.warm_on && !self.warm.is_empty() && self.ring_ckpts_log {
             self.log_warm_miss(prompt);
         }
-        let fresh = take.saturating_sub(resumed / KV_BLOCK);
+        // The cold tier's hydrate: a standing task reads and verifies the chain run
+        // ahead of the engine - past what memory holds, cut back to the furthest boundary
+        // whose saved state the tier has (stateless models need none), the same walk the
+        // inline path ran. Each attempt uploads what is ready, up to `hydrate_budget`
+        // blocks, and waits for the rest: cross-conversation hydrations, and the disk and
+        // hashing work itself, overlap the decode windows instead of serializing on the
+        // engine thread (where a burst of revives used to stall every other stream for the
+        // whole verify and upload).
+        let state_size = if stateless {
+            None
+        } else {
+            Some(self.exec.conv_state_size() as u64)
+        };
+        if hydrate.is_none()
+            && let Some(tier) = &self.conv
+            // `--conv-disk-restore off` means what its name says: the tier is a writer only.
+            // The handle still exists (dumps need it), so the reads have to be gated here -
+            // otherwise a chain that survived the restart was revived anyway, on the theory
+            // that a disabled flag merely makes hydrate unlucky rather than refused.
+            && tier.cfg().restore
+            // The startup warmup's prompts never touch the tier ([`Self::conv_live`]).
+            && !self.warming.load(Ordering::Acquire)
+            && resumed % KV_BLOCK == 0
+            && (len - 1) / KV_BLOCK > resumed / KV_BLOCK
+            && self.parked.len() < self.hydrate_tasks
+            // `--deterministic`: only a request that runs alone, as its cold run does.
+            && (!self.conv_det || self.conv_alone)
+            && let Some(plan) =
+                conv_tier::HydrateTask::plan(
+                    tier,
+                    prompt,
+                    resumed,
+                    KV_BLOCK,
+                    self.conv_unit(),
+                    state_size,
+                    &conv_tier::det_salt(self.conv_det, len),
+                )
+        {
+            let t = conv_tier::HydrateTask::start(tier, plan);
+            let key = Arc::as_ptr(&t) as usize;
+            self.parked.insert(key, (Arc::downgrade(&t), Vec::new()));
+            *hydrate = Some(t);
+        }
+        // A plan's run is absolute (`[start, start + chains)`) while `resumed` is re-derived
+        // every attempt: the RAM match can advance while the producer reads, so the run's
+        // first blocks may already stand in the table. `ext` is the run's part memory does
+        // not resume yet - counting the whole run again double-counted the prefix (and a resume past the prompt's end, see below).
+        let (p_start, p_end) = match hydrate.as_ref() {
+            Some(t) => {
+                let p = t.plan_ref();
+                (p.start, p.start + p.chains.len())
+            }
+            None => (0, 0),
+        };
+        let have = resumed / KV_BLOCK;
+        let ext = p_end.saturating_sub(have.max(p_start));
+        // The table holds a resumed prefix's partly filled last block too: counted as still to
+        // take, a turn that fills the pool waited for a block that did not exist (#1451).
+        let held = table.blocks().len();
+        let mut fresh = take.saturating_sub(held + ext);
         // `on-demand` leaves the decoding sequences room to grow (0 under `reserve`).
-        let want = fresh + self.kv_keep;
+        let mut want = fresh + self.kv_keep + ext;
         let available = |w: &Self| (w.pool.free_blocks() as usize).saturating_sub(w.reserved);
         if want > available(self) {
-            let short = want - available(self);
+            // Too few blocks even without every cached chat: the running requests hold the
+            // rest. Evict nothing until some of them end (#1451).
+            if want > available(self) + self.evictable() {
+                if hydrate.is_some() {
+                    self.hydrate_abort(hydrate, false);
+                    fresh = take.saturating_sub(held);
+                    want = fresh + self.kv_keep;
+                }
+                if want > available(self) + self.evictable() && self.reserved > 0 {
+                    self.unlock_prefix(own);
+                    self.put_back(warm, table, resumed);
+                    return Placement::Wait;
+                }
+            }
+            let short = want.saturating_sub(available(self));
+            let before = self.cached_blocks();
             if let Some(radix) = &mut self.radix {
                 radix.evict(&mut self.pool, short as u32);
             }
             while want > available(self) && self.evict_warm() {}
             if want > available(self) {
-                for b in self.saved.drop_tails() {
+                for b in self.saved.drop_tails(tail_from) {
                     self.pool.decref(b);
                 }
             }
+            self.log_evicted(before, "a new request's reservation");
             if want > available(self) {
-                match warm {
-                    Some((mut w, _)) => {
-                        w.table = table;
-                        w.tokens.truncate(resumed);
-                        self.warm.push(w);
-                    }
-                    None => table.release(&mut self.pool),
+                if hydrate.is_some() {
+                    // Nothing fits even with the disk part given back: retire this hydrate
+                    // (its producer parked at most the window cap) and place on memory alone.
+                    self.hydrate_abort(hydrate, false);
+                    fresh = take.saturating_sub(held);
+                    want = fresh + self.kv_keep;
                 }
+                if want > available(self) {
+                    self.unlock_prefix(own);
+                    self.put_back(warm, table, resumed);
+                    return Placement::Wait;
+                }
+            }
+        }
+        self.unlock_prefix(own);
+        // Fill the run: upload what the producer verified, in chain order, up to this
+        // step's budget, and park the pool references for the next attempt - nothing waits
+        // on the engine except the uploads themselves. A dead plan (a trim race, an
+        // integrity failure) aborts the extension exactly like the inline path did: the
+        // blocks go back and memory's resume stands alone.
+        let mut conv_state_bytes: Option<Vec<u8>> = None;
+        if let Some(t) = hydrate.clone() {
+            let key = Arc::as_ptr(&t) as usize;
+            let tier = self.conv.clone().expect("a task is only born with a tier");
+            let st = tier.stats();
+            let mut ids: Vec<BlockId> = match self.parked.get_mut(&key) {
+                Some((_, v)) => v.drain(..).map(BlockId).collect(),
+                None => Vec::new(),
+            };
+            // `0` is documented as "the whole plan in one attempt" (before the producer thread
+            // existed, every revive did that).
+            let budget = if self.hydrate_budget == 0 {
+                usize::MAX
+            } else {
+                self.hydrate_budget
+            };
+            let t0 = std::time::Instant::now();
+            let d = t.take(budget);
+            let take_ms = t0.elapsed().as_millis() as u64;
+            let mut ok = true;
+            // Where does a revival's wall go: waiting on the producer's read+verify, or in the
+            // engine thread's own copies? Timed once per attempt, because the arms so far say
+            // the barrier is ~13 s for four full-window rows and neither the tier's bytes on
+            // disk (page-cache hits: `diskstats` reads 0 MiB/s during a storm) nor the upload
+            // cadence (`--conv-disk-hydrate-budget` 256/1024 measured the same) moves it
+            // (measured on an AC922).
+            let uploaded_at = std::time::Instant::now();
+            let mut uploaded = 0usize;
+            let mut uploaded_mb = 0usize;
+            if let Some(f) = d.failed {
+                ok = false;
+                match f {
+                    conv_tier::HydrateFault::State => {
+                        st.states_bad.fetch_add(1, Ordering::Relaxed);
+                    }
+                    conv_tier::HydrateFault::Blob => {
+                        st.blobs_mismatch.fetch_add(1, Ordering::Relaxed);
+                    }
+                    conv_tier::HydrateFault::Gone => {}
+                }
+            }
+            if ok {
+                // Reserve the blocks first, then upload them as runs: the copies are one pass of
+                // queued transfers per stage instead of ~98 synchronizes per block, which was 0.82
+                // ms and 1.27 GB/s of the engine thread per block, measured on an AC922.
+                let mut refs: Vec<(usize, &[u8])> = Vec::with_capacity(d.blobs.len());
+                for bytes in &d.blobs {
+                    st.blobs_ok.fetch_add(1, Ordering::Relaxed);
+                    st.bytes_hydrated
+                        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    uploaded += 1;
+                    uploaded_mb += bytes.len() >> 20;
+                    let Some(b) = self.pool.allocate() else {
+                        st.alloc_fails.fetch_add(1, Ordering::Relaxed);
+                        ok = false;
+                        break;
+                    };
+                    ids.push(b);
+                    refs.push((b.0 as usize, bytes.as_slice()));
+                }
+                if ok && let Err(err) = self.exec.conv_hydrate_blocks(&refs, self.hydrate_fan) {
+                    tracing::warn!("conv tier: hydrate blocks: {err}");
+                    st.upload_fails.fetch_add(1, Ordering::Relaxed);
+                    ok = false;
+                }
+            }
+            if uploaded > 0 {
+                tracing::info!(
+                    blocks = uploaded,
+                    mb = uploaded_mb,
+                    upload_ms = uploaded_at.elapsed().as_millis() as u64,
+                    take_ms,
+                    pending = !d.done,
+                    "conv tier: hydrate upload"
+                );
+            }
+            if !ok {
+                self.parked.remove(&key);
+                t.abort();
+                st.revive_aborts.fetch_add(1, Ordering::Relaxed);
+                for b in ids {
+                    self.pool.decref(b);
+                }
+                *hydrate = None;
+            } else if !d.done {
+                if let Some((_, v)) = self.parked.get_mut(&key) {
+                    v.extend(ids.into_iter().map(|b| b.0));
+                }
+                self.put_back(warm, table, resumed);
                 return Placement::Wait;
+            } else if have < p_start {
+                // Memory resumed *less* than the plan assumed (a warm sequence went away):
+                // the run would leave a hole in the table, so it is stale. Hand the blocks
+                // back and place on memory's resume alone; the next attempt re-plans from
+                // the current resume point.
+                for b in ids {
+                    self.pool.decref(b);
+                }
+                self.parked.remove(&key);
+                *hydrate = None;
+                // Nothing of the run stands in the table now, so the prompt's whole tail is
+                // still to compute: the room booked against `ext` goes back to the reservation.
+                fresh = take.saturating_sub(held);
+                st.states_stale.fetch_add(1, Ordering::Relaxed);
+            } else {
+                if d.state.is_some() {
+                    st.states_ok.fetch_add(1, Ordering::Relaxed);
+                }
+                // The run covers blocks `[p_start, p_end)`; the table already holds the
+                // prefix up to `have`, so the run's first `have - p_start` uploaded blocks are
+                // duplicates. Appending them again pushed `resumed` past the prompt - the
+                // panic this once caused sliced `prompt[417536..]` of a 261947-token prompt.
+                let skip = have.saturating_sub(p_start).min(ids.len());
+                for b in ids.drain(..skip) {
+                    self.pool.decref(b);
+                }
+                table.extend_owned(&ids, KV_BLOCK as u32);
+                resumed = p_end.max(have) * KV_BLOCK;
+                // The disk state is the resume point's state only while the run is the
+                // deepest thing we hold; a RAM state past `p_end` must not be rewound.
+                conv_state_bytes = if p_end > have { d.state } else { None };
+                st.tokens_hydrated
+                    .fetch_add(ids.len() as u64 * KV_BLOCK as u64, Ordering::Relaxed);
+                // A revive is a use: its blocks and state go to the head of
+                // `--conv-disk-gib`'s least-recently-used order (only writes did before).
+                if let (Some(tier), Some(t)) = (&self.conv, hydrate.as_ref()) {
+                    tier.touch(&t.plan_ref().chains);
+                }
+                self.parked.remove(&key);
+                *hydrate = None;
+                tracing::info!(blocks = ids.len(), tokens = resumed, "conv tier: hydrated");
             }
         }
         self.reserved += fresh;
-        // The prompt writes on into the tail block: the saved entry goes (its state is copied
-        // out below), and its reference with it.
-        if let Some(s) = tail_from
-            && let Some(b) = self.saved.take(s)
-        {
-            self.pool.decref(b);
+        // The prompt writes on into the tail block: into a copy of it, so the saved entry stays
+        // for the same message edited (#1434), or into the block itself, and the entry goes (its
+        // state is copied out below), and its reference with it.
+        if let Some(s) = tail_from {
+            if self.copy_tail(&mut table) {
+                self.saved.spend(s);
+            } else if let Some(b) = self.saved.take(s) {
+                self.pool.decref(b);
+            }
         }
         let (ring, kv_slot) = match warm {
             Some((w, restore)) => {
@@ -9309,14 +11562,44 @@ impl Worker {
                 Ok(())
             }
         };
+        // The cold tier's state, if the run carried one, lands after the saved-slot
+        // copy (it overwrites the whole region either way).
+        let copied: Result<(), String> =
+            copied
+                .map_err(|e| e.to_string())
+                .and_then(|()| match &conv_state_bytes {
+                    Some(bytes) => self.exec.conv_state_restore(slot, bytes),
+                    None => Ok(()),
+                });
         if let Err(e) = copied {
             table.release(&mut self.pool);
             self.free_ring_and_slot(ring, kv_slot);
             self.reserved -= fresh;
             return Placement::Failed(e.to_string());
         }
-        if self.state_digests && from.is_some() {
+        if self.state_digests && conv_state_bytes.is_some() {
+            self.log_state_digest(Pool::Seq, slot, resumed, "resumed from the cold tier");
+        } else if self.state_digests && from.is_some() {
             self.log_state_digest(Pool::Seq, slot, resumed, "resumed from");
+        }
+        // Defense in depth: a resume at or past the prompt's end would leave nothing to compute the
+        // reply's first logits from, and `step` slices `prompt[n_past..]`. Resume earlier instead
+        // of crashing the worker, and say so loudly: at the last whole block, or from the
+        // start where a recurrent state would have to go back too (it cannot: the tokens between
+        // would count twice). Inside the last block is fine: a saved reply's state (#1451).
+        if resumed >= len {
+            let cap = if stateless {
+                (len - 1) / KV_BLOCK * KV_BLOCK
+            } else {
+                self.exec.clear_slot(slot);
+                0
+            };
+            tracing::warn!(resumed, cap, "prefix cache: resume past the prompt clamped");
+            table.truncate(&mut self.pool, cap as u32);
+            resumed = cap;
+        }
+        if resumed == 0 {
+            self.log_nothing_reused(prompt, matched);
         }
         Placement::Placed(Placed {
             table,
@@ -9326,6 +11609,114 @@ impl Worker {
             ring,
             kv_slot,
         })
+    }
+
+    /// Gives `table` a copy of its partly filled last block, which a saved state holds too. False
+    /// (the table as it was) without a free block nobody reserved, where the pools cannot copy
+    /// blocks, or with decoding groups in flight over the stages, which a copy would wait for.
+    fn copy_tail(&mut self, table: &mut BlockTable) -> bool {
+        let spare = self.pool.free_blocks() as usize > self.reserved + self.kv_keep;
+        let Some(&from) = table.blocks().last() else {
+            return false;
+        };
+        if self.pipeline_groups > 1 || !spare || self.pool.allocatable() == 0 {
+            return false;
+        }
+        let Some(to) = self.pool.allocate() else {
+            return false;
+        };
+        match self.exec.copy_kv_blocks(&[(from.0, to.0)]) {
+            Ok(true) => {
+                table.replace_last(&mut self.pool, to);
+                true
+            }
+            other => {
+                if let Err(e) = other {
+                    tracing::warn!(error = %e, "could not copy a cached chat's last KV block");
+                }
+                self.pool.decref(to);
+                false
+            }
+        }
+    }
+
+    /// Undoes a [`Self::place`] that has to wait: the warm sequence it took over is warm again
+    /// (as far as its first `resumed` tokens), or the table gives its blocks back.
+    fn put_back(
+        &mut self,
+        warm: Option<(Warm, Option<(usize, usize)>)>,
+        table: BlockTable,
+        resumed: usize,
+    ) {
+        match warm {
+            Some((mut w, _)) => {
+                w.table = table;
+                w.tokens.truncate(resumed);
+                self.warm.push(w);
+            }
+            None => table.release(&mut self.pool),
+        }
+    }
+
+    fn unlock_prefix(&mut self, own: Option<PrefixMatch>) {
+        if let (Some(radix), Some(m)) = (&mut self.radix, own) {
+            radix.unlock(&m);
+        }
+    }
+
+    /// The blocks only cached chats hold: what evicting all of them frees.
+    fn evictable(&self) -> usize {
+        let sole = |b: &BlockId| self.pool.ref_count(*b) == 1;
+        let radix = (self.radix.as_ref()).map_or(0, |r| r.evictable_blocks(&self.pool) as usize);
+        let warm = (self.warm.iter())
+            .flat_map(|w| w.table.blocks())
+            .filter(|b| sole(b));
+        radix + warm.count() + self.saved.tails().filter(sole).count()
+    }
+
+    fn cached_blocks(&self) -> usize {
+        self.radix
+            .as_ref()
+            .map_or(0, |r| r.cached_blocks() as usize)
+    }
+
+    /// Logs an eviction of at least [`LONG_MISS`] cached tokens (`before`: the prefix cache's
+    /// blocks before it).
+    fn log_evicted(&self, before: usize, room_for: &str) {
+        let tokens = before.saturating_sub(self.cached_blocks()) * KV_BLOCK;
+        if tokens >= LONG_MISS {
+            tracing::info!(
+                tokens,
+                room_for,
+                "prefix cache: cached chats evicted, least recently used first"
+            );
+        }
+    }
+
+    /// Logs why a long prompt is read from its first token (#1451). `matched`: its tokens
+    /// whose K/V is cached.
+    fn log_nothing_reused(&self, prompt: &[u32], matched: usize) {
+        if prompt.len() < LONG_MISS || self.radix.is_none() || self.warming.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let state = self.saved.longest(prompt);
+        let why = if state == prompt.len() && matched >= state {
+            "the only saved state is after the whole prompt, which leaves no token to compute"
+        } else if state > 0 {
+            "a state of this chat is saved, but its K/V was evicted"
+        } else if matched > 0 {
+            "its start is cached, but no recurrent state is saved there"
+        } else {
+            "no cached prompt starts like it, or it was evicted"
+        };
+        tracing::info!(
+            prompt_tokens = prompt.len(),
+            cached_kv_tokens = matched,
+            saved_state_tokens = state,
+            why,
+            "prefix cache: a long prompt reuses nothing"
+        );
     }
 
     /// Ends every running sequence with error `e`: after a failed step (or `on-demand`'s
@@ -9338,6 +11729,11 @@ impl Worker {
         prefilling: &mut Vec<Seq<'t>>,
     ) {
         tracing::error!(error = %e, "batch step failed");
+        // Saved states the step booked but never copied, and the tier's snapshots of them.
+        self.conv_saves.clear();
+        for b in self.saved.drop_pending() {
+            self.pool.decref(b);
+        }
         if self.pipeline_groups > 1 {
             self.exec.pipe_abort();
         }
@@ -9437,6 +11833,77 @@ impl Worker {
                 "prefix cache: no warm resume"
             );
         }
+    }
+
+    /// Writes the dashboard's slots view ([`super::slot_board`]) when the sequences changed
+    /// (one admitted, finished, moved to decoding or evicted), and while a dashboard is attached
+    /// every [`super::slot_board::REFRESH`] for the token counts. Otherwise a compare of a few
+    /// counters.
+    fn publish_slots(
+        &mut self,
+        prefilling: &[Seq<'_>],
+        decoding: &[Seq<'_>],
+        pipe: &pipe::Pipe<'_>,
+    ) {
+        use super::slot_board::{Entry, REFRESH, SlotState};
+        let sig = [
+            self.next_id as usize,
+            self.warm_stamp as usize,
+            self.warm.len(),
+            prefilling.len(),
+            decoding.len() + pipe.len(),
+        ];
+        if sig == self.board_sig
+            && !(crate::dashboard::hub::wanted() && self.board_at.elapsed() >= REFRESH)
+        {
+            return;
+        }
+        self.board_sig = sig;
+        self.board_at = Instant::now();
+        let rings = self.exec.kv_ring().is_some();
+        let slots = self.pool.slot_blocks() > 0;
+        let place = |ring: usize, kv_slot: u32| {
+            if slots {
+                Some(kv_slot)
+            } else if rings {
+                Some(ring as u32)
+            } else {
+                None
+            }
+        };
+        let running = |seq: &Seq<'_>, state| Entry {
+            key: seq.id + 1,
+            fixed: place(seq.ring, seq.kv_slot),
+            state,
+            request: seq.request,
+            context: seq.n_past as u32,
+            prompt: seq.prompt.len() as u32,
+            generated: seq.active.generated,
+            ring: rings.then_some(seq.ring as u32),
+            kv_slot: slots.then_some(seq.kv_slot),
+            finished: None,
+        };
+        let mut entries: Vec<Entry> = Vec::with_capacity(self.max_seqs);
+        entries.extend(prefilling.iter().map(|q| running(q, SlotState::Prefill)));
+        entries.extend(
+            decoding
+                .iter()
+                .chain(pipe.seqs())
+                .map(|q| running(q, SlotState::Decode)),
+        );
+        entries.extend(self.warm.iter().map(|w| Entry {
+            key: w.seq + 1,
+            fixed: place(w.ring, w.kv_slot),
+            state: SlotState::Warm,
+            request: w.request,
+            context: w.tokens.len() as u32,
+            prompt: w.prompt as u32,
+            generated: w.tokens.len().saturating_sub(w.prompt) as u32,
+            ring: rings.then_some(w.ring as u32),
+            kv_slot: slots.then_some(w.kv_slot),
+            finished: Some(w.finished),
+        }));
+        self.board.publish(&entries);
     }
 
     /// Drops the least recently finished warm sequence: its blocks, ring and slot are free
@@ -9639,10 +12106,13 @@ impl Worker {
                 table,
                 ring: seq.ring,
                 kv_slot: seq.kv_slot,
-                tokens: seq.history[..n].to_vec(),
+                tokens: seq.steering.keyed(&seq.history[..n]),
                 written: seq.n_past + self.spec_k + 1,
                 prompt: seq.prompt.len().min(n),
                 stamp: self.warm_stamp,
+                seq: seq.id,
+                request: seq.request,
+                finished: Instant::now(),
             });
         } else {
             table.release(&mut self.pool);
@@ -9675,6 +12145,96 @@ impl Worker {
         }
     }
 
+    /// Queue cold-tier dumps of the whole blocks of `tokens`, held by the block ids of
+    /// `blocks` (a sequence's table order). Chains the tier already stores or has
+    /// queued skip the slice build; the dumped blocks are referenced until the writer
+    /// has flushed them, and [`Self::step`] gives the references back on its acks.
+    /// Content-addressed (the chain is the token prefix's hash), so it is safe to call
+    /// for the same prompt again: the tier dedups.
+    ///
+    /// `reserve` drops that many chains from the end of the run: bytes the engine has
+    /// ordered but a device may not have finished writing. A chain the tier does not have
+    /// is not an error - `chain_run` stops the walk there - so the reserved chains are
+    /// simply dumped by whichever completion comes after their writes settle.
+    fn conv_dump_blocks(
+        &mut self,
+        tokens: &[u32],
+        blocks: &[BlockId],
+        reserve: usize,
+        salt: &[u8],
+    ) {
+        if !self.conv_live() {
+            return;
+        }
+        let Some(tier) = self.conv.clone() else {
+            return;
+        };
+        let n = (tokens.len() / KV_BLOCK)
+            .min(blocks.len())
+            .saturating_sub(reserve);
+        if n == 0 {
+            return;
+        }
+        let chains = conv_tier::block_chains_salted(salt, &tokens[..n * KV_BLOCK], KV_BLOCK);
+        let mut jobs = Vec::new();
+        for bi in 0..n {
+            if tier.have(&chains[bi]) {
+                continue;
+            }
+            let b = blocks[bi].0 as usize;
+            let slices = self
+                .conv_tmpl
+                .iter()
+                .map(|e| match e.host {
+                    Some(h) if b >= e.hbm => conv_tier::Slice {
+                        ptr: h + (b - e.hbm) * e.stride,
+                        len: e.stride,
+                        mem: conv_tier::Mem::Host,
+                    },
+                    _ => conv_tier::Slice {
+                        ptr: e.dev + b * e.stride,
+                        len: e.stride,
+                        mem: conv_tier::Mem::Dev(e.device),
+                    },
+                })
+                .collect();
+            jobs.push(conv_tier::BlockJob {
+                id: b as u32,
+                slices,
+                tokens: tokens[bi * KV_BLOCK..(bi + 1) * KV_BLOCK].to_vec(),
+                chain: chains[bi].clone(),
+                prev: bi.checked_sub(1).map(|p| chains[p].clone()),
+            });
+            self.pool.incref(blocks[bi]);
+        }
+        if !jobs.is_empty() {
+            tier.queue_blocks(jobs);
+        }
+    }
+
+    /// Whether the cold tier takes part in this request: on, and not the startup warmup
+    /// ([`Engine::set_warming`]). The warmup's prompts neither revive from the tier nor dump to
+    /// it: they are nobody's conversation, and a revived warmup prompt runs other steps than on
+    /// a fresh boot (its 1,024-token step became 832 tokens after a revive at 192), so the
+    /// buffers the warmup leaves would follow what the directory held.
+    fn conv_live(&self) -> bool {
+        self.conv.is_some() && !self.warming.load(Ordering::Acquire)
+    }
+
+    /// [`conv_tier::revive_unit`] of this engine's prompt steps.
+    fn conv_unit(&self) -> usize {
+        let grid = if self.prefill_even {
+            0
+        } else {
+            self.prompt_grid
+        };
+        conv_tier::revive_unit(
+            grid,
+            self.max_batch_tokens.min(self.prefill_chunk),
+            KV_BLOCK,
+        )
+    }
+
     /// Saves finished `seq`'s state, which holds its first `state_at` tokens (prompt and reply),
     /// for the next turn of its chat, which resends them ([`super::saved_states`]): their full
     /// blocks go into the radix tree, and the saved entry keeps the partly filled block after
@@ -9694,7 +12254,7 @@ impl Worker {
         {
             return;
         }
-        let tokens = &seq.history[..state_at];
+        let tokens = &seq.steering.keyed(&seq.history[..state_at])[..];
         let Some(radix) = &mut self.radix else {
             return;
         };
@@ -9702,6 +12262,17 @@ impl Worker {
             return;
         }
         radix.insert(&mut self.pool, tokens, seq.table.blocks());
+        // A deferred take-in (#477) can still be writing the MTP head's rows for the run at
+        // the end of this sequence's history, and the head's pool is part of the block
+        // template: gathered a step early, the writer stores a whole block whose head range is
+        // stale, under a hash of its own bytes (so every later check passes). Only a save
+        // point at or past the run's first position can overlap it.
+        let reserve = usize::from(seq.take_in.as_ref().is_some_and(|t| state_at > t.start)) * 2;
+        let conv_fit = !(self.conv_det && seq.conv_shared);
+        let salt = conv_tier::det_salt(self.conv_det, seq.cache_key().len());
+        if conv_fit {
+            self.conv_dump_blocks(tokens, seq.table.blocks(), reserve, &salt);
+        }
         // Past the prompt's partial block (which the radix tree never holds), so only this
         // sequence holds it.
         let tail = (!state_at.is_multiple_of(KV_BLOCK)).then(|| {
@@ -9709,12 +12280,25 @@ impl Worker {
             self.pool.incref(b);
             b
         });
-        match self.saved.store(tokens, SaveKind::Anchor, tail) {
+        let prompt_end = seq.prompt.len() / KV_BLOCK * KV_BLOCK;
+        match self
+            .saved
+            .store(tokens, SaveKind::Reply { prompt_end }, tail)
+        {
             Some(s) => {
                 if let Some(b) = s.dropped {
                     self.pool.decref(b);
                 }
                 copies.push((Pool::Seq, seq.slot, Pool::Saved, s.slot));
+                // The cold tier snapshots block-aligned saves once the step's copy lands.
+                if conv_fit && self.conv_live() && state_at.is_multiple_of(self.conv_unit()) {
+                    self.conv_saves.push(ConvSave {
+                        slot: s.slot,
+                        id: s.id,
+                        chain: conv_tier::chain_of_salted(&salt, tokens),
+                        tokens: state_at as u64,
+                    });
+                }
             }
             None => {
                 if let Some(b) = tail {
@@ -9758,26 +12342,39 @@ impl Worker {
                 return Ok(false);
             }
         }
-        // The bounded host tier's lend (#37) evicts no cached chat for the tail's sake:
-        // reading a chat again costs seconds, the mapped tail a few percent of decode.
-        let evicts = !self.kv_tier || self.kv_lend.as_ref().is_some_and(|l| l.full());
+        // The bounded host tier's lend (#37) evicts no cached chat to keep the tail unmapped:
+        // reading a chat again costs seconds, the mapped tail a few percent of decode. But
+        // cached chats never make a mapped tail grow (#1232, [`kv_vmm::tier_evicts`]).
+        let evicts = !self.kv_tier
+            || self.kv_lend.as_ref().is_some_and(|l| {
+                l.full() || {
+                    let cached = self.radix.as_ref().map_or(0, |r| r.sole_blocks(&self.pool));
+                    let warm = (self.warm.iter())
+                        .flat_map(|w| w.table.blocks())
+                        .filter(|&&b| self.pool.ref_count(b) == 1 && self.pool.frees_allocatable(b))
+                        .count();
+                    // Saved reply tails go too when the rest is short (`drop_tails` below).
+                    let tails = (self.saved.tails())
+                        .filter(|&b| self.pool.ref_count(b) == 1 && self.pool.frees_allocatable(b))
+                        .count();
+                    let free = self.pool.allocatable() as usize;
+                    kv_vmm::tier_evicts(l.grown, need, free, cached as usize + warm + tails)
+                }
+            });
         if !resume && evicts {
             // Everything they hold is a kept block while the tail is lent, but blocks the
-            // last shrink kept in host memory (#1196).
-            let host_held = self.kv_lend.as_ref().is_some_and(|l| l.host_held > 0);
+            // last shrink kept in host memory (#1196) or, with the bounded tier, past a
+            // partial grow's limit (#1232): evicting a chat that holds only those makes no
+            // room here, so it stays (#1451).
+            let before = self.cached_blocks();
             if let Some(radix) = &mut self.radix {
                 let n = need - self.pool.allocatable() as usize;
-                radix.evict(&mut self.pool, n as u32);
-                // Evicting an entry on the host-held tail frees no kept block: go on, least
-                // recently used first, until enough kept blocks are free.
-                while host_held
-                    && need > self.pool.allocatable() as usize
-                    && radix.evict(&mut self.pool, 1) > 0
-                {}
+                radix.evict_allocatable(&mut self.pool, n as u32);
             }
+            self.log_evicted(before, "a sequence that needs blocks that keep their VRAM");
             while short(self) && self.evict_warm() {}
             if short(self) {
-                for b in self.saved.drop_tails() {
+                for b in self.saved.drop_tails(None) {
                     self.pool.decref(b);
                 }
             }
@@ -9809,7 +12406,10 @@ impl Worker {
         let lend = self.kv_lend.as_mut().expect("a lent KV tail");
         let host_held = lend.host_held;
         let reserve = self.long_reserve;
-        let grown = lend.grow(&self.exec, reserve, blocks);
+        let grown = self
+            .exec
+            .tp_kv_grow(reserve)
+            .and_then(|()| lend.grow(&self.exec, reserve, blocks));
         let (mapped, unmapped) = (lend.mapped, lend.unmapped_vram());
         self.pool.set_slow_limit(mapped as u32);
         let (bytes, restored, host) = match grown {
@@ -9845,6 +12445,68 @@ impl Worker {
         Ok(true)
     }
 
+    /// The expert cache's refit (#1194): builds the expert cache again at the VRAM measured now
+    /// ([`Refit::run`]). Not while the cache is lent or refilling (a long prompt's): it then
+    /// stays as the load built it.
+    fn refit_cache(&mut self, refit: &Refit) {
+        let busy = self.lent
+            || (self.exec.model().experts()).is_some_and(|x| x.is_lent() || x.refill_pending());
+        if busy {
+            tracing::warn!("expert cache refit: the expert cache is lent; it stays as loaded");
+            return;
+        }
+        match refit.run(&mut self.exec) {
+            Ok(true) => {
+                let slots = (self.exec.model().experts()).map_or(0, |x| x.stats().slots);
+                if let Ok(mut s) = self.stats.lock() {
+                    s.expert_cache_slots = slots as u32;
+                }
+            }
+            Ok(false) => {}
+            Err(e) => tracing::warn!(error = %e, "expert cache refit: the rebuild failed"),
+        }
+    }
+
+    /// Drafts at every depth in turn while `--verify-warmup`'s requests run; over, the depth policy
+    /// starts as it was built (its steps were first runs, slower than any later one).
+    fn verify_warming_changed(&mut self) {
+        let on = self.verify_warming.load(Ordering::Acquire);
+        let Some(w) = self.warm_depths.as_mut().filter(|w| w.on != on) else {
+            return;
+        };
+        w.on = on;
+        w.now = None;
+        if !on {
+            self.depth = (w.fresh)();
+            if let Some(p) = &mut self.seq_prior {
+                *p = Default::default();
+            }
+        }
+    }
+
+    /// The (depth, drafts) the next step of `batch` drafting sequences takes for `--verify-warmup`:
+    /// one sequence's, while its requests run and the depth policy would choose.
+    fn warm_pair(&mut self, batch: usize) -> Option<(usize, usize)> {
+        let policy = self.depth.is_some();
+        let w = self.warm_depths.as_mut()?;
+        w.now = None;
+        if !w.on || batch != 1 || !policy {
+            return None;
+        }
+        let (pair, again) = w.combos.next();
+        w.now = Some(pair);
+        if again {
+            let (graphs, bytes, free) = self.exec.verify_kept_memory(0);
+            tracing::info!(
+                kept_verify_graphs = graphs,
+                buffers_mib = bytes >> 20,
+                free_vram_mib = free >> 20,
+                "--verify-warmup: every depth ran at this context length"
+            );
+        }
+        Some(pair)
+    }
+
     /// Tells the expert cache when the startup warmup begins or is over
     /// ([`Engine::set_warming`]): it does not learn from the warmup's prompts where a saved
     /// routing heat file filled its slots (the bounded host tier). Over: the last warmup
@@ -9855,6 +12517,15 @@ impl Worker {
             return;
         }
         self.warming_seen = on;
+        // The refit (#1194): the warmup's steps took what they allocate on first use; the
+        // cache is built again at what that left (the new one starts unwarmed). Only after the
+        // server's full warmup: without it the cache stays as the load sized it.
+        if !on
+            && let Some(refit) = self.refit.take()
+            && self.refit_go.load(Ordering::Acquire)
+        {
+            self.refit_cache(&refit);
+        }
         // The warm refill (`--expert-warm-refill`, #1194) counts the traffic after the warmup.
         if let Some(experts) = self.exec.experts_mut() {
             experts.set_warming(on);
@@ -9885,7 +12556,7 @@ impl Worker {
             self.free_ring_and_slot(w.ring, w.kv_slot);
         }
         if self.pool.slow_in_use() > 0 {
-            for b in self.saved.drop_tails() {
+            for b in self.saved.drop_tails(None) {
                 self.pool.decref(b);
             }
         }
@@ -9919,6 +12590,62 @@ impl Worker {
             self.free_ring_and_slot(ring, slot);
         }
         evicted
+    }
+
+    /// Before the KV pools' tail goes back with cached chats on it (#1196): moves the rest of
+    /// those chats there too, off the kept blocks, as far as the tail's free blocks and the
+    /// host `budget` go. A long chat fills the kept blocks before it reaches the tail; left
+    /// there, the next short request evicted all of it for a few blocks, and the chat's next turn
+    /// read everything again (#1451). Under `--tp 2` every rank copies the blocks (#1472); when one
+    /// cannot, the chat stays where it is on all of them, and the copies made are on free blocks
+    /// that the shrink after this takes back. Resuming it maps the tail either way. Not under the
+    /// bounded host tier, which maps the tail rather than evict.
+    fn kv_move_to_tail(&mut self, keep: u32, budget: usize) {
+        let (Some(radix), Some(lend)) = (&mut self.radix, &self.kv_lend) else {
+            return;
+        };
+        if self.kv_tier {
+            return;
+        }
+        let t = Instant::now();
+        let from = radix.movable_past(&self.pool, keep);
+        let to = self.pool.slow_free();
+        let used = self.pool.slow_used();
+        let n = kv_vmm::movable(from.len().min(to.len()), budget, |n| {
+            let mut held = [&used[..], &to[..n]].concat();
+            held.sort_unstable();
+            lend.host_plan(&held).bytes
+        });
+        if n == 0 {
+            return;
+        }
+        let pairs: Vec<(u32, u32)> = (from.iter().zip(&to))
+            .take(n)
+            .map(|(a, &b)| (a.0, b))
+            .collect();
+        match self.exec.copy_kv_blocks(&pairs) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not move a cached chat to the KV pools' tail");
+                return;
+            }
+        }
+        let map = (pairs.iter())
+            .map(|&(a, b)| (BlockId(a), BlockId(b)))
+            .collect();
+        radix.rename(&map);
+        for (a, b) in map {
+            let taken = self.pool.take_slow(b);
+            debug_assert!(taken, "a free block of the tail");
+            self.pool.decref(a);
+        }
+        tracing::info!(
+            ms = t.elapsed().as_secs_f64() * 1e3,
+            tokens = n * KV_BLOCK,
+            "KV pools: the rest of the cached long chats moved to the tail, off the blocks that \
+             keep their VRAM"
+        );
     }
 
     /// `--kv-vmm-keep` (#814): gives the KV pools' tail back to the expert cache once no
@@ -9962,6 +12689,7 @@ impl Worker {
         let mut host = None;
         if self.pool.slow_in_use() > 0 {
             if budget > 0 {
+                self.kv_move_to_tail(keep, budget);
                 host = kv_vmm::fit_host(
                     budget,
                     self,
@@ -9982,8 +12710,7 @@ impl Worker {
         // Nothing held past the kept blocks: a lend as without host memory.
         let host = host.filter(|h| h.bytes > 0);
         let t = Instant::now();
-        let lend = self.kv_lend.as_mut().expect("checked above");
-        let mut shrunk = lend.shrink(&mut self.exec, host.as_ref());
+        let mut shrunk = self.kv_shrink_ranks(host.as_ref());
         if host.is_some()
             && let Err(e) = &shrunk
         {
@@ -9992,11 +12719,14 @@ impl Worker {
             // it as without host memory (or map it all again if something still holds it).
             tracing::warn!(error = %e, "cannot keep the KV tail in host memory; evicting what it holds");
             self.kv_evict_tail(keep);
-            let lend = self.kv_lend.as_mut().expect("checked above");
             shrunk = if self.pool.slow_in_use() == 0 {
-                lend.shrink(&mut self.exec, None)
+                self.kv_shrink_ranks(None)
             } else {
-                lend.grow(&self.exec, 0, usize::MAX).and(Err(e))
+                let lend = self.kv_lend.as_mut().expect("checked above");
+                self.exec
+                    .tp_kv_grow(0)
+                    .and_then(|()| lend.grow(&self.exec, 0, usize::MAX))
+                    .and(Err(e))
             };
         }
         // The pool hands out only blocks with memory behind them (#37).
@@ -10033,6 +12763,22 @@ impl Worker {
                 tracing::warn!(error = %e, "--kv-vmm-keep: cannot give the KV pools' tail back")
             }
         }
+    }
+
+    /// [`kv_vmm::KvLend::shrink`] on every rank of a GPU pair (`--tp 2`), this one last; the bytes
+    /// given back here. One that fails may have unmapped part of its tail: whichever it was, no
+    /// rank's tail counts as mapped then ([`kv_vmm::KvLend::unsure`]), so the pool hands out none
+    /// of its blocks before the next grow has mapped them on all of them.
+    fn kv_shrink_ranks(&mut self, host: Option<&kv_vmm::HostPlan>) -> Result<usize, String> {
+        let held = host.map(|_| self.pool.slow_used()).unwrap_or_default();
+        let others = self.exec.tp_kv_shrink(held);
+        let lend = self.kv_lend.as_mut().expect("a lent KV tail");
+        let here = lend.shrink(&mut self.exec, host);
+        let done = others.and(here);
+        if done.is_err() {
+            lend.unsure();
+        }
+        done
     }
 
     /// Lends the expert cache's VRAM to the long prompt about to be read (see [`LongPrompts`]);
@@ -10279,10 +13025,22 @@ impl Worker {
         prefilling: &mut Vec<Seq<'t>>,
     ) -> Result<(), String> {
         let batch = decoding.len();
+        // Blocks the cold tier's writer has flushed may go back to the pool.
+        let acks = self
+            .conv
+            .as_ref()
+            .map(|t| t.drain_acks())
+            .unwrap_or_default();
+        for id in acks {
+            self.pool.decref(BlockId(id));
+        }
         let mut at = Instant::now();
-        let Some(plan) = self.plan_step(decoding, prefilling, batch)? else {
+        // Set below once the target's forward pass ran (an error before it never retries).
+        self.last_prompt_step = 0;
+        let Some(mut plan) = self.plan_step(decoding, prefilling, batch)? else {
             return Ok(());
         };
+        let prompt_step = plan.chunks.iter().map(|c| c.1).max().unwrap_or(0);
         self.clock.lap(host_time::Phase::Plan, &mut at);
         // A step of one prompt's chunk alone that the MTP head takes in right after (not left
         // for the next step, [`DeferredTakeIn`]): its rows stay on the device for the head's
@@ -10310,13 +13068,17 @@ impl Worker {
             // computes ([`take_in_later`]).
             self.reserve_stash(&prefilling[i], len);
         }
-        let asked = self.ask_captures(prefilling, &plan.chunks);
+        let mut asked = self.ask_captures(prefilling, &plan.chunks);
         let fed = fed_tokens(decoding, &plan);
         // Which rows are padding, for the MoE layers' expert kernels (`pad_rows`).
         let pad = crate::model::core::pad_rows::register(
             &fed,
             decoding.iter().map(|s| 1 + s.draft.tokens.len()),
         );
+        self.steer_slots(0, decoding);
+        for &(i, _) in &plan.chunks {
+            self.steer_slots(prefilling[i].slot, &prefilling[i..=i]);
+        }
         let mut groups = Vec::new();
         if !decoding.is_empty() {
             groups.push(decode_group(decoding, &fed, &plan, 0));
@@ -10345,7 +13107,7 @@ impl Worker {
         // ([`grid::shared_step_cap`]).
         let next_chunk = grid::shared_step_cap(
             self.max_batch_tokens.min(self.prefill_chunk),
-            self.prompt_first_cell,
+            self.prompt_shared_cell,
             !(decoding.is_empty() && prefilling.len() == 1),
         );
         for &(i, len) in &plan.chunks {
@@ -10378,12 +13140,14 @@ impl Worker {
                     self.prompt_grid
                 };
                 let at_end = end + tokens == s.prompt.len();
+                let fold_at = grid::fold_at(tokens, grid, self.prompt_grid_fold, at_end);
                 let tokens = grid::grid_take_folded(tokens, grid, self.prompt_grid_fold, at_end);
                 // Its tokens too: their n-gram rows are gathered while this step computes.
                 next_ids.extend_from_slice(&s.prompt[end..end + tokens]);
                 (tokens > 0).then(|| PromptNext {
                     tokens,
                     logits: s.chunk_logits(tokens, end + tokens),
+                    fold_at,
                 })
             }
             _ => None,
@@ -10391,6 +13155,10 @@ impl Worker {
         self.exec.set_prompt_next(hint);
         self.exec.set_prompt_next_ids(next_ids);
         self.exec.set_prompt_cuts(plan.cuts.clone());
+        if let Some(&(i, len)) = plan.chunks.last() {
+            self.ask_inside_saves(&prefilling[i], len, &groups, &mut asked);
+        }
+        self.exec.set_prompt_fold(plan.fold);
         // A step of one prompt's chunk alone: its captured rows are read back only from the
         // first one the model drafter takes in (DFlash: its ring's, #1133). `history` holds at
         // most the tokens the drafter's request will name (`finish_step` may add the first
@@ -10419,9 +13187,38 @@ impl Worker {
             self.exec
                 .set_hidden_on_device_from(spec::take_in_host_from(len));
         }
+        // Prompt log probabilities: a long tail's rows are scored as they are computed (#1468).
+        let mut scores = prompt_lp::StepScores::default();
+        if !decoding.is_empty() {
+            let rows = |s: &SeqInput<'_>| s.logits.rows(s.tokens.len());
+            scores.skip(groups[0].seqs.iter().map(rows).sum());
+        }
+        for &(i, len) in &plan.chunks {
+            let s = &prefilling[i];
+            let end = s.n_past + len;
+            match s.active.prompt_logprobs {
+                Some(p) => scores.chunk(p, len, end, &s.prompt),
+                None => scores.skip(usize::from(end == s.prompt.len())),
+            }
+        }
+        self.step_scores = None;
+        let mut tail_use = crate::model::core::TailUse::Whole;
+        if scores.any() {
+            let (scores, read) = scores.reader();
+            self.step_scores = Some(scores);
+            tail_use = crate::model::core::TailUse::Read(read);
+        }
+        self.exec.set_tail_use(tail_use);
         self.clock.lap(host_time::Phase::Pack, &mut at);
+        if plan.stops {
+            let (sent, taken) = self.arrived.watch();
+            self.exec.set_prompt_stop(sent, taken);
+        }
         let t_step = Instant::now();
         let out = self.exec.step(&groups).map_err(|e| e.to_string());
+        // `--auto-recover-memory`: only this pass failing runs again smaller; after it ran, an
+        // error (a draft model's step in `finish_step`) fails the requests.
+        self.last_prompt_step = auto_recover::retry_step(prompt_step, out.is_err());
         self.settle_captures(asked, out.is_ok());
         let out = out?;
         let step_ms = t_step.elapsed().as_secs_f64() * 1e3;
@@ -10429,6 +13226,10 @@ impl Worker {
         drop(groups);
         drop(pad);
         drop(fed);
+        // Ended early for a request that arrived: the chunk is what ran of it.
+        if let (Some(ran), [(_, len)]) = (self.exec.take_prompt_ran(), &mut plan.chunks[..]) {
+            *len = ran;
+        }
         self.finish_step(plan, out, step_ms, decoding, prefilling, 0, batch)
     }
 
@@ -10521,6 +13322,10 @@ impl Worker {
                     d.propose(&seq.history, cap, &mut seq.draft.tokens);
                 }
                 seq.draft.tokens.truncate(cap);
+                // `--verify-warmup`: a head's early stop, as its graph differs.
+                if let Some((_, drafts)) = self.warm_depths.as_ref().and_then(|w| w.now) {
+                    seq.draft.tokens.truncate(drafts);
+                }
                 seq.active.cut_at_trigger(&mut seq.draft.tokens);
                 seq.active.cut_at_budget(&mut seq.draft.tokens);
                 let mut n = seq.draft.tokens.len();
@@ -10530,7 +13335,17 @@ impl Worker {
                     && n > 0
                     && seq.draft.confidence.len() >= n
                 {
+                    let block = n;
                     n = d.block_window(&seq.draft.confidence[..n]);
+                    draft_log(|| {
+                        let c = &seq.draft.confidence[..block];
+                        let cs: Vec<String> = c.iter().map(|x| format!("{x:.4}")).collect();
+                        format!(
+                            "B {block} {n} {} | {}",
+                            cs.join(" "),
+                            d.block_window_debug(c)
+                        )
+                    });
                     // The drafts it drops are never judged: the step records its acceptance
                     // as capped at the window, not as the drafter falling short of its cap.
                     if n < seq.draft.tokens.len() {
@@ -10738,9 +13553,9 @@ impl Worker {
                 );
             }
             self.tier_fresh = false;
-            take
+            self.long.lent_budget(take)
         } else if big {
-            long_batch.max(self.max_batch_tokens)
+            self.long.lent_budget(long_batch.max(self.max_batch_tokens))
         } else {
             self.max_batch_tokens
         };
@@ -10748,7 +13563,36 @@ impl Worker {
         // decoding rows or other prompts keeps the default step's size (one grid cell), so it
         // cuts its prompts where the default steps do.
         let shared_step = !(decoding.is_empty() && prefilling.len() == 1);
-        let max_batch = grid::shared_step_cap(max_batch, self.prompt_first_cell, shared_step);
+        // `--deterministic` with the cold tier: prompts of a step not run alone keep their
+        // blocks and states off the tier (a lone cold run of them takes other steps).
+        if !conv_tier::det_step_fit(self.conv_det, decoding.len(), prefilling.len()) {
+            for s in prefilling.iter_mut() {
+                s.conv_shared = true;
+            }
+        }
+        let max_batch = grid::shared_step_cap(max_batch, self.prompt_shared_cell, shared_step);
+        // The cold tier's revive point inside a lone long prompt ([`conv_tier::lent_cut`]):
+        // its big step would hold the whole prompt, so no step end (and no state) inside it.
+        let max_batch = match prefilling.first() {
+            Some(s)
+                if big
+                    && !tier_pass
+                    && !shared_step
+                    && self.conv_live()
+                    && !self.stateless()
+                    && s.media().is_none() =>
+            {
+                conv_tier::lent_cap(
+                    max_batch,
+                    s.n_past,
+                    s.prompt.len(),
+                    self.conv_unit(),
+                    self.long.min_tokens,
+                    self.prefill_even,
+                )
+            }
+            _ => max_batch,
+        };
         // A big step over several stages that holds more than the first prompt's chunk (#707):
         // the first prompt leads, as many tokens as it would take alone, run as micro-chunks;
         // the decoding sequences and the other prompts ride ahead of it as one micro-chunk of
@@ -10779,6 +13623,28 @@ impl Worker {
         if alone {
             budget = budget.max(self.pipeline_prompt);
         }
+        // `--pipeline-auto` (#1467): the prompt in as few steps as it takes, its micro-chunks
+        // sized by what is left of it. Every other step has the sizes it has without.
+        let auto = alone && self.pipe_auto > 0;
+        let (mut auto_step, mut auto_stops) = (0, false);
+        if auto {
+            let left = prefilling[0].prompt.len() - prefilling[0].n_past;
+            // A request that arrives ends the step between two micro-chunks, unless something in
+            // it needs the whole chunk (states saved inside it, scored rows) or the steps must
+            // not depend on when requests arrive (`--deterministic`).
+            let s = &prefilling[0];
+            let end = s.n_past + left.min(pipe_auto::STEP);
+            auto_stops = !self.steady_steps
+                && self.exec.prompt_steps_stop()
+                && s.active.prompt_logprobs.is_none()
+                && s.saves.iter().all(|&(at, _)| at >= end);
+            auto_step = pipe_auto::step(left, auto_stops).max(1);
+            budget = budget.max(auto_step);
+            let micro = pipe_auto::micro(auto_step, self.exec.n_stages(), self.pipe_auto);
+            self.exec.set_pipeline_micro(self.capped(micro));
+        } else if self.pipe_auto > 0 && !self.lent {
+            self.exec.set_pipeline_micro(self.micro);
+        }
         // The gather attention path materializes `n_kv × chunk × n_head` scores, so its
         // chunks stay at --prefill-chunk; paged attention does not, and a bigger chunk reads
         // the weights (every routed expert, in a MoE) once for more tokens. Sparse attention
@@ -10788,7 +13654,11 @@ impl Worker {
         // expert cache: 3.0 s, pipelined 2.3 s). The micro-chunks are the chunks' graphs.
         let chunk = if alone && (self.exec.paged() || self.exec.steps_paged()) {
             // Micro-chunks of at most the ring step (see above).
-            self.pipeline_prompt
+            if auto {
+                auto_step
+            } else {
+                self.pipeline_prompt
+            }
         } else if self.exec.kv_ring().is_some() {
             // A step of a sequence must fit its rings (with the window before it).
             self.ring_step
@@ -10800,17 +13670,24 @@ impl Worker {
         } else {
             self.prefill_chunk
         };
-        let chunk = grid::shared_step_cap(chunk, self.prompt_first_cell, shared_step);
+        let chunk = grid::shared_step_cap(chunk, self.prompt_shared_cell, shared_step);
         // `--itl-target` / `--ttft-target`: the budget the targets allow, prompts at risk first.
         if self.slo.is_some() {
             budget = self.slo_budget(decoding, prefilling, n_tok, chunk, budget);
         }
+        // `--auto-recover-memory` (#1397): after a prompt step ran out of GPU memory, smaller
+        // ones until the engine idles (no cap otherwise: the plan is as before).
+        let oom_cap = self.auto_recover.as_ref().map_or(0, |a| a.cap());
+        let chunk = auto_recover::capped(chunk, oom_cap);
+        budget = auto_recover::capped(budget, oom_cap);
         // Prompts always make some progress, even under a full decode batch.
         if budget == 0 && !prefilling.is_empty() {
             budget = KV_BLOCK;
         }
         let mut chunks = Vec::new();
         let mut cuts = Vec::new();
+        // The lone chunk's fold (`StepPlan::fold`).
+        let mut fold = 0;
         let bidir = self.exec.model().hp.arch.image_tokens_bidirectional();
         for (i, seq) in prefilling.iter_mut().enumerate() {
             let take = if riders && !chunks.is_empty() {
@@ -10839,13 +13716,17 @@ impl Worker {
             // chunk ends are those of grid-sized steps (even steps choose their own sizes); a
             // long enough last part of the prompt joins the cells' step where every MoE router
             // runs on Legion's kernel ([`grid::fold_min`]).
+            // Where the fold took the last part in: its offset in the chunk (`grid::fold_at`).
+            let mut folded = 0;
             let end = if self.prefill_even || tier_pass {
                 end
             } else {
                 let at_end = end == seq.prompt.len();
                 let (grid, fold) = (self.prompt_grid, self.prompt_grid_fold);
+                folded = grid::fold_at(end - seq.n_past, grid, fold, at_end);
                 seq.n_past + grid::grid_take_folded(end - seq.n_past, grid, fold, at_end)
             };
+            let folded_end = end;
             // An image whose tokens see each other runs in one step (#1217): a step stops at
             // its start, the next takes it whole, past the room when it is longer (up to the
             // largest image, which the rings hold). Text steps keep their room.
@@ -10865,6 +13746,10 @@ impl Worker {
             let len = end - seq.n_past;
             if len == 0 {
                 continue;
+            }
+            // A chunk cut again after the fold (an image, an anchor) is no fold.
+            if folded > 0 && end == folded_end {
+                fold = folded;
             }
             self.grow(seq, end)?;
             seq.stepped = true;
@@ -10892,12 +13777,20 @@ impl Worker {
         if self.slo.is_some() {
             self.slo_planned(decoding, prefilling, n_tok, &chunks);
         }
+        // Only a prompt chunk alone in its step keeps its fold.
+        let fold = if decoding.is_empty() && chunks.len() == 1 {
+            fold
+        } else {
+            0
+        };
         Ok(Some(StepPlan {
+            stops: auto_stops,
             n_tok,
             verify,
             depths,
             chunks,
             cuts,
+            fold,
         }))
     }
 
@@ -10941,6 +13834,7 @@ impl Worker {
         let hidden = std::sync::Arc::new(out.hidden);
         // Or the same rows still on the device ([`ModelDrafter::step_device`]).
         let hidden_dev = out.hidden_dev;
+        let tail_error = out.tail_error;
         // A device argmax that is no token never comes back as one (#1266): steps read such rows
         // back for the host argmax; a split head's join has no row to read.
         let n_vocab = self.exec.model().hp.n_vocab as usize;
@@ -11050,6 +13944,13 @@ impl Worker {
                         &drafts.confidence,
                         o.accepted,
                     );
+                    draft_log(|| {
+                        format!(
+                            "W {} {} {n_tok} {step_ms:.3}",
+                            drafts.tokens.len(),
+                            o.accepted
+                        )
+                    });
                 }
                 for (j, &t) in o.appended.iter().enumerate() {
                     seq.n_past += 1;
@@ -11108,19 +14009,56 @@ impl Worker {
         }
         let mut joined = Vec::new();
         let mut ended = Vec::new();
+        // The step's logits rows so far, and the scores taken of them ([`prompt_lp`]).
+        let mut row_at = decoding
+            .iter()
+            .map(|_| if verify { n_tok } else { 1 })
+            .sum();
+        let scores = self.step_scores.take();
+        // Of `ended`: requests whose prompt scores found no memory.
+        let mut tail_failed = 0;
         // Preempted sequences that joined again (they sampled nothing).
         let mut rejoined = 0;
         for &(i, len) in &chunks {
             let seq = &mut prefilling[i];
             // Its rows of a scored prompt tail before the last one ([`prompt_lp`]).
             let end = seq.n_past + len;
+            let mut last = None;
             if let Some(p) = seq.active.prompt_logprobs {
                 let (first, n) = prompt_lp::scored_rows(p, len, end, seq.prompt.len());
+                let all = prompt_lp::rows(p, len, end, seq.prompt.len());
+                // A long tail's rows were scored as they were computed (#1468).
+                let mut read = scores.iter().flat_map(|s| s.from(row_at));
                 let scored: Vec<_> = (rows.by_ref().take(n))
                     .enumerate()
-                    .map(|(j, (_, row))| (first + j, row))
+                    .filter_map(|(j, (_, row))| {
+                        let read = read.next().flatten();
+                        let pos = first + j + 1;
+                        if row.is_empty() {
+                            read
+                        } else {
+                            Some(prompt_lp::score(&row, pos, seq.prompt[pos], p.top))
+                        }
+                    })
                     .collect();
-                seq.active.send_prompt_logprobs(&seq.prompt, &scored, p.top);
+                row_at += all;
+                // The row its first output token is sampled from: part of the tail too.
+                last = (all > n).then(|| rows.next()).flatten();
+                let no_last = last.as_ref().is_some_and(|(_, row)| row.is_empty());
+                // Not computed: this request ends with the error, the others go on.
+                if scored.len() < n || no_last {
+                    seq.n_past += len;
+                    let e = tail_error.clone();
+                    let e =
+                        e.unwrap_or_else(|| "the prompt's log probabilities are missing".into());
+                    seq.active.fail(&mut self.outbox, e);
+                    ended.push(i);
+                    tail_failed += 1;
+                    continue;
+                }
+                seq.active.send_prompt_logprobs(scored);
+            } else {
+                row_at += usize::from(end == seq.prompt.len());
             }
             seq.n_past += len;
             if let Some(&(at, kind)) = seq.saves.first()
@@ -11132,6 +14070,85 @@ impl Worker {
                         self.pool.decref(b);
                     }
                     copies.push((Pool::Seq, seq.slot, Pool::Saved, s.slot));
+                    // The cold tier snapshots block-aligned prompt saves too.
+                    // Spaced checkpoints are thinned on the way to the disk: the tier
+                    // keeps every anchor, the last four spaced points of the prompt, and one
+                    // per `state_stride` older points. A revive already walks back to the
+                    // deepest boundary with a state, so thinning costs re-prefill, never a
+                    // miss: the saved RAM and disk go to more conversations.
+                    // Only at the revive unit's multiples ([`conv_tier::revive_point`]): a
+                    // state anywhere else is never resumed from.
+                    if self.conv_live()
+                        && !(self.conv_det && seq.conv_shared)
+                        && seq.n_past.is_multiple_of(self.conv_unit())
+                    {
+                        let stride = self.conv.as_ref().expect("checked").cfg().state_stride;
+                        let step = self.prefix_interval.div_ceil(KV_BLOCK) * KV_BLOCK;
+                        let keep = kind != SaveKind::Spaced
+                            || stride == 0
+                            || step == 0
+                            || seq.prompt.len().saturating_sub(seq.n_past) <= 4 * step
+                            || seq.n_past % (stride * step) == 0;
+                        if keep {
+                            let salt = conv_tier::det_salt(self.conv_det, seq.cache_key().len());
+                            let chain =
+                                conv_tier::chain_of_salted(&salt, &seq.cache_key()[..seq.n_past]);
+                            self.conv_saves.push(ConvSave {
+                                slot: s.slot,
+                                id: s.id,
+                                chain,
+                                tokens: seq.n_past as u64,
+                            });
+                        }
+                    }
+                }
+            }
+            // Where one of a long prompt's last steps ends anyway: the prompt sent again with
+            // its end edited resumes there (#1434).
+            if self.radix.is_some()
+                && step_save_due(
+                    seq.n_past,
+                    seq.prompt.len(),
+                    seq.active.cached as usize,
+                    len,
+                    KV_BLOCK,
+                )
+                && let Some(s) =
+                    (self.saved).store(&seq.cache_key()[..seq.n_past], SaveKind::Step, None)
+            {
+                copies.push((Pool::Seq, seq.slot, Pool::Saved, s.slot));
+            }
+            // The cold tier's own revive points: the state at the end of this prompt step,
+            // when the step ends at a multiple of the revive unit and the prompt's rest fits
+            // in one more step as big as this one ([`conv_tier::snapshot_due`]; the last step
+            // or two of a prompt). They need no saved-state slot, so the tier revives with
+            // prefix caching off too, and they never cut a step: a cold run's steps stay its
+            // own. A state the tier already stores or has queued is not read off the GPUs
+            // again (a repeated prompt with restore off, or past the hydrate limit).
+            if self.conv_live()
+                && !self.stateless()
+                && seq.media().is_none()
+                && !(self.conv_det && seq.conv_shared)
+                && conv_tier::snapshot_due(
+                    seq.n_past,
+                    seq.prompt.len(),
+                    len,
+                    self.max_batch_tokens.min(self.prefill_chunk),
+                    self.conv_unit(),
+                )
+            {
+                let salt = conv_tier::det_salt(self.conv_det, seq.cache_key().len());
+                let chain = conv_tier::chain_of_salted(&salt, &seq.cache_key()[..seq.n_past]);
+                let known = self.conv.as_ref().is_some_and(|t| t.have_state(&chain));
+                if !known && !self.conv_saves.iter().any(|c| c.chain == chain) {
+                    let bytes = self.exec.conv_seq_state_snapshot(seq.slot);
+                    if let Some(tier) = &self.conv {
+                        tier.queue_state(conv_tier::StateJob {
+                            bytes,
+                            tokens: seq.n_past as u64,
+                            chain,
+                        });
+                    }
                 }
             }
             // A checkpoint of the ring inside the prompt's last part, where the next prompt of
@@ -11155,13 +14172,22 @@ impl Worker {
             if let Some(radix) = &mut self.radix {
                 radix.insert(&mut self.pool, seq.cache_key(), seq.table.blocks());
             }
+            // The prompt's last chains are the ones a deferred take-in can still be writing
+            // (`conv_dump_blocks`' `reserve`), and the walk simply stops a chain short, the
+            // way it stops at any chain the tier never kept.
+            let reserve = usize::from(seq.take_in.is_some()) * 2;
+            if !(self.conv_det && seq.conv_shared) {
+                let salt = conv_tier::det_salt(self.conv_det, seq.cache_key().len());
+                self.conv_dump_blocks(seq.cache_key(), seq.table.blocks(), reserve, &salt);
+            }
             // The ring at the end of the prompt, for the next turn of a chat (which resumes
             // there: the reply's reasoning is not in its prompt) once the reply has gone
             // past what the ring holds.
             if !self.ring_ckpts.is_empty() {
                 self.save_checkpoint(seq.ring, seq.n_past);
             }
-            let (t, mut row) = rows.next().expect("a logits row per finished prompt");
+            let row = last.or_else(|| rows.next());
+            let (t, mut row) = row.expect("a logits row per finished prompt");
             if seq.resuming {
                 // Read again after a preemption: `next` was sampled before it.
                 seq.resuming = false;
@@ -11201,7 +14227,8 @@ impl Worker {
         // One lock for the step's counters (the live status line's rates and the drafts').
         if let Ok(mut s) = self.stats.lock() {
             s.prompt_tokens += chunks.iter().map(|(_, len)| *len as u64).sum::<u64>();
-            s.generated_tokens += sampled + (joined.len() - rejoined) as u64 + ended.len() as u64;
+            s.generated_tokens +=
+                sampled + (joined.len() - rejoined) as u64 + (ended.len() - tail_failed) as u64;
             if verify {
                 s.spec.add(&step_spec);
             }
@@ -11235,6 +14262,11 @@ impl Worker {
                 d.set_context(span);
                 let ms = step_ms + commit_ms + sample_ms;
                 d.record_step(rows, ms);
+                // One sequence decoding in the whole batch (with groups in flight, of every
+                // group), as `--spec-block-window` picks its window.
+                if self.spec_config.block_window && batch == 1 {
+                    d.record_lone_step(rows, ms);
+                }
                 if self.spec_config.row_cost {
                     d.record_fill(rows, drafted, ms);
                 }
@@ -11243,6 +14275,9 @@ impl Worker {
             d.set_context(span);
             let ms = step_ms + sample_ms;
             d.record_step(rows, ms);
+            if self.spec_config.block_window && batch == 1 {
+                d.record_lone_step(rows, ms);
+            }
             if self.spec_config.row_cost {
                 d.record_decode_fill(rows, ms);
             }
@@ -11274,7 +14309,12 @@ impl Worker {
             // The depth policy's choice for every sequence that drafts now (one verify shape).
             // Decoding groups in flight over two machines (#560): no drafts ([`groups_drafts`]).
             let piped_remote = self.exec.has_remote() && self.exec.pipe_in_flight() > 0;
+            let warm = self.warm_pair(draft_batch);
             let chosen = self.depth.as_mut().map(|d| {
+                // `--verify-warmup`'s depth, every draft made whatever its chance.
+                if let Some((depth, _)) = warm {
+                    return (depth, 0.0, 0.0, None);
+                }
                 // One sequence's whole cycle at the depth chosen last ([`DepthModel::tick`]).
                 d.tick(Instant::now());
                 if crate::spec::adaptive::cost_model_gated(draft_batch, &self.spec_config)
@@ -11303,17 +14343,30 @@ impl Worker {
                     .collect();
                 // The next step reads about this step's span, and the prompts joining it.
                 d.set_context(draft_span);
+                // The two rules below replace the choice.
+                let fixed =
+                    self.spec_config.fixed_below_gate && draft_batch < self.spec_config.max_batch;
+                let window = self.spec_config.block_window
+                    && d.is_block()
+                    && draft_batch == 1
+                    && drafting.len() == 1;
+                let runs = |s: &&Seq<'_>| s.runs_depth(crate::spec::depth::FIRST_TIMED, max_ctx);
+                d.set_runs_choice(!fixed && !window && drafting.iter().all(runs));
                 let c = d.choose(&gains, k_max);
                 let p_min = self.spec_config.p_min;
+                // A model's fixed depth below the gate ([`nemochonk_mtp_fixed_below_gate`]):
+                // every drafting step below `--spec-max-batch` sequences drafts the ceiling, as
+                // `--spec-fixed` would (`AdaptiveState::select`'s rule). At or past it (only
+                // where the gate lets drafts through, e.g. `--spec-gate-cost-model off`) the
+                // cost model picks as before.
+                if fixed {
+                    return (k_max, p_min, p_min, None);
+                }
                 // `--spec-block-window`: one sequence drafts the whole block; the next step's
                 // plan verifies as much of it as its drafts' chances pay for
                 // ([`DepthModel::block_window`]). The policy still chooses, so its depth follows
                 // the measured steps for when several sequences decode again.
-                if self.spec_config.block_window
-                    && d.is_block()
-                    && draft_batch == 1
-                    && drafting.len() == 1
-                {
+                if window {
                     return (k_max, p_min, p_min, None);
                 }
                 (
@@ -11614,12 +14667,15 @@ impl Worker {
                             tracing::debug!(ms, seqs = batch.len(), "model drafts");
                             // A block drafter's pass, timed without a prompt's take-in. One that
                             // holds take-ins back runs no pass in a round that drafts nothing.
-                            let passed = !d.holds_take_ins() || batch.iter().any(|r| r.max > 0);
-                            if let (Some(depth), true) =
-                                (&mut self.depth, chunks.is_empty() && passed)
-                            {
+                            // Any other's round that drafts nothing only takes in (#1436).
+                            let passed = batch.iter().any(|r| r.max > 0);
+                            if let (Some(depth), true) = (&mut self.depth, chunks.is_empty()) {
                                 depth.set_context(draft_span);
-                                depth.record_passes(batch.len(), 1, ms);
+                                if passed {
+                                    depth.record_passes(batch.len(), 1, ms);
+                                } else if !d.holds_take_ins() {
+                                    depth.record_take_in(batch.len(), ms);
+                                }
                             }
                         }
                     }
@@ -11713,6 +14769,41 @@ impl Worker {
         }
         self.clock.lap(host_time::Phase::Finish, &mut at);
         let copied = self.exec.copy_states(&copies).map_err(|e| e.to_string());
+        // Block-aligned saved states the step just copied: snapshot and queue them.
+        if copied.is_ok() {
+            self.saved.settle();
+            for save in std::mem::take(&mut self.conv_saves) {
+                let ConvSave {
+                    slot,
+                    id,
+                    chain,
+                    tokens,
+                } = save;
+                // All of the step's copies ran: a slot booked twice holds the later state.
+                if !self.saved.holds(slot, id) {
+                    tracing::debug!(
+                        slot,
+                        tokens,
+                        "conv tier: a saved state's slot was taken again"
+                    );
+                    continue;
+                }
+                // Known to the tier already: no copy for `queue_state` to drop.
+                if self.conv.as_ref().is_some_and(|t| t.have_state(&chain)) {
+                    continue;
+                }
+                let bytes = self.exec.conv_state_snapshot(slot);
+                if let Some(tier) = &self.conv {
+                    tier.queue_state(conv_tier::StateJob {
+                        bytes,
+                        tokens,
+                        chain,
+                    });
+                }
+            }
+        } else {
+            self.conv_saves.clear();
+        }
         if self.state_digests && copied.is_ok() {
             for &(_, _, to, s) in &copies {
                 if to == Pool::Saved
@@ -11744,6 +14835,7 @@ impl Worker {
         // A short hash, never the API key or user itself.
         let share_key = sched.share_key.map(|k| k.to_string());
         tracing::info!(
+            id = seq.request,
             prompt_tokens = seq.active.prompt_tokens,
             cached_tokens = seq.active.cached,
             completion_tokens = seq.active.generated,
@@ -11780,6 +14872,8 @@ impl Worker {
 
 /// What [`Worker::plan_step`] decided for a step.
 struct StepPlan {
+    /// A request that arrives may end the step between two micro-chunks (`--pipeline-auto`).
+    stops: bool,
     /// Tokens each decoding sequence feeds: 1, or a verify step's `1 +` drafts and padding.
     n_tok: usize,
     verify: bool,
@@ -11789,6 +14883,9 @@ struct StepPlan {
     /// A lone prompt chunk's ends of the steps it stands for ([`Worker::anchor_cuts`]): offsets
     /// into the chunk, for [`Executor::set_prompt_cuts`].
     cuts: Vec<usize>,
+    /// A lone prompt chunk the fold made ([`grid::fold_at`]): the offset in it where its
+    /// folded last part starts, for [`Executor::set_prompt_fold`]; 0: no fold.
+    fold: usize,
 }
 
 /// The rows each decoding sequence feeds in a verify step whose longest draft is `longest`
@@ -11798,6 +14895,23 @@ struct StepPlan {
 /// depth or the longest draft if deeper. With `pad_longest` (`--spec-pad-longest`) the step
 /// pads only to its longest draft: fewer rows of attention, DeltaNet, dense and LM-head work
 /// when every draft stopped early, at the price of a verify graph per row count.
+/// The `--spec-max-rows` of a `--tp` rank on V100s (`volta_rank`) that was given none, with a
+/// block drafter of `block` drafts under the depth policy: one below the rows from which ggml
+/// runs the head as cuBLAS over an F16 copy ([`vram::head_pool_bytes`]), where `max_seqs`
+/// sequences' blocks reach them. The room for that copy (2.5 GiB for Muse Glimmer's head) was
+/// kept free on both GPUs, and put its sliding-window rings in host memory: an 8K-class prompt
+/// ran at 726 tok/s against 1,435 on the layer split, over 4 sequences.
+fn rank_max_rows(
+    volta_rank: bool,
+    block: Option<usize>,
+    spec: &crate::spec::SpecConfig,
+    max_seqs: usize,
+) -> Option<usize> {
+    let rows = max_seqs * (1 + spec.k.min(block?));
+    (volta_rank && !spec.fixed && !spec.max_rows_given && rows >= vram::CUBLAS_MIN_ROWS)
+        .then_some(vram::CUBLAS_MIN_ROWS - 1)
+}
+
 /// `--spec-max-rows` where it holds: the depth policy's (an MTP head or block drafter without a
 /// fixed depth, as `depth` in the loader), 0 (no cap) otherwise.
 fn depth_policy_max_rows(spec: &crate::spec::SpecConfig, drafting: &Drafting) -> usize {
@@ -12060,13 +15174,30 @@ impl<'t> Active<'t> {
     ) -> Self {
         let constraint = match (&job.grammar, &job.tool_grammar, chat_format.strict_tools()) {
             (Some(g), _, _) => Some(Constraint::format(g, masks)),
-            (None, Some(g), Some((open, _))) => Some(Constraint::tools(g, open, masks)),
+            (None, Some(g), Some((open, _))) => Some(Constraint::tools(
+                g,
+                open,
+                chat_format.tool_quirks().lenient,
+                masks,
+            )),
             _ => None,
         };
         let spec = stream::TextSpec {
             grammar: constraint.is_some(),
             reasoning: job.start.reasoning.map(|inside| {
-                chat_format.reasoning_parser(inside, job.grammar.is_none() && !job.tools.is_empty())
+                let tools: &[super::Tool] = if job.grammar.is_none() {
+                    &job.tools
+                } else {
+                    &[]
+                };
+                let parser = chat_format.reasoning_parser(inside, tools, call_undeclared);
+                // Trimmed content after reasoning the prompt left open: the engine's off, whose
+                // close starts with a newline.
+                if inside && job.start.trim_content {
+                    parser.with_first_newline_dropped()
+                } else {
+                    parser
+                }
             }),
             trim_content: job.start.trim_content,
             tools: (job.grammar.is_none() && (!job.tools.is_empty() || chat_format.framed()))
@@ -12195,15 +15326,9 @@ impl<'t> Active<'t> {
         }
     }
 
-    /// Sends the scores of the prompt tokens after positions `rows` (each with its row of
-    /// logits) that were not sent yet ([`prompt_lp::score`]).
-    fn send_prompt_logprobs(&mut self, prompt: &[u32], rows: &[(usize, Vec<f32>)], top: u32) {
-        let lps: Vec<_> = (rows.iter())
-            .filter(|(p, row)| {
-                *p >= self.prompt_sent && *p + 1 < self.prompt_tokens as usize && !row.is_empty()
-            })
-            .map(|(p, row)| prompt_lp::score(row, p + 1, prompt[p + 1], top))
-            .collect();
+    /// Sends the scores `lps` of prompt tokens (ascending) that were not sent yet.
+    fn send_prompt_logprobs(&mut self, mut lps: Vec<crate::engine::PromptTokenLogprob>) {
+        lps.retain(|l| l.pos as usize > self.prompt_sent && l.pos < self.prompt_tokens);
         if let Some(l) = lps.last() {
             self.prompt_sent = l.pos as usize;
             let _ = self.out.send(TokenEvent::PromptLogprobs(lps));
@@ -12241,7 +15366,13 @@ impl<'t> Active<'t> {
             return None;
         }
         let picked = matches!(out, StepRow::Picked(..));
-        // The thinking budget's close, in place of the model's token.
+        // The thinking budget's close, in place of the model's token; none while a tool call's
+        // grammar decides the token (a call opened inside the reasoning), whose tokens do not
+        // count either.
+        let constrained = self.constrained();
+        if let Some(b) = &mut self.budget {
+            b.pause(constrained);
+        }
         let forced = self.budget.as_ref().and_then(|b| b.forced());
         let (token, raw) = match (out, forced) {
             (StepRow::Logits(logits), Some(t)) => (t, self.logprobs.map(|_| logits.to_vec())),
@@ -12306,15 +15437,21 @@ impl<'t> Active<'t> {
         }
         self.generated += 1;
         self.first_token.get_or_insert_with(Instant::now);
+        let constrained = self.constrained();
         if let Some(b) = &mut self.budget {
             b.accept(token);
+            // The pause follows the call from the token that opens or closes it, so the next
+            // step's drafts are cut at the right limit (`cut_at_budget`, before the next
+            // `advance`): drafts past it would reach the sampler's penalties and be dropped.
+            b.pause(constrained);
         }
         if let Some(r) = &mut self.reasoning_stop {
             r.accept(token);
         }
 
-        // Stop strings are not checked until `min_tokens` tokens exist.
-        let checking = self.generated >= self.min_tokens;
+        // Stop strings are not checked until `min_tokens` tokens exist, nor on the thinking
+        // budget's close: its `\n\n` is the engine's text, not the model's.
+        let checking = self.generated >= self.min_tokens && forced.is_none();
         if let Some(stop) = self.text.token(outbox, token, raw, checking) {
             self.finish(outbox, FinishReason::StopSequence, Some(stop));
             return None;

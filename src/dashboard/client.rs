@@ -23,6 +23,10 @@ const STATS_SILENCE: Duration = Duration::from_secs(10);
 pub struct Options {
     /// The server's base URL (`http://host:port`).
     pub url: String,
+    /// The server's admin key (`--admin-key`, #1406), sent as `Authorization: Bearer`.
+    pub admin_key: Option<String>,
+    /// The API key, sent instead when there is no admin key: a server without `--admin-key`
+    /// answers local callers with its API key.
     pub api_key: Option<String>,
     /// Accept a self-signed (any) TLS certificate.
     pub insecure: bool,
@@ -96,10 +100,24 @@ fn request(c: &reqwest::Client, opts: &Options, path: &str) -> reqwest::RequestB
     let mut r = c
         .get(format!("{}{path}", base_url(&opts.url)))
         .header("accept", "text/event-stream");
-    if let Some(k) = &opts.api_key {
+    if let Some(k) = opts.admin_key.as_ref().or(opts.api_key.as_ref()) {
         r = r.bearer_auth(k);
     }
     r
+}
+
+/// The line `legion top` shows for a refused stream: the status, what to pass, and the
+/// server's own message (it names `--admin-key` on a 403).
+pub fn refusal(status: u16, server_message: Option<&str>) -> String {
+    let hint = match status {
+        401 => "the server wants an admin key (--admin-key or LEGION_ADMIN_KEY)",
+        403 => "not allowed: the stats and logs need the server's admin key",
+        _ => "",
+    };
+    match server_message.map(str::trim).filter(|m| !m.is_empty()) {
+        Some(m) => format!("HTTP {status}: {hint} ({m})"),
+        None => format!("HTTP {status}: {hint}"),
+    }
 }
 
 /// Why a connection failed, short.
@@ -130,8 +148,12 @@ async fn open(
         .await
         .map_err(|e| describe(&e))?;
     let status = resp.status();
-    if status == reqwest::StatusCode::UNAUTHORIZED {
-        return Err("HTTP 401: the server wants an API key (--api-key or LEGION_API_KEY)".into());
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        // `{"error": {"message": ...}}`.
+        let bytes = resp.bytes().await.unwrap_or_default();
+        let body: Option<serde_json::Value> = serde_json::from_slice(&bytes).ok();
+        let msg = body.as_ref().and_then(|v| v["error"]["message"].as_str());
+        return Err(refusal(status.as_u16(), msg));
     }
     if status == reqwest::StatusCode::NOT_FOUND {
         return Err("HTTP 404: the server has no /v1/stats (an older Legion?)".into());

@@ -685,3 +685,31 @@ fn a_table_is_home_only_when_every_expert_names_a_slot() {
     assert!(!names_slots(&[0, -1], 4));
     assert!(names_slots(&[], 0));
 }
+
+/// #1414: a gateless layer's partial lend keeps the up and down tensors' slots. Its stand-in
+/// gate (four bytes a slot) fits in one granule, which the lend unmaps whole, so it keeps no
+/// slot of its own; nothing copies into or out of its slots, so it no longer cuts the layer's
+/// keep to zero.
+#[test]
+fn a_stand_in_gate_does_not_cut_a_partial_lend() {
+    use crate::residency::policy::{GATE_KIND, holds_kind, kept_slots, layer_kept};
+    let gran = 2usize << 20;
+    let (slots, keep, expert) = (200usize, 120usize, 1_179_648usize);
+    let kept = |bytes: usize| {
+        let vram = (slots * bytes).next_multiple_of(gran);
+        let first = vram - slots * bytes;
+        let split = (first + keep * bytes) / gran * gran;
+        kept_slots(first, split, bytes, 0, slots)
+    };
+    let per_kind: [usize; 3] =
+        std::array::from_fn(|k| kept(if k == GATE_KIND { 4 } else { expert }));
+    assert_eq!(per_kind, [120, 0, 120]);
+    // A real gate of four bytes a slot keeps nothing either way; a stand-in does not count.
+    assert_eq!(layer_kept(per_kind, false), 0);
+    assert_eq!(layer_kept(per_kind, true), 120);
+    assert_eq!(layer_kept([118, 0, 120], true), 118);
+    // No copy touches a stand-in's slots; every kind of a gated layer is copied.
+    assert!(!holds_kind(true, GATE_KIND));
+    assert!(holds_kind(true, 0) && holds_kind(true, 2));
+    assert!((0..3).all(|k| holds_kind(false, k)));
+}

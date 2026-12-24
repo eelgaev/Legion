@@ -61,7 +61,8 @@ fn run_all(
     f: impl for<'a> Fn(&'a Context, &[Tensor<'a>]) -> Tensor<'a>,
 ) -> (Vec<f32>, Vec<Vec<f32>>) {
     let mut backend = backend();
-    let ctx = Context::new(32, 16);
+    // Room for the chunked indexer tests' graphs (#1410: six chunks, two layers, ~70 nodes).
+    let ctx = Context::new(512, 512);
     let ts: Vec<Tensor<'_>> = inputs
         .iter()
         .map(|(ne, d)| {
@@ -74,7 +75,7 @@ fn run_all(
         })
         .collect();
     let out = f(&ctx, &ts).as_output();
-    let mut graph = ctx.new_graph(32);
+    let mut graph = ctx.new_graph(512);
     graph.expand(out);
     // Inputs an op leaves out get memory too.
     for &t in &ts {
@@ -362,7 +363,7 @@ fn index_scores_are_relu_dots_over_visible_groups() {
                 (&[1], Data::I32(vec![0])),
             ],
             |ctx, t| {
-                let m = masked.then_some(t[5]);
+                let m = masked.then_some((t[5], 1));
                 index_scores(
                     ctx,
                     t[0],
@@ -420,10 +421,157 @@ fn cand_mask_keeps_the_best_blocks_and_the_newest() {
         ],
         |ctx, t| cand_mask(ctx, t[0], t[1], 1, 2, 2),
     );
-    // The newest block (8, 9) pinned, then the best other: block 1 (5.0).
-    let kept: Vec<usize> = (0..nc).filter(|&j| got[j] == 0.0).collect();
-    assert_eq!(kept, [2, 3, 8, 9]);
+    // An entry per block: the newest block (positions 8, 9) pinned, then the best other:
+    // block 1 (5.0).
+    assert_eq!(got.len(), nc / 2);
+    let kept: Vec<usize> = (0..nc / 2).filter(|&b| got[b] == 0.0).collect();
+    assert_eq!(kept, [1, 4]);
     assert!(got.iter().all(|&v| v == 0.0 || v == f32::NEG_INFINITY));
+}
+
+/// Two sequences of `N_TOK` queries each, ratio 1, over a cache of 128 cells per sequence: the
+/// inputs of [`chunks_pick_as_the_whole_group`].
+const N_TOK: usize = 12;
+
+fn select_inputs() -> Vec<(&'static [i64], Data)> {
+    let (di, ih, cells, koff) = (4usize, 2usize, 256usize, 3usize);
+    let row = koff + di;
+    let ng = 2 * N_TOK;
+    // Sequence 0 in blocks 1, 0; sequence 1 in blocks 3, 2: positions 40.. and 90.. of each.
+    let pos: Vec<i32> = (0..N_TOK as i32)
+        .map(|t| 40 + 3 * t)
+        .chain((0..N_TOK as i32).map(|t| 90 + 2 * t))
+        .collect();
+    let leak = |v: Vec<i64>| -> &'static [i64] { Vec::leak(v) };
+    vec![
+        (
+            leak(vec![di as i64, ih as i64, ng as i64]),
+            Data::F32(noise(di * ih * ng, 50)),
+        ),
+        (
+            leak(vec![ih as i64, ng as i64]),
+            Data::F32(noise(ih * ng, 51)),
+        ),
+        (
+            leak(vec![row as i64, cells as i64]),
+            Data::F16(noise(row * cells, 52)),
+        ),
+        (leak(vec![2, 2]), Data::I32(vec![1, 0, 3, 2])),
+        (leak(vec![ng as i64]), Data::I32(pos)),
+        (leak(vec![1]), Data::I32(vec![0])),
+    ]
+}
+
+/// [`index_select`] over the inputs of [`select_inputs`] in `chunks`: the candidate source
+/// (blocks of 4, 3 kept), then a masked layer reading its chunk masks; its picks (`masked`) or
+/// the candidate source's, or the candidate masks joined (`cands`).
+fn select_in<'a>(
+    ctx: &'a Context,
+    t: &[Tensor<'a>],
+    chunks: &[ScoreChunk],
+    what: &str,
+) -> Tensor<'a> {
+    let x = IndexIn {
+        iq: t[0],
+        w: t[1],
+        kcache: t[2],
+        table: t[3],
+        pos: t[4],
+        ratio: 1,
+        koff: 3,
+        nc: 128,
+        after: t[5],
+    };
+    let first = index_select(ctx, chunks, x, None, Some((4, 3)), 5);
+    match what {
+        "cands" => crate::model::glm5next::ops::join_cols(ctx, &first.cands),
+        "first" => first.sel,
+        _ => index_select(ctx, chunks, x, Some((&first.cands[..], 4)), None, 5).sel,
+    }
+}
+
+#[test]
+fn chunks_pick_as_the_whole_group() {
+    let whole = [ScoreChunk {
+        t0: 0,
+        len: 2 * N_TOK,
+        s0: 0,
+        ns: 2,
+        n_tok: N_TOK,
+    }];
+    // Each sequence whole, and parts of each (5 + 5 + 2 queries): #1410's chunks.
+    let seqs: Vec<ScoreChunk> = (0..2)
+        .map(|s| ScoreChunk {
+            t0: s * N_TOK,
+            len: N_TOK,
+            s0: s,
+            ns: 1,
+            n_tok: N_TOK,
+        })
+        .collect();
+    let parts: Vec<ScoreChunk> = (0..2)
+        .flat_map(|s| {
+            [(0, 5), (5, 5), (10, 2)].map(|(o, len)| ScoreChunk {
+                t0: s * N_TOK + o,
+                len,
+                s0: s,
+                ns: 1,
+                n_tok: len,
+            })
+        })
+        .collect();
+    for what in ["cands", "first", "masked"] {
+        let want = run(&select_inputs(), |ctx, t| select_in(ctx, t, &whole, what));
+        // Something to compare: picks found, masks of both kinds.
+        assert!(want.iter().any(|&v| v >= 0.0), "{what}");
+        for chunks in [&seqs, &parts] {
+            let got = run(&select_inputs(), |ctx, t| select_in(ctx, t, chunks, what));
+            assert_eq!(
+                got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "{what}, {} chunks",
+                chunks.len()
+            );
+        }
+    }
+}
+
+#[test]
+fn a_block_mask_adds_as_the_mask_spread_over_its_positions() {
+    let (nc, ng, mb) = (128usize, 2 * N_TOK, 4usize);
+    let block: Vec<f32> = (0..nc / mb * ng)
+        .map(|i| if i % 3 == 0 { f32::NEG_INFINITY } else { 0.0 })
+        .collect();
+    let spread: Vec<f32> = (0..nc * ng)
+        .map(|i| block[i / nc * (nc / mb) + i % nc / mb])
+        .collect();
+    let scores = |mask: Vec<f32>, mb: usize| {
+        let mut inputs = select_inputs();
+        let ne: &'static [i64] = Vec::leak(vec![(nc / mb) as i64, ng as i64]);
+        inputs.push((ne, Data::F32(mask)));
+        run(&inputs, move |ctx, t| {
+            index_scores(
+                ctx,
+                t[0],
+                t[1],
+                t[2],
+                t[3],
+                t[4],
+                Some((t[6], mb)),
+                N_TOK as i64,
+                1,
+                3,
+                nc as i64,
+                t[5],
+            )
+        })
+    };
+    let (a, b) = (scores(block.clone(), mb), scores(spread, 1));
+    assert!(a.iter().any(|v| v.is_finite()) && a.iter().any(|v| v.is_infinite()));
+    assert_eq!(
+        a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        b.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -659,6 +807,8 @@ fn cuda_ops_match_the_formulas() {
     pool_softmax_gates_each_channel();
     index_scores_are_relu_dots_over_visible_groups();
     cand_mask_keeps_the_best_blocks_and_the_newest();
+    chunks_pick_as_the_whole_group();
+    a_block_mask_adds_as_the_mask_spread_over_its_positions();
     topk_takes_the_best_finite_in_order();
     attn_softmaxes_window_and_selected_with_a_sink();
     attn_reads_the_window_through_a_ring();
@@ -817,7 +967,7 @@ fn cuda_ops_match_the_cpu_at_real_sizes() {
                 (&[1], Data::I32(vec![0])),
             ],
             |ctx, t| {
-                let m = masked.then_some(t[5]);
+                let m = masked.then_some((t[5], 1));
                 index_scores(
                     ctx,
                     t[0],

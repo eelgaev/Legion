@@ -314,6 +314,40 @@ pub(super) fn commit<'a>(
     node(ctx, MODE_STATE, [1, 1, 1, 1], [q, k, v, g, beta, state])
 }
 
+/// [`rows`] and [`commit`] in one pass (#1414): ggml's `gated_delta_net(q, k, v, g, beta, state,
+/// 1)`'s token rows (the returned node, F32 `[S * H, n_tokens * n_seqs]`), and its final states
+/// written over `state` in place (each read before it is written, by the same thread), so no copy
+/// moves them from ggml's output tail into the slots. ggml's bits for both.
+pub(crate) fn rows_in_place<'a>(
+    ctx: &'a Context,
+    q: Tensor<'a>,
+    k: Tensor<'a>,
+    v: Tensor<'a>,
+    g: Tensor<'a>,
+    beta: Tensor<'a>,
+    state: Tensor<'a>,
+) -> Tensor<'a> {
+    let [_, h, nt, ns] = v.ne();
+    node(
+        ctx,
+        MODE_ROWS | MODE_STATE,
+        [S * h, nt * ns, 1, 1],
+        [q, k, v, g, beta, state],
+    )
+}
+
+/// Whether [`rows_in_place`] takes the step: [`fits`] with an F32 state.
+pub(crate) fn rows_in_place_fits(
+    q: Tensor<'_>,
+    k: Tensor<'_>,
+    v: Tensor<'_>,
+    g: Tensor<'_>,
+    beta: Tensor<'_>,
+    state: Tensor<'_>,
+) -> bool {
+    state.ty() == types::F32 && fits(q, k, v, g, beta, state)
+}
+
 /// [`commit`] of every sequence at once, each over its own number of tokens: sequence `s`
 /// advances by its first `keep[s]` tokens of `q`, `k`, `v`, `g`, `beta` (`keep`: I32
 /// `[n_seqs]`, a graph input; 0 leaves the state alone; `v.ne()[2]` is only the most there

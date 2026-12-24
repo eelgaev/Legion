@@ -55,6 +55,9 @@ The full machine setup (RHEL 8, kernel, driver, NVLink) is in [ac922.md](ac922.m
   ggml sets `CMAKE_CXX_STANDARD 17` with cmake's default GNU extensions, so nothing extra is
   needed, but do not force `CMAKE_CXX_EXTENSIONS=OFF`.
 - `GGML_NATIVE=ON` (default) enables the POWER9 flags for the build machine.
+- CI (`power9 ppc64le CUDA12.4 ci`) builds this on IBM's POWER10 GitHub runner with every compiler
+  pinned to POWER9 and fails on any POWER10-only instruction in the binary; see
+  `.github/workflows/ppc64le.yml` and `.github/ci/`.
 - The machine has two NUMA nodes; GPUs 0-1 are attached to node 0 and GPUs 2-3 to node 8.
   This matters at run time (pin threads and memory next to the GPUs in use), not at build time.
 

@@ -42,6 +42,26 @@ const REPORT_EVERY: u64 = 512;
 /// The expert tensors of a MoE layer, in the order [`TieredLayer::weight`] takes.
 pub const KINDS: [&str; 3] = ["ffn_up_exps", "ffn_gate_exps", "ffn_down_exps"];
 
+/// The name of a gateless cache's stand-in gate ([`ResidencyConfig::gateless`]).
+const GATE_STUB: &str = "ffn_gate_stub";
+
+/// `--nvfp4-fused` ([`set_nvfp4_fused`]).
+static NVFP4_FUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets [`nvfp4_fused`] (`legion serve --nvfp4-fused`); off by default.
+pub fn set_nvfp4_fused(on: bool) {
+    NVFP4_FUSED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `--nvfp4-fused` (phase-4 P2): the tiered branch hands a scaled (NVFP4) stack to Legion's
+/// fused expert op instead of the `mul_mat_id` products, reading each kind's per-expert scalar
+/// inside the epilogue. The pool the op reads is allocated only with this flag: an off lane's
+/// VRAM plan, slot counts and bytes stay exactly today's, and the `mul_mat_id` shape stays
+/// reachable beside it as the A/B control.
+pub fn nvfp4_fused() -> bool {
+    NVFP4_FUSED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Where one MoE layer's tiered tensors and tables go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LayerPlace {
@@ -150,6 +170,12 @@ impl Device {
         self.ctx.tensor("expert_stage_table").expect("stage table")
     }
 
+    /// Whole experts' halves per layer ([`Layer::whole_map`]), `[2 * n_expert, rows]` I32
+    /// ([`ResidencyConfig::whole_prompts`]).
+    fn whole_table(&self) -> Option<Tensor<'_>> {
+        self.ctx.tensor("expert_whole_map")
+    }
+
     fn log(&self) -> Tensor<'_> {
         self.ctx.tensor("expert_log").expect("log")
     }
@@ -186,6 +212,11 @@ struct Layer {
     /// after the kind, read by the remapped ids beside the tiered weights. `None` for stacks
     /// without per-expert scales ([`Self::scaled`]).
     scale_pool: [Option<Context>; 3],
+    /// The fused expert op's scalar pool: the three kinds' rows in one F32
+    /// `[n_slots | n_expert, 3]` tensor, so the op's node can carry the whole stack in its
+    /// nine sources (phase-4 P2). Filled beside [`Self::upload_scale`]; `None` for unscaled
+    /// stacks and for every scaled stack on a lane without [`nvfp4_fused`].
+    scale_fused: Option<Context>,
     /// The checkpoint's scale values per kind: the pool's tail rows, and the slot rows' source
     /// at every [`Self::upload_scale`]. `None` for unscaled stacks.
     scale_tail: Option<[Vec<f32>; 3]>,
@@ -220,6 +251,9 @@ struct Layer {
     /// (the slots' VRAM is two allocations, the rest of it is lent: [`super::cuda::unback_tail`]).
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))] // read by the CUDA lend paths only
     keep: Option<usize>,
+    /// Its gate kind is a gateless layer's stand-in ([`super::policy::holds_kind`]): no copy
+    /// reads or writes its slots, which a lend that keeps the others' leaves unmapped.
+    stub_gate: bool,
     /// Its host part is the bounded host tier's ([`super::host_tier`]): RAM slots and staging
     /// places, not every expert's bytes.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))] // read by the CUDA lend paths only
@@ -252,6 +286,16 @@ struct Layer {
     stage_all: bool,
     /// [`ResidencyConfig::ep_predict`]: the owned experts its previous logged pass chose.
     prev_chosen: Vec<u32>,
+    /// In a lend for whole experts ([`super::whole`]): the experts this rank computes (empty
+    /// otherwise), where both halves of each are in the staged tensors
+    /// ([`super::whole::WholePlan::map`]), and per kind the address of the other rank's half of
+    /// expert 0. The other rank's halves are staged after `stage_miss`'s.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))] // read by the CUDA lend paths only
+    whole_own: std::ops::Range<u32>,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))] // read by the CUDA lend paths only
+    whole_map: Vec<i32>,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))] // read by the CUDA lend paths only
+    whole_from: [usize; 3],
 }
 
 /// Counts entry `l`'s logged pass (`mine`, its looked-up ids) on CUDA device `gpu` against
@@ -465,6 +509,14 @@ impl Layer {
         self.scale_pool[k].as_ref().and_then(|c| c.tensor(KINDS[k]))
     }
 
+    /// The fused op's scalar pool: the same rows as [`Self::scale`]'s three, stacked in kind
+    /// order in one node source (phase-4 P2). `None` unless [`nvfp4_fused`] armed this lane.
+    fn scale_fused(&self) -> Option<Tensor<'_>> {
+        self.scale_fused
+            .as_ref()
+            .and_then(|c| c.tensor("ffn_scales_fused"))
+    }
+
     /// Whether this layer's experts are NVFP4 with a scale pool: its products must take the
     /// scale of the remapped ids, not the bare `mul_mat_id` an unscaled stack runs.
     fn scaled(&self) -> bool {
@@ -480,6 +532,7 @@ impl Layer {
         };
         let n_slots = self.slots.n_slots();
         let table = self.slots.table();
+        let mut fused = Vec::new();
         for k in 0..3 {
             let Some(pool) = self.scale(k) else {
                 continue;
@@ -493,6 +546,18 @@ impl Layer {
                 }
             }
             pool.set_f32(&row);
+            if self.scale_fused.is_some() {
+                fused.extend_from_slice(&row);
+            }
+        }
+        // The fused op reads one tensor: the three rows stacked in kind order (column-major
+        // `[n, 3]`), moved with the pools so a step's ids, weights and scalars stay together.
+        if let Some(t) = self
+            .scale_fused
+            .as_ref()
+            .and_then(|c| c.tensor("ffn_scales_fused"))
+        {
+            t.set_f32(&fused);
         }
     }
 
@@ -565,7 +630,7 @@ impl Layer {
     fn repack_copies(&self, moves: &[(u32, u32)]) -> Vec<(usize, usize, usize)> {
         let runs = move_runs(moves, self.slots.n_slots() as u32);
         let mut out = Vec::with_capacity(3 * runs.len());
-        for k in 0..3 {
+        for k in (0..3).filter(|&k| self.holds(k)) {
             for &(s, from, len) in &runs {
                 let n = len as usize * self.expert_bytes[k];
                 out.push((self.addr(k, s as usize), self.addr(k, from as usize), n));
@@ -608,9 +673,16 @@ impl Layer {
                     }
                 }
             }
+            // Whole experts: the other rank's halves of this rank's experts, one run.
+            let theirs = self.whole_own.len();
+            let after = self.stage_first + self.stage_miss.len();
+            let src = self.whole_from[k] + self.whole_own.start as usize * b;
+            for off in (0..theirs * b).step_by(STAGE_PIECE) {
+                let n = STAGE_PIECE.min(theirs * b - off);
+                parts.tail[k].push((staged + after * b + off, src + off, n));
+            }
             if let Some(pad) = pad {
-                let end = self.stage_first + self.stage_miss.len();
-                parts.tail[k].push((staged + end * b, 0, pad));
+                parts.tail[k].push((staged + (after + theirs) * b, 0, pad));
             }
         }
         let ends = groups
@@ -837,9 +909,10 @@ impl Layer {
     /// first packed id is the first whole expert past every kind's kept slots. Returns the
     /// staging buffer bytes per kind it needs (one expert more for the matmuls' reads past
     /// the last row); `whole`: what a lend that keeps no slot needs, if more (every expert it
-    /// stages packed, [`whole_takes_staging`]).
+    /// stages packed, [`whole_takes_staging`]). `pair`: a lend for whole experts, this rank and
+    /// where the other one's halves are ([`super::whole::plan`]).
     #[cfg(feature = "cuda")]
-    fn pack(&mut self, whole: bool) -> [usize; 3] {
+    fn pack(&mut self, whole: bool, pair: Option<(usize, [usize; 3])>) -> [usize; 3] {
         if self.scaled() {
             // A scaled layer stages direct: its buffer mirrors the tiered id space, so the
             // scale pool needs no second view (see `--nvfp4-stage`).
@@ -878,6 +951,21 @@ impl Layer {
                 .count()
         } else {
             self.stage_miss.len()
+        };
+        let staged = match pair {
+            Some((rank, from)) => {
+                let n = self.stage_ids.len();
+                let own = super::whole::own_range(rank, n);
+                let p =
+                    super::whole::plan(&self.slots.table(), n_slots, self.stage_first, &own, rank);
+                self.stage_miss = p.miss;
+                self.whole_map = p.map;
+                self.whole_own = own;
+                self.whole_from = from;
+                // Every lend's buffers the same size: all of the rank's experts, both halves.
+                staged.max(2 * self.whole_own.len())
+            }
+            None => staged,
         };
         let n_ids = self.stage_first + staged + 1;
         std::array::from_fn(|k| {
@@ -970,6 +1058,12 @@ impl Layer {
     }
 
     /// Address of slot `s` (`s >= n_slots`: expert `s - n_slots`) of kind `k`.
+    /// Whether kind `k`'s slots hold bytes anything reads: not a stand-in gate's
+    /// ([`Self::stub_gate`]), which no copy touches.
+    fn holds(&self, k: usize) -> bool {
+        super::policy::holds_kind(self.stub_gate, k)
+    }
+
     fn addr(&self, k: usize, s: usize) -> usize {
         // SAFETY: reading the data pointer of a live tensor.
         let base = unsafe { (*self.tensor(k).raw()).data as usize };
@@ -1210,6 +1304,16 @@ pub struct ExpertResidency {
     /// buffer in place of every expert's host bytes. Last: dropped after the tiered ranges
     /// that map its memory.
     host: Option<std::sync::Arc<super::host_tier::HostTier>>,
+    /// Whole experts in long prompts ([`super::whole`]): this rank and where the other one's
+    /// halves are ([`Self::set_whole`]).
+    whole_peer: Option<(usize, super::whole::HalfStacks)>,
+    /// The current lend stages whole experts; its steps stage once both ranks' lends do
+    /// ([`Self::whole_agreed`]) and read every expert in place until then.
+    whole_lend: bool,
+    whole_on: bool,
+    /// A gateless cache's stand-in gate ([`ResidencyConfig::gateless`]), in a host arena the
+    /// gate kinds' tiered ranges map. Last, as [`Self::host`].
+    gate_stub: Option<Context>,
 }
 
 /// The host time of one after-step by part (`expert cache after-step us`, logged at debug
@@ -1276,6 +1380,8 @@ pub struct TieredLayer<'a> {
     short_lend: bool,
     /// [`Self::home`].
     home: bool,
+    /// [`Self::staged_whole`].
+    whole: bool,
     /// The bounded host tier and this layer in it ([`ExpertResidency::host_tier`]).
     host: Option<(&'a super::host_tier::HostTier, usize)>,
 }
@@ -1325,6 +1431,13 @@ impl<'a> TieredLayer<'a> {
     /// read with the remapped ids. `None` for unscaled stacks ([`Self::scaled`]).
     pub fn scale(&self, k: usize) -> Option<Tensor<'a>> {
         self.layer.scale(k)
+    }
+
+    /// The fused expert op's scalar pool (phase-4 P2): [`Self::scale`]'s three rows in one
+    /// source. `None` for unscaled stacks, and for scaled stacks on a lane without
+    /// `--nvfp4-fused`.
+    pub fn scale_fused(&self) -> Option<Tensor<'a>> {
+        self.layer.scale_fused()
     }
 
     /// Whether this layer's experts are NVFP4 with a scale pool.
@@ -1539,7 +1652,7 @@ impl<'a> TieredLayer<'a> {
 
     /// Whether a step of `n` tokens stages this layer with packed staging ids.
     fn packs(&self, n: i64) -> bool {
-        self.stages(n) && !self.layer.stage_ids.is_empty()
+        self.stages(n) && !self.layer.stage_ids.is_empty() && !self.whole
     }
 
     /// The routed experts' outputs `down(silu(gate x) * up x)` (`[n_embd, n_used, n]`) from
@@ -1618,6 +1731,50 @@ impl<'a> TieredLayer<'a> {
         }
         #[cfg(not(feature = "cuda"))]
         None
+    }
+
+    /// Logs (or tallies) a step's routing as [`Self::remap`] does, for a step whose products take
+    /// the router's own choices.
+    pub fn log_routes(
+        &self,
+        ctx: &'a Context,
+        graph: &std::cell::RefCell<crate::ggml::Graph<'a>>,
+        selected: Tensor<'a>,
+        n: i64,
+    ) {
+        let ids = self.remap(ctx, graph, selected, n);
+        if n as usize <= LOG_TOKENS {
+            graph.borrow_mut().expand(ids);
+        }
+    }
+
+    /// [`Self::staged_routed`] in a lend for whole experts ([`super::whole`]): `f(x, [up, down],
+    /// map)` over the staged tensors, `map` (I32 `[2, n_expert]`) naming both halves of every
+    /// expert this rank computes. Its sum is this rank's part of the layer's. `None` in any other
+    /// lend, or when the step does not stage: every such step computes its half of every expert.
+    /// The routing is logged (or tallied) as in those steps.
+    pub fn staged_whole(
+        &self,
+        ctx: &'a Context,
+        graph: &std::cell::RefCell<crate::ggml::Graph<'a>>,
+        x: Tensor<'a>,
+        selected: Tensor<'a>,
+        n: i64,
+        f: impl FnOnce(Tensor<'a>, [Tensor<'a>; 2], Tensor<'a>) -> Tensor<'a>,
+    ) -> Option<Tensor<'a>> {
+        if !self.whole || !self.stages(n) {
+            return None;
+        }
+        self.log_routes(ctx, graph, selected, n);
+        let t = self.dev.whole_table().expect("allocated with the mode");
+        let row = 2 * self.n_expert * t.nb()[0];
+        let map = ctx.view_2d(
+            t,
+            [2, self.n_expert as i64],
+            2 * t.nb()[0],
+            self.layer.row * row,
+        );
+        self.staged_routed(ctx, graph, x, None, n, |x, w| f(x, [w[0], w[2]], map))
     }
 
     /// [`Self::staged`] for the fused expert op with split waits
@@ -1730,15 +1887,44 @@ impl ExpertResidency {
         budget: impl Fn(Option<usize>) -> u64,
         cfg: &ResidencyConfig,
     ) -> Result<Self, String> {
+        // Gateless stacks ([`ResidencyConfig::gateless`]): one F32 `[1, 1, n_expert]` stand-in
+        // in the host arena of the first such layer's up tensor takes every such layer's gate
+        // kind, so each layer keeps the three kinds the slots, copies, staging and lends are
+        // built on (four bytes per slot; no graph reads it). Kept by the residency: the tiered
+        // ranges map its arena piece ([`Self::gate_stub`]).
+        let gate_stub: Option<Context> = cfg
+            .gateless
+            .then(|| {
+                (0..n_layers).find_map(|il| {
+                    let up = find(&format!("blk.{il}.{}.weight", KINDS[0]))?;
+                    find(&format!("blk.{il}.{}.weight", KINDS[2]))?;
+                    let buft = super::buft_of(up)?;
+                    let ctx = Context::new(1, 0);
+                    ctx.new_tensor(types::F32, &[1, 1, n_expert as i64])
+                        .named(GATE_STUB);
+                    ctx.alloc_tensors(buft).ok()?;
+                    ctx.tensor(GATE_STUB)?.set_f32(&vec![0.0; n_expert]);
+                    Some(ctx)
+                })
+            })
+            .flatten();
+        let stub = gate_stub.as_ref().and_then(|c| c.tensor(GATE_STUB));
         // Which layers, on which device, with how many bytes per expert.
-        let mut found: Vec<Option<(LayerPlace, [Tensor<'w>; 3])>> = Vec::new();
+        let mut found: Vec<Option<(LayerPlace, [Tensor<'_>; 3])>> = Vec::new();
         for il in 0..n_layers {
-            let ts: Option<Vec<Tensor<'w>>> = KINDS
+            let ts: Option<Vec<Tensor<'_>>> = KINDS
                 .iter()
-                .map(|k| find(&format!("blk.{il}.{k}.weight")))
+                .enumerate()
+                .map(
+                    |(k, kind)| match (k, find(&format!("blk.{il}.{kind}.weight"))) {
+                        (1, None) => stub,
+                        (_, Some(t)) => Some(t),
+                        (_, None) => None,
+                    },
+                )
                 .collect();
             // With the bounded host tier (#37) a layer's host tensor is its RAM slots.
-            let whole = |t: &Tensor<'w>| {
+            let whole = |t: &Tensor<'_>| {
                 t.ne()[2] == n_expert as i64 || super::host_tier::HostTier::of(*t).is_some()
             };
             let entry = match (place(il), ts) {
@@ -1747,6 +1933,14 @@ impl ExpertResidency {
             };
             found.push(entry);
         }
+        // Per layer: its gate kind is the stand-in ([`super::policy::holds_kind`]).
+        let stub_gate: Vec<bool> = found
+            .iter()
+            .map(|e| {
+                e.as_ref()
+                    .is_some_and(|(_, ts)| stub.is_some_and(|s| s.raw() == ts[1].raw()))
+            })
+            .collect();
         // The NVFP4 per-expert scales: with `--nvfp4-cache`
         // ([`ResidencyConfig::nvfp4_cache`]), a cached
         // stack also gets its scale pool: one F32 `[n_slots | n_expert]` row set per kind, the
@@ -1835,7 +2029,7 @@ impl ExpertResidency {
                 None => {
                     devices.push(Device {
                         place: *p,
-                        ctx: Context::new(7, 0),
+                        ctx: Context::new(8, 0),
                         rows: 0,
                         fetch_at: [0; 3],
                         #[cfg(feature = "cuda")]
@@ -2051,6 +2245,7 @@ impl ExpertResidency {
                                     crate::ggml::mapped_tail_padding(ts[k].ty(), ts[k].ne()[0])
                                 }),
                                 staged: stages(il),
+                                stub_gate: stub_gate[il],
                             }
                         })
                         .collect();
@@ -2067,7 +2262,9 @@ impl ExpertResidency {
                         .unwrap_or(n_expert);
                     // #37: a longer prompt's whole lend takes the kept staging
                     // ([`ExpertResidency::lend_for`]): its buffers hold every expert.
-                    let whole = whole_takes_staging(cfg.stage_reuse, cfg.lend_spread_upto);
+                    // Whole experts' buffers hold both halves of a rank's experts in any lend.
+                    let whole = cfg.whole_prompts
+                        || whole_takes_staging(cfg.stage_reuse, cfg.lend_spread_upto);
                     let (keep, by_bytes) =
                         auto_keep_carved(&layers, n_staged, cfg.ring, need, cfg.stage_reuse, whole);
                     let bytes_of = |keep: &[usize]| -> u64 {
@@ -2198,6 +2395,29 @@ impl ExpertResidency {
                     scale_pool = [None, None, None];
                 }
             }
+            // The fused op's pool, with the same shape rule as the per-kind ones and the same
+            // re-plan path. Only ever allocated under `nvfp4_fused()`: bytes this lane would
+            // otherwise hand to expert slots must not move with the flag off.
+            let mut scale_fused: Option<Context> = None;
+            if scales[il].is_some() && no_vram.is_none() && nvfp4_fused() {
+                let c = Context::new(1, 0);
+                c.new_tensor(types::F32, &[(n_slots + n_expert) as i64, 3])
+                    .named("ffn_scales_fused");
+                match c.alloc_tensors(p.buft) {
+                    Ok(_) => scale_fused = Some(c),
+                    Err(e) if n_slots > 0 && failures[d] < MAX_FIT_TRIES => {
+                        no_vram = Some(format!("fused scale pool: {e}"));
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "the fused NVFP4 scale pool of layer {il} found no memory: {e}"
+                        ));
+                    }
+                }
+                if no_vram.is_some() {
+                    scale_fused = None;
+                }
+            }
             if let Some(msg) = no_vram {
                 // Every slot of the device given back, then what others took since the plan:
                 // the free VRAM the plan saw less what is free now.
@@ -2247,18 +2467,17 @@ impl ExpertResidency {
                 il = (0..n_layers).find(|&j| dev_of[j] == d).unwrap_or(il);
                 continue;
             }
-            // The slots wholly before every kind's tail, the matmuls' reads past them included.
+            // The slots wholly before every kind's tail, the matmuls' reads past them included
+            // (not a stand-in gate's: nothing reads or writes its slots).
             #[cfg(feature = "cuda")]
             let keep = keep_of[il].map(|_| {
-                (0..3)
-                    .map(|k| {
-                        let t = tensors[k].tensor(KINDS[k]).expect("tiered tensor");
-                        let (at, split) = super::cuda::tiered_split(t).unwrap_or((0, 0));
-                        let over = crate::ggml::mapped_tail_padding(t.ty(), t.ne()[0]);
-                        super::policy::kept_slots(at, split, ts[k].nb()[2], over, n_slots)
-                    })
-                    .min()
-                    .unwrap_or(0)
+                let per_kind = std::array::from_fn(|k| {
+                    let t = tensors[k].tensor(KINDS[k]).expect("tiered tensor");
+                    let (at, split) = super::cuda::tiered_split(t).unwrap_or((0, 0));
+                    let over = crate::ggml::mapped_tail_padding(t.ty(), t.ne()[0]);
+                    super::policy::kept_slots(at, split, ts[k].nb()[2], over, n_slots)
+                });
+                super::policy::layer_kept(per_kind, stub_gate[il])
             });
             #[cfg(not(feature = "cuda"))]
             let keep = None;
@@ -2285,6 +2504,7 @@ impl ExpertResidency {
             // the checkpoint's scalars to pool.
             let scale_tail = scales[il].clone();
             if let Some(tail) = scale_tail.as_ref() {
+                let mut fused = Vec::new();
                 for (k, pool) in scale_pool.iter().enumerate() {
                     let Some(pool) = pool.as_ref().and_then(|c| c.tensor(KINDS[k])) else {
                         continue;
@@ -2298,6 +2518,15 @@ impl ExpertResidency {
                         }
                     }
                     pool.set_f32(&row);
+                    if scale_fused.is_some() {
+                        fused.extend_from_slice(&row);
+                    }
+                }
+                if let Some(t) = scale_fused
+                    .as_ref()
+                    .and_then(|c| c.tensor("ffn_scales_fused"))
+                {
+                    t.set_f32(&fused);
                 }
             }
             layers[il] = Some(Layer {
@@ -2306,6 +2535,7 @@ impl ExpertResidency {
                 slots,
                 tensors,
                 scale_pool,
+                scale_fused,
                 scale_tail,
                 expert_bytes: [ts[0].nb()[2], ts[1].nb()[2], ts[2].nb()[2]],
                 counts: vec![0; n_expert],
@@ -2321,6 +2551,7 @@ impl ExpertResidency {
                 backed: true,
                 dirty: true,
                 keep,
+                stub_gate: stub_gate[il],
                 tier: in_tier,
                 tail_lent: false,
                 lean_prev: Vec::new(),
@@ -2336,6 +2567,9 @@ impl ExpertResidency {
                     cfg.ep_stage_all,
                 ),
                 prev_chosen: Vec::new(),
+                whole_own: 0..0,
+                whole_map: Vec::new(),
+                whole_from: [0; 3],
             });
             il += 1;
         }
@@ -2378,6 +2612,11 @@ impl ExpertResidency {
             dev.ctx
                 .new_tensor(types::I32, &[n_expert as i64, r])
                 .named("expert_stage_table");
+            if cfg.whole_prompts {
+                dev.ctx
+                    .new_tensor(types::I32, &[2 * n_expert as i64, r])
+                    .named("expert_whole_map");
+            }
             dev.ctx
                 .new_tensor(types::I32, &[(n_used * LOG_TOKENS) as i64 * r])
                 .named("expert_log");
@@ -2543,11 +2782,17 @@ impl ExpertResidency {
             ep_stage_all: cfg.ep_stage_all,
             shrunk,
             host,
+            whole_peer: None,
+            whole_lend: false,
+            whole_on: false,
+            gate_stub: None,
         };
         #[cfg(feature = "cuda")]
         if super::cpu_share::threshold(cfg.cpu_share.share) > 0 {
             me.share = share_setup(cfg, &me, &found)?;
         }
+        drop(found);
+        me.gate_stub = gate_stub;
         // The first fill: every ready slot gets its expert's bytes.
         for il in 0..n_layers {
             let Some(l) = &me.layers[il] else { continue };
@@ -2877,6 +3122,7 @@ impl ExpertResidency {
             route_gate: self.route_gate,
             short_lend: self.short_lend && self.lent.is_some(),
             home: l.home && self.lent.is_none(),
+            whole: self.whole_on,
             host: self.host.as_deref().filter(|_| l.tier).map(|h| (h, il)),
         })
     }
@@ -2965,7 +3211,7 @@ impl ExpertResidency {
     fn copy_expert(&mut self, il: usize, dst: u32, src: usize) -> Result<(), String> {
         let l = self.layers[il].as_ref().expect("tiered layer");
         let dev = &mut self.devices[l.dev];
-        for k in 0..3 {
+        for k in (0..3).filter(|&k| l.holds(k)) {
             let (to, from, n) = (l.addr(k, dst as usize), l.addr(k, src), l.expert_bytes[k]);
             match dev.place.cuda {
                 #[cfg(feature = "cuda")]
@@ -3078,7 +3324,8 @@ impl ExpertResidency {
     #[cfg(feature = "cuda")]
     fn audit_lend_tables(&self, tag: &str) -> Result<(), String> {
         let level = self.lend_audit;
-        if level == 0 {
+        // Whole experts' steps read no id of the tables it checks ([`Layer::whole_map`]).
+        if level == 0 || self.whole_lend {
             return Ok(());
         }
         let mut first_hit: Option<String> = None;
@@ -3092,7 +3339,8 @@ impl ExpertResidency {
             let Some(l) = l else { continue };
             let table = l.slots.table();
             let n_slots = l.slots.n_slots();
-            for k in 0..3 {
+            // A stand-in gate's slots are never read: its unmapped ones are no hit.
+            for k in (0..3).filter(|&k| l.holds(k)) {
                 let stride = l.expert_bytes[k];
                 // Every range a pass of this kind can read, with the slot bytes it leaves
                 // unmapped: `range` is the tiered one, `view` the staged tensor a staged pass
@@ -3534,6 +3782,8 @@ impl ExpertResidency {
         let devices = &self.devices;
         #[cfg(feature = "cuda")]
         let stage_from = self.stage_from();
+        // Whole experts' steps log the cache's own ids ([`TieredLayer::staged_whole`]).
+        let whole_on = self.whole_on;
         #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
         let staged = |l: &Layer| -> bool {
             #[cfg(feature = "cuda")]
@@ -3639,7 +3889,7 @@ impl ExpertResidency {
                 {
                     let mine = &ids[(l.row - lo) * stride..][..per];
                     let unpacked;
-                    let mine = if staged(l) && !l.stage_ids.is_empty() {
+                    let mine = if staged(l) && !l.stage_ids.is_empty() && !whole_on {
                         unpacked = l.unpack(mine);
                         &unpacked[..]
                     } else {
@@ -4078,6 +4328,8 @@ impl ExpertResidency {
         for s in swaps {
             let l = self.layers[s.layer].as_ref().expect("tiered layer");
             let src = l.slots.n_slots() + s.new as usize;
+            // Three pieces a swap (the queue groups them so): the CPU share is off for gateless
+            // layers, so no stand-in gate's slots are paced.
             for k in 0..3 {
                 pieces.push((
                     l.addr(k, s.slot as usize),
@@ -4259,6 +4511,88 @@ impl ExpertResidency {
         }
     }
 
+    /// Where this rank's halves of the routed experts are, for the other rank of the pair on CUDA
+    /// device `peer`, which may read them from now on ([`super::whole`]).
+    #[cfg(feature = "cuda")]
+    pub fn half_stacks(&self, peer: usize) -> Result<super::whole::HalfStacks, String> {
+        let mut out = super::whole::HalfStacks::new();
+        for (il, l) in self.layers.iter().enumerate() {
+            let Some(l) = l else { continue };
+            let mut half = super::whole::HalfLayer {
+                bytes: l.expert_bytes,
+                ..Default::default()
+            };
+            for k in 0..KINDS.len() {
+                super::cuda::share_host_part(l.tensor(k), peer)?;
+                half.at[k] = l.addr(k, l.slots.n_slots());
+            }
+            out.insert(il, half);
+        }
+        Ok(out)
+    }
+
+    /// Long prompts compute whole experts from now on ([`super::whole`]): this is rank `rank` of a
+    /// pair, `peer` where the other rank's halves are. An error: this cache cannot stage them.
+    pub fn set_whole(&mut self, rank: usize, peer: super::whole::HalfStacks) -> Result<(), String> {
+        let no = if !self.can_lend() {
+            Some("prompts that borrow the expert cache (--experts cache, --prefill-staging)")
+        } else if self.host.is_some() {
+            Some("every expert in host memory (not the bounded host expert tier)")
+        } else if self.stage_pieces > 0 {
+            Some("--prefill-stage-pieces 0")
+        } else if self.route_gate > 0 {
+            Some("staging without a routing gate")
+        } else if self.fetch != Fetch::InPlace {
+            Some("experts read in place")
+        } else if self.scaled {
+            Some("experts without per-expert scales")
+        } else if self.devices.iter().any(|d| d.whole_table().is_none()) {
+            Some("the cache made for it")
+        } else {
+            None
+        };
+        if let Some(what) = no {
+            return Err(format!("whole experts in prompts need {what}"));
+        }
+        for (il, l) in self.layers.iter().enumerate() {
+            let Some(l) = l else { continue };
+            if peer.get(&il).is_none_or(|p| p.bytes != l.expert_bytes) {
+                return Err(format!(
+                    "whole experts in prompts: layer {il}'s halves differ between the ranks"
+                ));
+            }
+        }
+        self.whole_peer = Some((rank, peer));
+        Ok(())
+    }
+
+    /// Whether the current lend stages whole experts, which its steps use once
+    /// [`Self::whole_agreed`].
+    pub fn whole_lend(&self) -> bool {
+        self.whole_lend && self.lent.is_some()
+    }
+
+    /// Both ranks' caches are lent for whole experts: their steps compute them from now on, until
+    /// the restore. An error: this rank's is not. The ranks must agree, or their sums would add
+    /// halves of some experts to wholes of others.
+    pub fn whole_agreed(&mut self) -> Result<(), String> {
+        #[cfg(feature = "cuda")]
+        let staged = self.devices.iter().all(|d| d.stage().is_some());
+        #[cfg(not(feature = "cuda"))]
+        let staged = false;
+        if !self.whole_lend() || !staged {
+            return Err("whole experts in prompts: this rank's expert cache is not lent".into());
+        }
+        self.whole_on = true;
+        Ok(())
+    }
+
+    /// The other rank's cache is not lent for whole experts: this one's steps compute its halves
+    /// too, as before [`Self::whole_agreed`].
+    pub fn whole_refused(&mut self) {
+        self.whole_on = false;
+    }
+
     /// Whether the slots are lent out now.
     pub fn is_lent(&self) -> bool {
         self.lent.is_some()
@@ -4292,6 +4626,11 @@ impl ExpertResidency {
     /// the same outputs. [`Self::lend_rest`] lends the rest when more VRAM is needed.
     pub fn set_lean_lend(&mut self, on: bool) {
         self.lean_next = on;
+    }
+
+    /// Whether the next lend is lean ([`Self::set_lean_lend`]).
+    pub fn lean_lend(&self) -> bool {
+        self.lean_next
     }
 
     /// Makes the next [`Self::lend_for`] wait for a restore's refill that is still under way
@@ -4379,7 +4718,11 @@ impl ExpertResidency {
     /// The fewest tokens a pass stages: [`ResidencyConfig::stage_min_tokens`], or in a short
     /// prompt's lend [`short_stage_min`] if fewer. Steps of fewer tokens never stage.
     pub fn stage_from(&self) -> i64 {
-        if self.short_lend && self.lent.is_some() {
+        if self.whole_lend && !self.whole_on {
+            // The staged copies are this rank's experts only, which the other rank's steps do
+            // not match (yet): every step reads its halves in place.
+            i64::MAX
+        } else if self.short_lend && self.lent.is_some() {
             self.stage_min.min(short_stage_min())
         } else {
             self.stage_min
@@ -4456,7 +4799,8 @@ impl ExpertResidency {
     /// re-packed ([`ResidencyConfig::lend_repack`]) only for a prompt of at least that many.
     pub fn lend_for(&mut self, tokens: usize, longest: usize) -> Result<(), String> {
         #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
-        let repack_kept = self.lend_repack > 0 && longest >= self.lend_repack;
+        let repack_kept =
+            self.lend_repack > 0 && longest >= self.lend_repack && self.whole_peer.is_none();
         // #1369: [`Self::set_lean_lend`] holds for this lend only.
         #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
         let lean = std::mem::take(&mut self.lean_next);
@@ -4465,6 +4809,8 @@ impl ExpertResidency {
         if self.lent.is_some() || !self.can_lend() {
             return Ok(());
         }
+        self.whole_lend = self.whole_peer.is_some();
+        self.whole_on = false;
         let t0 = std::time::Instant::now();
         // Swaps whose reads ran in the background (#37 round 45): copied now, so the syncs
         // below take them in as any swap's.
@@ -4595,7 +4941,9 @@ impl ExpertResidency {
             // experts into buffers sized for all of them ([`whole_takes_staging`]): a whole
             // lend then takes the kept staging made of the slot tails as it is (with its
             // ranges, the heads they map unmapped), instead of making its own.
-            let grow = keeps && whole_takes_staging(self.stage_reuse, self.lend_spread_upto);
+            // Whole experts too: every lend packs, into buffers of one size.
+            let grow = self.whole_lend
+                || keeps && whole_takes_staging(self.stage_reuse, self.lend_spread_upto);
             let adopt = grow && kept == 0;
             // `lend_repack` (#778): per device, the copies that re-pack its layers' kept slots,
             // and how many experts came from host memory and from VRAM.
@@ -4654,11 +5002,20 @@ impl ExpertResidency {
                 // A scaled layer packs nothing (its staged copies mirror the tiered id
                 // space), but its buffers still take the every-expert size `size_staging`
                 // gives them: the direct copies fill all of it.
+                let pair = match &self.whole_peer {
+                    Some((rank, peer)) => {
+                        let from = peer
+                            .get(&il)
+                            .ok_or("whole experts: a layer without halves")?;
+                        Some((*rank, from.at))
+                    }
+                    None => None,
+                };
                 let need = if l.scaled() {
-                    l.pack(grow);
+                    l.pack(grow, None);
                     l.expert_bytes.map(|e| (self.n_expert + 1) * e)
                 } else {
-                    l.pack(grow)
+                    l.pack(grow, pair)
                 };
                 if grow {
                     packed_rows[l.dev].push((l.row, need));
@@ -4671,6 +5028,11 @@ impl ExpertResidency {
                 self.devices[l.dev]
                     .stage_table()
                     .set_i32_at(l.row * self.n_expert, &l.stage_ids);
+                if pair.is_some()
+                    && let Some(t) = self.devices[l.dev].whole_table()
+                {
+                    t.set_i32_at(l.row * 2 * self.n_expert, &l.whole_map);
+                }
             }
             // The bounded host tier: the experts the slots gave up are in the checkpoint only.
             if let Some(h) = &self.host {
@@ -5020,6 +5382,10 @@ impl ExpertResidency {
         free_first: impl FnOnce() + Send + 'static,
         leave: &[(usize, u64)],
     ) -> Result<(), String> {
+        if was_lent {
+            self.whole_lend = false;
+            self.whole_on = false;
+        }
         // The long prompt's routing, before the slots are refilled by it.
         self.learn_tally(&|_| true);
         #[cfg(feature = "cuda")]
@@ -5100,6 +5466,8 @@ impl ExpertResidency {
                     .flat_map(|l| {
                         l.stage_ids.clear();
                         l.stage_miss.clear();
+                        l.whole_map.clear();
+                        l.whole_own = 0..0;
                         std::mem::take(&mut l.staged)
                     })
                     .collect();
@@ -5186,7 +5554,7 @@ impl ExpertResidency {
                 let n_slots = l.slots.n_slots();
                 let mut copies = Vec::with_capacity(3 * fills.len());
                 for &(slot, e) in &fills {
-                    for k in 0..3 {
+                    for k in (0..3).filter(|&k| l.holds(k)) {
                         if lean_kept[k] && prev.get(slot as usize) == Some(&Some(e)) {
                             in_place += 1;
                             continue;
@@ -5489,7 +5857,7 @@ impl ExpertResidency {
                         now.push((s, e));
                         continue;
                     };
-                    for k in 0..3 {
+                    for k in (0..3).filter(|&k| l.holds(k)) {
                         let (to, from) = (l.addr(k, s as usize), l.addr(k, n_slots + r));
                         job.0.push((to, from, l.expert_bytes[k]));
                     }
@@ -6707,7 +7075,7 @@ impl LendWork<'_> {
             // Kept ranges whose head changed, and ranges made.
             let (mut reheaded, mut made) = (0usize, 0usize);
             for (_, mode, l) in layers.iter_mut().filter(|(stages, _, _)| *stages) {
-                let n_ids = l.stage_first + l.stage_miss.len().max(1);
+                let n_ids = l.stage_first + (l.stage_miss.len() + l.whole_own.len()).max(1);
                 let packed = !l.stage_ids.is_empty();
                 for (k, kind) in KINDS.iter().enumerate() {
                     // A kept layer's range maps its slots again: cached experts read them.

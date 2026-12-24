@@ -35,6 +35,8 @@ fn experts(ty: u32, k: usize, rows: usize, n_expert: usize, seed: u64) -> Vec<u8
     let block = match ty {
         types::IQ2_XXS => Some(66),
         types::IQ2_S => Some(82),
+        types::IQ1_S => Some(50),
+        types::IQ2_XS => Some(74),
         _ => None,
     };
     if let Some(bytes) = block {
@@ -291,6 +293,51 @@ const CASES: &[Case] = &[
         ty: types::IQ4_XS,
         k: 2048,
         rows: 4096,
+        shared_x: false,
+    },
+    // DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS (#1408): gate/up 5120 -> 2304, down 2304 -> 5120, the
+    // down rows 2-byte aligned (IQ2_XS 666 bytes, IQ2_XXS 594, IQ3_XXS 882).
+    Case {
+        name: "gate/up IQ1_S",
+        ty: types::IQ1_S,
+        k: 5120,
+        rows: 2304,
+        shared_x: true,
+    },
+    Case {
+        name: "down IQ2_XS",
+        ty: types::IQ2_XS,
+        k: 2304,
+        rows: 5120,
+        shared_x: false,
+    },
+    Case {
+        name: "down IQ2_XXS 2304",
+        ty: types::IQ2_XXS,
+        k: 2304,
+        rows: 5120,
+        shared_x: false,
+    },
+    Case {
+        name: "down IQ3_XXS 2304",
+        ty: types::IQ3_XXS,
+        k: 2304,
+        rows: 5120,
+        shared_x: false,
+    },
+    // Its DSpark drafter's MXFP4 experts: 17-byte blocks, rows of 2720 and 1224 bytes.
+    Case {
+        name: "gate/up MXFP4",
+        ty: types::MXFP4,
+        k: 5120,
+        rows: 2304,
+        shared_x: true,
+    },
+    Case {
+        name: "down MXFP4",
+        ty: types::MXFP4,
+        k: 2304,
+        rows: 5120,
         shared_x: false,
     },
 ];
@@ -878,5 +925,104 @@ fn prefetch_is_bitwise_tiles() {
             }
         }
         drop(tc);
+    }
+}
+
+/// DeepSeek-V4.1-Flash's serving path under tensor parallelism over machines (#1408): IQ1_S
+/// gate/up and IQ2_XS down at its shapes, the SwiGLU clamped ([`expert_mv::glu_share_clamped`]),
+/// then the down op ([`expert_mv::mul_mat_id_share`]) over two ranks' shares of the experts.
+/// Each pair's rows are the whole stack's (`glu_tiered_clamped` and `mul_mat_id`) on the rank
+/// that holds its expert, bit for bit, and 0 on the other; and the clamp bites. VRAM and
+/// pinned host memory (pageable reads take too long for the test's time limit).
+#[test]
+#[ignore = "needs a CUDA GPU that can read host memory"]
+fn ds41_shares_clamped_match_the_whole_stack() {
+    let mut gpu = backend_by_name("CUDA0").unwrap();
+    let (k, n_ff, n_expert, n_used, n_tok) = (5120usize, 2304usize, 8usize, 3usize, 4usize);
+    let (gq, uq) = (
+        experts(types::IQ1_S, k, n_ff, n_expert, 3),
+        experts(types::IQ1_S, k, n_ff, n_expert, 5),
+    );
+    let dq = experts(types::IQ2_XS, n_ff, k, n_expert, 7);
+    let mut rng = Rng(11);
+    let x: Vec<f32> = (0..k * n_tok).map(|_| rng.f32() * 4.0).collect();
+    // Every token picks experts of both halves; token 3 only the first half's.
+    let idv = [7i32, 0, 4, 1, 5, 2, 6, 3, 0, 2, 1, 3];
+    let limit = 0.25f32;
+    let half = n_expert / 2;
+    let placements = placements();
+    for (where_, buft) in &placements[..2] {
+        // Experts `which` (contiguous) as their own stack; `share` false: the whole stack
+        // through the plain ops.
+        let mut run = |which: std::ops::Range<usize>, share: bool, limit: f32| {
+            let n = which.len();
+            let slice = |q: &[u8]| {
+                q[which.start * q.len() / n_expert..which.end * q.len() / n_expert].to_vec()
+            };
+            let weights = Context::new(3, 0);
+            let g = weights.new_tensor(types::IQ1_S, &[k as i64, n_ff as i64, n as i64]);
+            let u = weights.new_tensor(types::IQ1_S, &[k as i64, n_ff as i64, n as i64]);
+            let d = weights.new_tensor(types::IQ2_XS, &[n_ff as i64, k as i64, n as i64]);
+            weights.alloc_tensors(*buft).unwrap();
+            g.set_bytes(&slice(&gq));
+            u.set_bytes(&slice(&uq));
+            d.set_bytes(&slice(&dq));
+            let ctx = Context::new(16, 64);
+            let xt = ctx.new_tensor(types::F32, &[k as i64, 1, n_tok as i64]);
+            let it = ctx.new_tensor(types::I32, &[n_used as i64, n_tok as i64]);
+            ctx.alloc_tensors(gpu.buffer_type()).unwrap();
+            xt.set_f32(&x);
+            it.set_i32(&idv);
+            let (act, out) = if share {
+                let s = expert_mv::Share {
+                    first: which.start,
+                    map: None,
+                };
+                let act = expert_mv::glu_share_clamped(&ctx, g, u, xt, it, s, limit);
+                (act, expert_mv::mul_mat_id_share(&ctx, d, act, it, s))
+            } else {
+                let act = expert_mv::glu_tiered_clamped(&ctx, g, u, xt, it, 0, limit);
+                (act, expert_mv::mul_mat_id(&ctx, d, act, it))
+            };
+            let mut graph = ctx.new_graph(64);
+            graph.expand(out);
+            ctx.alloc_graph(&graph, ComputeAllocator::new(gpu.buffer_type()))
+                .unwrap();
+            gpu.compute(&graph).unwrap();
+            (act.to_f32(), out.to_f32())
+        };
+        let (whole_act, whole) = run(0..n_expert, false, limit);
+        let (free_act, _) = run(0..n_expert, false, 0.0);
+        assert!(whole.iter().all(|v| v.is_finite()), "{where_}: non-finite");
+        assert!(
+            whole_act.iter().zip(&free_act).any(|(a, b)| a != b),
+            "{where_}: the clamp changes nothing"
+        );
+        // |silu(min(g, limit))| is at most silu(limit) or silu's minimum (-0.2785, at -1.28),
+        // |clamp(u)| at most `limit`.
+        let bound = (limit / (1.0 + (-limit).exp())).max(0.2785) * limit;
+        assert!(
+            whole_act.iter().all(|v| v.abs() <= bound + 1e-6),
+            "{where_}: a SwiGLU row past the clamp"
+        );
+        let a = run(0..half, true, limit).1;
+        let b = run(half..n_expert, true, limit).1;
+        for (pair, &e) in idv.iter().enumerate() {
+            let rows = |v: &[f32]| v[pair * k..][..k].to_vec();
+            let (own, other) = if (e as usize) < half {
+                (&a, &b)
+            } else {
+                (&b, &a)
+            };
+            assert!(
+                rows(&whole).iter().any(|&v| v != 0.0),
+                "{where_} pair {pair}"
+            );
+            assert_eq!(rows(own), rows(&whole), "{where_} pair {pair} (expert {e})");
+            assert!(
+                rows(other).iter().all(|&v| v == 0.0),
+                "{where_} pair {pair}: the other rank's expert not skipped"
+            );
+        }
     }
 }

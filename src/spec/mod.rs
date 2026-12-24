@@ -85,6 +85,7 @@ pub mod dflash;
 pub mod draft;
 pub mod draft_vocab;
 pub mod dspark;
+pub mod dspark_ds41;
 pub mod eagle3;
 pub mod mtp_ngram;
 pub mod ngram;
@@ -374,13 +375,13 @@ pub enum DraftWeights {
     /// The checkpoint's weights as stored.
     #[default]
     Model,
-    /// Q8_0 copies of a Hugging Face checkpoint's 16- and 32-bit matrices, made at load (the
-    /// backbone, `fc` and DFlash 2's selector projection; norms, convolution kernels,
-    /// embeddings and head as stored). A GGUF drafter is read as stored.
+    /// Q8_0 copies of the drafter's 16- and 32-bit matrices, made at load (the backbone, `fc`
+    /// and DFlash 2's selector projection; norms, convolution kernels, embeddings and head as
+    /// stored).
     #[value(name = "q8_0")]
     Q8_0,
-    /// 4-bit copies of the same matrices, made at load: Q4_K (Q4_0 for rows not a multiple of
-    /// 256 wide).
+    /// 4-bit copies of the same matrices of a Hugging Face checkpoint, made at load: Q4_K (Q4_0
+    /// for rows not a multiple of 256 wide). A GGUF drafter is read as stored.
     #[value(name = "q4")]
     Q4,
 }
@@ -403,6 +404,19 @@ pub enum DraftLmHead {
     Q4,
 }
 
+/// What a DFlash drafter reads at the target's layers when those carry several residual streams
+/// (`--spec-draft-taps`; qwen4exp targets).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum DraftTaps {
+    /// By the drafter's checkpoint ([`dflash::Config::taps`]).
+    #[default]
+    Auto,
+    /// [`dflash::Taps::NextBlock`].
+    NextBlock,
+    /// [`dflash::Taps::StreamMean`].
+    StreamMean,
+}
+
 /// `--spec-max-batch` when neither given nor set by the model's default.
 pub const DEFAULT_MAX_BATCH: usize = 8;
 
@@ -414,6 +428,10 @@ pub struct SpecConfig {
     pub k: usize,
     /// Disable load and acceptance adaptation (`--spec-fixed`).
     pub fixed: bool,
+    /// Drafters whose depth follows acceptance ([`adaptive::adaptive_k`]): draft `k` every step
+    /// below `max_batch` decoding sequences, and as without it from there on (the gate). No
+    /// flag: a model's default (`lm::default_dspark_fixed_k`, #1408).
+    pub fixed_below_gate: bool,
     /// Disable drafts at this many decoding sequences (`--spec-max-batch`).
     pub max_batch: usize,
     /// Whether `--spec-max-batch` was given (the engine may otherwise pick the model's
@@ -459,6 +477,8 @@ pub struct SpecConfig {
     /// sequence's token and its drafts); the policy's depth is lowered at large batches to stay
     /// within it ([`adaptive::rows_depth_cap`], `--spec-max-rows`; 0: no cap).
     pub max_rows: usize,
+    /// Whether `--spec-max-rows` was given (0 too): the engine's default for it does not apply.
+    pub max_rows_given: bool,
     /// Minimum acceptance probability of the last draft (`--spec-p-floor`).
     pub p_floor: f32,
     /// Drafter weights (`--spec-draft`).
@@ -482,6 +502,8 @@ pub struct SpecConfig {
     /// DFlash and the MTP heads: the output head rows they draft with, as stored or as a 4-bit
     /// copy (`--spec-draft-lm-head`).
     pub draft_lm_head: DraftLmHead,
+    /// DFlash on a qwen4exp target: what the drafter reads at its layers (`--spec-draft-taps`).
+    pub draft_taps: DraftTaps,
     /// DFlash 2: one flash attention per drafter layer over every sequence of a draft pass
     /// (`--spec-draft-batched-attn`).
     pub draft_batched_attn: bool,
@@ -516,6 +538,7 @@ impl std::fmt::Debug for SpecConfig {
             .field("max_batch", &self.max_batch)
             .field("max_batch_given", &self.max_batch_given)
             .field("gate_cost_model", &self.gate_cost_model)
+            .field("fixed_below_gate", &self.fixed_below_gate)
             .field("gate_cost_model_given", &self.gate_cost_model_given)
             .field("gate_until", &self.gate_until)
             .field("gate_queued", &self.gate_queued)
@@ -526,6 +549,7 @@ impl std::fmt::Debug for SpecConfig {
             .field("fast_climb", &self.fast_climb)
             .field("block_window", &self.block_window)
             .field("max_rows", &self.max_rows)
+            .field("max_rows_given", &self.max_rows_given)
             .field("p_floor", &self.p_floor)
             .field("draft", &self.draft)
             .field("token_drafter", &self.token_drafter.is_some())
@@ -536,6 +560,7 @@ impl std::fmt::Debug for SpecConfig {
             .field("draft_window", &self.draft_window)
             .field("draft_weights", &self.draft_weights)
             .field("draft_lm_head", &self.draft_lm_head)
+            .field("draft_taps", &self.draft_taps)
             .field("draft_batched_attn", &self.draft_batched_attn)
             .field("draft_hold_take_ins", &self.draft_hold_take_ins)
             .field("draft_one_pass", &self.draft_one_pass)

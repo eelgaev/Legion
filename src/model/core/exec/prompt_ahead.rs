@@ -15,6 +15,9 @@
 //! the graph evicted is the one the next step would have evicted and its buffer is reused as it
 //! would have been. Only when the graph is built changes, not the kernels or the bits.
 //!
+//! Over several stages each round builds every stage's next micro-chunk the same way while the
+//! round computes ([`Executor::build_round_ahead`], #1467).
+//!
 //! Not on meta backends (one shared buffer per kind), not while the expert cache is lent or
 //! big prompt steps keep one prompt graph (one kept mixed graph, [`keeps_two`]), not under a
 //! compute budget (`set_compute_budget`), not for steps with state captures, images or other
@@ -23,7 +26,9 @@
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use super::{Executor, Group, GroupShape, KV_BLOCK, Logits, SeqInput, batch_shape, with_kv};
+use super::{
+    Executor, Group, GroupShape, KV_BLOCK, Logits, SeqInput, batch_shape, with_kv, with_steer,
+};
 
 #[cfg(test)]
 mod tests;
@@ -47,6 +52,8 @@ pub fn enabled() -> bool {
 pub struct PromptNext {
     pub tokens: usize,
     pub logits: Logits,
+    /// Where the fold took its last part in ([`Executor::set_prompt_fold`]); 0: no fold.
+    pub fold_at: usize,
 }
 
 /// Whether a stage keeps room for a graph built ahead: two kept mixed graphs at least (the
@@ -138,6 +145,7 @@ impl Executor {
         next: Option<PromptNext>,
     ) -> Option<Vec<GroupShape>> {
         let next = next?;
+        let fold_at = next.fold_at;
         // Kept prompt graphs with the running one set aside: one fewer (`build_prompt_ahead`).
         // Not under a compute budget either: it would count the kept buffers without the
         // running graph's, and might drop other graphs than the next step would.
@@ -155,8 +163,50 @@ impl Executor {
         }
         let ahead = next_groups(groups, next, table)?;
         let arch = &*self.model.hp.arch;
-        let next = with_kv(batch_shape(&ahead, table, Some(arch)), &ahead, &st.kv);
+        let mut next = with_steer(
+            with_kv(batch_shape(&ahead, table, Some(arch)), &ahead, &st.kv),
+            &st.rec,
+        );
+        // The shape the next step marks with its fold (`step_here`).
+        if let [g] = &mut next[..]
+            && g.n_seqs == 1
+            && fold_at < g.n_tok
+        {
+            g.fold_at = fold_at;
+        }
         (next.as_slice() != shape && st.kept(&next).is_none()).then_some(next)
+    }
+
+    /// Builds stage `s`'s graph for its next micro-chunk (`next`) while its graph for `running`
+    /// computes on its launch thread (#1467): over several stages each micro-chunk of a prompt is
+    /// a new graph too, built between two rounds with that stage's GPU idle. The conditions
+    /// are [`Self::prompt_ahead`]'s. Safe beside the launch: building touches neither the
+    /// stage's stream nor the running graph, which only moves within the stage's list (its
+    /// launcher points at memory that does not move).
+    pub(super) fn build_round_ahead(
+        &mut self,
+        s: usize,
+        running: &[GroupShape],
+        next: &[GroupShape],
+    ) {
+        let st = &self.stages[s];
+        if !enabled()
+            || !keeps_two(self.cache_lent, self.mixed_kept)
+            || self.compute_budget.get(s).is_some_and(|&b| b > 0)
+            || st.backend.is_meta()
+            || (running.iter().chain(next)).any(|g| !g.captures.is_empty())
+            || next == running
+            || st.kept(next).is_some()
+        {
+            return;
+        }
+        let t = std::time::Instant::now();
+        self.build_prompt_ahead(s, running, next);
+        tracing::debug!(
+            stage = s,
+            ms = t.elapsed().as_secs_f64() * 1e3,
+            "next micro-chunk's graph built ahead"
+        );
     }
 
     /// Builds stage `s`'s graph for the prompt shape `next` while its graph for `running`

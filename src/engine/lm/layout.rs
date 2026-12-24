@@ -23,6 +23,7 @@ use crate::model::core::{Hparams, Model, Placement};
 use crate::residency::ExpertMode;
 use crate::weights::Weights;
 
+#[derive(Clone)]
 pub(super) struct Layout {
     /// Per stage: its device (`None`: the CPU) and the layers it runs.
     pub stages: Vec<(Option<Device>, Range<usize>)>,
@@ -68,6 +69,19 @@ pub(super) fn embd_on_host(n_stages: usize, tier: bool, untied: bool, keep: bool
 /// Tensors outside the layers that layers of any stage read: in memory every GPU reads when
 /// there are several stages.
 const SHARED: &[&str] = &["token_embd.weight", "rope_freqs.weight"];
+
+/// The bytes of a `--spec-draft` head's tensors (`head`) stage `stage`'s device holds, by
+/// where the head's load puts them (`stage_of`: [`Layout::mtp_device_stage`], #1394).
+pub(super) fn mtp_stage_bytes(
+    head: &[TensorInfo],
+    stage_of: impl Fn(&str) -> Option<usize>,
+    stage: usize,
+) -> u64 {
+    head.iter()
+        .filter(|t| stage_of(&t.name) == Some(stage))
+        .map(|t| t.size)
+        .sum()
+}
 
 /// The BF16 routed-expert stacks of the blocks past the decoder's `n_layer` (GLM-5.3-Flash's
 /// MTP block as the NVFP4 release ships it, #560).
@@ -221,17 +235,40 @@ impl Layout {
             }
         };
         let n_stages = devs.len();
-        let tensors = gguf.tensors();
+        let model_tensors = gguf.tensors();
+        // A `--spec-draft` head in place of the model's own MTP layer (#1394), read only by the
+        // machine that loads it (not rank 0 of a node split, whose head runs on rank 1). Kept
+        // apart: it places as `load_mtp` places it ([`Self::place_mtp`]).
+        let drafting_mtp = super::drafts_with_mtp_head(&cfg.spec);
+        let loads_head = cfg
+            .node
+            .as_ref()
+            .is_none_or(|n| !(drafting_mtp && n.rank == 0));
+        let named = if loads_head {
+            super::named_mtp_head(cfg, &hp)?
+        } else {
+            None
+        };
+        let tensors = super::without_replaced_head(
+            model_tensors.clone(),
+            hp.arch.name(),
+            hp.n_layer,
+            named.is_some(),
+        );
         // Over two machines: this one's share of the layers, and its tensors only (the MTP
-        // head's on rank 1, when it drafts).
+        // head's on rank 1, when it drafts). The split from the model's own tensors, which both
+        // ranks have; the fit on what this rank loads.
+        let local: Option<Vec<TensorInfo>> = named
+            .as_ref()
+            .map(|h| tensors.iter().chain(h).cloned().collect());
         let node = match &cfg.node {
             Some(n) => {
                 let free = devs.iter().flatten().map(|d| d.memory().0 as u64).sum();
-                let mtp = super::drafts_with_mtp_head(&cfg.spec);
                 Some(super::node::Share::plan(
                     n,
                     &hp,
-                    &tensors,
+                    &model_tensors,
+                    local.as_deref(),
                     free,
                     n_stages,
                     cfg.compute_headroom.saturating_add(
@@ -240,11 +277,13 @@ impl Layout {
                             .next()
                             .map_or(0, |d| super::reserve_on(d.kind(), cfg.keep_vram_free)),
                     ),
-                    mtp,
+                    drafting_mtp,
                 )?)
             }
             None => None,
         };
+        drop(model_tensors);
+        let named = named.unwrap_or_default();
         let owned = |t: &TensorInfo| node.as_ref().is_none_or(|s| s.owns(&t.name, hp.n_layer));
         let span = node.as_ref().map_or(0..hp.n_layer, |s| s.layers.clone());
         // A tied head over several GPUs: its copy on the last one counts there.
@@ -262,6 +301,7 @@ impl Layout {
             let all: u64 = tensors
                 .iter()
                 .filter(|t| is_dev(t, false) && owned(t))
+                .chain(named.iter().filter(|t| is_dev(t, false)))
                 .map(|t| t.size)
                 .sum();
             let platform = crate::residency::Platform::of(&crate::hw::HardwareInfo::detect());
@@ -303,7 +343,10 @@ impl Layout {
                     .then_some(hp.n_expert as usize);
                     arenas = super::expert_arenas(
                         &mut mode,
-                        n_stages,
+                        // CUDA0, CUDA1, ... by stage; a pair's rank has its own GPU.
+                        &(devs.iter().enumerate())
+                            .map(|(i, d)| d.and_then(super::cuda_index).unwrap_or(i))
+                            .collect::<Vec<_>>(),
                         &mut split,
                         &cfg.glm_expert_shares,
                     );
@@ -347,6 +390,12 @@ impl Layout {
                 }
             }
             last_extra += head_copy.as_ref().map_or(0, |h| h.size);
+            // A `--spec-draft` head runs on the last stage, its embeddings copy included.
+            last_extra += named
+                .iter()
+                .filter(|t| is_dev(t, host_exps) || t.name == "token_embd.weight")
+                .map(|t| t.size)
+                .sum::<u64>();
             // Over two machines this machine's last stage need not hold the head: by bytes.
             let extra_layers = if node.is_some() {
                 0.0
@@ -367,19 +416,25 @@ impl Layout {
         }
         // Several GPUs read the embeddings: pinned host memory. So does the host tier's one
         // discrete GPU (#37, [`embd_on_host`]): a step reads only its tokens' rows, and the VRAM
-        // holds expert slots instead.
+        // holds expert slots instead. And each rank of `--tp 2` over an expert cache (#1439), or of
+        // qwen4exp on GPUs without peer access (two L40S), where Flash-Next's table is 1.27 GB a GPU
+        // that a drafter needs (#1467).
+        let pair_cache = cfg.tp_pair.as_ref().is_some_and(|p| {
+            mode == ExpertMode::Cache || (p.sum.over_host() && hp.arch.name() == "qwen4exp")
+        });
         let embd_host = embd_on_host(
             n_stages,
-            node.is_none()
-                && super::ssd_tier::host_tier_wanted(
-                    std::env::consts::ARCH,
-                    mode,
-                    hp.arch.name(),
-                    n_stages,
-                    cfg.tp,
-                    devs[0].map(|d| d.kind()),
-                    arenas.is_some(),
-                ),
+            pair_cache
+                || node.is_none()
+                    && super::ssd_tier::host_tier_wanted(
+                        std::env::consts::ARCH,
+                        mode,
+                        hp.arch.name(),
+                        n_stages,
+                        cfg.tp,
+                        devs[0].map(|d| d.kind()),
+                        arenas.is_some(),
+                    ),
             gguf.tensor("output.weight").is_some(),
             std::env::var_os("LEGION_DEBUG_EMBD_DEVICE").is_some(),
         );
@@ -407,7 +462,8 @@ impl Layout {
                 .chain(&head_copy)
                 .filter(|t| owned(t) && me.place(t) == d.buffer_type())
                 .map(|t| t.size)
-                .sum();
+                .sum::<u64>()
+                + mtp_stage_bytes(&named, |n| me.mtp_device_stage(n), i);
             let free = d.memory().0 as u64;
             if need > free {
                 return Err(LoadError::Device(format!(
@@ -461,7 +517,8 @@ impl Layout {
         // would split wrongly, and routed experts would be mirrored on every GPU.
         if hp.arch.name() != "gemma4" || hp.n_expert > 0 {
             return Err(LoadError::Device(format!(
-                "--tp supports dense Gemma 4 models only, not {}{}",
+                "--tp runs dense Gemma 4 (31B), and dense Qwen3.5+ and Muse Glimmer GGUFs \
+                 with --tp 2; not this setup of {}{}: use --gpus (docs/tensor-parallelism.md)",
                 hp.arch.name(),
                 if hp.n_expert > 0 { " with experts" } else { "" }
             )));

@@ -474,3 +474,108 @@ fn evict_lru_from_drops_one_past_leaf_least_recently_used_first() {
     assert_eq!(cache.cached_blocks(), 1);
     busy.release(&mut pool);
 }
+
+#[test]
+fn sole_blocks_counts_what_evicting_everything_frees() {
+    let mut pool = BlockPool::new(8, 1);
+    let mut cache = RadixCache::new(1);
+    assert_eq!(cache.sole_blocks(&pool), 0);
+    // A running sequence's prompt, cached: the sequence holds its blocks too.
+    let mut table = BlockTable::new();
+    table.append(&mut pool, 2).unwrap();
+    cache.insert(&mut pool, &[1, 2], table.blocks());
+    // A finished chat's: only the cache holds it.
+    insert(&mut cache, &mut pool, &[3, 4, 5]);
+    assert_eq!(cache.cached_blocks(), 5);
+    assert_eq!(cache.sole_blocks(&pool), 3);
+    // A match locks its entry until unlocked: not evictable meanwhile.
+    let m = cache.match_prefix(&[3, 4, 5]);
+    assert_eq!(cache.sole_blocks(&pool), 0);
+    cache.unlock(&m);
+    let free = pool.free_blocks();
+    assert_eq!(cache.evict(&mut pool, u32::MAX), 3);
+    assert_eq!(pool.free_blocks(), free + 3);
+    assert_eq!(cache.sole_blocks(&pool), 0);
+    table.release(&mut pool);
+}
+
+/// #1451: a pool of 4 blocks handed out first and 12 past them, of which none can be handed out
+/// now, with a long chat over both and a short one on the first blocks only.
+fn lent_tail() -> (BlockPool, RadixCache, Vec<BlockId>, Vec<BlockId>) {
+    let mut pool = BlockPool::with_fast(16, 1, 4);
+    let mut cache = RadixCache::new(1);
+    let short = insert(&mut cache, &mut pool, &[9]);
+    let long = insert(&mut cache, &mut pool, &[1, 2, 3, 4, 5, 6]);
+    assert!(short[0].0 < 4);
+    assert_eq!(long.iter().filter(|b| b.0 < 4).count(), 3);
+    (pool, cache, short, long)
+}
+
+#[test]
+fn a_chat_on_the_lent_tail_moves_there_whole_and_outlives_a_short_request() {
+    let (mut pool, mut cache, short, long) = lent_tail();
+    // Only the long chat needs the tail; the short one stays where it is.
+    let from = cache.movable_past(&pool, 4);
+    let mut kept: Vec<_> = long.iter().copied().filter(|b| b.0 < 4).collect();
+    kept.sort_unstable_by_key(|b| b.0);
+    assert_eq!(from, kept);
+    let map: HashMap<_, _> = (from.iter().copied())
+        .zip(pool.slow_free().into_iter().map(BlockId))
+        .collect();
+    cache.rename(&map);
+    for (&a, &b) in &map {
+        assert!(pool.take_slow(b));
+        assert!(!pool.take_slow(b), "taken once");
+        assert!(pool.decref(a));
+    }
+    pool.set_slow_limit(4);
+    let moved: Vec<_> = long.iter().map(|b| *map.get(b).unwrap_or(b)).collect();
+    check_match(&mut cache, &[1, 2, 3, 4, 5, 6], &moved);
+    assert!(cache.movable_past(&pool, 4).is_empty());
+    // The kept blocks are free for others; past them only the short chat gives one back, though
+    // it was used last.
+    check_match(&mut cache, &[9], &short);
+    assert_eq!(pool.allocatable(), 3);
+    assert_eq!(cache.evict_allocatable(&mut pool, 1), 1);
+    check_match(&mut cache, &[9], &[]);
+    check_match(&mut cache, &[1, 2, 3, 4, 5, 6], &moved);
+    assert_eq!(cache.evict_allocatable(&mut pool, 1), 0);
+    assert_eq!(
+        (cache.sole_blocks(&pool), cache.evictable_blocks(&pool)),
+        (0, 6)
+    );
+}
+
+#[test]
+fn eviction_for_kept_blocks_reaches_them_under_a_longer_entry() {
+    let (mut pool, mut cache, _, long) = lent_tail();
+    // The chat's start is an entry of its own now, its rest on the tail only.
+    check_match(&mut cache, &[1, 2, 3], &long[..3]);
+    // A running sequence holds its blocks: its entry gives nothing back and stays.
+    let mut busy = BlockTable::new();
+    busy.append(&mut pool, 1).unwrap();
+    cache.insert(&mut pool, &[7], busy.blocks());
+    pool.set_slow_limit(4);
+    assert_eq!(cache.evict_allocatable(&mut pool, 4), 4);
+    check_match(&mut cache, &[7], busy.blocks());
+    assert_eq!(cache.cached_blocks(), 1);
+    busy.release(&mut pool);
+}
+
+#[test]
+fn a_start_shared_with_a_short_chat_does_not_move() {
+    let mut pool = BlockPool::with_fast(16, 1, 4);
+    let mut cache = RadixCache::new(1);
+    let short = insert(&mut cache, &mut pool, &[1, 2, 3]);
+    // The long chat shares its first two tokens with the short one.
+    let mut table = BlockTable::from_shared(&mut pool, &short[..2]);
+    table.append(&mut pool, 3).unwrap();
+    cache.insert(&mut pool, &[1, 2, 6, 7, 8], table.blocks());
+    let own = table.blocks()[2..].to_vec();
+    table.release(&mut pool);
+    assert!(own[0].0 < 4 && own[1].0 >= 4);
+    assert_eq!(cache.movable_past(&pool, 4), own[..1]);
+    let m = cache.match_prefix(&[1, 2, 6, 7, 8]);
+    assert!(cache.movable_past(&pool, 4).is_empty(), "locked");
+    cache.unlock(&m);
+}

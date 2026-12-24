@@ -64,6 +64,7 @@ impl Model {
             tap: Tap {
                 ctx,
                 on: false,
+                last: None,
                 taps: Default::default(),
             },
             kv,
@@ -83,6 +84,8 @@ impl Model {
             exclusive: false,
             split: None,
             mtp: false,
+            final_norm: Default::default(),
+            steer: None,
         };
         let e = hp.n_embd;
         // The exchanges take contiguous tensors: a copy only where one is not.
@@ -251,6 +254,7 @@ impl Model {
             gate,
             down,
             table: None,
+            scale: None,
         };
         let unsupported = |w: [Tensor<'a>; 3]| {
             Err(ModelError::Unsupported(format!(

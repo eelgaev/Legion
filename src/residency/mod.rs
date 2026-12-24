@@ -45,6 +45,7 @@ pub mod ssd_experts;
 pub mod staging;
 pub mod unified;
 pub mod vram_fill;
+pub mod whole;
 
 use std::fmt::Write as _;
 
@@ -273,6 +274,11 @@ pub struct ResidencyConfig {
     /// engine set a smaller reserve for the cache than the prompt's passes were sized with
     /// (the host expert tier's machine, #37). `None`: the reserve.
     pub lend_reserve: Option<u64>,
+    /// The refit (#1194, `legion serve`): after the startup warmup (which then also runs a
+    /// long prompt and a batch of users), a plain layer split's cache on discrete GPUs is built
+    /// again at what each GPU's free VRAM, measured then, leaves beside the step compute
+    /// buffers and one prompt step, in place of [`Self::cache_reserve`].
+    pub refit: bool,
     /// The cache also takes the VRAM the measured prompt steps' compute buffers would keep
     /// free, on GPUs whose step buffers can spill into host memory (unified memory); a prompt
     /// step's buffer then takes what VRAM is free and the rest from host memory
@@ -448,6 +454,16 @@ pub struct ResidencyConfig {
     /// `--deterministic`: with [`Self::ep_cached`], the cache's contents follow the steps alone
     /// ([`Self::settles`]).
     pub deterministic: bool,
+    /// The routed experts have no gate kind (up and down only: NemoChonk's squared-ReLU latent
+    /// experts). A layer with `ffn_up_exps` and `ffn_down_exps` but no `ffn_gate_exps` then
+    /// still gets cache slots: a stand-in of four bytes per expert takes the gate's place
+    /// ([`experts::ExpertResidency::new`]), which no graph reads. Off, such a layer stays
+    /// uncached (a model whose graphs read its plain host tensors).
+    pub gateless: bool,
+    /// Long prompts compute whole experts, half of them on each rank of a GPU pair
+    /// ([`whole`], `--tp-prefill experts`, #1465): a lend stages this rank's experts' halves from
+    /// both ranks' host memory. The engine sets it on both ranks.
+    pub whole_prompts: bool,
 }
 
 /// The layer entries of an expert-parallel cache ([`ResidencyConfig::ep`]), by entry index
@@ -467,6 +483,7 @@ impl Default for ResidencyConfig {
             cache_bytes: None,
             cache_reserve: CACHE_RESERVE,
             lend_reserve: None,
+            refit: false,
             fill_prompt_room: None,
             profile: None,
             profile_seed: PROFILE_SEED,
@@ -509,6 +526,8 @@ impl Default for ResidencyConfig {
             ep_predict: false,
             ep_prefetch: 0,
             deterministic: false,
+            gateless: false,
+            whole_prompts: false,
         }
     }
 }

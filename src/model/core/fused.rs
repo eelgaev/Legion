@@ -321,7 +321,7 @@ unsafe fn cuda_router_weights(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Re
 /// as ggml's `silu(ssm_conv(concat(state, transpose(x)), w))`. Returns `out` (F32 `[C, nt,
 /// ns]`) and the next history (F32 `[d - 1, C, ns]`, the last `d - 1` inputs), which the
 /// caller copies into the state.
-pub(super) fn conv_silu<'a>(
+pub(crate) fn conv_silu<'a>(
     ctx: &'a Context,
     x: Tensor<'a>,
     state: Tensor<'a>,
@@ -1569,13 +1569,23 @@ pub(super) fn moe_combine_fits(experts: Tensor<'_>, w: Tensor<'_>) -> bool {
             .all(|t| t.ty() == types::F32 && t.is_contiguous())
 }
 
+/// Whether [`moe_combine`] takes these experts' outputs whatever [`set_moe_combine`] says: on a
+/// GPU, contiguous F32 (an architecture that always sums its experts that way, NemoChonk's
+/// small steps, #1414).
+pub(crate) fn moe_combine_takes(experts: Tensor<'_>, w: Tensor<'_>) -> bool {
+    cfg!(feature = "cuda")
+        && [experts, w]
+            .iter()
+            .all(|t| t.ty() == types::F32 && t.is_contiguous())
+}
+
 /// A MoE layer's output from its experts' (F32 `[n_embd, n_used, n]`, contiguous) and their
 /// weights (F32 `[1, n_used, n]`): `Σ_e experts[:, e, t] · w[e, t]`, `[n_embd, n]`, always
 /// rounded as ggml-cuda's fused `moe_weighted_reduction` rounds it (the first product, then
 /// one fma per expert). ggml runs that fusion only when the graph's tensors do not overlap in
 /// memory and a mul and adds otherwise (two roundings per expert), so the same values came
 /// out different whenever a change elsewhere moved the allocation (#410).
-pub(super) fn moe_combine<'a>(ctx: &'a Context, experts: Tensor<'a>, w: Tensor<'a>) -> Tensor<'a> {
+pub(crate) fn moe_combine<'a>(ctx: &'a Context, experts: Tensor<'a>, w: Tensor<'a>) -> Tensor<'a> {
     let [e, used, n, _] = experts.ne();
     assert_eq!(w.elements(), (used * n) as usize, "moe_combine: weights");
     ctx.external(&MOE_COMBINE, types::F32, [e, n, 1, 1], &[experts, w])

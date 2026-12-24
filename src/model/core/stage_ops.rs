@@ -34,12 +34,22 @@ pub(crate) const PURE: &[&str] = &[
     "hc_lo_act",
     "hc_combine",
     "hc_rms_mul",
+    // The grouped norm's scales node (#1375): memory the norm writes, its launch enqueues
+    // nothing.
+    "hc_rms_scales",
     // The combine and the grouped norm of decode steps in one kernel (#1375).
     "hc_combine_rms",
     // The inject matmul of decode steps (`--hc-inject-mv`, #1375): one kernel.
     "hc_inject_mv",
     // A Basalt pack's one-token mixer from its FP8 rows (#1392): two kernels on the stream.
     "hc_pack8",
+    // The mixer of decode and verify steps on its FP8 copies (`--hc-fp8`, #1375): two kernels, the
+    // step's token count picking them. Left out (until #1467), each of a Flash-Next step's 97
+    // mixers cut its capture: ~98 small captures a step, and each new verify shape
+    // instantiated all of them.
+    "hc_fp8_mix",
+    // The MTP head's block-scaled FP8 experts: one kernel, its grid from the node's shape.
+    "fp8_block_mmid",
     // One-token Q8_0 mixer matvecs on a GB10 (#1228): one kernel each, picked by the node's
     // shapes and parameters. Left out, each cut a decode step's capture (C=1 3% slower).
     "hc_mv1_down",
@@ -89,9 +99,17 @@ pub(crate) const PURE: &[&str] = &[
     "l2_prefetch",
     "l2_join",
     "side_join",
+    // The decode weight read-ahead (#1427, `read_ahead`): a fork onto one of two lanes of its
+    // own and a later join; where a capture ends between them, the capture's end joins the
+    // open lanes (`stage_graph::set_capture_edge`), so a capture never ends unjoined.
+    "read_ahead",
+    "read_join",
     "moe_tail",
     "moe_sum_gate",
     "ids_remap",
+    // The shared expert on the side stream (#1456): its fork here, its `side_join` after the routed
+    // experts of the same layer. Captured only together ([`super::l2_prefetch::fork_of`]).
+    "shexp_side",
     "gate_q8",
     "shared_q8",
     // Q8_0 projections of 9-255 tokens sharing one quantization (#836): ggml's quantization (if
@@ -103,6 +121,13 @@ pub(crate) const PURE: &[&str] = &[
     // buffer kept per stream (allocated at the first launch), two kernels on the compute
     // stream, picked by the shapes.
     "mmq_ids",
+    // MXFP4 / Q8_0 / Q4_K expert matmuls of a few tokens on llama.cpp's few-row MMQ (#1414): the
+    // same shape of scratch and launches as mmq_ids.
+    "mmq_few",
+    // The same kernels for plain Q8_0 matmuls of a few columns (#1414, --dense-mmq-few).
+    "mmq_few_dense",
+    // NemoChonk's clamped squared ReLU as one elementwise kernel (#1414).
+    "relu_clamp_sqr",
     // The BF16 decode matmuls and the NVFP4 matmuls (dense, expert, SwiGLU): kernels picked by
     // the shapes and by settings fixed at startup, an expert op's plan kept in its own node
     // (#836). Left out, each one cut a decode step's capture in two (~2 us a cut on a GB10).
@@ -149,6 +174,18 @@ pub(crate) const PURE: &[&str] = &[
     // heads' greedy argmax, a kernel picked by the row length (#827).
     "cluster_topk",
     "cluster_argmax",
+    // NemoChonk's hyper-connection update and its small-step router, decay,
+    // delta-rule inputs and output norm (#1414): one kernel each on the compute stream, picked
+    // by the node's shapes; the router's ids node launches nothing.
+    "nc_hc",
+    "nc_router_ids",
+    "nc_router_w",
+    "nc_decay",
+    "nc_prep",
+    "nc_out",
+    // A control vector on a sub-layer's output (#1435): one kernel, its grid from the node's
+    // shape, the factors a device input.
+    "cvec",
     // A split head's candidates (#1176): the split argmax's first kernel alone, its grid from
     // the node's shape, written to the node's tensor.
     "argmax_best",
@@ -184,7 +221,16 @@ pub(crate) const SMALL: &[&str] = &[
 /// another stream. Left out, each one cut a verify step's capture: on Qwen3.8-27B NVFP4 with
 /// DFlash on a DGX Spark (GB10) a verify step ran as ~380 captures of 1-7 kernels around
 /// them, a 2-3 µs gap at each cut. Prompt steps keep them between their captures, as before.
-pub(crate) const SMALL_MM: &[&str] = &["nvfp4_mvq", "fp8_mm"];
+///
+/// The same for a Basalt pack's int8-row matmuls (#1394, `crate::model::i8_mm`): `i8_mm` (the
+/// GEMV, or the register-fed or skinny GEMM: one kernel picked by the node's shapes and
+/// parameters, settings fixed at startup and the device's SM count; a GEMM's shared memory
+/// opt-in set once, at its first launch, in a direct run), `i8_quant` and `i8_gate` (one kernel
+/// each). Left out, every int8 projection cut a decode and a verify step's capture: an 8-row
+/// verify step of Qwen4-35B-A3B on its pack ran as ~120 small captures between ~480 direct
+/// launches on a DGX Spark (GB10); with them (and the 5-8 token NVFP4 experts,
+/// [`crate::ggml::stage_graph::ggml_capturable`]) it is one capture.
+pub(crate) const SMALL_MM: &[&str] = &["nvfp4_mvq", "fp8_mm", "i8_mm", "i8_quant", "i8_gate"];
 
 /// Inkling-2's own ops (#1221, `src/cuda/inkling2.cu`), captured in small steps only, as
 /// [`SMALL`]: each launcher enqueues one `cudaLaunchKernelEx` (a prompt step's conv two; a
@@ -272,6 +318,10 @@ pub fn capture_safe(op: &ExternalOp, node: &ffi::ggml_tensor) -> bool {
         "expert_mv" | "expert_mv_glu" => unsafe { super::expert_mv::capture_safe(node) },
         // `LEGION_DEBUG_QSA_SEL` copies the selections to the host after the launch.
         "qsa_attn" if crate::model::qwen4::qsa_attn::sel_dump::enabled() => false,
+        // A GPU pair's all-reduce (#1439): its kernel counts its messages in device memory, and
+        // the launch of a capture with sums meets the other GPU's thread
+        // ([`stage_graph::set_meeting`](crate::ggml::stage_graph::set_meeting)).
+        "pair_sum" => true,
         name if COMMIT.contains(&name) => COMMIT_CAPTURE.load(Ordering::Relaxed),
         name => listed(name, crate::ggml::stage_graph::small_step()),
     }

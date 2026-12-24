@@ -281,7 +281,8 @@ pub fn pool<'a>(
 
 /// The lightning indexer's scores of a group: for query `t` (`iq` F32 `[di, ih, ng]`, head
 /// weights `w` F32 `[ih, ng]`) and compressed position `j < (pos[t] + 1) / ratio`,
-/// `Σ_h relu(iq[h] · key_j) · w[h]` (plus `mask[j, t]` if given), `-inf` past them. `key_j`: the
+/// `Σ_h relu(iq[h] · key_j) · w[h]` (plus `mask[j / mb, t]` if `mask` is given as `(mask, mb)`:
+/// one mask entry per `mb` positions, as [`cand_mask`]'s blocks), `-inf` past them. `key_j`: the
 /// F16 values from element `koff` of the cell of position `j · ratio + ratio - 1` in `kcache`
 /// (through `table`). F32 `[nc, ng]`. `after`: the keys' writes.
 #[allow(clippy::too_many_arguments)]
@@ -292,7 +293,7 @@ pub fn index_scores<'a>(
     kcache: Tensor<'a>,
     table: Tensor<'a>,
     pos: Tensor<'a>,
-    mask: Option<Tensor<'a>>,
+    mask: Option<(Tensor<'a>, usize)>,
     n_tok: i64,
     ratio: usize,
     koff: i64,
@@ -309,19 +310,24 @@ pub fn index_scores<'a>(
     assert_eq!(kcache.ty(), types::F16);
     assert!(koff + di <= kcache.ne()[0]);
     assert_eq!(pos.ne()[0], ng);
-    let mask = mask.inspect(|m| assert_eq!(m.ne()[..2], [nc, ng]));
+    if let Some((m, mb)) = mask {
+        assert!(mb >= 1);
+        assert_eq!(m.ne()[..2], [(nc + mb as i64 - 1) / mb as i64, ng]);
+        assert_eq!(m.nb()[0], 4);
+    }
     // Fixed source slots for the kernels: the mask's is `pos` when there is none.
     ctx.external_with(
         &INDEX_SCORES,
         types::F32,
         [nc, ng, 1, 1],
-        &[iq, w, kcache, table, pos, mask.unwrap_or(pos), after],
+        &[iq, w, kcache, table, pos, mask.map_or(pos, |m| m.0), after],
         &[
             n_tok as i32,
             ratio as i32,
             koff as i32,
             crate::model::core::KV_BLOCK as i32,
             mask.is_some() as i32,
+            mask.map_or(1, |m| m.1) as i32,
         ],
     )
 }
@@ -329,8 +335,11 @@ pub fn index_scores<'a>(
 /// The candidate blocks of the indexer's first level (`select_candidate_blocks`): per query,
 /// blocks of `bs` compressed positions scored by their best score in `score` (F32 `[nc, ng]`,
 /// `-inf` where not visible), the block of the query's newest visible position pinned in, the
-/// best `tb` reachable ones kept (ties to the lower block). F32 `[nc, ng]`: 0 in kept blocks,
-/// `-inf` elsewhere (a mask the later indexers add).
+/// best `tb` reachable ones kept (ties to the lower block). F32 `[ceil(nc / bs), ng]`, one entry
+/// per block: 0 for a kept block, `-inf` elsewhere (a mask the later indexers add to each of
+/// the block's positions, [`index_scores`] with `(mask, bs)`). A block's entry, not one per
+/// position: the same mask in `bs` times fewer bytes (#1410: `[nc, ng]` was 3.2 GiB at a
+/// 204,800-token context and lives from the candidate layer to the last masked one).
 pub fn cand_mask<'a>(
     ctx: &'a Context,
     score: Tensor<'a>,
@@ -341,10 +350,11 @@ pub fn cand_mask<'a>(
 ) -> Tensor<'a> {
     let score = contiguous(score);
     assert_eq!(pos.ne()[0], score.ne()[1]);
+    let [nc, ng, _, _] = score.ne();
     ctx.external_with(
         &CAND_MASK,
         types::F32,
-        score.ne(),
+        [(nc + bs as i64 - 1) / bs as i64, ng, 1, 1],
         &[score, pos],
         &[ratio as i32, bs as i32, tb as i32],
     )
@@ -356,6 +366,178 @@ pub fn cand_mask<'a>(
 pub fn topk<'a>(ctx: &'a Context, score: Tensor<'a>, k: usize) -> Tensor<'a> {
     let score = contiguous(score);
     ctx.external(&TOPK, types::I32, [k as i64, score.ne()[1], 1, 1], &[score])
+}
+
+/// The most bytes one chunk of a group's indexer scores (F32 `[nc, queries]`) takes (#1410): a
+/// group whose scores would take more scores its queries in chunks ([`score_chunks`]), each
+/// chunk's scores freed once its candidates and picks are out. A query's scores, candidate
+/// blocks and picks read only its own row, so the chunks give the same bits.
+pub const SCORE_CHUNK_BYTES: usize = 256 << 20;
+
+/// The fewest queries a score chunk takes (the CUDA kernel's query tile).
+pub const SCORE_CHUNK_MIN: usize = 32;
+
+/// One chunk of a group's queries for the indexer: queries `t0 .. t0 + len` of the group,
+/// which are whole sequences `s0 .. s0 + ns` or part of sequence `s0` (`ns` 1); `n_tok` is the
+/// ops' tokens per sequence within the chunk (the group's, or `len` for part of one).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScoreChunk {
+    pub t0: usize,
+    pub len: usize,
+    pub s0: usize,
+    pub ns: usize,
+    pub n_tok: usize,
+}
+
+/// Queries per score chunk at `nc` compressed positions: as many as [`SCORE_CHUNK_BYTES`]
+/// holds, a multiple of [`SCORE_CHUNK_MIN`], at least that.
+pub fn score_chunk_queries(nc: usize) -> usize {
+    let per = SCORE_CHUNK_BYTES / (nc.max(1) * 4);
+    (per / SCORE_CHUNK_MIN).max(1) * SCORE_CHUNK_MIN
+}
+
+/// The chunks of a group of `n_seqs` sequences of `n_tok` tokens whose scores cover `nc`
+/// compressed positions: the whole group when its scores fit [`SCORE_CHUNK_BYTES`]; else
+/// whole sequences per chunk when one fits, or each sequence in parts.
+pub fn score_chunks(n_seqs: usize, n_tok: usize, nc: usize) -> Vec<ScoreChunk> {
+    let ng = n_seqs * n_tok;
+    let per = score_chunk_queries(nc);
+    if ng <= per || n_tok == 0 {
+        return vec![ScoreChunk {
+            t0: 0,
+            len: ng,
+            s0: 0,
+            ns: n_seqs,
+            n_tok,
+        }];
+    }
+    let mut out = Vec::new();
+    if n_tok <= per {
+        let m = per / n_tok;
+        for s0 in (0..n_seqs).step_by(m) {
+            let ns = m.min(n_seqs - s0);
+            out.push(ScoreChunk {
+                t0: s0 * n_tok,
+                len: ns * n_tok,
+                s0,
+                ns,
+                n_tok,
+            });
+        }
+    } else {
+        for s in 0..n_seqs {
+            for off in (0..n_tok).step_by(per) {
+                let len = per.min(n_tok - off);
+                out.push(ScoreChunk {
+                    t0: s * n_tok + off,
+                    len,
+                    s0: s,
+                    ns: 1,
+                    n_tok: len,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// A group's indexer inputs ([`index_scores`]): queries `iq` F32 `[di, ih, ng]`, head weights
+/// `w` F32 `[ih, ng]`, the key cache, the group's block table (a column per sequence), the
+/// queries' positions (I32 `[ng]`), the ratio, the keys' offset in the rows, the compressed
+/// positions scored and the keys' writes.
+#[derive(Clone, Copy)]
+pub struct IndexIn<'a> {
+    pub iq: Tensor<'a>,
+    pub w: Tensor<'a>,
+    pub kcache: Tensor<'a>,
+    pub table: Tensor<'a>,
+    pub pos: Tensor<'a>,
+    pub ratio: usize,
+    pub koff: i64,
+    pub nc: i64,
+    pub after: Tensor<'a>,
+}
+
+/// What [`index_select`] made: per chunk the candidate mask (with candidates), the picks of
+/// the whole group (I32 `[k, ng]`), the nodes to expand in this order (each chunk's
+/// candidates, then its picks: a chunk's scores are freed before the next one's), and the
+/// scores when one chunk covers the group.
+pub struct Picks<'a> {
+    pub cands: Vec<Tensor<'a>>,
+    pub sel: Tensor<'a>,
+    pub order: Vec<Tensor<'a>>,
+    pub score: Option<Tensor<'a>>,
+}
+
+/// A group's indexer, chunk by chunk ([`score_chunks`]): each chunk's scores (with `masks`,
+/// the candidate source's chunk masks and their block size), its candidate blocks when
+/// `cand` (`(bs, tb)`, [`cand_mask`]) and its best `k` ([`topk`]); the picks joined. Every
+/// query's row is its own, so any chunking gives the same bits as one chunk.
+pub fn index_select<'a>(
+    ctx: &'a Context,
+    chunks: &[ScoreChunk],
+    x: IndexIn<'a>,
+    masks: Option<(&[Tensor<'a>], usize)>,
+    cand: Option<(usize, usize)>,
+    k: usize,
+) -> Picks<'a> {
+    let whole = chunks.len() == 1;
+    let es = x.pos.element_size();
+    let (qnb, wnb, tnb) = (x.iq.nb(), x.w.nb(), x.table.nb());
+    let (di, ih) = (x.iq.ne()[0], x.iq.ne()[1]);
+    let (mut cands, mut sels, mut order) = (Vec::new(), Vec::new(), Vec::new());
+    let mut whole_score = None;
+    for (ci, c) in chunks.iter().enumerate() {
+        let (t0, len) = (c.t0, c.len as i64);
+        let (iq, w, pos, table) = if whole {
+            (x.iq, x.w, x.pos, x.table)
+        } else {
+            (
+                ctx.view_3d(x.iq, [di, ih, len], [qnb[1], qnb[2]], t0 * qnb[2]),
+                ctx.view_2d(x.w, [ih, len], wnb[1], t0 * wnb[1]),
+                ctx.view_1d(x.pos, len, t0 * es),
+                ctx.view_2d(
+                    x.table,
+                    [x.table.ne()[0], c.ns as i64],
+                    tnb[1],
+                    c.s0 * tnb[1],
+                ),
+            )
+        };
+        let mask = masks.map(|(m, mb)| (m[ci], mb));
+        let score = index_scores(
+            ctx,
+            iq,
+            w,
+            x.kcache,
+            table,
+            pos,
+            mask,
+            c.n_tok as i64,
+            x.ratio,
+            x.koff,
+            x.nc,
+            x.after,
+        );
+        if whole {
+            whole_score = Some(score);
+        }
+        if let Some((bs, tb)) = cand {
+            let m = cand_mask(ctx, score, pos, x.ratio, bs, tb);
+            order.push(m);
+            cands.push(m);
+        }
+        let sel = topk(ctx, score, k);
+        order.push(sel);
+        sels.push(sel);
+    }
+    let sel = crate::model::glm5next::ops::join_cols_as(ctx, &sels, types::I32);
+    Picks {
+        cands,
+        sel,
+        order,
+        score: whole_score,
+    }
 }
 
 /// Where a compressed attention reads its other keys: the source layer's cache, the selection
@@ -713,12 +895,13 @@ unsafe fn cpu_index_scores(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
             &*dst.src[4],
         );
         let p = external_params(dst);
-        let (n_tok, ratio, koff, block, has_mask) = (
+        let (n_tok, ratio, koff, block, has_mask, mb) = (
             p[0] as usize,
             p[1] as usize,
             p[2] as usize,
             p[3] as usize,
             p[4] != 0,
+            p[5] as usize,
         );
         let mask = has_mask.then(|| &*dst.src[5]);
         let (di, ih) = (iq.ne[0] as usize, iq.ne[1] as usize);
@@ -739,7 +922,7 @@ unsafe fn cpu_index_scores(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                     sc += dot(qh, &key).max(0.0) * wh;
                 }
                 if let Some(m) = mask {
-                    sc += *f32s(m, t * m.nb[1] + j * 4, 1).first().unwrap();
+                    sc += *f32s(m, t * m.nb[1] + j / mb * 4, 1).first().unwrap();
                 }
                 *oj = sc;
             }
@@ -761,8 +944,9 @@ unsafe fn cpu_cand_mask(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
         let (score, pos) = (&*dst.src[0], &*dst.src[1]);
         let p = external_params(dst);
         let (ratio, bs, tb) = (p[0] as usize, p[1] as usize, p[2] as usize);
-        let (nc, ng) = (dst.ne[0] as usize, dst.ne[1] as usize);
+        let (nc, ng) = (score.ne[0] as usize, dst.ne[1] as usize);
         let nb = nc.div_ceil(bs);
+        assert_eq!(dst.ne[0] as usize, nb);
         let out = dst.data as *mut f32;
         for t in part(ng, ith, nth) {
             let sc = f32s(score, t * score.nb[1], nc);
@@ -778,10 +962,10 @@ unsafe fn cpu_cand_mask(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
             if n_vis > 0 && (n_vis - 1) / bs < nb {
                 blocks[(n_vis - 1) / bs] = f32::INFINITY;
             }
-            let o = std::slice::from_raw_parts_mut(out.add(t * nc), nc);
+            let o = std::slice::from_raw_parts_mut(out.add(t * nb), nb);
             o.fill(f32::NEG_INFINITY);
             for b in best(&blocks, tb, |v| v > f32::NEG_INFINITY) {
-                o[b * bs..((b + 1) * bs).min(nc)].fill(0.0);
+                o[b] = 0.0;
             }
         }
     }
