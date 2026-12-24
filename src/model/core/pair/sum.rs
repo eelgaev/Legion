@@ -35,6 +35,7 @@
 
 #[cfg(feature = "cuda")]
 use std::os::raw::c_void;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -95,6 +96,11 @@ pub struct PairSum {
     arrived: [AtomicU64; 2],
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     queued: [AtomicU64; 2],
+    /// Why the pair stopped, where a rank said so ([`Self::abort`]).
+    why: OnceLock<String>,
+    /// Rank 0's next step fails (tests).
+    #[cfg(test)]
+    pub(crate) fail_step: std::sync::atomic::AtomicBool,
 }
 
 // SAFETY: the contexts are only read after construction (their tensors' addresses); the
@@ -137,6 +143,8 @@ impl PairSum {
         let word = st.new_tensor(types::I32, &[64]);
         st.alloc_tensors(status)?;
         st.clear_buffers(0);
+        // Here, so that a process without such sums never looks for them in its captures.
+        crate::ggml::stage_graph::set_meeting(&MEETING);
         Ok(Self {
             slot: slot_bytes,
             inbox,
@@ -145,6 +153,9 @@ impl PairSum {
             sent: Default::default(),
             arrived: Default::default(),
             queued: Default::default(),
+            why: OnceLock::new(),
+            #[cfg(test)]
+            fail_step: Default::default(),
         })
     }
 
@@ -153,15 +164,29 @@ impl PairSum {
         self.slot
     }
 
-    /// Whether a wait timed out: every sum since has failed.
+    /// Whether a wait timed out or a rank gave up ([`Self::abort`]): every sum since has failed.
     pub fn failed(&self) -> bool {
-        self.err_word().load(Ordering::Relaxed) != 0
+        self.err_word().load(Ordering::Acquire) != 0
+    }
+
+    /// A rank's step failed: the ranks' counts may no longer pair up, so every sum fails from
+    /// here on, and whoever waits for that rank (thread or kernel) stops waiting. Without this
+    /// the failed rank's next step could meet the other's old one, each adding the other's wrong
+    /// sum with no error. The server then ends ([`crate::engine::Engine::stopped`]) with the
+    /// first `why`.
+    pub fn abort(&self, why: impl Into<String>) {
+        let _ = self.why.set(why.into());
+        self.err_word().store(1, Ordering::Release);
     }
 
     /// The failure, if any, as an error message.
     pub fn error(&self) -> Option<String> {
         self.failed().then(|| {
-            "the GPUs' all-reduce timed out (one GPU stopped sending its partial sums)".into()
+            let why = self
+                .why
+                .get()
+                .map_or("a GPU stopped sending its partial sums", |w| w);
+            format!("the GPUs' all-reduce stopped, the server has to restart: {why}")
         })
     }
 
@@ -205,10 +230,11 @@ impl PairSum {
                 return Err(self.error().unwrap_or_default());
             }
             if t0.elapsed() > HOST_TIMEOUT {
-                self.err_word().store(1, Ordering::Relaxed);
-                return Err(format!(
+                let why = format!(
                     "the other GPU's thread did not reach all-reduce {k} in {HOST_TIMEOUT:?}"
-                ));
+                );
+                self.abort(&why[..]);
+                return Err(why);
             }
             spins += 1;
             if spins < 4096 {
@@ -217,7 +243,8 @@ impl PairSum {
                 std::thread::yield_now();
             }
         }
-        Ok(())
+        // The other may have got here before the ranks gave up.
+        self.error().map_or(Ok(()), Err)
     }
 }
 
@@ -267,12 +294,19 @@ unsafe fn cpu_sum(dst: &ffi::ggml_tensor, ith: usize, _nth: usize) {
             std::ptr::copy_nonoverlapping(x.add(off), s.slot_of(other, v) as *mut u8, bytes);
             s.flag(other, v).store(v, Ordering::Release);
             let t0 = Instant::now();
+            let mut ready = true;
             while s.flag(me, v).load(Ordering::Acquire) != v {
                 if s.failed() || t0.elapsed() > TIMEOUT {
-                    s.err_word().store(1, Ordering::Relaxed);
+                    s.abort("a rank stopped sending its partial sums");
+                    ready = false;
                     break;
                 }
                 std::hint::spin_loop();
+            }
+            if !ready {
+                // As the kernel: a slot that was never sent is not added.
+                std::ptr::write_bytes(out.add(off), 0, bytes);
+                continue;
             }
             let own = x.add(off) as *const f32;
             let part = s.slot_of(me, v) as *const f32;
@@ -394,8 +428,7 @@ unsafe fn cuda_sum(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), St
         }
         before(dst, 1)?;
         let queued = launch(dst, stream);
-        // Even after a failed launch: the other thread must not wait here for two minutes.
-        let met = after(dst, 1);
+        let met = after(dst, 1, queued.is_ok());
         queued?;
         met
     }
@@ -427,13 +460,18 @@ unsafe fn before(dst: &ffi::ggml_tensor, _sums: u64) -> Result<(), String> {
 
 /// After the kernels of `sums` sums were queued: waits until the other thread has queued its own
 /// of them, so this thread makes no CUDA call that might wait behind a kernel of this GPU that
-/// waits for work not queued yet.
+/// waits for work not queued yet. Not `launched`: they were not queued, so they count for
+/// nothing and the ranks give up ([`PairSum::abort`]).
 ///
 /// # Safety
 /// As for [`before`].
-unsafe fn after(dst: &ffi::ggml_tensor, sums: u64) -> Result<(), String> {
+unsafe fn after(dst: &ffi::ggml_tensor, sums: u64, launched: bool) -> Result<(), String> {
     // SAFETY: the caller's.
     let (s, me) = unsafe { node_of(dst) };
+    if !launched {
+        s.abort(format!("a launch failed on rank {me}"));
+        return Err("pair_sum: the launch failed".into());
+    }
     let k = s.queued[me].load(Ordering::Relaxed) + sums;
     // The other thread may launch these sums one by one: it need not wait for this one again.
     s.arrived[me].store(k, Ordering::Release);

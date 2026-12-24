@@ -165,6 +165,7 @@ fn engine_over(arch: Option<&str>, tokenizer: Arc<Tokenizer>) -> LmEngine {
         submit: None,
         arrived: Default::default(),
         worker: None,
+        pair: None,
         load_report: Default::default(),
         split_probe: None,
         _tier_plan: None,

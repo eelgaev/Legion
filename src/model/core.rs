@@ -136,10 +136,12 @@ pub(crate) mod verify_inv;
 mod window_attn;
 
 pub use arch::{Arch, ArchRef, Recurrent, TokenConv};
+#[cfg(test)]
+pub(crate) use exec::FAIL_TAIL_ROWS;
 pub use exec::{
     ChainOutput, ComputeRelease, Executor, LENT_SCRATCH, MediaTable, PROMPT_GRAPHS, PassRow, Pool,
-    PromptNext, Remote, StateCapture, StepPart, TpLead, default_verify_budget, from_wire,
-    from_wire_with, prompt_buffer_reserve, prompt_buffers, prompt_buffers_sharing,
+    PromptNext, Remote, StateCapture, StepPart, TailRead, TailUse, TpLead, default_verify_budget,
+    from_wire, from_wire_with, prompt_buffer_reserve, prompt_buffers, prompt_buffers_sharing,
     prompt_graphs_as_reserved, set_mtp_kept_graphs, set_prompt_buffer_reserve,
     set_prompt_build_ahead, set_prompt_step_stats, set_verify_kept_graphs, verify_kept_graphs,
 };
@@ -254,6 +256,18 @@ pub enum ModelError {
         tokens: usize,
         need_mib: usize,
         free_mib: usize,
+    },
+    /// The logits of a scored prompt tail found no memory, in the smallest pieces either
+    /// (`exec/tail_head.rs`): its requests fail, the step stands.
+    #[error(
+        "not enough GPU memory on {device} for the prompt's log probabilities ({free_mib} MiB \
+         free): send the request again when the server is less busy, or ask for fewer with \
+         prompt_logprobs_last ({error})"
+    )]
+    TailOutOfMemory {
+        device: String,
+        free_mib: usize,
+        error: String,
     },
     /// The link between the nodes of a model split over machines ([`crate::node`]).
     #[error("{0}")]
@@ -618,7 +632,8 @@ pub enum Logits {
 }
 
 impl Logits {
-    fn rows(self, n_tok: usize) -> usize {
+    /// Logits rows of a sequence of `n_tok` tokens.
+    pub(crate) fn rows(self, n_tok: usize) -> usize {
         match self {
             Logits::None => 0,
             Logits::Last | Logits::Greedy | Logits::Pick => 1,
@@ -749,6 +764,10 @@ pub struct GroupShape {
     /// Some sequence is steered by the control vector ([`with_steer`]): the step's graph
     /// applies it, each token by its own factor. Kept apart from the plain steps' graphs.
     pub(crate) steer: bool,
+    /// The group's logits rows are a scored tail in a step of [`TAIL_PIECE`] rows or more
+    /// (#1468): the graph ends in their head input, and the executor computes their logits
+    /// after the step, a few rows at a time (`exec/tail_head.rs`).
+    pub(crate) tail_apart: bool,
 }
 
 impl GroupShape {
@@ -801,6 +820,7 @@ impl GroupShape {
             captures: Vec::new(),
             fold_at: 0,
             steer: false,
+            tail_apart: false,
         }
     }
 
@@ -846,7 +866,26 @@ impl GroupShape {
     pub(crate) fn out_rows(&self) -> usize {
         self.logits.iter().sum()
     }
+
+    /// Of [`Self::out_rows`], those whose logits the step's own graph computes.
+    fn head_rows(&self) -> usize {
+        if self.tail_apart { 0 } else { self.out_rows() }
+    }
+
+    /// Of [`Self::out_rows`], those whose head input the graph returns instead
+    /// ([`Self::tail_apart`]).
+    fn apart_rows(&self) -> usize {
+        self.out_rows() - self.head_rows()
+    }
 }
+
+/// The rows from which a step with a scored tail ([`Logits::Tail`]) leaves the tail's logits out
+/// of its graph, and the rows of a piece of it (#1468). A row is the whole vocabulary in F32 (1 MiB
+/// at 262,144 tokens), and from this many on a V100 multiplies a quantized head by cuBLAS, over
+/// an F16 copy of all of it in ggml-cuda's memory pool (`MMQ_DP4A_MAX_BATCH_SIZE`): 1.5 GiB for
+/// NemoChonk's. The load leaves room for that only where drafts ask for as many rows
+/// (`head_pool_bytes` of the engine).
+pub(crate) const TAIL_PIECE: usize = 64;
 
 /// The shape of a whole batch step (its groups'), for graph reuse. `table`: the block-table
 /// width for paged attention, `None` for gather attention; `arch`: the architecture whose
@@ -856,10 +895,17 @@ pub fn batch_shape(
     table: Option<usize>,
     arch: Option<&dyn Arch>,
 ) -> Vec<GroupShape> {
-    groups
+    let mut shape: Vec<GroupShape> = groups
         .iter()
         .map(|g| GroupShape::of(g, table, arch))
-        .collect()
+        .collect();
+    let rows: usize = shape.iter().map(GroupShape::out_rows).sum();
+    if rows >= TAIL_PIECE {
+        for (sh, g) in shape.iter_mut().zip(groups) {
+            sh.tail_apart = (g.seqs.iter()).any(|s| matches!(s.logits, Logits::Tail(_)));
+        }
+    }
+    shape
 }
 
 /// `shape`, of `groups`, reading `kv`: its groups take ring tables (paged) or ring block lists
@@ -960,6 +1006,11 @@ pub struct Inputs<'a> {
     pub(crate) logits: Option<Tensor<'a>>,
     /// Argmax of every logits row (I32).
     pub(crate) argmax: Option<Tensor<'a>>,
+    /// The head's input of the rows whose logits are computed after the step
+    /// ([`GroupShape::tail_apart`]), F32 `[n_embd, rows]` in the groups' order.
+    pub(crate) head_in: Option<Tensor<'a>>,
+    /// Per group, whether its rows are [`Self::head_in`]'s.
+    apart: Vec<bool>,
     /// Outputs of the captured layers ([`Executor::capture_hidden`]), `[n_embd, n]` each.
     pub(crate) hidden: Vec<Tensor<'a>>,
     /// Every token's per-layer embedding rows, gathered on the host (F32 `[width, n]`, see
@@ -1023,6 +1074,9 @@ pub struct StepOutput {
     /// until the executor runs anything again. `hidden` then holds empty vectors. Empty when
     /// the rows were read back.
     pub hidden_dev: Vec<crate::ggml::RowsAt>,
+    /// Why the logits of the step's long scored tails ([`Logits::Tail`]) are missing, when they
+    /// are: their `rows` are empty and their `argmax` says nothing. The rest of the step stands.
+    pub tail_error: Option<String>,
 }
 
 impl StepOutput {
@@ -1041,6 +1095,7 @@ impl<'a> Inputs<'a> {
         v.extend(self.attn.iter().flat_map(|a| a.list()));
         v.extend(self.logits);
         v.extend(self.argmax);
+        v.extend(self.head_in);
         v.extend(&self.hidden);
         v.extend(self.ple);
         for g in &self.group {
@@ -1168,8 +1223,10 @@ impl<'a> Inputs<'a> {
                 }
             })
             .collect();
-        let logits = (head && n_out > 0).then(&mut next);
-        let argmax = (head && n_out > 0).then(&mut next);
+        let n_apart: usize = shape.iter().map(GroupShape::apart_rows).sum();
+        let logits = (head && n_out > n_apart).then(&mut next);
+        let argmax = (head && n_out > n_apart).then(&mut next);
+        let head_in = (head && n_apart > 0).then(&mut next);
         let hidden = (0..n_hidden).map(|_| next()).collect();
         let ple = ple.then(&mut next);
         let group = if group > 0 {
@@ -1201,6 +1258,8 @@ impl<'a> Inputs<'a> {
             attn,
             logits,
             argmax,
+            head_in,
+            apart: shape.iter().map(|g| g.tail_apart).collect(),
             hidden,
             ple,
             group,
@@ -1210,6 +1269,7 @@ impl<'a> Inputs<'a> {
 
     /// Reads the step's results back: every row's argmax, and the rows that want logits.
     fn output(&self, groups: &[Group<'_>], n_vocab: usize) -> StepOutput {
+        debug_assert!(self.head_in.is_none(), "a scored tail needs the executor");
         self.output_with(groups, n_vocab, None, Picks::default(), |t| t.to_f32())
     }
 
@@ -1229,7 +1289,7 @@ impl<'a> Inputs<'a> {
         };
         let row = n_vocab * 4;
         let (mut first, mut end, mut i) = (None, 0, 0);
-        for s in groups.iter().flat_map(|g| &g.seqs) {
+        for s in self.head_groups(groups).flat_map(|g| &g.seqs) {
             let n = s.logits.rows(s.tokens.len());
             if n > 0 && s.logits.sampled() {
                 first.get_or_insert(i);
@@ -1242,7 +1302,19 @@ impl<'a> Inputs<'a> {
         self.argmax_bytes().max(row).max(span)
     }
 
-    /// [`Self::output`], reading the captured rows with `read`, and the argmaxes and logits rows
+    /// Those of `groups` whose logits the graph computed ([`GroupShape::tail_apart`]).
+    fn head_groups<'g, 'b>(
+        &self,
+        groups: &'g [Group<'b>],
+    ) -> impl Iterator<Item = &'g Group<'b>> + use<'g, 'b> {
+        let apart = self.apart.clone();
+        (groups.iter().enumerate())
+            .filter(move |(i, _)| !apart.get(*i).is_some_and(|&a| a))
+            .map(|(_, g)| g)
+    }
+
+    /// [`Self::output`] (without the rows of [`Self::head_in`]), reading the captured rows with
+    /// `read`, and the argmaxes and logits rows
     /// through host tensor `ids` (pinned memory, [`Tensor::to_i32_via`],
     /// [`Tensor::with_f32_range_via`]) when it has room for them ([`Self::out_pin_bytes`]).
     /// Of a greedy pick row ([`Logits::Pick`], [`Logits::FirstPick`]) only what `picks` needs comes
@@ -1270,7 +1342,7 @@ impl<'a> Inputs<'a> {
         };
         let mut argmax: Vec<u32> = argmax.into_iter().map(|t| t as u32).collect();
         let mut needs = Vec::with_capacity(argmax.len());
-        for s in groups.iter().flat_map(|g| &g.seqs) {
+        for s in self.head_groups(groups).flat_map(|g| &g.seqs) {
             for i in 0..s.logits.rows(s.tokens.len()) {
                 let t = argmax.get(needs.len()).copied().unwrap_or(u32::MAX);
                 needs.push(Need::of(s.logits, i, t, n_vocab, picks));
@@ -1339,7 +1411,7 @@ impl<'a> Inputs<'a> {
             argmax,
             rows,
             hidden,
-            hidden_dev: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -4122,6 +4194,8 @@ impl Model {
                 .collect(),
             logits: None,
             argmax: None,
+            head_in: None,
+            apart: Vec::new(),
             hidden: Vec::new(),
             res_in: (layers.start > 0).then(|| {
                 let width = hp.n_embd * hp.arch.residual_streams();
@@ -4379,81 +4453,17 @@ impl Model {
                     None => x,
                 }
             };
-            let own = match shape.first().map_or(0, |g| g.head_half) {
-                0 => arch.head(self, ctx, x)?,
-                // This rank's share of a split head ([`head_split`]) on an architecture with
-                // a head of its own (GLM-5.3-Flash, #1382).
-                half => match self.w("output.weight") {
-                    Ok(w) => {
-                        let (off, rows) = head_split::range(w.ne()[1] as usize, half);
-                        let nb1 = w.nb()[1];
-                        let part = ctx.view_2d(w, [w.ne()[0], rows as i64], nb1, off * nb1);
-                        arch.head_share(self, ctx, part, x)?
-                    }
-                    Err(_) => None,
-                },
+            let half = shape.first().map_or(0, |g| g.head_half);
+            let (x, apart) = self.split_tail(ctx, shape, x);
+            if let Some(t) = apart {
+                let t = t.as_output();
+                graph.expand(t);
+                inputs.head_in = Some(t);
+            }
+            let Some(x) = x else {
+                return Ok((graph, inputs, taps));
             };
-            let (logits, argmax) = match own {
-                Some(h) => h,
-                None => {
-                    // Small models tie the LM head to the embeddings.
-                    let head = match self.w("output.weight") {
-                        Ok(_) => "output.weight",
-                        Err(_) => "token_embd.weight",
-                    };
-                    let w = self.w(head)?;
-                    let half = shape.first().map_or(0, |g| g.head_half);
-                    // `--head-fp8` (#1375): the head's FP8 copy in the steps that read the
-                    // dense projections' copies.
-                    let twin = if head == crate::hf::dense_fp8::HEAD {
-                        self.head_twin()
-                    } else {
-                        None
-                    };
-                    match (arch.logit_softcap(), twin) {
-                        // This rank's share of a split head ([`head_split`], #1176): the
-                        // logits of its vocabulary rows and each output row's candidates
-                        // among them.
-                        _ if half != 0 => {
-                            let (off, rows) = head_split::range(w.ne()[1] as usize, half);
-                            let part = |w: Tensor<'a>| {
-                                let nb1 = w.nb()[1];
-                                ctx.view_2d(w, [w.ne()[0], rows as i64], nb1, off * nb1)
-                            };
-                            let logits = match twin {
-                                Some((codes, scale)) => {
-                                    let scale =
-                                        ctx.view_2d(scale, [rows as i64, 1], rows * 4, off * 4);
-                                    crate::model::fp8::mul_mat(ctx, part(codes), x, Some(scale))
-                                }
-                                None => self.linear.mul_mat(ctx, head, part(w), None, None, x)?,
-                            };
-                            let logits = arch.logits(ctx, logits);
-                            let best = crate::model::cluster_select::argmax_best(ctx, logits);
-                            (logits, best)
-                        }
-                        // The W8A16 matmul of the copy, its row scales in the epilogue.
-                        (_, Some((codes, scale))) => {
-                            let logits = crate::model::fp8::mul_mat(ctx, codes, x, Some(scale));
-                            let logits = arch.logits(ctx, logits);
-                            let argmax =
-                                crate::model::cluster_select::argmax_of(ctx, logits, codes);
-                            (logits, argmax)
-                        }
-                        // A BF16 head of verify steps of many sequences, matmul, soft-cap and
-                        // argmax in one pass with ggml's bits (#1181).
-                        (Some(cap), None) if self.head_mm_takes(head, w, x) => {
-                            head_mm::head(ctx, w, x, cap)
-                        }
-                        _ => {
-                            let logits = self.mm(ctx, head, x)?;
-                            let logits = arch.logits(ctx, logits);
-                            let argmax = arch.head_argmax(ctx, logits, w);
-                            (logits, argmax)
-                        }
-                    }
-                }
-            };
+            let (logits, argmax) = self.head_of(ctx, x, half)?;
             let (logits, argmax) = (logits.as_output(), argmax.as_output());
             graph.expand(logits);
             graph.expand(argmax);
@@ -4464,6 +4474,166 @@ impl Model {
             graph.expand(x);
         }
         Ok((graph, inputs, taps))
+    }
+
+    /// The head input `x` of a step of `shape` (`[n_embd, rows]`, every output row in the groups'
+    /// order) as the rows the step's graph computes the logits of, and those it returns as they
+    /// are ([`GroupShape::tail_apart`]).
+    #[allow(clippy::type_complexity)]
+    fn split_tail<'a>(
+        &self,
+        ctx: &'a Context,
+        shape: &[GroupShape],
+        x: Tensor<'a>,
+    ) -> (Option<Tensor<'a>>, Option<Tensor<'a>>) {
+        if !shape.iter().any(|g| g.tail_apart) {
+            return (Some(x), None);
+        }
+        let (e, nb1) = (x.ne()[0], x.nb()[1]);
+        let mut parts = [None, None];
+        let mut at = 0;
+        for g in shape {
+            let n = g.out_rows();
+            if n > 0 {
+                let rows = ctx.view_2d(x, [e, n as i64], nb1, at * nb1);
+                let into = &mut parts[usize::from(g.tail_apart)];
+                *into = Some(match into.take() {
+                    Some(t) => ctx.concat(t, rows, 1),
+                    None => rows,
+                });
+            }
+            at += n;
+        }
+        // Memory of its own: the rest of the graph may take `x`'s.
+        (parts[0], parts[1].map(|t| ctx.cont(t)))
+    }
+
+    /// The output head over its input `x` (`[n_embd, rows]`, normed): the logits and each row's
+    /// argmax. `half`: one rank's share of a split head ([`head_split`]), its candidates in the
+    /// argmaxes' place; 0: the whole head.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn head_of<'a>(
+        &'a self,
+        ctx: &'a Context,
+        x: Tensor<'a>,
+        half: u8,
+    ) -> Result<(Tensor<'a>, Tensor<'a>), ModelError> {
+        let arch = &self.hp.arch;
+        let own = match half {
+            0 => arch.head(self, ctx, x)?,
+            // This rank's share of a split head ([`head_split`]) on an architecture with
+            // a head of its own (GLM-5.3-Flash, #1382).
+            half => match self.w("output.weight") {
+                Ok(w) => {
+                    let (off, rows) = head_split::range(w.ne()[1] as usize, half);
+                    let nb1 = w.nb()[1];
+                    let part = ctx.view_2d(w, [w.ne()[0], rows as i64], nb1, off * nb1);
+                    arch.head_share(self, ctx, part, x)?
+                }
+                Err(_) => None,
+            },
+        };
+        Ok(match own {
+            Some(h) => h,
+            None => {
+                // Small models tie the LM head to the embeddings.
+                let head = match self.w("output.weight") {
+                    Ok(_) => "output.weight",
+                    Err(_) => "token_embd.weight",
+                };
+                let w = self.w(head)?;
+                // `--head-fp8` (#1375): the head's FP8 copy in the steps that read the
+                // dense projections' copies.
+                let twin = if head == crate::hf::dense_fp8::HEAD {
+                    self.head_twin()
+                } else {
+                    None
+                };
+                match (arch.logit_softcap(), twin) {
+                    // This rank's share of a split head ([`head_split`], #1176): the
+                    // logits of its vocabulary rows and each output row's candidates
+                    // among them.
+                    _ if half != 0 => {
+                        let (off, rows) = head_split::range(w.ne()[1] as usize, half);
+                        let part = |w: Tensor<'a>| {
+                            let nb1 = w.nb()[1];
+                            ctx.view_2d(w, [w.ne()[0], rows as i64], nb1, off * nb1)
+                        };
+                        let logits = match twin {
+                            Some((codes, scale)) => {
+                                let scale = ctx.view_2d(scale, [rows as i64, 1], rows * 4, off * 4);
+                                crate::model::fp8::mul_mat(ctx, part(codes), x, Some(scale))
+                            }
+                            None => self.linear.mul_mat(ctx, head, part(w), None, None, x)?,
+                        };
+                        let logits = arch.logits(ctx, logits);
+                        let best = crate::model::cluster_select::argmax_best(ctx, logits);
+                        (logits, best)
+                    }
+                    // The W8A16 matmul of the copy, its row scales in the epilogue.
+                    (_, Some((codes, scale))) => {
+                        let logits = crate::model::fp8::mul_mat(ctx, codes, x, Some(scale));
+                        let logits = arch.logits(ctx, logits);
+                        let argmax = crate::model::cluster_select::argmax_of(ctx, logits, codes);
+                        (logits, argmax)
+                    }
+                    // A BF16 head of verify steps of many sequences, matmul, soft-cap and
+                    // argmax in one pass with ggml's bits (#1181).
+                    (Some(cap), None) if self.head_mm_takes(head, w, x) => {
+                        head_mm::head(ctx, w, x, cap)
+                    }
+                    _ => {
+                        let logits = self.mm(ctx, head, x)?;
+                        let logits = arch.logits(ctx, logits);
+                        let argmax = arch.head_argmax(ctx, logits, w);
+                        (logits, argmax)
+                    }
+                }
+            }
+        })
+    }
+
+    /// The output weight when the head is nothing but its matmul in a GGUF quantization ggml-cuda
+    /// runs as MMQ or, on a V100, cuBLAS (then [`Arch::logits`] and the argmax): no scale, no
+    /// FP8 copy, no head of the architecture's own.
+    pub(crate) fn plain_head(&self) -> Option<Tensor<'_>> {
+        let (name, w) = self.head_weight()?;
+        let plain = linear::scale_name(name).is_none_or(|s| self.w(&s).is_err());
+        let ty = [
+            types::Q4_0,
+            types::Q8_0,
+            types::Q4_K,
+            types::Q5_K,
+            types::Q6_K,
+        ];
+        // An architecture with a head of its own says so when asked to build it.
+        let own = || {
+            let ctx = Context::new(64, 0);
+            let x = ctx.new_tensor(types::F32, &[w.ne()[0], 16]);
+            !matches!(self.hp.arch.head(self, &ctx, x), Ok(None))
+        };
+        (plain && ty.contains(&w.ty()) && self.head_twin().is_none() && !own()).then_some(w)
+    }
+
+    /// The output head's weight (small models tie it to the embeddings) and its name.
+    pub(crate) fn head_weight(&self) -> Option<(&'static str, Tensor<'_>)> {
+        ["output.weight", "token_embd.weight"]
+            .into_iter()
+            .find_map(|n| Some((n, self.w(n).ok()?)))
+    }
+
+    /// The logits of vocabulary rows `rows` alone over the head input `x`, of a
+    /// [`Self::plain_head`].
+    pub(crate) fn head_part<'a>(
+        &'a self,
+        ctx: &'a Context,
+        x: Tensor<'a>,
+        rows: std::ops::Range<usize>,
+    ) -> Option<Tensor<'a>> {
+        let w = self.plain_head()?;
+        let nb1 = w.nb()[1];
+        let part = ctx.view_2d(w, [w.ne()[0], rows.len() as i64], nb1, rows.start * nb1);
+        Some(self.hp.arch.logits(ctx, ctx.mul_mat(part, x)))
     }
 
     pub(crate) fn delta_net<'a>(

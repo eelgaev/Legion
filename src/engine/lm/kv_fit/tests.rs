@@ -107,6 +107,7 @@ fn engine(kv_blocks: usize, spec_k: usize) -> LmEngine {
         submit: None,
         arrived: Default::default(),
         worker: None,
+        pair: None,
         load_report: Default::default(),
         split_probe: None,
         _tier_plan: None,

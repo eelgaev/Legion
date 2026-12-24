@@ -134,3 +134,58 @@ fn threads_meet_at_the_same_sum() {
     });
     assert!(!sum.failed());
 }
+
+/// A launch that failed counts for nothing and stops the pair: the other thread, which got to
+/// the same sums already, neither waits nor goes on as if they had been queued.
+#[test]
+fn a_failed_launch_never_counts_as_sent() {
+    let cpu = Backend::cpu().unwrap().buffer_type();
+    let sum = PairSum::new([cpu, cpu], cpu, 32).unwrap();
+    let ctx = Context::new(8, 0);
+    let node = all_reduce(&ctx, &sum, 0, ctx.new_tensor(types::F32, &[4]));
+    sum.arrived[1].store(1, Ordering::Release);
+    sum.queued[1].store(3, Ordering::Release);
+    // SAFETY: a node of a live sum; nothing is launched.
+    unsafe {
+        (MEETING.before)(&*node.raw(), 3).unwrap();
+        assert!((MEETING.after)(&*node.raw(), 3, false).is_err());
+    }
+    assert!(sum.failed());
+    assert_eq!(sum.queued[0].load(Ordering::Acquire), 0);
+    // Rank 0 did reach sum 1, but nobody passes a sum once the pair gave up.
+    assert!(sum.meet(&sum.arrived, 1, 1).is_err());
+}
+
+/// The CPU twin of the kernel's rule: what the other rank never sent is not added.
+#[test]
+fn a_slot_that_was_never_sent_is_not_added() {
+    let cpu = Backend::cpu().unwrap().buffer_type();
+    let sum = PairSum::new([cpu, cpu], cpu, 64).unwrap();
+    // SAFETY: rank 0's inbox, host memory of two slots; no rank runs yet.
+    unsafe { std::ptr::write_bytes(sum.slot_of(0, 0) as *mut u8, 0x40, 2 * 64) };
+    sum.abort("test");
+    let out = rank(&sum, 0, 7, &noise((E * 7) as usize, 1), 1);
+    assert_eq!(out, vec![vec![0.0; (E * 7) as usize]]);
+}
+
+/// The same of the kernel, alone on one GPU.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn the_kernel_does_not_add_a_slot_that_was_never_sent() {
+    let mut b = crate::ggml::backend_by_name("CUDA0").unwrap();
+    let gpu = b.buffer_type();
+    let host = b.device().host_buffer_type().unwrap();
+    let sum = PairSum::new([gpu; 2], host, 32).unwrap();
+    let c = Context::new(8, 0);
+    let x = c.new_tensor(types::F32, &[4]);
+    let y = all_reduce(&c, &sum, 0, x);
+    c.alloc_tensors(gpu).unwrap();
+    x.set_f32(&[1.0; 4]);
+    y.set_f32(&[2.0; 4]);
+    sum.abort("test");
+    // SAFETY: both inboxes on this GPU; nobody sends to rank 0.
+    unsafe { launch(&*y.raw(), b.cuda_launch_stream().unwrap()).unwrap() };
+    b.synchronize();
+    assert_eq!(y.to_f32(), [0.0; 4]);
+}

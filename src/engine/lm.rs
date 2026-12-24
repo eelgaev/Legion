@@ -2770,6 +2770,8 @@ pub struct LmEngine {
     /// Requests sent and taken in (`--pipeline-auto`'s steps end early when one waits).
     arrived: Arc<arrivals::Arrivals>,
     worker: Option<std::thread::JoinHandle<()>>,
+    /// `--tp 2` with one rank per GPU: what the ranks sum through, the worker's.
+    pair: Option<std::sync::Weak<crate::model::core::pair::sum::PairSum>>,
     load_report: report::LoadReport,
     /// `--pipeline-mtp-split`'s measurements, shared with the worker (#765).
     split_probe: Option<Arc<Mutex<pipe_split::Probe>>>,
@@ -5680,7 +5682,7 @@ impl LmEngine {
     }
 
     fn load_once(mut cfg: LmConfig) -> Result<Self, LoadError> {
-        if let Some(why) = tp_pair::nemochonk_refused(&cfg) {
+        if let Some(why) = tp_pair::pair_only_refused(&cfg) {
             return Err(LoadError::Device(why));
         }
         // A dense qwen35 has no meta-device split: `--tp 2` runs it as two ranks (#1163).
@@ -5698,13 +5700,13 @@ impl LmEngine {
         {
             return Err(LoadError::Device(why));
         }
-        // A sequence's steering is not sent to other ranks or nodes.
-        if cfg.control_vector.is_some()
-            && (cfg.tp > 1 || cfg.tp_per_gpu || cfg.tp_net.is_some() || cfg.node.is_some())
-        {
+        // Tensor parallel ranks get every sequence's factor with the step
+        // ([`crate::node::WireSeq::steer`]); a GPU pair's meta device and the nodes of a model
+        // split by layers do not steer.
+        if cfg.control_vector.is_some() && ((cfg.tp > 1 && !cfg.tp_per_gpu) || cfg.node.is_some()) {
             return Err(LoadError::Device(
-                "--control-vector does not run with tensor parallelism or a model split over \
-                 machines yet"
+                "--control-vector does not run with this architecture's --tp (one executor over \
+                 the GPUs) or a model split over machines by layers yet"
                     .into(),
             ));
         }
@@ -5901,6 +5903,10 @@ impl LmEngine {
             if cfg.tp_pair.is_some() {
                 cfg.long_prompts.pair_min_tokens();
             }
+        } else if cfg.tp_pair.is_some() && layout.mode == ExpertMode::Cache {
+            // A rank has one stage, so no pipeline micro-chunk bounds its steps (#1443): a 32K
+            // prompt's one step of Qwen4-35B-A3B took 9 GiB and spilled out of a 16 GB V100.
+            cfg.long_prompts.cap_lent_steps(PAIR_LENT_STEP);
         }
         // Routed experts on ggml-cuda's `mul_mat_id` (types the fused op does not take, such as
         // the IQ4_XS layers of a UD-Q4_K_M GGUF): its tokens-by-expert grouping holds a step in
@@ -8543,7 +8549,8 @@ impl LmEngine {
                     cfg.gpus,
                 ));
             }
-            let (blocks, presized, misses) = tp_node::lead(&mut exec, start, n_blocks)?;
+            let (blocks, presized, misses) =
+                tp_node::lead(&mut exec, start, n_blocks, kv_lend.as_ref())?;
             peer_router_miss.extend(misses);
             tp_buffer_bytes = presized.map_or(0, |p| p.bytes as u64);
             n_blocks = n_blocks.min(blocks);
@@ -9144,6 +9151,7 @@ impl LmEngine {
             warming_seen: false,
             clock: Default::default(),
             outbox: stream::Outbox::new(tokenizer.clone(), cfg.stream_thread_seqs),
+            step_scores: None,
         };
         let live = worker.outbox.live();
         let (kv_blocks, spec_k) = (worker.pool_blocks(), worker.spec_k);
@@ -9197,6 +9205,7 @@ impl LmEngine {
             submit: Some(submit),
             arrived,
             worker: Some(worker),
+            pair: cfg.tp_pair.as_ref().map(|p| Arc::downgrade(&p.sum)),
             load_report,
             split_probe,
             control_vector,
@@ -9206,6 +9215,17 @@ impl LmEngine {
             refits_cache,
             refit_go,
         })
+    }
+
+    /// A pair's next step fails on rank 0.
+    #[cfg(test)]
+    pub(crate) fn fail_next_step(&self) {
+        let sum = self
+            .pair
+            .as_ref()
+            .and_then(|p| p.upgrade())
+            .expect("a pair");
+        sum.fail_step.store(true, Ordering::Release);
     }
 
     /// `--pipeline-mtp-split` (#765): what the decoding groups' rounds measured so far and the
@@ -9559,6 +9579,13 @@ impl Engine for LmEngine {
         self.conv_tier.as_ref().map(|t| t.stats_snapshot())
     }
 
+    fn stopped(&self) -> Option<String> {
+        match self.pair.as_ref()?.upgrade() {
+            Some(sum) => sum.error(),
+            None => Some("rank 0's thread ended".into()),
+        }
+    }
+
     fn conv_disk_desc(&self) -> Option<String> {
         self.conv_tier.as_ref().and_then(|t| t.disk_desc())
     }
@@ -9837,6 +9864,8 @@ struct Worker {
     clock: host_time::HostClock,
     /// Sequences' text on the stream thread ([`stream`]): the step's messages.
     outbox: stream::Outbox,
+    /// The prompt scores the running step's long tails give ([`prompt_lp::StepScores`]).
+    step_scores: Option<Arc<prompt_lp::StepScores>>,
 }
 
 /// A finished sequence's cache, kept for the next prompt that starts with its tokens (the next
@@ -12597,6 +12626,28 @@ impl Worker {
             self.exec
                 .set_hidden_on_device_from(spec::take_in_host_from(len));
         }
+        // Prompt log probabilities: a long tail's rows are scored as they are computed (#1468).
+        let mut scores = prompt_lp::StepScores::default();
+        if !decoding.is_empty() {
+            let rows = |s: &SeqInput<'_>| s.logits.rows(s.tokens.len());
+            scores.skip(groups[0].seqs.iter().map(rows).sum());
+        }
+        for &(i, len) in &plan.chunks {
+            let s = &prefilling[i];
+            let end = s.n_past + len;
+            match s.active.prompt_logprobs {
+                Some(p) => scores.chunk(p, len, end, &s.prompt),
+                None => scores.skip(usize::from(end == s.prompt.len())),
+            }
+        }
+        self.step_scores = None;
+        let mut tail_use = crate::model::core::TailUse::Whole;
+        if scores.any() {
+            let (scores, read) = scores.reader();
+            self.step_scores = Some(scores);
+            tail_use = crate::model::core::TailUse::Read(read);
+        }
+        self.exec.set_tail_use(tail_use);
         self.clock.lap(host_time::Phase::Pack, &mut at);
         if plan.stops {
             let (sent, taken) = self.arrived.watch();
@@ -13218,6 +13269,7 @@ impl Worker {
         let hidden = std::sync::Arc::new(out.hidden);
         // Or the same rows still on the device ([`ModelDrafter::step_device`]).
         let hidden_dev = out.hidden_dev;
+        let tail_error = out.tail_error;
         // A device argmax that is no token never comes back as one (#1266): steps read such rows
         // back for the host argmax; a split head's join has no row to read.
         let n_vocab = self.exec.model().hp.n_vocab as usize;
@@ -13392,19 +13444,56 @@ impl Worker {
         }
         let mut joined = Vec::new();
         let mut ended = Vec::new();
+        // The step's logits rows so far, and the scores taken of them ([`prompt_lp`]).
+        let mut row_at = decoding
+            .iter()
+            .map(|_| if verify { n_tok } else { 1 })
+            .sum();
+        let scores = self.step_scores.take();
+        // Of `ended`: requests whose prompt scores found no memory.
+        let mut tail_failed = 0;
         // Preempted sequences that joined again (they sampled nothing).
         let mut rejoined = 0;
         for &(i, len) in &chunks {
             let seq = &mut prefilling[i];
             // Its rows of a scored prompt tail before the last one ([`prompt_lp`]).
             let end = seq.n_past + len;
+            let mut last = None;
             if let Some(p) = seq.active.prompt_logprobs {
                 let (first, n) = prompt_lp::scored_rows(p, len, end, seq.prompt.len());
+                let all = prompt_lp::rows(p, len, end, seq.prompt.len());
+                // A long tail's rows were scored as they were computed (#1468).
+                let mut read = scores.iter().flat_map(|s| s.from(row_at));
                 let scored: Vec<_> = (rows.by_ref().take(n))
                     .enumerate()
-                    .map(|(j, (_, row))| (first + j, row))
+                    .filter_map(|(j, (_, row))| {
+                        let read = read.next().flatten();
+                        let pos = first + j + 1;
+                        if row.is_empty() {
+                            read
+                        } else {
+                            Some(prompt_lp::score(&row, pos, seq.prompt[pos], p.top))
+                        }
+                    })
                     .collect();
-                seq.active.send_prompt_logprobs(&seq.prompt, &scored, p.top);
+                row_at += all;
+                // The row its first output token is sampled from: part of the tail too.
+                last = (all > n).then(|| rows.next()).flatten();
+                let no_last = last.as_ref().is_some_and(|(_, row)| row.is_empty());
+                // Not computed: this request ends with the error, the others go on.
+                if scored.len() < n || no_last {
+                    seq.n_past += len;
+                    let e = tail_error.clone();
+                    let e =
+                        e.unwrap_or_else(|| "the prompt's log probabilities are missing".into());
+                    seq.active.fail(&mut self.outbox, e);
+                    ended.push(i);
+                    tail_failed += 1;
+                    continue;
+                }
+                seq.active.send_prompt_logprobs(scored);
+            } else {
+                row_at += usize::from(end == seq.prompt.len());
             }
             seq.n_past += len;
             if let Some(&(at, kind)) = seq.saves.first()
@@ -13517,7 +13606,8 @@ impl Worker {
             if !self.ring_ckpts.is_empty() {
                 self.save_checkpoint(seq.ring, seq.n_past);
             }
-            let (t, mut row) = rows.next().expect("a logits row per finished prompt");
+            let row = last.or_else(|| rows.next());
+            let (t, mut row) = row.expect("a logits row per finished prompt");
             if seq.resuming {
                 // Read again after a preemption: `next` was sampled before it.
                 seq.resuming = false;
@@ -13557,7 +13647,8 @@ impl Worker {
         // One lock for the step's counters (the live status line's rates and the drafts').
         if let Ok(mut s) = self.stats.lock() {
             s.prompt_tokens += chunks.iter().map(|(_, len)| *len as u64).sum::<u64>();
-            s.generated_tokens += sampled + (joined.len() - rejoined) as u64 + ended.len() as u64;
+            s.generated_tokens +=
+                sampled + (joined.len() - rejoined) as u64 + (ended.len() - tail_failed) as u64;
             if verify {
                 s.spec.add(&step_spec);
             }
@@ -14633,15 +14724,9 @@ impl<'t> Active<'t> {
         }
     }
 
-    /// Sends the scores of the prompt tokens after positions `rows` (each with its row of
-    /// logits) that were not sent yet ([`prompt_lp::score`]).
-    fn send_prompt_logprobs(&mut self, prompt: &[u32], rows: &[(usize, Vec<f32>)], top: u32) {
-        let lps: Vec<_> = (rows.iter())
-            .filter(|(p, row)| {
-                *p >= self.prompt_sent && *p + 1 < self.prompt_tokens as usize && !row.is_empty()
-            })
-            .map(|(p, row)| prompt_lp::score(row, p + 1, prompt[p + 1], top))
-            .collect();
+    /// Sends the scores `lps` of prompt tokens (ascending) that were not sent yet.
+    fn send_prompt_logprobs(&mut self, mut lps: Vec<crate::engine::PromptTokenLogprob>) {
+        lps.retain(|l| l.pos as usize > self.prompt_sent && l.pos < self.prompt_tokens);
         if let Some(l) = lps.last() {
             self.prompt_sent = l.pos as usize;
             let _ = self.out.send(TokenEvent::PromptLogprobs(lps));

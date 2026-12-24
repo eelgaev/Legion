@@ -128,24 +128,30 @@ pub(super) fn check(cfg: &LmConfig) -> Result<(), LoadError> {
 }
 
 /// Whether `cfg` runs as two ranks without `--tp-per-gpu` asked for: `--tp 2` on a GGUF of an
-/// architecture the meta device does not split, dense `qwen35` (Qwen3.8-27B, #1163) and
-/// `nemochonk` (#1439).
+/// architecture the meta device does not split, dense `qwen35` (Qwen3.8-27B, #1163),
+/// `nemochonk` (#1439) and `qwen4exp` (Qwen4-35B-A3B, #1443).
 pub(super) fn implied(cfg: &LmConfig) -> bool {
     cfg.tp == 2
         && cfg.tp_pair.is_none()
         && cfg.tp_net.is_none()
-        && is_arch(cfg, &["qwen35", crate::model::nemochonk::ARCH])
+        && is_arch(cfg, &["qwen35", crate::model::nemochonk::ARCH, "qwen4exp"])
 }
 
-/// Why `cfg`'s `--tp` cannot run NemoChonk, whose graph sums over a pair of GPUs (`None`: it
-/// can, or the model is another).
-pub(super) fn nemochonk_refused(cfg: &LmConfig) -> Option<String> {
-    (cfg.tp > 2 && is_arch(cfg, &[crate::model::nemochonk::ARCH])).then(|| {
-        format!(
-            "--tp {}: NemoChonk runs tensor parallel over two GPUs only (--tp 2)",
-            cfg.tp
-        )
-    })
+/// Why `cfg`'s `--tp` cannot run its model: more than two GPUs of an architecture that sums
+/// over a pair only, NemoChonk and `qwen4exp` (`None`: it can, or the model is another).
+pub(super) fn pair_only_refused(cfg: &LmConfig) -> Option<String> {
+    let of = |arch: &str| cfg.tp > 2 && is_arch(cfg, &[arch]);
+    let name = if of(crate::model::nemochonk::ARCH) {
+        "NemoChonk"
+    } else if of("qwen4exp") {
+        "qwen4exp (Qwen4-35B-A3B)"
+    } else {
+        return None;
+    };
+    Some(format!(
+        "--tp {}: {name} runs tensor parallel over two GPUs only (--tp 2)",
+        cfg.tp
+    ))
 }
 
 /// Whether `cfg`'s model is a GGUF file of one of `archs`.
@@ -212,6 +218,18 @@ fn memory(cfg: &LmConfig, first: usize) -> Result<([BufferType; 2], BufferType),
     }
 }
 
+/// On rank 1's thread: a panic there stops the sums, so that rank 0 fails its step at once
+/// instead of waiting for them.
+struct AbortOnPanic(Arc<PairSum>);
+
+impl Drop for AbortOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.abort("rank 1 panicked");
+        }
+    }
+}
+
 /// Loads `cfg` (`--tp 2 --tp-per-gpu`) as two ranks: rank 1 on a thread of its own, which
 /// answers rank 0's steps until rank 0 stops; rank 0 here, returned as the engine.
 pub(super) fn load(cfg: LmConfig) -> Result<LmEngine, LoadError> {
@@ -227,9 +245,11 @@ pub(super) fn load(cfg: LmConfig) -> Result<LmEngine, LoadError> {
         "--tp-per-gpu: two ranks, one per GPU, summing over NVLink"
     );
     let rank0 = cfg0.tp_pair.clone().expect("rank 0");
+    let guard = AbortOnPanic(rank0.sum.clone());
     let rank1 = std::thread::Builder::new()
         .name("legion-tp-rank1".into())
         .spawn(move || {
+            let _guard = guard;
             // Returns once rank 0 stops (or rank 1 cannot load: rank 0's load then fails at
             // its hello).
             if let Err(e) = LmEngine::load(cfg1) {
