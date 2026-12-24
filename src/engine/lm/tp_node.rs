@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::kv_vmm::KvLend;
-use super::tp_pair::End;
+use super::tp_pair::{End, Halves};
 use super::{LmConfig, LoadError};
 use crate::ggml::BufferType;
 use crate::gguf::GgufFile;
@@ -134,7 +134,12 @@ enum Via {
         control: Option<ControlListener>,
     },
     /// The two GPUs of a pair in this process.
-    Pair { sum: Arc<PairSum>, end: End },
+    Pair {
+        sum: Arc<PairSum>,
+        end: End,
+        /// `--tp-prefill experts`: where the ranks tell each other of their experts' halves.
+        halves: Option<Halves>,
+    },
 }
 
 /// What a following rank's steps sum through (its failure and `--tp-profile`).
@@ -277,6 +282,7 @@ pub(super) fn start(
         let via = Via::Pair {
             sum: p.sum.clone(),
             end,
+            halves: (cfg.tp_prefill == super::TpPrefill::Experts).then(|| p.halves.clone()),
         };
         return Ok((share, Some(Start { rank: p.rank, via })));
     }
@@ -492,12 +498,15 @@ pub(super) fn lead(
     exec: &mut Executor,
     start: Start,
     n_blocks: usize,
+    kv: Option<&KvLend>,
 ) -> Result<RankHellos, LoadError> {
     let n_layer = exec.model().hp.n_layer;
     // Every rank's rings must hold rank 0's whole-image steps (#1217).
     let image_step = exec.image_step();
     // Every rank's steps must read the `--dense-fp8` copies as rank 0's do (#1183).
     let dense = exec.model().fp8_copies();
+    // And steer by the same control vector (#1435).
+    let cvec = exec.model().control_vector_id();
     let mut blocks = n_blocks;
     let mut misses = Vec::new();
     let mut hello = |r: Result<Reply, String>, to: usize, blocks: &mut usize| match r {
@@ -529,7 +538,7 @@ pub(super) fn lead(
                     .map_err(|e| device(format!("rank {to}: {e}")))?;
                 let mut link = Link::over(s).map_err(|e| device(format!("rank {to}: {e}")))?;
                 link.send(crate::node::tp_hello(
-                    n, to, n_layer, n_blocks, image_step, dense,
+                    n, to, n_layer, n_blocks, image_step, dense, cvec,
                 ))
                 .map_err(|e| device(format!("rank {to}: {e}")))?;
                 links.push(link);
@@ -556,18 +565,19 @@ pub(super) fn lead(
             }
             n
         }
-        Via::Pair { sum, end } => {
+        Via::Pair { sum, end, halves } => {
             let End::Lead(mut link, rank1) = end else {
                 return Err(device("--tp-per-gpu: rank 0 has no link"));
             };
             // Rank 1 answers once it has loaded (its load error is logged on its thread).
-            hello(
-                link.call(crate::node::tp_hello(
-                    2, 1, n_layer, n_blocks, image_step, dense,
-                )),
-                1,
-                &mut blocks,
-            )?;
+            let mut req = crate::node::tp_hello(2, 1, n_layer, n_blocks, image_step, dense, cvec);
+            if let Request::TpHello { lend, .. } = &mut req {
+                *lend = kv.map(KvLend::shape);
+            }
+            hello(link.call(req), 1, &mut blocks)?;
+            if let Some(h) = &halves {
+                h.join(exec, 0).map_err(device)?;
+            }
             exec.set_tp_lead(TpLead::pair(link, sum, rank1));
             2
         }
@@ -636,7 +646,7 @@ pub(super) fn follow(
     let mut blocks = n_blocks;
     let (cfg, comm, control) = match start.via {
         Via::Net { cfg, comm, control } => (cfg, comm, control),
-        Via::Pair { sum, end } => {
+        Via::Pair { sum, end, halves } => {
             let End::Serve(serve) = end else {
                 return device("--tp-per-gpu: rank 1 has no link");
             };
@@ -645,6 +655,12 @@ pub(super) fn follow(
             let mut rows = Default::default();
             let mut media = MediaTable::default();
             serve.serve(&mut |req| {
+                // Rank 0 told of its halves before its hello.
+                if let (Some(h), Request::TpHello { .. }) = (&halves, &req)
+                    && let Err(e) = h.join(&mut exec, rank)
+                {
+                    return Reply::Error(e);
+                }
                 let state = (
                     &mut blocks,
                     &mut profile,
@@ -653,8 +669,23 @@ pub(super) fn follow(
                     &mut drafter,
                     &mut kv,
                 );
-                handle(&mut exec, req, mine, state, &ring_bufts, &Sums::Pair(&sum))
-                    .unwrap_or_else(Reply::Error)
+                // Rank 0 handles these errors and goes on: this rank changed nothing, or undoes
+                // it with rank 0. After any other its states or sums no longer match rank 0's.
+                let handled = matches!(
+                    &req,
+                    Request::TpKvGrow { .. }
+                        | Request::TpKvShrink { .. }
+                        | Request::EnableRingSaves { .. }
+                        | Request::TpExperts(ExpertsOp::Whole)
+                );
+                let answer = handle(&mut exec, req, mine, state, &ring_bufts, &Sums::Pair(&sum));
+                if let Err(e) = &answer
+                    && !handled
+                {
+                    tracing::error!(rank, error = %e, "tensor parallelism: this rank failed");
+                    sum.abort(format!("rank {rank}: {e}"));
+                }
+                answer.unwrap_or_else(Reply::Error)
             });
             return device(format!("--tp-per-gpu: rank {rank}: rank 0 stopped"));
         }
@@ -843,6 +874,25 @@ fn groups_of<'a>(
     from_wire_with(wire, |id| media.get(id))
 }
 
+/// Whether both ranks lent the same tail of their KV pools ([`KvLend::shape`]) or none did: each
+/// decides at its own load, and rank 0 alone hands out the blocks. One it takes for mapped
+/// would be a GPU fault here.
+fn check_lend(
+    rank0: Option<(usize, bool)>,
+    mine: Option<(usize, bool)>,
+    same_size: bool,
+) -> Result<(), String> {
+    if rank0 != mine {
+        return Err(KV_TAIL_DIFFERS.into());
+    }
+    if mine.is_some() && !same_size {
+        return Err(KV_TAIL_BLOCKS.into());
+    }
+    Ok(())
+}
+
+const KV_TAIL_DIFFERS: &str = "the ranks lend different tails of their KV pools to the expert \
+     cache (one GPU has less memory free?): --no-kv-vmm";
 const KV_TAIL_BLOCKS: &str = "the ranks' KV pools have different sizes, which the pool's tail \
      lent to the expert cache does not allow: --no-kv-vmm, or a smaller --kv-cache-tokens";
 const NO_KV_TAIL: &str = "rank 0 lends its KV pool's tail to the expert cache, this rank does not";
@@ -953,6 +1003,8 @@ fn follow_experts(exec: &mut Executor, kv: Option<&KvLend>, op: ExpertsOp) {
         }
         ExpertsOp::Refill => exec.refill_experts(),
         ExpertsOp::StepUnlent => exec.experts_step_unlent(),
+        // Answered by its caller, as rank 0 waits for whether it worked.
+        ExpertsOp::Whole => Ok(()),
     };
     if let Err(e) = done {
         tracing::warn!(?op, error = %e, "tensor parallel: this rank's expert cache did not follow rank 0's");
@@ -976,6 +1028,8 @@ fn handle(
             n_blocks,
             image_step,
             dense,
+            cvec,
+            lend,
         } => {
             // With rank 0 and the other ranks, before anything else (#1133): rank 0 sent every
             // rank its hello first.
@@ -984,13 +1038,13 @@ fn handle(
             }
             crate::node::check_tp_hello((version, n_ranks, rank, n_layer), mine)?;
             crate::node::check_tp_dense(dense, exec.model().fp8_copies())?;
+            crate::node::check_tp_cvec(cvec, exec.model().control_vector_id())?;
             let window = exec.model().hp.arch.swa_window();
             crate::node::check_tp_image_step(exec.kv_ring(), window, image_step as usize)?;
             exec.set_image_step(image_step as usize);
             let n = (*blocks).min(n_blocks as usize);
-            if kv.is_some() && n_blocks as usize != *blocks {
-                return Err(KV_TAIL_BLOCKS.into());
-            }
+            let same_size = n_blocks as usize == *blocks;
+            check_lend(lend, kv.as_ref().map(KvLend::shape), same_size)?;
             if n < *blocks {
                 exec.resize_kv(n).map_err(|e| e.to_string())?;
                 *blocks = n;
@@ -1020,6 +1074,9 @@ fn handle(
             exec.set_pipeline_micro(micro as usize);
             exec.set_micro_taper(taper as usize);
             exec.set_gather_budget(gather_budget as usize);
+            // Rank 0 reads a long scored tail's logits itself (#1468).
+            exec.set_tail_use(crate::model::core::TailUse::Unread);
+            exec.take_steer(&groups);
             let mut groups = groups_of(&groups, media)?;
             // Rank 0 does this between its own steps; which refills have landed is each
             // rank's own (`--expert-grouped`, the same bits either way).
@@ -1301,6 +1358,10 @@ fn handle(
             let ran = run_draft(d.as_mut(), &reqs, &rows.host[0], &rows.dev, w);
             left?;
             ran?;
+            Reply::Done
+        }
+        Request::TpExperts(ExpertsOp::Whole) => {
+            exec.whole_experts_agreed().map_err(|e| e.to_string())?;
             Reply::Done
         }
         Request::TpExperts(op) => {

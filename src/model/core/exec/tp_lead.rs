@@ -144,6 +144,14 @@ impl LeadComm {
         }
     }
 
+    /// After a failed step here: the other rank of a pair may still run it, and must not take
+    /// this rank's next step for the rest of it ([`PairSum::abort`]).
+    fn abort_pair(&self, e: &ModelError) {
+        if let Self::Pair(s) = self {
+            s.abort(format!("rank 0: {e}"));
+        }
+    }
+
     /// The network communicator, which `--tp-profile` reads.
     fn net(&self) -> Option<&CommHandle> {
         match self {
@@ -463,6 +471,32 @@ impl Executor {
         (self.tp.as_mut().expect("tensor-parallel lead")).wire(groups)
     }
 
+    /// Writes the control vector's factor of every sequence, its slot's here, into the step the
+    /// other ranks run ([`Self::take_steer`] there).
+    fn steer_wire(&self, wire: &mut [WireGroup]) {
+        if self.model.has_control_vector() {
+            let rec = &self.stages[0].rec;
+            for g in wire {
+                for (slot, s) in (g.slot as usize..).zip(&mut g.seqs) {
+                    s.steer = rec.steer(slot).to_bits();
+                }
+            }
+        }
+    }
+
+    /// Steers this rank's slots as rank 0's step says, before it runs: the graph's key
+    /// ([`GroupShape::steer`](crate::model::core::GroupShape)) and the factors every token reads
+    /// are then the same on both.
+    pub fn take_steer(&mut self, wire: &[WireGroup]) {
+        if self.model.has_control_vector() {
+            for g in wire {
+                for (slot, s) in (g.slot as usize..).zip(&g.seqs) {
+                    self.set_steer(slot, f32::from_bits(s.steer));
+                }
+            }
+        }
+    }
+
     /// [`Self::step`] on every rank (see the module docs).
     pub(super) fn tp_step(&mut self, groups: &[Group<'_>]) -> Result<StepOutput, ModelError> {
         // A greedy decode or verify step's output head, half the vocabulary on each of two
@@ -480,8 +514,10 @@ impl Executor {
             (Some(_), Some(from)) => from as u64 + 1,
             _ => 0,
         };
+        let mut wire = self.tp_wire(groups)?;
+        self.steer_wire(&mut wire);
         let req = Request::TpStep {
-            groups: self.tp_wire(groups)?,
+            groups: wire,
             micro: self.pipeline_micro as u32,
             taper: self.micro_taper as u32,
             gather_budget: self.gather_budget as u64,
@@ -681,6 +717,17 @@ impl Executor {
             let laps = self.step_laps.take();
             lead.profile.record(&comm, t0.elapsed(), send, laps);
         }
+        #[cfg(test)]
+        let out = match &lead.comm {
+            LeadComm::Pair(s) if s.fail_step.load(std::sync::atomic::Ordering::Acquire) => {
+                Err(err("a step failed by the test".into()))
+            }
+            _ => out,
+        };
+        if let Err(e) = &out {
+            lead.comm.abort_pair(e);
+            return out;
+        }
         lead.failed()?;
         out
     }
@@ -746,6 +793,13 @@ impl Executor {
         if let Some(lead) = self.tp.as_mut() {
             lead.mirror(&Request::TpExperts(op));
         }
+    }
+
+    /// Asks the other rank whether its expert cache is lent for whole experts too, and waits for
+    /// the answer ([`Executor::whole_experts_agreed`]).
+    pub(super) fn tp_whole_agreed(&mut self) -> Result<(), ModelError> {
+        self.tp_call_all(&Request::TpExperts(crate::node::ExpertsOp::Whole))
+            .map_err(err)
     }
 
     /// Before this rank maps the KV pool's lent tail (`--kv-vmm-keep`): the other ranks map

@@ -104,7 +104,7 @@ struct legion_hc_post_norm {
     // F32 -> BF16 conversion before a cuBLAS BF16 GEMM), for the BF16 down weight's matmul
     // (#469). sm_80+, neither xn16 nor xq; with scale_at only at qwen4exp's shape (#836).
     __nv_bfloat16 * xnb;
-    // legion_hc_post_norm_rs_launch only (#1176): device memory holding the addresses of rank
+    // legion_hc_post_norm_rs_launch and _b16_launch only (#1176): device memory holding the addresses of rank
     // 0's and rank 1's BF16 partials of a tensor-parallel reduce-scatter laid out as out (token
     // t at rs[r] + t * out_ld), whose sum out is, added here as src/cuda/tp_net.cu's
     // tp_sum_bf16 adds them; out is not read. The exchange writes the two addresses there on
@@ -197,7 +197,8 @@ int legion_hc_post_norm_fold_launch(const legion_hc_post_norm * p, const legion_
 // legion_hc_post_norm_fold_launch; p->out is then not read). Each thread takes pairs of
 // adjacent values (4-byte BF16 and 8-byte F32 accesses), so the sums run in another order
 // than the F32 kernels'. xnb may be null (src/cuda/hc_down.cu rebuilds it in the down matmul):
-// then it is not written. -1 if the step does not fit.
+// then it is not written. p->rs set (f null): out is made from the two ranks' BF16 partials, as
+// legion_hc_post_norm_rs_launch makes it (#1456). -1 if the step does not fit.
 int legion_hc_post_norm_b16_launch(const legion_hc_post_norm * p, const legion_moe_fold * f, int in16, void * stream);
 
 // delta_prep: a gated DeltaNet layer's delta-rule inputs from its conv output, per token:
@@ -1789,8 +1790,11 @@ __device__ __forceinline__ void moe_fold_pairs(const legion_moe_fold & f, int64_
 // Half the bytes of the streams written (and with IN16 read); the pair layout makes every
 // access a full 128-byte line per warp (a BF16 one per value would move 64). FOLD: out is a
 // folded MoE tail (moe_fold_pairs), as hc_post_norm_fold_kernel makes it. CS (#1176 round 44):
-// the bytes read once (out or the tail's rows, the old streams) read evict-first.
-template <bool IN16, bool FOLD, bool FMA = false, bool W = false, bool X16 = false, bool CS = false, int PS = 5>
+// the bytes read once (out or the tail's rows, the old streams) read evict-first. RS (#1456, not
+// with FOLD): out made from the two ranks' BF16 partials at the addresses p.rs holds, rank 0's
+// first, as hc_post_norm_v70_kernel's RS form makes it.
+template <bool IN16, bool FOLD, bool FMA = false, bool W = false, bool X16 = false, bool CS = false, int PS = 5,
+          bool RS = false>
 __global__ void __launch_bounds__(HC_THREADS, 4) hc_post_norm_b16_kernel(legion_hc_post_norm p, legion_moe_fold f) {
     constexpr int HC = B16_HC, NINJ = 4, PAIRS = HC * PS;
     constexpr int n = 2 * PAIRS * HC_THREADS;
@@ -1808,6 +1812,16 @@ __global__ void __launch_bounds__(HC_THREADS, 4) hc_post_norm_b16_kernel(legion_
     float2 ov[PS] = {};
     if constexpr (FOLD) {
         moe_fold_pairs<FMA, W, X16, CS, PS>(f, t, ov);
+    } else if constexpr (RS) {
+        // (Rows of an even number of values in the exchange's buffers: every pair is aligned.)
+        const __nv_bfloat162 * rs0 = (const __nv_bfloat162 *) (p.rs[0] + t * p.out_ld);
+        const __nv_bfloat162 * rs1 = (const __nv_bfloat162 *) (p.rs[1] + t * p.out_ld);
+#pragma unroll
+        for (int r = 0; r < PS; r++) {
+            const float2 a = __bfloat1622float2(ld_s<CS>(rs0 + threadIdx.x + r * HC_THREADS));
+            const float2 b = __bfloat1622float2(ld_s<CS>(rs1 + threadIdx.x + r * HC_THREADS));
+            ov[r] = make_float2(__fadd_rn(a.x, b.x), __fadd_rn(a.y, b.y));
+        }
     } else {
         const float * out = p.out + t * p.out_ld;
         if ((((uintptr_t) out) & 7) == 0) {
@@ -2286,7 +2300,19 @@ static void hc_post_norm_b16_fold(const legion_hc_post_norm * p, const legion_mo
 template <int PS>
 static void hc_post_norm_b16_go(const legion_hc_post_norm * p, const legion_moe_fold * f, int in16, bool cs,
                                 cudaStream_t st) {
-    if (f == nullptr) {
+    if (p->rs != nullptr) {
+        const legion_moe_fold none{};
+        const unsigned grid = (unsigned) p->n_tok;
+        if (in16 && cs) {
+            hc_post_norm_b16_kernel<true, false, false, false, false, true, PS, true><<<grid, HC_THREADS, 0, st>>>(*p, none);
+        } else if (in16) {
+            hc_post_norm_b16_kernel<true, false, false, false, false, false, PS, true><<<grid, HC_THREADS, 0, st>>>(*p, none);
+        } else if (cs) {
+            hc_post_norm_b16_kernel<false, false, false, false, false, true, PS, true><<<grid, HC_THREADS, 0, st>>>(*p, none);
+        } else {
+            hc_post_norm_b16_kernel<false, false, false, false, false, false, PS, true><<<grid, HC_THREADS, 0, st>>>(*p, none);
+        }
+    } else if (f == nullptr) {
         const legion_moe_fold none{};
         if (in16 && cs) {
             hc_post_norm_b16_kernel<true, false, false, false, false, true, PS><<<p->n_tok, HC_THREADS, 0, st>>>(*p, none);
@@ -2327,7 +2353,8 @@ int legion_hc_post_norm_b16_launch(const legion_hc_post_norm * p, const legion_m
                          (uintptr_t) p->res_new % 4 == 0 && (uintptr_t) p->xnb % 4 == 0 &&
                          (uintptr_t) p->g % 8 == 0 && (uintptr_t) p->w % 8 == 0;
     if (major < 8 || p->hc != B16_HC || p->n_inj != 4 || ps == 0 || p->scale_at == 0 ||
-        p->xq != nullptr || p->xn16 != nullptr || p->rs != nullptr || p->n_tok < 1 || !aligned) {
+        p->xq != nullptr || p->xn16 != nullptr || p->n_tok < 1 || !aligned ||
+        (p->rs != nullptr && (f != nullptr || p->out_ld % 2 != 0))) {
         return -1;
     }
     // As legion_hc_post_norm_fold_launch, the rows read in pairs.

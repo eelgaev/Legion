@@ -164,6 +164,10 @@ pub const CHANGES_OUTPUT: &[(&str, &[&str])] = &[
     ("hc-inject-mv", &[]),
     ("hc-norm-fma", &[]),
     ("glm-decode-mv", &[]),
+    ("tp-prefill", &["rows"]),
+    ("pipeline-auto", &[]),
+    ("ada-prompt-kernels", &[]),
+    ("shexp-side", &[]),
 ];
 
 /// Switches, numbers and choices: nothing private fits in them, and the value is checked too.
@@ -231,6 +235,7 @@ pub const PLAIN: &[&str] = &[
     "gpus",
     "tp",
     "tp-per-gpu",
+    "tp-prefill",
     "tp-replicas",
     "layer-split",
     "attention",
@@ -317,6 +322,7 @@ pub const PLAIN: &[&str] = &[
     "cache-type-v",
     "pipeline-micro",
     "pipeline-prompt",
+    "pipeline-auto",
     "long-prompt-tokens",
     "short-prompt-tokens",
     "short-image-tokens",
@@ -391,6 +397,8 @@ pub const PLAIN: &[&str] = &[
     "no-gdn-ahead",
     "no-gdn-conv-fold",
     "no-gdn-pipe",
+    "ada-prompt-kernels",
+    "nvfp4-ada-prefetch",
     "gdn-ggml",
     "gdn-decode-ggml",
     "gdn-replay-smem",
@@ -438,6 +446,7 @@ pub const PLAIN: &[&str] = &[
     "no-router-mv",
     "router-side",
     "no-router-side",
+    "shexp-side",
     "read-ahead",
     "no-read-ahead",
     "no-mvf-ab",

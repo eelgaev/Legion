@@ -152,7 +152,7 @@ pub struct PromptLogprobs {
     pub top: u32,
 }
 
-/// Largest [`PromptLogprobs::last`]: every scored position is a full logits row on the device.
+/// Largest [`PromptLogprobs::last`]: the host scores a whole vocabulary of logits per position.
 pub const MAX_PROMPT_LOGPROBS_LAST: u32 = 1024;
 /// Largest [`PromptLogprobs::top`].
 pub const MAX_PROMPT_LOGPROBS_TOP: u32 = 256;
@@ -425,6 +425,13 @@ pub trait Engine: Send + Sync + 'static {
 
     /// The disk behind `--conv-disk`, for the panel to name (`nvme0n1 Dell PM1725b ssd`).
     fn conv_disk_desc(&self) -> Option<String> {
+        None
+    }
+
+    /// Why the engine can serve nothing any more until the process starts again (`--tp 2`: one of
+    /// the two GPUs failed); `None` while it can. The server then ends
+    /// ([`crate::server::serve`]).
+    fn stopped(&self) -> Option<String> {
         None
     }
 

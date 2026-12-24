@@ -26,6 +26,7 @@
 //! is advanced by the kept tokens only ([`Executor::commit`]).
 
 mod adaptive;
+mod arrivals;
 mod auto_recover;
 mod bandwidth;
 mod captures;
@@ -46,6 +47,7 @@ mod mtp_ngram;
 mod node;
 mod pair_tp;
 mod pipe;
+mod pipe_auto;
 pub mod pipe_split;
 mod plan;
 mod preempt;
@@ -83,7 +85,7 @@ use super::model_meta::ModelMeta;
 use super::queue::{Scheduling, SchedulingPolicy, Ticket, WaitQueue};
 use super::ring_checkpoints::{self, RingCheckpoints};
 use super::sampling::Sampler;
-use super::saved_states::{Kind as SaveKind, SavedStates, save_points};
+use super::saved_states::{Kind as SaveKind, SavedStates, save_points, step_save_due};
 use super::stop::StopMatcher;
 use super::{
     Engine, EngineError, EngineStats, FinishReason, GenerateRequest, ModelInfo, Prompt, Role,
@@ -2149,6 +2151,10 @@ pub struct LmConfig {
     /// per step rather than once per chunk (0: steps of a chunk). Each micro-chunk's graph is
     /// at most `pipeline_micro` tokens (with rings at most their step), whatever this is.
     pub pipeline_prompt: usize,
+    /// `--pipeline-auto` (#1467): with several stages that hold every routed expert, a prompt
+    /// prefilling alone takes steps of up to [`pipe_auto::STEP`] tokens in micro-chunks sized
+    /// by its length ([`pipe_auto::micro`]), instead of the two sizes above.
+    pub pipeline_auto: bool,
     /// The first layer of every stage after the first (empty: an even split by bytes over
     /// `gpus` stages). On the CPU it makes stages of their own backends, for tests.
     pub layer_split: Vec<usize>,
@@ -2189,6 +2195,8 @@ pub struct LmConfig {
     /// (`--tp-per-gpu`, [`tp_pair`]): each GPU its own executor, graphs and launch thread over
     /// its share of the model, the layers' partial sums added over NVLink.
     pub tp_per_gpu: bool,
+    /// How `--tp 2` computes the routed experts of long prompts (`--tp-prefill`).
+    pub tp_prefill: TpPrefill,
     /// Set by `--tp-per-gpu` for each of its ranks' loads (not a setting).
     pub tp_pair: Option<tp_pair::TpPairRank>,
     /// GLM-5.3-Flash over several GPUs: every GPU works on every token (attention by heads,
@@ -2656,6 +2664,7 @@ impl LmConfig {
             ring_step: None,
             pipeline_micro: PREFILL_CHUNK,
             pipeline_prompt: PIPELINE_PROMPT,
+            pipeline_auto: false,
             layer_split: Vec::new(),
             attention: Default::default(),
             moe_kernel: Default::default(),
@@ -2668,6 +2677,7 @@ impl LmConfig {
             node: None,
             tp_net: None,
             tp_per_gpu: false,
+            tp_prefill: TpPrefill::Rows,
             tp_pair: None,
             glm_parallel_decode: false,
             pair_tp: false,
@@ -2760,7 +2770,11 @@ pub struct LmEngine {
     board: Arc<super::slot_board::SlotBoard>,
     /// `None` only while dropping.
     submit: Option<std::sync::mpsc::Sender<Job>>,
+    /// Requests sent and taken in (`--pipeline-auto`'s steps end early when one waits).
+    arrived: Arc<arrivals::Arrivals>,
     worker: Option<std::thread::JoinHandle<()>>,
+    /// `--tp 2` with one rank per GPU: what the ranks sum through, the worker's.
+    pair: Option<std::sync::Weak<crate::model::core::pair::sum::PairSum>>,
     load_report: report::LoadReport,
     /// `--pipeline-mtp-split`'s measurements, shared with the worker (#765).
     split_probe: Option<Arc<Mutex<pipe_split::Probe>>>,
@@ -3509,6 +3523,16 @@ pub enum KvMemory {
     /// makes every allocation managed (weights too), so it must be set in the environment;
     /// `--kv-cache-tokens` then sizes the cache past the GPUs' memory, under `--tp` too.
     Managed,
+}
+
+/// How the two GPUs of `--tp 2` share out the routed experts in long prompts (#1465).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum TpPrefill {
+    /// As in every step: half of every expert's rows on each GPU.
+    #[default]
+    Rows,
+    /// Half of the experts on each GPU, whole ([`crate::residency::whole`]).
+    Experts,
 }
 
 /// Per-sequence KV slots under tensor parallelism.
@@ -5673,7 +5697,8 @@ impl LmEngine {
     }
 
     fn load_once(mut cfg: LmConfig) -> Result<Self, LoadError> {
-        if let Some(why) = tp_pair::nemochonk_refused(&cfg) {
+        let refused = tp_pair::pair_only_refused(&cfg).or_else(|| tp_pair::whole_refused(&cfg));
+        if let Some(why) = refused {
             return Err(LoadError::Device(why));
         }
         // A dense qwen35 has no meta-device split: `--tp 2` runs it as two ranks (#1163).
@@ -5691,13 +5716,13 @@ impl LmEngine {
         {
             return Err(LoadError::Device(why));
         }
-        // A sequence's steering is not sent to other ranks or nodes.
-        if cfg.control_vector.is_some()
-            && (cfg.tp > 1 || cfg.tp_per_gpu || cfg.tp_net.is_some() || cfg.node.is_some())
-        {
+        // Tensor parallel ranks get every sequence's factor with the step
+        // ([`crate::node::WireSeq::steer`]); a GPU pair's meta device and the nodes of a model
+        // split by layers do not steer.
+        if cfg.control_vector.is_some() && ((cfg.tp > 1 && !cfg.tp_per_gpu) || cfg.node.is_some()) {
             return Err(LoadError::Device(
-                "--control-vector does not run with tensor parallelism or a model split over \
-                 machines yet"
+                "--control-vector does not run with this architecture's --tp (one executor over \
+                 the GPUs) or a model split over machines by layers yet"
                     .into(),
             ));
         }
@@ -5894,6 +5919,10 @@ impl LmEngine {
             if cfg.tp_pair.is_some() {
                 cfg.long_prompts.pair_min_tokens();
             }
+        } else if cfg.tp_pair.is_some() && layout.mode == ExpertMode::Cache {
+            // A rank has one stage, so no pipeline micro-chunk bounds its steps (#1443): a 32K
+            // prompt's one step of Qwen4-35B-A3B took 9 GiB and spilled out of a 16 GB V100.
+            cfg.long_prompts.cap_lent_steps(PAIR_LENT_STEP);
         }
         // Routed experts on ggml-cuda's `mul_mat_id` (types the fused op does not take, such as
         // the IQ4_XS layers of a UD-Q4_K_M GGUF): its tokens-by-expert grouping holds a step in
@@ -6670,7 +6699,13 @@ impl LmEngine {
         let image_step = largest_image(&cfg, hp.arch.image_tokens_bidirectional());
         let max_seqs = cfg.max_seqs.max(1);
         let prefill_slots = cfg.prefill_slots.max(1);
-        let saved_slots = cfg.prefix_cache_states;
+        // And slots for the ends of a long prompt's last steps (#1434).
+        let step_slots = match cfg.prefix_cache_states {
+            0 => 0,
+            _ if !hp.has_slot_state() => 0,
+            _ => super::saved_states::STEP_SLOTS,
+        };
+        let saved_slots = cfg.prefix_cache_states + step_slots;
         // With the expert cache on discrete GPUs the saved states live in pinned host memory:
         // their VRAM goes to expert slots (#441). Also when a context does not fit beside them
         // in VRAM (`saved_states_make_room`, below).
@@ -8516,6 +8551,14 @@ impl LmEngine {
         // Tensor parallelism over machines (#619): the ranks above 0 run rank 0's steps from
         // here on; rank 0 connects to them, and every rank keeps the fewest KV blocks.
         let mut tp_buffer_bytes = 0u64;
+        if let Some(p) = &cfg.tp_pair
+            && cfg.tp_prefill == TpPrefill::Experts
+        {
+            // The pair's GPUs are neighbours: rank 0's, then rank 1's.
+            let peer = p.cuda + 1 - 2 * p.rank;
+            (p.halves.tell(&exec, p.rank, peer))
+                .map_err(|e| LoadError::Device(format!("--tp-prefill experts: {e}")))?;
+        }
         if let Some(start) = tp_start.take() {
             // `--tp-per-gpu`'s ranks keep host tiers of their own (#1131): each reads its own
             // blocks past the device's in its steps, as one GPU alone does.
@@ -8536,7 +8579,8 @@ impl LmEngine {
                     cfg.gpus,
                 ));
             }
-            let (blocks, presized, misses) = tp_node::lead(&mut exec, start, n_blocks)?;
+            let (blocks, presized, misses) =
+                tp_node::lead(&mut exec, start, n_blocks, kv_lend.as_ref())?;
             peer_router_miss.extend(misses);
             tp_buffer_bytes = presized.map_or(0, |p| p.bytes as u64);
             n_blocks = n_blocks.min(blocks);
@@ -8614,6 +8658,7 @@ impl LmEngine {
         );
 
         let (submit, rx) = std::sync::mpsc::channel();
+        let arrived = Arc::new(arrivals::Arrivals::default());
         let warming = Arc::new(AtomicBool::new(false));
         let refits_cache = refit.is_some();
         let refit_go = Arc::new(AtomicBool::new(false));
@@ -8737,6 +8782,56 @@ impl LmEngine {
             Vec::new()
         };
         let long_past = cfg.ctx_size.saturating_sub(long_micro).max(1);
+        // Prompts pipelined over several GPUs that hold every expert (#1467).
+        let resident = pipeline_prompt > 0
+            && layout.node.is_none()
+            && ring.is_none()
+            && layout.stages.iter().all(|(d, _)| d.is_some())
+            && exec.model().experts().is_none();
+        let mut pipe_auto = 0;
+        if resident {
+            let free: Vec<usize> = (layout.stages.iter())
+                .map(|(d, _)| {
+                    d.map_or(0, |d| {
+                        let kept = reserve_on(d.kind(), cfg.keep_vram_free);
+                        d.memory().0.saturating_sub(kept)
+                    })
+                })
+                .collect();
+            let (ctx, graphs) = (cfg.ctx_size, exec.prompt_graphs());
+            let mut measure = |tokens: usize| {
+                let tokens = tokens.min(ctx).max(1);
+                (exec.measure_prompt_step(tokens, ctx.saturating_sub(tokens)))
+                    .map_err(|e| tracing::warn!(error = %e, tokens, "prompt step not measured"))
+                    .ok()
+            };
+            // `--pipeline-auto`: the largest micro-chunk the memory left on each GPU holds.
+            let mut floor = None;
+            if cfg.pipeline_auto {
+                if let Some((tokens, bytes)) = pipe_auto::cap(&free, graphs, &mut measure) {
+                    pipe_auto = tokens;
+                    floor = Some(bytes);
+                }
+                tracing::info!(
+                    max_micro = pipe_auto,
+                    step = pipe_auto::STEP,
+                    "--pipeline-auto: micro-chunks sized by the prompt (0: no room, the default's)"
+                );
+            }
+            // Every kept prompt graph's buffer as big as the largest micro-chunk's, so that none
+            // is freed and allocated again while a GPU runs.
+            let floor =
+                floor.or_else(|| measure(micro).filter(|b| pipe_auto::fits(b, &free, graphs)));
+            if let Some(bytes) = floor {
+                tracing::debug!(?bytes, graphs, "prompt graphs' buffers: the least size");
+                exec.set_prompt_floor(bytes);
+            }
+        } else if cfg.pipeline_auto {
+            tracing::info!(
+                "--pipeline-auto: off (it needs several GPUs of this machine that hold every \
+                 expert, and no sliding-window rings)"
+            );
+        }
         // The bounded host tier (one GPU): the pass step measured at load, which caps a
         // lend's passes to the VRAM it left free.
         let tier_step = match (&measured_long[..], &layout.stages[..]) {
@@ -8842,7 +8937,7 @@ impl LmEngine {
                         let det = conv_tier::det_tag(
                             cfg.residency.deterministic,
                             &format!(
-                                "{} {} {} {} {} {} {} {} {:?}",
+                                "{} {} {} {} {} {} {} {} {:?}{}",
                                 cfg.max_batch_tokens.max(1),
                                 cfg.prefill_chunk.max(1),
                                 cfg.prompt_grid,
@@ -8852,6 +8947,11 @@ impl LmEngine {
                                 micro,
                                 pipeline_prompt,
                                 long_prompts,
+                                // Nothing without the flag: the blocks kept before stay valid.
+                                match pipe_auto {
+                                    0 => String::new(),
+                                    n => format!(" auto {n}"),
+                                },
                             ),
                         );
                         format!("{cells}{plan}{det}")
@@ -8994,7 +9094,7 @@ impl LmEngine {
             ring_ckpt_span: cfg.ring_checkpoint_span,
             ring_ckpts_log: cfg.ring_checkpoint_log,
             call_undeclared: cfg.undeclared_tool_calls,
-            saved: SavedStates::new(saved_slots),
+            saved: SavedStates::with_steps(saved_slots - step_slots, step_slots),
             conv,
             conv_tmpl,
             conv_saves: Vec::new(),
@@ -9047,6 +9147,9 @@ impl LmEngine {
             long: long_prompts,
             micro,
             pipeline_prompt,
+            pipe_auto,
+            arrived: arrived.clone(),
+            steady_steps: cfg.residency.deterministic,
             pipeline_groups,
             pipeline_min_group: cfg.pipeline_min_group.max(1),
             split_probe: split_probe.clone(),
@@ -9078,6 +9181,7 @@ impl LmEngine {
             warming_seen: false,
             clock: Default::default(),
             outbox: stream::Outbox::new(tokenizer.clone(), cfg.stream_thread_seqs),
+            step_scores: None,
         };
         let live = worker.outbox.live();
         let (kv_blocks, spec_k) = (worker.pool_blocks(), worker.spec_k);
@@ -9129,7 +9233,9 @@ impl LmEngine {
             stats,
             board,
             submit: Some(submit),
+            arrived,
             worker: Some(worker),
+            pair: cfg.tp_pair.as_ref().map(|p| Arc::downgrade(&p.sum)),
             load_report,
             split_probe,
             control_vector,
@@ -9139,6 +9245,17 @@ impl LmEngine {
             refits_cache,
             refit_go,
         })
+    }
+
+    /// A pair's next step fails on rank 0.
+    #[cfg(test)]
+    pub(crate) fn fail_next_step(&self) {
+        let sum = self
+            .pair
+            .as_ref()
+            .and_then(|p| p.upgrade())
+            .expect("a pair");
+        sum.fail_step.store(true, Ordering::Release);
     }
 
     /// `--pipeline-mtp-split` (#765): what the decoding groups' rounds measured so far and the
@@ -9432,6 +9549,7 @@ impl LmEngine {
             .map_err(|_| {
                 Refused::Failed(EngineError::Internal("the model worker stopped".into()))
             })?;
+        self.arrived.sent();
         Ok(Box::pin(UnboundedReceiverStream::new(rx)))
     }
 }
@@ -9489,6 +9607,13 @@ impl Engine for LmEngine {
 
     fn conv_stats(&self) -> Option<conv_tier::ConvTierSnap> {
         self.conv_tier.as_ref().map(|t| t.stats_snapshot())
+    }
+
+    fn stopped(&self) -> Option<String> {
+        match self.pair.as_ref()?.upgrade() {
+            Some(sum) => sum.error(),
+            None => Some("rank 0's thread ended".into()),
+        }
     }
 
     fn conv_disk_desc(&self) -> Option<String> {
@@ -9687,6 +9812,12 @@ struct Worker {
     /// Tokens per step of a prompt prefilling alone over several stages
     /// ([`LmConfig::pipeline_prompt`]; 0: off).
     pipeline_prompt: usize,
+    /// The largest micro-chunk `--pipeline-auto` takes ([`pipe_auto::cap`]; 0: off).
+    pipe_auto: usize,
+    /// [`LmEngine::arrived`].
+    arrived: Arc<arrivals::Arrivals>,
+    /// `--deterministic`: no step's size depends on when requests arrive.
+    steady_steps: bool,
     /// Decoding groups in flight over the stages ([`LmConfig::pipeline_groups`]; below 2:
     /// off).
     pipeline_groups: usize,
@@ -9763,6 +9894,8 @@ struct Worker {
     clock: host_time::HostClock,
     /// Sequences' text on the stream thread ([`stream`]): the step's messages.
     outbox: stream::Outbox,
+    /// The prompt scores the running step's long tails give ([`prompt_lp::StepScores`]).
+    step_scores: Option<Arc<prompt_lp::StepScores>>,
 }
 
 /// A finished sequence's cache, kept for the next prompt that starts with its tokens (the next
@@ -9972,6 +10105,11 @@ impl Drop for Worker {
 
 impl Worker {
     fn run(mut self, rx: std::sync::mpsc::Receiver<Job>) {
+        use arrivals::Take as _;
+        let rx = arrivals::Counted {
+            rx,
+            arrivals: self.arrived.clone(),
+        };
         let tokenizer = self.tokenizer.clone();
         let mut waiting: WaitQueue<Waiting<'_>> = WaitQueue::new(self.scheduling);
         let queue = |waiting: &mut WaitQueue<Waiting<'_>>, job: Job| {
@@ -10353,7 +10491,7 @@ impl Worker {
     /// an idle engine keeps its VRAM in the cache rather than several GiB free per GPU.
     fn recv_idle(
         &mut self,
-        rx: &std::sync::mpsc::Receiver<Job>,
+        rx: &impl arrivals::Take<Job>,
     ) -> Result<Job, std::sync::mpsc::RecvError> {
         let idle_since = Instant::now();
         // `--auto-recover-memory`: prompt steps cut down after running out of memory go back
@@ -10946,12 +11084,15 @@ impl Worker {
             }
         }
         self.reserved += fresh;
-        // The prompt writes on into the tail block: the saved entry goes (its state is copied
-        // out below), and its reference with it.
-        if let Some(s) = tail_from
-            && let Some(b) = self.saved.take(s)
-        {
-            self.pool.decref(b);
+        // The prompt writes on into the tail block: into a copy of it, so the saved entry stays
+        // for the same message edited (#1434), or into the block itself, and the entry goes (its
+        // state is copied out below), and its reference with it.
+        if let Some(s) = tail_from {
+            if self.copy_tail(&mut table) {
+                self.saved.spend(s);
+            } else if let Some(b) = self.saved.take(s) {
+                self.pool.decref(b);
+            }
         }
         let (ring, kv_slot) = match warm {
             Some((w, restore)) => {
@@ -11020,6 +11161,35 @@ impl Worker {
             ring,
             kv_slot,
         })
+    }
+
+    /// Gives `table` a copy of its partly filled last block, which a saved state holds too. False
+    /// (the table as it was) without a free block nobody reserved, where the pools cannot copy
+    /// blocks, or with decoding groups in flight over the stages, which a copy would wait for.
+    fn copy_tail(&mut self, table: &mut BlockTable) -> bool {
+        let spare = self.pool.free_blocks() as usize > self.reserved + self.kv_keep;
+        let Some(&from) = table.blocks().last() else {
+            return false;
+        };
+        if self.pipeline_groups > 1 || !spare || self.pool.allocatable() == 0 {
+            return false;
+        }
+        let Some(to) = self.pool.allocate() else {
+            return false;
+        };
+        match self.exec.copy_kv_blocks(&[(from.0, to.0)]) {
+            Ok(true) => {
+                table.replace_last(&mut self.pool, to);
+                true
+            }
+            other => {
+                if let Err(e) = other {
+                    tracing::warn!(error = %e, "could not copy a cached chat's last KV block");
+                }
+                self.pool.decref(to);
+                false
+            }
+        }
     }
 
     /// Undoes a [`Self::place`] that has to wait: the warm sequence it took over is warm again
@@ -12371,7 +12541,7 @@ impl Worker {
         let mut at = Instant::now();
         // Set below once the target's forward pass ran (an error before it never retries).
         self.last_prompt_step = 0;
-        let Some(plan) = self.plan_step(decoding, prefilling, batch)? else {
+        let Some(mut plan) = self.plan_step(decoding, prefilling, batch)? else {
             return Ok(());
         };
         let prompt_step = plan.chunks.iter().map(|c| c.1).max().unwrap_or(0);
@@ -12402,7 +12572,7 @@ impl Worker {
             // computes ([`take_in_later`]).
             self.reserve_stash(&prefilling[i], len);
         }
-        let asked = self.ask_captures(prefilling, &plan.chunks);
+        let mut asked = self.ask_captures(prefilling, &plan.chunks);
         let fed = fed_tokens(decoding, &plan);
         // Which rows are padding, for the MoE layers' expert kernels (`pad_rows`).
         let pad = crate::model::core::pad_rows::register(
@@ -12489,6 +12659,9 @@ impl Worker {
         self.exec.set_prompt_next(hint);
         self.exec.set_prompt_next_ids(next_ids);
         self.exec.set_prompt_cuts(plan.cuts.clone());
+        if let Some(&(i, len)) = plan.chunks.last() {
+            self.ask_inside_saves(&prefilling[i], len, &groups, &mut asked);
+        }
         self.exec.set_prompt_fold(plan.fold);
         // A step of one prompt's chunk alone: its captured rows are read back only from the
         // first one the model drafter takes in (DFlash: its ring's, #1133). `history` holds at
@@ -12518,7 +12691,33 @@ impl Worker {
             self.exec
                 .set_hidden_on_device_from(spec::take_in_host_from(len));
         }
+        // Prompt log probabilities: a long tail's rows are scored as they are computed (#1468).
+        let mut scores = prompt_lp::StepScores::default();
+        if !decoding.is_empty() {
+            let rows = |s: &SeqInput<'_>| s.logits.rows(s.tokens.len());
+            scores.skip(groups[0].seqs.iter().map(rows).sum());
+        }
+        for &(i, len) in &plan.chunks {
+            let s = &prefilling[i];
+            let end = s.n_past + len;
+            match s.active.prompt_logprobs {
+                Some(p) => scores.chunk(p, len, end, &s.prompt),
+                None => scores.skip(usize::from(end == s.prompt.len())),
+            }
+        }
+        self.step_scores = None;
+        let mut tail_use = crate::model::core::TailUse::Whole;
+        if scores.any() {
+            let (scores, read) = scores.reader();
+            self.step_scores = Some(scores);
+            tail_use = crate::model::core::TailUse::Read(read);
+        }
+        self.exec.set_tail_use(tail_use);
         self.clock.lap(host_time::Phase::Pack, &mut at);
+        if plan.stops {
+            let (sent, taken) = self.arrived.watch();
+            self.exec.set_prompt_stop(sent, taken);
+        }
         let t_step = Instant::now();
         let out = self.exec.step(&groups).map_err(|e| e.to_string());
         // `--auto-recover-memory`: only this pass failing runs again smaller; after it ran, an
@@ -12531,6 +12730,10 @@ impl Worker {
         drop(groups);
         drop(pad);
         drop(fed);
+        // Ended early for a request that arrived: the chunk is what ran of it.
+        if let (Some(ran), [(_, len)]) = (self.exec.take_prompt_ran(), &mut plan.chunks[..]) {
+            *len = ran;
+        }
         self.finish_step(plan, out, step_ms, decoding, prefilling, 0, batch)
     }
 
@@ -12920,6 +13123,28 @@ impl Worker {
         if alone {
             budget = budget.max(self.pipeline_prompt);
         }
+        // `--pipeline-auto` (#1467): the prompt in as few steps as it takes, its micro-chunks
+        // sized by what is left of it. Every other step has the sizes it has without.
+        let auto = alone && self.pipe_auto > 0;
+        let (mut auto_step, mut auto_stops) = (0, false);
+        if auto {
+            let left = prefilling[0].prompt.len() - prefilling[0].n_past;
+            // A request that arrives ends the step between two micro-chunks, unless something in
+            // it needs the whole chunk (states saved inside it, scored rows) or the steps must
+            // not depend on when requests arrive (`--deterministic`).
+            let s = &prefilling[0];
+            let end = s.n_past + left.min(pipe_auto::STEP);
+            auto_stops = !self.steady_steps
+                && self.exec.prompt_steps_stop()
+                && s.active.prompt_logprobs.is_none()
+                && s.saves.iter().all(|&(at, _)| at >= end);
+            auto_step = pipe_auto::step(left, auto_stops).max(1);
+            budget = budget.max(auto_step);
+            let micro = pipe_auto::micro(auto_step, self.exec.n_stages(), self.pipe_auto);
+            self.exec.set_pipeline_micro(self.capped(micro));
+        } else if self.pipe_auto > 0 && !self.lent {
+            self.exec.set_pipeline_micro(self.micro);
+        }
         // The gather attention path materializes `n_kv × chunk × n_head` scores, so its
         // chunks stay at --prefill-chunk; paged attention does not, and a bigger chunk reads
         // the weights (every routed expert, in a MoE) once for more tokens. Sparse attention
@@ -12929,7 +13154,11 @@ impl Worker {
         // expert cache: 3.0 s, pipelined 2.3 s). The micro-chunks are the chunks' graphs.
         let chunk = if alone && (self.exec.paged() || self.exec.steps_paged()) {
             // Micro-chunks of at most the ring step (see above).
-            self.pipeline_prompt
+            if auto {
+                auto_step
+            } else {
+                self.pipeline_prompt
+            }
         } else if self.exec.kv_ring().is_some() {
             // A step of a sequence must fit its rings (with the window before it).
             self.ring_step
@@ -13055,6 +13284,7 @@ impl Worker {
             0
         };
         Ok(Some(StepPlan {
+            stops: auto_stops,
             n_tok,
             verify,
             depths,
@@ -13104,6 +13334,7 @@ impl Worker {
         let hidden = std::sync::Arc::new(out.hidden);
         // Or the same rows still on the device ([`ModelDrafter::step_device`]).
         let hidden_dev = out.hidden_dev;
+        let tail_error = out.tail_error;
         // A device argmax that is no token never comes back as one (#1266): steps read such rows
         // back for the host argmax; a split head's join has no row to read.
         let n_vocab = self.exec.model().hp.n_vocab as usize;
@@ -13278,19 +13509,56 @@ impl Worker {
         }
         let mut joined = Vec::new();
         let mut ended = Vec::new();
+        // The step's logits rows so far, and the scores taken of them ([`prompt_lp`]).
+        let mut row_at = decoding
+            .iter()
+            .map(|_| if verify { n_tok } else { 1 })
+            .sum();
+        let scores = self.step_scores.take();
+        // Of `ended`: requests whose prompt scores found no memory.
+        let mut tail_failed = 0;
         // Preempted sequences that joined again (they sampled nothing).
         let mut rejoined = 0;
         for &(i, len) in &chunks {
             let seq = &mut prefilling[i];
             // Its rows of a scored prompt tail before the last one ([`prompt_lp`]).
             let end = seq.n_past + len;
+            let mut last = None;
             if let Some(p) = seq.active.prompt_logprobs {
                 let (first, n) = prompt_lp::scored_rows(p, len, end, seq.prompt.len());
+                let all = prompt_lp::rows(p, len, end, seq.prompt.len());
+                // A long tail's rows were scored as they were computed (#1468).
+                let mut read = scores.iter().flat_map(|s| s.from(row_at));
                 let scored: Vec<_> = (rows.by_ref().take(n))
                     .enumerate()
-                    .map(|(j, (_, row))| (first + j, row))
+                    .filter_map(|(j, (_, row))| {
+                        let read = read.next().flatten();
+                        let pos = first + j + 1;
+                        if row.is_empty() {
+                            read
+                        } else {
+                            Some(prompt_lp::score(&row, pos, seq.prompt[pos], p.top))
+                        }
+                    })
                     .collect();
-                seq.active.send_prompt_logprobs(&seq.prompt, &scored, p.top);
+                row_at += all;
+                // The row its first output token is sampled from: part of the tail too.
+                last = (all > n).then(|| rows.next()).flatten();
+                let no_last = last.as_ref().is_some_and(|(_, row)| row.is_empty());
+                // Not computed: this request ends with the error, the others go on.
+                if scored.len() < n || no_last {
+                    seq.n_past += len;
+                    let e = tail_error.clone();
+                    let e =
+                        e.unwrap_or_else(|| "the prompt's log probabilities are missing".into());
+                    seq.active.fail(&mut self.outbox, e);
+                    ended.push(i);
+                    tail_failed += 1;
+                    continue;
+                }
+                seq.active.send_prompt_logprobs(scored);
+            } else {
+                row_at += usize::from(end == seq.prompt.len());
             }
             seq.n_past += len;
             if let Some(&(at, kind)) = seq.saves.first()
@@ -13334,6 +13602,21 @@ impl Worker {
                         }
                     }
                 }
+            }
+            // Where one of a long prompt's last steps ends anyway: the prompt sent again with
+            // its end edited resumes there (#1434).
+            if self.radix.is_some()
+                && step_save_due(
+                    seq.n_past,
+                    seq.prompt.len(),
+                    seq.active.cached as usize,
+                    len,
+                    KV_BLOCK,
+                )
+                && let Some(s) =
+                    (self.saved).store(&seq.cache_key()[..seq.n_past], SaveKind::Step, None)
+            {
+                copies.push((Pool::Seq, seq.slot, Pool::Saved, s.slot));
             }
             // The cold tier's own revive points: the state at the end of this prompt step,
             // when the step ends at a multiple of the revive unit and the prompt's rest fits
@@ -13403,7 +13686,8 @@ impl Worker {
             if !self.ring_ckpts.is_empty() {
                 self.save_checkpoint(seq.ring, seq.n_past);
             }
-            let (t, mut row) = rows.next().expect("a logits row per finished prompt");
+            let row = last.or_else(|| rows.next());
+            let (t, mut row) = row.expect("a logits row per finished prompt");
             if seq.resuming {
                 // Read again after a preemption: `next` was sampled before it.
                 seq.resuming = false;
@@ -13443,7 +13727,8 @@ impl Worker {
         // One lock for the step's counters (the live status line's rates and the drafts').
         if let Ok(mut s) = self.stats.lock() {
             s.prompt_tokens += chunks.iter().map(|(_, len)| *len as u64).sum::<u64>();
-            s.generated_tokens += sampled + (joined.len() - rejoined) as u64 + ended.len() as u64;
+            s.generated_tokens +=
+                sampled + (joined.len() - rejoined) as u64 + (ended.len() - tail_failed) as u64;
             if verify {
                 s.spec.add(&step_spec);
             }
@@ -14082,6 +14367,8 @@ impl Worker {
 
 /// What [`Worker::plan_step`] decided for a step.
 struct StepPlan {
+    /// A request that arrives may end the step between two micro-chunks (`--pipeline-auto`).
+    stops: bool,
     /// Tokens each decoding sequence feeds: 1, or a verify step's `1 +` drafts and padding.
     n_tok: usize,
     verify: bool,
@@ -14517,15 +14804,9 @@ impl<'t> Active<'t> {
         }
     }
 
-    /// Sends the scores of the prompt tokens after positions `rows` (each with its row of
-    /// logits) that were not sent yet ([`prompt_lp::score`]).
-    fn send_prompt_logprobs(&mut self, prompt: &[u32], rows: &[(usize, Vec<f32>)], top: u32) {
-        let lps: Vec<_> = (rows.iter())
-            .filter(|(p, row)| {
-                *p >= self.prompt_sent && *p + 1 < self.prompt_tokens as usize && !row.is_empty()
-            })
-            .map(|(p, row)| prompt_lp::score(row, p + 1, prompt[p + 1], top))
-            .collect();
+    /// Sends the scores `lps` of prompt tokens (ascending) that were not sent yet.
+    fn send_prompt_logprobs(&mut self, mut lps: Vec<crate::engine::PromptTokenLogprob>) {
+        lps.retain(|l| l.pos as usize > self.prompt_sent && l.pos < self.prompt_tokens);
         if let Some(l) = lps.last() {
             self.prompt_sent = l.pos as usize;
             let _ = self.out.send(TokenEvent::PromptLogprobs(lps));

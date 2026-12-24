@@ -1,4 +1,4 @@
-use super::{PAD_KEEPS_FREE, PASS_PAD, light, padded, pass};
+use super::{PAD_KEEPS_FREE, PASS_PAD, at_least, light, padded, pass};
 
 const MIB: usize = 1 << 20;
 const GIB: usize = 1 << 30;
@@ -56,4 +56,17 @@ fn a_pass_pads_a_little_where_the_quarter_does_not() {
     // Room for the quarter: as a lent cache's other steps.
     let roomy = 16 * GIB;
     assert_eq!(pass(400 * MIB, roomy), padded(400 * MIB, roomy));
+}
+
+/// #1467: every buffer of a prompt's micro-chunks has the biggest one's size, where there is room.
+#[test]
+fn a_floor_gives_every_smaller_request_the_same_size() {
+    let floor = 1400 * MIB;
+    for size in [0, 200 * MIB, 1399 * MIB, floor] {
+        assert_eq!(at_least(size, 16 * GIB, floor), floor);
+    }
+    assert_eq!(at_least(floor + 1, 16 * GIB, floor), floor + 1);
+    // Less room than that: as much of it as leaves the reserve, and never less than asked for.
+    assert_eq!(at_least(200 * MIB, 2 * GIB, floor), GIB);
+    assert_eq!(at_least(1300 * MIB, 2 * GIB, floor), 1300 * MIB);
 }
