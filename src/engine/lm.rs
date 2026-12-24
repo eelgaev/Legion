@@ -13704,6 +13704,22 @@ impl Worker {
                     c.record(verified, o.accepted);
                 }
                 step_spec.record(verified, o.accepted);
+                // Measurement only (#1456): one line per sequence and verify step.
+                tracing::debug!(
+                    target: "legion::spec::depth",
+                    seq = ?seq.id,
+                    rows = n_tok,
+                    cap = seq.draft_cap,
+                    drafted = drafts.tokens.len(),
+                    accepted = o.accepted,
+                    chances = %drafts
+                        .confidence
+                        .iter()
+                        .map(|c| format!("{c:.2}"))
+                        .collect::<Vec<_>>()
+                        .join(","),
+                    "drafts judged"
+                );
                 crate::dashboard::hub::record_spec(verified, o.accepted);
                 // The n-gram's drafts teach the n-gram's estimates, not the head's.
                 let head = !seq.ngram_verified(drafts.tokens.len(), o.accepted);
