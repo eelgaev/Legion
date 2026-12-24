@@ -257,11 +257,12 @@ pub struct ResultRow {
     pub prompts: String,
     pub users: u32,
     pub prompt: u32,
+    /// The replies' length; longer than asked for where all users would not have written together.
     pub reply: u32,
     /// Prompt tokens per second, all users together, until the last one has its first token.
     #[serde(serialize_with = "short")]
     pub read_tok_s: f64,
-    /// Reply tokens per second, all users together, from the first token to the last.
+    /// Reply tokens per second, all users together, while all of them write.
     #[serde(serialize_with = "short")]
     pub write_tok_s: f64,
     /// How long the user who waited longest waited for the first token.

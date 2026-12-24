@@ -161,6 +161,9 @@ fn a_file_without_anything_private() {
     let want = [(1, 64), (1, 200), (2, 64), (2, 200)].map(|(u, p)| ("v1-prose", u, p, 3));
     assert_eq!(rows, want);
     assert!(err.contains("left out: 8 users, 64 tokens"), "{err}");
+    // Eight tokens a reply are too few to measure, so the replies got longer.
+    assert!(file.results.iter().all(|r| r.reply >= 128), "{out}");
+    assert!(err.contains("tokens instead of 8"), "{err}");
     assert_eq!(
         file.command,
         "legion serve --max-seqs 4 --nvfp4-a4 prefill --chat-template-file \"<file>\" \

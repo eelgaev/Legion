@@ -32,6 +32,11 @@ const USERS: &[usize] = &[1, 4, 16];
 const PROMPTS: &[usize] = &[512, 8192];
 /// Each row is measured this often; the file has the middle values.
 const RUNS: usize = 3;
+/// Tokens each user has to write, on average, while all of them write.
+const ALL_WRITE: f64 = 64.0;
+/// The longest replies a row gets for that, and the longest run that is tried again.
+const MOST_REPLY: usize = 4096;
+const PATIENCE: Duration = Duration::from_secs(240);
 /// How often the cards' PCIe links are read while a run goes on.
 const LOOK_EVERY: Duration = Duration::from_secs(2);
 
@@ -128,10 +133,11 @@ pub async fn run(run: Run, args: SubmitArgs) -> anyhow::Result<()> {
         client,
         run,
         seed,
+        ctx_size: setup.ctx_size as usize,
         latest: Arc::new(Mutex::new((setup.clone(), setup.pcie_now.clone()))),
     };
     // The first request after a start is slower; it does not count.
-    m.once(Set::Prose, 1, 256, u64::MAX).await?;
+    m.once(Set::Prose, 1, 256, 256, u64::MAX, true).await?;
     for set in sets {
         for &(users, prompt) in &rows {
             match m.row(*set, users, prompt).await {
@@ -369,22 +375,54 @@ struct Measure {
     client: reqwest::Client,
     run: Run,
     seed: u64,
+    /// The server's `--ctx-size`; 0: it does not say.
+    ctx_size: usize,
     /// The server's last answer under load, and each card's fastest PCIe link so far.
     latest: Arc<Mutex<(Setup, Vec<Pcie>)>>,
 }
 
 /// One request as the row needs it: seconds since the row's common start.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Reply {
-    /// The first text the user sees.
-    first: f64,
     /// All the counted tokens lie between these two, also those without text: before the first
     /// text (marks around thinking) and after the last (past an ignored end of sequence).
-    writes_from: f64,
-    writes_to: f64,
+    from: f64,
+    to: f64,
+    /// When each piece of text came. The first is the first token the user sees.
+    pieces: Vec<f64>,
     prompt_tokens: u64,
     cached_tokens: u64,
     output_tokens: u64,
+}
+
+impl Reply {
+    fn first(&self) -> f64 {
+        self.pieces[0]
+    }
+
+    /// Tokens a second, over all of the reply.
+    fn rate(&self) -> f64 {
+        self.output_tokens.saturating_sub(1) as f64 / (self.to - self.from).max(1e-9)
+    }
+
+    /// The tokens written after `a` and until `b`. The server says how many the whole reply has,
+    /// and with drafting one piece can hold several: the stretches without text get their share by
+    /// time, the rest is spread evenly over the pieces.
+    fn written(&self, a: f64, b: f64) -> f64 {
+        let overlap = |from: f64, to: f64| (to.min(b) - from.max(a)).max(0.0);
+        let last = self.pieces[self.pieces.len() - 1];
+        let quiet = [(self.from, self.first()), (last, self.to)];
+        let without_text: f64 = quiet.iter().map(|(f, t)| t - f).sum();
+        let later = &self.pieces[1..];
+        if later.is_empty() {
+            return self.rate() * overlap(self.from, self.to);
+        }
+        let all = self.output_tokens.saturating_sub(1) as f64;
+        let a_piece = (all - self.rate() * without_text).max(0.0) / later.len() as f64;
+        let inside = later.iter().filter(|&&t| t > a && t <= b).count() as f64;
+        let quiet_inside: f64 = quiet.iter().map(|&(f, t)| overlap(f, t)).sum();
+        inside * a_piece + quiet_inside * self.rate()
+    }
 }
 
 /// The three speeds of one run.
@@ -395,14 +433,26 @@ struct Speeds {
     first_token: f64,
 }
 
+/// What a run came to.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Outcome {
+    Fine(Speeds),
+    /// All users wrote at the same time too briefly to call it a speed. `needed`: about how long
+    /// the replies have to be. `longest`: the longest prompt, with a little room.
+    TooShort {
+        needed: usize,
+        longest: usize,
+    },
+}
+
 impl Measure {
-    fn config(&self) -> BenchConfig {
+    fn config(&self, reply: usize) -> BenchConfig {
         BenchConfig {
             url: self.run.url.clone(),
             model: self.run.model.clone(),
             api: Api::OpenAi,
             prompt_tokens: 0,
-            gen_tokens: self.run.gen_tokens,
+            gen_tokens: reply,
             shared_prefix_tokens: 0,
             seed: 0,
             api_key: self.run.api_key.clone(),
@@ -412,17 +462,47 @@ impl Measure {
         }
     }
 
+    /// One row. The replies get longer than asked for when the first users would be done before all
+    /// of them write.
     async fn row(&self, set: Set, users: usize, prompt: usize) -> anyhow::Result<ResultRow> {
+        let mut reply = self.run.gen_tokens;
         let mut runs = Vec::new();
-        for i in 0..RUNS {
-            runs.push(self.once(set, users, prompt, i as u64).await?);
+        for i in 0.. {
+            let began = Instant::now();
+            // One look a row: the middle of three runs does not notice it.
+            let look = i == 0;
+            match self.once(set, users, prompt, reply, i, look).await? {
+                Outcome::Fine(speeds) => runs.push(speeds),
+                Outcome::TooShort { needed, longest } => {
+                    let most = match self.ctx_size {
+                        0 => MOST_REPLY,
+                        ctx => MOST_REPLY.min(ctx.saturating_sub(longest)),
+                    };
+                    let longer = longer_reply(reply, needed, most)
+                        .filter(|_| began.elapsed() < PATIENCE)
+                        .context(
+                            "the users hardly ever wrote at the same time, so there is no \
+                             writing speed for all of them",
+                        )?;
+                    eprintln!(
+                        "{users} users, {prompt} tokens: replies of {longer} tokens instead of \
+                         {reply}, so that all users write at the same time"
+                    );
+                    reply = longer;
+                    // All runs of a row have the same length.
+                    runs.clear();
+                }
+            }
+            if runs.len() == RUNS {
+                break;
+            }
         }
         let middle = |f: fn(&Speeds) -> f64| middle(runs.iter().map(f).collect());
         Ok(ResultRow {
             prompts: set.name().into(),
             users: users as u32,
             prompt: prompt as u32,
-            reply: self.run.gen_tokens as u32,
+            reply: reply as u32,
             read_tok_s: middle(|s| s.read),
             write_tok_s: middle(|s| s.write),
             first_token_s: middle(|s| s.first_token),
@@ -433,14 +513,17 @@ impl Measure {
         })
     }
 
-    /// One run: `users` different prompts at the same moment.
+    /// One run: `users` different prompts at the same moment, `run` a number no other run of the row
+    /// has. `look`: ask the server for its setup meanwhile.
     async fn once(
         &self,
         set: Set,
         users: usize,
         tokens: usize,
+        reply: usize,
         run: u64,
-    ) -> anyhow::Result<Speeds> {
+        look: bool,
+    ) -> anyhow::Result<Outcome> {
         let mut prompts = Vec::new();
         for user in 0..users as u64 {
             let mut seed = self.seed;
@@ -449,8 +532,8 @@ impl Measure {
             }
             prompts.push(self.fitted(set, seed, tokens).await?);
         }
-        let cfg = self.config();
-        let (looking, looked) = self.look();
+        let cfg = self.config(reply);
+        let looking = look.then(|| self.look());
         let start = Instant::now();
         let outcomes = join_all(prompts.iter().map(|p| async {
             let sent = start.elapsed().as_secs_f64();
@@ -458,8 +541,10 @@ impl Measure {
         }))
         .await;
         // A short run can be over before the first look: a card keeps its link up a while longer.
-        let _ = looked.await;
-        looking.abort();
+        if let Some((looking, looked)) = looking {
+            let _ = looked.await;
+            looking.abort();
+        }
         speeds(&outcomes)
     }
 
@@ -567,10 +652,21 @@ fn under_load(m: &mut Machine, seen: &Setup, pcie: &[Pcie]) {
     }
 }
 
-/// The run's speeds: reading until the last user's first token, writing from the first token of all
-/// to the last. Every token that counts is inside the time it is divided by, so a speed can come
-/// out a little low but never high.
-fn speeds(outcomes: &[(f64, RequestOutcome)]) -> anyhow::Result<Speeds> {
+/// The next reply length to try: the asked one doubled until it is at least `needed`, at most
+/// `most`. `None` when that is no longer than before.
+fn longer_reply(reply: usize, needed: usize, most: usize) -> Option<usize> {
+    let mut longer = reply * 2;
+    while longer < needed {
+        longer *= 2;
+    }
+    let longer = longer.min(most);
+    (longer > reply).then_some(longer)
+}
+
+/// The run's speeds. Reading goes until the last user's first token. Writing is measured only while
+/// all users write, from the last user's first token to the first user's end: before that the first
+/// ones share the GPU with prompts still being read, and after it fewer write.
+fn speeds(outcomes: &[(f64, RequestOutcome)]) -> anyhow::Result<Outcome> {
     let failed = outcomes.iter().filter(|(_, o)| !o.ok).count();
     if failed > 0 {
         let why = outcomes.iter().find_map(|(_, o)| o.error.as_deref());
@@ -583,16 +679,20 @@ fn speeds(outcomes: &[(f64, RequestOutcome)]) -> anyhow::Result<Speeds> {
     let replies = outcomes
         .iter()
         .map(|(sent, o)| {
-            let first = sent + o.ttft.context("a reply without text")?.as_secs_f64();
-            let last = first + o.itl.iter().sum::<Duration>().as_secs_f64();
-            let done = o.done.map_or(last, |d| sent + d.as_secs_f64()).max(last);
+            let mut at = sent + o.ttft.context("a reply without text")?.as_secs_f64();
+            let mut pieces = vec![at];
+            for gap in &o.itl {
+                at += gap.as_secs_f64();
+                pieces.push(at);
+            }
+            let done = o.done.map_or(at, |d| sent + d.as_secs_f64()).max(at);
             let writing = (o.writing)
                 .context("the server did not say how long it wrote")?
                 .as_secs_f64();
             Ok(Reply {
-                first,
-                writes_from: first.min((done - writing).max(*sent)),
-                writes_to: done,
+                from: pieces[0].min((done - writing).max(*sent)),
+                to: done,
+                pieces,
                 prompt_tokens: o
                     .prompt_tokens
                     .context("the server did not say how long the prompts were")?,
@@ -605,19 +705,32 @@ fn speeds(outcomes: &[(f64, RequestOutcome)]) -> anyhow::Result<Speeds> {
     if cached > 0 {
         bail!("{cached} prompt tokens came from the server's cache");
     }
-    let from = (replies.iter().map(|r| r.writes_from)).fold(f64::MAX, f64::min);
-    let slowest = replies.iter().map(|r| r.first).fold(0.0, f64::max);
-    let to = replies.iter().map(|r| r.writes_to).fold(0.0, f64::max);
-    let read: u64 = replies.iter().map(|r| r.prompt_tokens).sum();
-    let written: u64 = replies.iter().map(|r| r.output_tokens).sum();
-    if slowest <= 0.0 || to <= from {
+    // All users write from `all` to `end`.
+    let all = replies.iter().map(Reply::first).fold(0.0, f64::max);
+    let end = replies.iter().map(|r| r.to).fold(f64::MAX, f64::min);
+    let written: f64 = replies.iter().map(|r| r.written(all, end)).sum();
+    if all <= 0.0 {
         bail!("the replies came in one piece, so their speed cannot be measured");
     }
-    Ok(Speeds {
-        read: read as f64 / slowest,
-        write: written.saturating_sub(1) as f64 / (to - from),
-        first_token: slowest,
-    })
+    if end <= all || written < ALL_WRITE * replies.len() as f64 {
+        // What the first ones write until all do, and half as much again as is needed after that.
+        let before = (replies.iter())
+            .map(|r| (all - r.from) * r.rate())
+            .fold(0.0, f64::max);
+        return Ok(Outcome::TooShort {
+            needed: (before + 1.5 * ALL_WRITE).ceil() as usize,
+            // The next prompts are fitted to the same length, to about 1%.
+            longest: (replies.iter().map(|r| r.prompt_tokens as usize * 102 / 100))
+                .max()
+                .unwrap_or(0),
+        });
+    }
+    let read: u64 = replies.iter().map(|r| r.prompt_tokens).sum();
+    Ok(Outcome::Fine(Speeds {
+        read: read as f64 / all,
+        write: written / (end - all),
+        first_token: all,
+    }))
 }
 
 /// The middle value of an odd number of them.

@@ -93,7 +93,8 @@ legion bench --submit --concurrency 1,2 --prompt-tokens 8192,131072    # your ow
   for every request, so nothing comes from the prefix cache. With speculative decoding on it
   measures both, because drafts depend on the text. `--prompts` picks one.
 - **How it measures:** all users send their prompt at the same moment, one request each, three times
-  per row. The file has the middle values.
+  per row. The file has the middle values. If the first replies would end before all users write, it
+  makes the replies of that row longer and says so; `reply` has the length it used.
 - **What it leaves out:** rows with more users than `--max-seqs`, rows that don't fit the context and
   rows with failed requests. It says so.
 - **What it asks:** the model's Hugging Face name if the server can't tell, the memory's type and
@@ -104,7 +105,7 @@ legion bench --submit --concurrency 1,2 --prompt-tokens 8192,131072    # your ow
 | Field | Meaning |
 |---|---|
 | `read_tok_s` | All prompt tokens / the time until the last user has a first token |
-| `write_tok_s` | All reply tokens after the first one / the time from the first token of all to the last, tokens without text included on both sides. With long prompts and several users, prompts are still being read in that time. |
+| `write_tok_s` | How many tokens a second all users get together while all of them are writing: from the last user's first token to the end of the first reply. Prompts still being read before that don't count. |
 | `first_token_s` | How long the user who waited longest waited |
 | `experts_on_gpu` | MoE models: the share of the experts in GPU memory |
 | `changes_output` | Options in the command that change the numbers (other precision, other order of sums), so replies can differ slightly |

@@ -1,59 +1,108 @@
 use super::*;
 
-fn reply(ttft_ms: u64, gaps_ms: &[u64], tokens: u64) -> RequestOutcome {
+/// A reply whose first text comes at `ttft_ms`, then `pieces` more, one every `gap_ms`, of `each`
+/// tokens.
+fn reply(ttft_ms: u64, pieces: u32, gap_ms: u64, each: u64) -> RequestOutcome {
+    let gap = Duration::from_millis(gap_ms);
     RequestOutcome {
         ok: true,
         ttft: Some(Duration::from_millis(ttft_ms)),
-        itl: gaps_ms.iter().map(|&g| Duration::from_millis(g)).collect(),
-        done: Some(Duration::from_millis(ttft_ms + gaps_ms.iter().sum::<u64>())),
-        writing: Some(Duration::from_millis(gaps_ms.iter().sum())),
-        output_tokens: tokens,
+        itl: vec![gap; pieces as usize],
+        done: Some(Duration::from_millis(ttft_ms) + gap * pieces),
+        writing: Some(gap * pieces),
+        output_tokens: 1 + u64::from(pieces) * each,
         prompt_tokens: Some(1000),
         ..Default::default()
     }
 }
 
-#[test]
-fn one_user_reads_then_writes() {
-    let s = speeds(&[(0.0, reply(500, &[1000, 1000], 101))]).unwrap();
-    // 1000 tokens in 0.5 s, then 100 in 2 s.
-    let want = Speeds {
-        read: 2000.0,
-        write: 50.0,
-        first_token: 0.5,
-    };
-    assert_eq!(s, want);
+fn fine(outcomes: &[(f64, RequestOutcome)]) -> Speeds {
+    match speeds(outcomes).unwrap() {
+        Outcome::Fine(s) => s,
+        short => panic!("{short:?}"),
+    }
+}
+
+fn near(a: f64, b: f64) -> bool {
+    (a - b).abs() < 1e-6 * b
 }
 
 #[test]
-fn several_users_count_together() {
-    let s = speeds(&[
-        (0.0, reply(1000, &[1000], 51)),
-        (0.5, reply(1500, &[2000], 50)),
-    ])
-    .unwrap();
-    // Both prompts are read once the second user has a first token, 0.5 + 1.5 s after the start.
-    assert_eq!((s.first_token, s.read), (2.0, 1000.0));
-    // 101 tokens from 1 s to 4 s, the first one not counted.
-    assert!((s.write - 100.0 / 3.0).abs() < 1e-9);
+fn one_user_reads_then_writes() {
+    // 1000 tokens in 0.5 s, then 8 a second.
+    let s = fine(&[(0.0, reply(500, 200, 125, 1))]);
+    assert_eq!((s.read, s.first_token), (2000.0, 0.5));
+    assert!(near(s.write, 8.0), "{s:?}");
+}
+
+/// The writing speed counts only while all users write.
+#[test]
+fn prompts_still_being_read_do_not_slow_the_writing_down() {
+    // One user writes 8 tokens a second from 1 s to 31 s, the other 4 a second from 5 s to 30 s.
+    let users = |each| {
+        [
+            (0.0, reply(1000, 240, 125, each)),
+            (0.5, reply(4500, 100, 250, each)),
+        ]
+    };
+    let s = fine(&users(1));
+    assert!(near(s.write, 12.0), "{s:?}");
+    // Reading goes until the second user's first token, 0.5 + 4.5 s after the start.
+    assert_eq!((s.first_token, s.read), (5.0, 400.0));
+    // With drafting one piece holds several tokens.
+    assert!(near(fine(&users(3)).write, 36.0));
+}
+
+#[test]
+fn replies_that_are_too_short_get_longer() {
+    // The first user is done at 5 s, the second starts at 10 s: 8 tokens a second for 9 s before
+    // both write, and half as much again as the 64 they then need.
+    let apart = [
+        (0.0, reply(1000, 32, 125, 1)),
+        (0.0, reply(10_000, 32, 125, 1)),
+    ];
+    let short = Outcome::TooShort {
+        needed: 72 + 96,
+        longest: 1020,
+    };
+    assert_eq!(speeds(&apart).unwrap(), short);
+    // Both write at the same time, but too little.
+    let brief = [
+        (0.0, reply(1000, 60, 125, 1)),
+        (0.0, reply(1000, 60, 125, 1)),
+    ];
+    assert!(matches!(
+        speeds(&brief).unwrap(),
+        Outcome::TooShort { needed: 96, .. }
+    ));
+    assert_eq!(longer_reply(256, 168, 4096), Some(512));
+    assert_eq!(longer_reply(256, 1500, 4096), Some(2048));
+    assert_eq!(longer_reply(256, 9000, 4096), Some(4096));
+    assert_eq!(longer_reply(256, 9000, 700), Some(700));
+    assert_eq!(longer_reply(4096, 9000, 4096), None);
 }
 
 /// Tokens without text count in `usage`, so their time has to count too.
 #[test]
 fn hidden_tokens_do_not_make_it_faster() {
-    // 100 tokens with text in 1 s, then 100 past the ignored end in another second.
-    let mut after = reply(500, &[1000], 201);
-    after.done = Some(Duration::from_millis(2500));
-    after.writing = Some(Duration::from_millis(2000));
-    let s = speeds(&[(0.0, after)]).unwrap();
-    assert_eq!((s.write, s.first_token), (100.0, 0.5));
-    // 100 tokens without text in the second before the first text.
-    let mut before = reply(1500, &[1000], 201);
-    before.writing = Some(Duration::from_millis(2000));
-    let s = speeds(&[(0.0, before)]).unwrap();
-    assert_eq!((s.write, s.first_token), (100.0, 1.5));
+    // 8 tokens a second for 20 s, the second half past an ignored end, without text.
+    let mut after = reply(500, 80, 125, 1);
+    after.output_tokens = 161;
+    after.done = Some(Duration::from_millis(20_500));
+    after.writing = Some(Duration::from_millis(20_000));
+    let s = fine(&[(0.0, after.clone())]);
+    assert!(near(s.write, 8.0) && s.first_token == 0.5, "{s:?}");
+    // The same with the first half hidden: the user waits longer, the speed is the same.
+    let mut before = reply(10_500, 80, 125, 1);
+    before.output_tokens = 161;
+    before.writing = Some(Duration::from_millis(20_000));
+    let s = fine(&[(0.0, before.clone())]);
+    assert!(near(s.write, 8.0) && s.first_token == 10.5, "{s:?}");
+    // Together: all write from 10.5 s to 20.5 s, one with text and one without.
+    let s = fine(&[(0.0, after), (0.0, before)]);
+    assert!(near(s.write, 16.0), "{s:?}");
     // Without the server's own time nobody can tell, so there is no number.
-    let mut silent = reply(500, &[1000], 101);
+    let mut silent = reply(500, 200, 125, 1);
     silent.writing = None;
     assert!(speeds(&[(0.0, silent)]).is_err());
 }
@@ -64,14 +113,13 @@ fn a_run_that_does_not_count_is_an_error() {
         error: Some("boom".into()),
         ..Default::default()
     };
-    let fine = || (0.0, reply(500, &[100], 2));
+    let fine = || (0.0, reply(500, 200, 125, 1));
     let e = speeds(&[fine(), (0.0, failed)]).unwrap_err().to_string();
     assert_eq!(e, "1 of 2 requests failed: boom");
     let mut cached = fine();
     cached.1.cached_tokens = 64;
     let e = speeds(&[cached]).unwrap_err().to_string();
     assert!(e.contains("cache"), "{e}");
-    assert!(speeds(&[(0.0, reply(500, &[], 1))]).is_err());
 }
 
 #[test]

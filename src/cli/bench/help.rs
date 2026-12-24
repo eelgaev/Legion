@@ -74,7 +74,7 @@ What the numbers mean (workload bench, one row per number of users):
   second until the first token.
 
   --submit writes read_tok_s (all prompts, until the last user's first token), write_tok_s (all
-  replies, from the first token to the last) and first_token_s (the user who waited longest).
+  users together, while all of them write) and first_token_s (the user who waited longest).
 
 For numbers you can compare:
   - Compare the same prompt length, reply length and number of users.
