@@ -124,6 +124,7 @@ fn requests_round_trip() {
         Request::TpExperts(ExpertsOp::Restore),
         Request::TpExperts(ExpertsOp::StepUnlent),
         Request::TpExperts(ExpertsOp::Refill),
+        Request::TpExperts(ExpertsOp::Whole),
         Request::TpKvGrow { reserve: 3 << 30 },
         Request::TpKvShrink {
             held: vec![128, 129, 4000],

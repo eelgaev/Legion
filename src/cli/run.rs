@@ -103,6 +103,7 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
     cfg.gpus = m.gpus;
     cfg.tp = m.tp;
     cfg.tp_per_gpu = m.tp_per_gpu;
+    cfg.tp_prefill = m.tp_prefill;
     cfg.layer_split = m.layer_split.clone();
     cfg.split_last_extra = m.split_last_extra;
     cfg.expert_mv = m.expert_mv == super::serve::ExpertMv::Legion;

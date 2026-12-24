@@ -72,6 +72,7 @@ pub mod media;
 pub mod mma_peak;
 pub mod mmid_group;
 pub mod read_ahead;
+pub(crate) mod whole_experts;
 pub use mmid_group::set_mmid_group;
 pub mod mmq_few;
 pub use mmq_few::{set_dense_mmq_few, set_mmq_few};
@@ -529,6 +530,8 @@ pub struct Model {
     /// Expert parallelism of the routed experts under tensor parallelism (`--tp-moe-ep`,
     /// [`tp_ep`]): this rank's experts and their lookup tables.
     tp_ep: Option<tp_ep::TpEp>,
+    /// Whole experts in prompt steps, read in place ([`Self::set_whole_experts`], the CPU).
+    whole: Option<whole_experts::InPlace>,
     /// GLM's parallel decode (`--glm-parallel-decode`): who does what and the GPUs' exchange.
     pub(crate) glm_par: Option<crate::model::glm5next::par::GlmPar>,
     /// Pair parallelism of the routed experts (`--pair-tp`, [`pair`]).
@@ -1928,6 +1931,7 @@ impl Model {
             tp_comm: None,
             tp_pair: None,
             tp_ep: None,
+            whole: None,
             glm_par: None,
             pair: None,
             cvec: None,
@@ -1988,6 +1992,7 @@ impl Model {
             tp_comm: None,
             tp_pair: None,
             tp_ep: None,
+            whole: None,
             glm_par: None,
             pair: None,
             cvec: None,

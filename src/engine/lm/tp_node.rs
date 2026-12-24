@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::kv_vmm::KvLend;
-use super::tp_pair::End;
+use super::tp_pair::{End, Halves};
 use super::{LmConfig, LoadError};
 use crate::ggml::BufferType;
 use crate::gguf::GgufFile;
@@ -134,7 +134,12 @@ enum Via {
         control: Option<ControlListener>,
     },
     /// The two GPUs of a pair in this process.
-    Pair { sum: Arc<PairSum>, end: End },
+    Pair {
+        sum: Arc<PairSum>,
+        end: End,
+        /// `--tp-prefill experts`: where the ranks tell each other of their experts' halves.
+        halves: Option<Halves>,
+    },
 }
 
 /// What a following rank's steps sum through (its failure and `--tp-profile`).
@@ -277,6 +282,7 @@ pub(super) fn start(
         let via = Via::Pair {
             sum: p.sum.clone(),
             end,
+            halves: (cfg.tp_prefill == super::TpPrefill::Experts).then(|| p.halves.clone()),
         };
         return Ok((share, Some(Start { rank: p.rank, via })));
     }
@@ -557,7 +563,7 @@ pub(super) fn lead(
             }
             n
         }
-        Via::Pair { sum, end } => {
+        Via::Pair { sum, end, halves } => {
             let End::Lead(mut link, rank1) = end else {
                 return Err(device("--tp-per-gpu: rank 0 has no link"));
             };
@@ -567,6 +573,9 @@ pub(super) fn lead(
                 *lend = kv.map(KvLend::shape);
             }
             hello(link.call(req), 1, &mut blocks)?;
+            if let Some(h) = &halves {
+                h.join(exec, 0).map_err(device)?;
+            }
             exec.set_tp_lead(TpLead::pair(link, sum, rank1));
             2
         }
@@ -635,7 +644,7 @@ pub(super) fn follow(
     let mut blocks = n_blocks;
     let (cfg, comm, control) = match start.via {
         Via::Net { cfg, comm, control } => (cfg, comm, control),
-        Via::Pair { sum, end } => {
+        Via::Pair { sum, end, halves } => {
             let End::Serve(serve) = end else {
                 return device("--tp-per-gpu: rank 1 has no link");
             };
@@ -644,6 +653,12 @@ pub(super) fn follow(
             let mut rows = Default::default();
             let mut media = MediaTable::default();
             serve.serve(&mut |req| {
+                // Rank 0 told of its halves before its hello.
+                if let (Some(h), Request::TpHello { .. }) = (&halves, &req)
+                    && let Err(e) = h.join(&mut exec, rank)
+                {
+                    return Reply::Error(e);
+                }
                 let state = (
                     &mut blocks,
                     &mut profile,
@@ -660,6 +675,7 @@ pub(super) fn follow(
                         | Request::TpKvShrink { .. }
                         | Request::TpKvCopy { .. }
                         | Request::EnableRingSaves { .. }
+                        | Request::TpExperts(ExpertsOp::Whole)
                 );
                 let answer = handle(&mut exec, req, mine, state, &ring_bufts, &Sums::Pair(&sum));
                 if let Err(e) = &answer
@@ -986,6 +1002,8 @@ fn follow_experts(exec: &mut Executor, kv: Option<&KvLend>, op: ExpertsOp) {
         }
         ExpertsOp::Refill => exec.refill_experts(),
         ExpertsOp::StepUnlent => exec.experts_step_unlent(),
+        // Answered by its caller, as rank 0 waits for whether it worked.
+        ExpertsOp::Whole => Ok(()),
     };
     if let Err(e) = done {
         tracing::warn!(?op, error = %e, "tensor parallel: this rank's expert cache did not follow rank 0's");
@@ -1339,6 +1357,10 @@ fn handle(
             let ran = run_draft(d.as_mut(), &reqs, &rows.host[0], &rows.dev, w);
             left?;
             ran?;
+            Reply::Done
+        }
+        Request::TpExperts(ExpertsOp::Whole) => {
+            exec.whole_experts_agreed().map_err(|e| e.to_string())?;
             Reply::Done
         }
         Request::TpExperts(op) => {

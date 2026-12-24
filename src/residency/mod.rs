@@ -44,6 +44,7 @@ pub mod ssd_experts;
 #[cfg(feature = "cuda")]
 pub mod staging;
 pub mod unified;
+pub mod whole;
 
 use std::fmt::Write as _;
 
@@ -458,6 +459,10 @@ pub struct ResidencyConfig {
     /// ([`experts::ExpertResidency::new`]), which no graph reads. Off, such a layer stays
     /// uncached (a model whose graphs read its plain host tensors).
     pub gateless: bool,
+    /// Long prompts compute whole experts, half of them on each rank of a GPU pair
+    /// ([`whole`], `--tp-prefill experts`, #1465): a lend stages this rank's experts' halves from
+    /// both ranks' host memory. The engine sets it on both ranks.
+    pub whole_prompts: bool,
 }
 
 /// The layer entries of an expert-parallel cache ([`ResidencyConfig::ep`]), by entry index
@@ -521,6 +526,7 @@ impl Default for ResidencyConfig {
             ep_prefetch: 0,
             deterministic: false,
             gateless: false,
+            whole_prompts: false,
         }
     }
 }
