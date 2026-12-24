@@ -238,7 +238,11 @@ from rank 0's disk over the network fills the cache there again (#1456). With 20
 checkpoint pages left in memory, free memory sat near the kernel's watermarks: the weights and
 caches got scattered pages, and reclaim and compaction kept running during requests. About one
 server start in three then ran an 8K-token Qwen3.8-Flash-Next prompt in 4.4-5.4 s instead of
-4.2 s, every prompt kernel slower, for the server's whole life. `--keep-load-cache` keeps the
+4.2 s, every prompt kernel slower, for the server's whole life. While it reads, the load also drops them
+whenever less than 8 GiB is free. Where it had to, each rank then gathers its free memory into
+large pages before the first request (it stops after about 10 s, a step under way is still
+finished, and it stays within the process's own memory limit), so the kernel doesn't do it while requests
+run (#1456). `--keep-load-cache` turns all of this off and keeps the
 pages (for comparisons); the output is the same either way.
 
 ## What these numbers do not cover

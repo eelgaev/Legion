@@ -97,26 +97,49 @@ impl Drop for Watch {
     }
 }
 
-/// Free memory [`gather_free`] leaves alone.
+/// What [`gather_free`] leaves alone of the free memory, the machine's and the process's own.
 const LEAVE_BYTES: u64 = 4 << 30;
 
 /// What [`gather_free`] takes of `free` bytes, in whole 2 MiB pages; 0 where little is free.
-fn gather_bytes(free: u64) -> usize {
+/// `allowed`: what the process may still use under a memory limit of its own (a service's
+/// `MemoryMax=`), if it has one; past that the kernel would kill the server.
+fn gather_bytes(free: u64, allowed: Option<u64>) -> usize {
+    let free = allowed.map_or(free, |a| free.min(a));
     let take = (free / 4 * 3).min(free.saturating_sub(LEAVE_BYTES));
     (take >> 21 << 21) as usize
 }
 
-/// How much [`gather_free`] takes at a time, and how long it goes on at most: on a box that had
-/// also served the other rank's reads, taking 20 GiB took 10 to 83 s.
+/// How much [`gather_free`] takes at a time, and the time after which it takes no more: on a box
+/// that had also served the other rank's reads, taking 20 GiB took 10 to 83 s. Best effort: a
+/// step that has begun is waited for, however long the kernel takes over it.
 const GATHER_STEP: usize = 256 << 20;
 const GATHER_TIME: Duration = Duration::from_secs(10);
+
+/// Fills `len` bytes by `fill(offset, bytes)`, [`GATHER_STEP`] at a time, until it fails or a step
+/// would begin [`GATHER_TIME`] or later after the start (`elapsed`): the bytes filled.
+fn fill_in_steps(
+    len: usize,
+    elapsed: impl Fn() -> Duration,
+    mut fill: impl FnMut(usize, usize) -> bool,
+) -> usize {
+    let mut filled = 0;
+    while filled < len && elapsed() < GATHER_TIME {
+        let step = GATHER_STEP.min(len - filled);
+        if !fill(filled, step) {
+            break;
+        }
+        filled += step;
+    }
+    filled
+}
 
 /// Takes most of the free memory in 2 MiB pages and gives it back at once: the kernel moves the
 /// small pieces in use together for that now, and not while requests run. Needs no privileges;
 /// where transparent huge pages are off, or the kernel is older than 5.14, nothing changes.
 pub(super) fn gather_free() {
     let Some(free) = mem_free() else { return };
-    let len = gather_bytes(free);
+    let allowed = crate::hw::mem_limit::bound().map(|b| b.headroom);
+    let len = gather_bytes(free, allowed);
     if len == 0 {
         return;
     }
@@ -137,13 +160,11 @@ pub(super) fn gather_free() {
             return;
         }
         if libc::madvise(p, len, libc::MADV_HUGEPAGE) == 0 {
-            while filled < len && t.elapsed() < GATHER_TIME {
-                let step = GATHER_STEP.min(len - filled);
-                if libc::madvise(p.byte_add(filled), step, libc::MADV_POPULATE_WRITE) != 0 {
-                    break;
-                }
-                filled += step;
-            }
+            filled = fill_in_steps(
+                len,
+                || t.elapsed(),
+                |at, n| libc::madvise(p.byte_add(at), n, libc::MADV_POPULATE_WRITE) == 0,
+            );
         }
         libc::munmap(p, len);
     }
