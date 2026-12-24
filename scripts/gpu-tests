@@ -245,7 +245,9 @@ def build(gpus, targets):
     """Builds these test binaries; name -> path."""
     env = dict(os.environ)
     # Kernels for the GPUs here only, unless told otherwise.
-    env.setdefault("CMAKE_CUDA_ARCHITECTURES", ";".join(sorted({f"{g.cap[0]}{g.cap[1]}" for g in gpus})))
+    # Hopper's own (wgmma) are in 90a only; build.rs does the same for 12.x by itself.
+    archs = {f"{g.cap[0]}{g.cap[1]}" for g in gpus}
+    env.setdefault("CMAKE_CUDA_ARCHITECTURES", ";".join(sorted("90a" if x == "90" else x for x in archs)))
     if not shutil.which("nvcc"):
         home = env.get("CUDA_PATH") or env.get("CUDA_HOME") or next(
             (d for d in ("/usr/local/cuda", "/opt/cuda") if os.path.exists(d + "/bin/nvcc")), "/usr/local/cuda")
@@ -400,6 +402,7 @@ class Runner:
         todo = sorted(tests, key=lambda t: -self.cost(t, "secs", 1e9))
         done, wake, ram = [], threading.Condition(), {}
         running = {}
+        per_gpu = max(PER_GPU, -(-jobs // len(self.gpus)))  # more only where --jobs asks for it
 
         def work(test, gpu):
             try:
@@ -420,7 +423,7 @@ class Runner:
                 need = self.cost(t, "vram", FIRST_VRAM)
                 mem = self.cost(t, "ram", FIRST_RAM)
                 able = [g for g in self.gpus if cap_ok(t, g)]
-                fit = [g for g in able if not g.running or g.room(need)]
+                fit = [g for g in able if len(g.running) < per_gpu and (not g.running or g.room(need))]
                 shared = any(g.free is None for g in fit)
                 mem += need if shared else 0
                 if fit and (not running or (mem <= left and ram_free() > mem + 2 * GIB)):
@@ -491,7 +494,11 @@ def main():
     bins, target = build(gpus, targets)
     print(f"built in {time.monotonic() - t0:.0f} s")
     if not a.list:
-        gpus = find_gpus(a.force, show=False)  # another process may have taken one during the build
+        # Another process may have taken one during the build. One that came free since has no kernels in it.
+        built = {g.uuid for g in gpus}
+        gpus = [g for g in find_gpus(a.force, show=False) if g.uuid in built]
+        if not gpus:
+            die("the GPUs this was built for are in use now")
     tests = locate(tests, bins) + [t for t in tests if t.target not in bins]
     if a.names:
         tests = [t for t in tests if any(n in t.id for n in a.names)]
