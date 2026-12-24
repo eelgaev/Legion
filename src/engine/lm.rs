@@ -6781,8 +6781,21 @@ impl LmEngine {
                     list: dflash_list.take(),
                     conv: cfg.draft_vocab_conv,
                 };
-                Drafting::new(&cfg.spec, &target, vocab, share, auto_q4, !integrated)
-                    .map_err(LoadError::Device)?
+                // The drafter sits on the first GPU of a pair, beside half of the target (#1467).
+                let embd_host = cfg.tp_pair.is_some()
+                    && !integrated
+                    && target.gpu
+                    && model.w("output.weight").is_ok();
+                Drafting::new(
+                    &cfg.spec,
+                    &target,
+                    vocab,
+                    share,
+                    auto_q4,
+                    !integrated,
+                    embd_host,
+                )
+                .map_err(LoadError::Device)?
             }
         };
         // `--spec-gated-depth` and `--spec-gate-queued` are for model drafters (#1377):
