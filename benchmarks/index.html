@@ -57,7 +57,10 @@
       <div class="results">
         <article class="result" data-model="nvidia/Qwen3.8-Flash-Next-NVFP4" data-machine="2x L40S" data-vendor="">
           <header>
-            <div><h3>2x L40S</h3><p class="muted small">virtual machine</p></div>
+            <div>
+              <h3>2x L40S</h3><p class="muted small">virtual machine</p>
+              <p class="build">Legion <a href="https://github.com/eelgaev/Legion/commit/5f34c374" title="This commit on GitHub">5f34c374</a> <span class="muted">2026-12-24</span></p>
+            </div>
             <div class="by"><a class="person" href="https://github.com/eelgaev"><img src="people/eelgaev.jpg" alt="" width="24" height="24" loading="lazy">eelgaev</a><small>measured by the project</small></div>
           </header>
           <p class="setup"><span class="tag on">MTP</span> <span class="tag">--tp 2</span> <span class="tag amber">--fp8-all</span></p>
@@ -152,11 +155,13 @@
             <dl><dt>Model</dt><dd>nvidia/Qwen3.8-Flash-Next-NVFP4</dd><dt>Machine</dt><dd>2x L40S, Red Hat KVM, Red Hat Enterprise Linux</dd><dt>GPU</dt><dd>2x NVIDIA L40S, 45 GB, 350 W limit</dd><dt>CPU</dt><dd>Intel Xeon Gold 6448Y, 1 socket, 56 cores</dd><dt>RAM</dt><dd>128 GB, RAM</dd><dt>GPU to GPU</dt><dd>The cards can&#x27;t read each other&#x27;s memory. What they share goes through the computer&#x27;s own memory.</dd><dt>GPU to CPU</dt><dd>PCIe 4.0 x16, HMM</dd><dt>Experts</dt><dd>100% in GPU memory</dd><dt>Software</dt><dd>Legion 5f34c374, Arch Linux, kernel 7.3.9, x86_64, driver 620.85.02, CUDA 13.5, driver supports CUDA 13.5, in a virtual machine</dd><dt>Replies</dt><dd>256 tokens</dd><dt>Texts</dt><dd>v1-code, v1-prose</dd><dt>Runs</dt><dd>each number is the middle of 3</dd><dt>May change replies slightly</dt><dd><code>--fp8-all</code></dd></dl>
             <div class="command"><pre><code>legion serve --model Qwen3.8-Flash-Next-NVFP4 --device cuda --tp 2 --spec mtp --fp8-all --spec-draft-vocab 65536 --spec-gate-cost-model off --max-seqs 16 --ctx-size 16384 --no-mmproj</code></pre><button type="button" class="copy" hidden>Copy</button></div>
           </details>
-          <p class="when muted small">2026-12-24 · Legion 5f34c374</p>
         </article>
         <article class="result" data-model="nvidia/Qwen3.8-Flash-Next-NVFP4" data-machine="2x L40S" data-vendor="">
           <header>
-            <div><h3>2x L40S</h3><p class="muted small">virtual machine</p></div>
+            <div>
+              <h3>2x L40S</h3><p class="muted small">virtual machine</p>
+              <p class="build">Legion <a href="https://github.com/eelgaev/Legion/commit/5274f11d" title="This commit on GitHub">5274f11d</a> <span class="muted">2026-12-24</span></p>
+            </div>
             <div class="by"><a class="person" href="https://github.com/eelgaev"><img src="people/eelgaev.jpg" alt="" width="24" height="24" loading="lazy">eelgaev</a><small>measured by the project</small></div>
           </header>
           <p class="setup"><span class="tag on">MTP</span> <span class="tag">--tp 2</span> <span class="tag amber">--fp8-all</span></p>
@@ -252,7 +257,6 @@
             <dl><dt>Model</dt><dd>nvidia/Qwen3.8-Flash-Next-NVFP4</dd><dt>Machine</dt><dd>2x L40S, Red Hat KVM, Red Hat Enterprise Linux</dd><dt>GPU</dt><dd>2x NVIDIA L40S, 45 GB, 350 W limit</dd><dt>CPU</dt><dd>Intel Xeon Gold 6448Y, 1 socket, 56 cores</dd><dt>RAM</dt><dd>128 GB, RAM</dd><dt>GPU to GPU</dt><dd>The cards can&#x27;t read each other&#x27;s memory. What they share goes through the computer&#x27;s own memory.</dd><dt>GPU to CPU</dt><dd>PCIe 4.0 x16, HMM</dd><dt>Experts</dt><dd>100% in GPU memory</dd><dt>Software</dt><dd>Legion 5274f11d, Arch Linux, kernel 7.3.9, x86_64, driver 620.85.02, CUDA 13.5, driver supports CUDA 13.5, in a virtual machine</dd><dt>Replies</dt><dd>256 tokens</dd><dt>Texts</dt><dd>v1-code, v1-prose</dd><dt>Runs</dt><dd>each number is the middle of 3</dd><dt>May change replies slightly</dt><dd><code>--fp8-all</code></dd></dl>
             <div class="command"><pre><code>legion serve --model Qwen3.8-Flash-Next-NVFP4 --device cuda --tp 2 --spec mtp --fp8-all --spec-draft-vocab 65536 --spec-gate-cost-model off --max-seqs 16 --ctx-size 16384 --no-mmproj</code></pre><button type="button" class="copy" hidden>Copy</button></div>
           </details>
-          <p class="when muted small">2026-12-24 · Legion 5274f11d</p>
         </article>
       </div>
     </section>
