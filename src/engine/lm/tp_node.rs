@@ -674,6 +674,7 @@ pub(super) fn follow(
                     Request::TpKvGrow { .. }
                         | Request::TpKvShrink { .. }
                         | Request::EnableRingSaves { .. }
+                        | Request::TpExperts(ExpertsOp::Whole)
                 );
                 let answer = handle(&mut exec, req, mine, state, &ring_bufts, &Sums::Pair(&sum));
                 if let Err(e) = &answer

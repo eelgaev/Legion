@@ -4587,6 +4587,12 @@ impl ExpertResidency {
         Ok(())
     }
 
+    /// The other rank's cache is not lent for whole experts: this one's steps compute its halves
+    /// too, as before [`Self::whole_agreed`].
+    pub fn whole_refused(&mut self) {
+        self.whole_on = false;
+    }
+
     /// Whether the slots are lent out now.
     pub fn is_lent(&self) -> bool {
         self.lent.is_some()
