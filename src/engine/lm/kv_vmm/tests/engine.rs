@@ -239,6 +239,8 @@ async fn an_edited_end_of_one_big_step_reads_its_last_micro_chunk_again() {
                 pipeline_prompt: 4096,
                 pipeline_micro: 512,
                 prefix_capture_cut: capture_cut,
+                // Room for the other prompts below beside the edited one's K/V.
+                kv_cache_tokens: Some(16384),
                 ..config(&model, 4096, None)
             })
             .unwrap()
