@@ -8,7 +8,34 @@ fn vector(seed: u8, scale: f32, default_on: bool) -> Vector {
         digest: [seed; 32],
         scale,
         default_on,
+        fixed: false,
     }
+}
+
+/// A vector in the weights: nothing or `true` works, nothing is left for the steps, and its
+/// cache keys are neither the plain model's nor the per-request vector's.
+#[test]
+fn a_vector_in_the_weights_cannot_be_changed_per_request() {
+    let v = Vector {
+        fixed: true,
+        ..vector(1, 1.5, true)
+    };
+    for ask in [json!(false), json!(0), json!(0.5), json!(2)] {
+        let e = resolve(Some(&v), Some(&ask)).unwrap_err();
+        assert!(e.contains("--control-vector-override"), "{e}");
+    }
+    let s = resolve(Some(&v), None).unwrap();
+    assert_eq!(s.coef, 0.0);
+    for ask in [json!(null), json!(true), json!(1)] {
+        assert_eq!(resolve(Some(&v), Some(&ask)), Ok(s), "{ask}");
+    }
+    let prompt: Vec<u32> = (0..10).collect();
+    let key = s.key(&prompt, None).unwrap();
+    assert_eq!(key, s.keyed(&prompt));
+    assert!((0..8).all(|i| key[i] != prompt[i]));
+    // The digests differ too ([`Vector::new`]), here with one digest the scale tells them apart.
+    let half = Vector { scale: 0.75, ..v };
+    assert_ne!(resolve(Some(&half), None).unwrap().keyed(&prompt), key);
 }
 
 #[test]

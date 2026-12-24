@@ -587,6 +587,21 @@ fn early_scope_restores_the_mark() {
         assert!(SMALL_STEP.load(Ordering::Relaxed));
     }
     assert_eq!(SMALL_STEP.load(Ordering::Relaxed), before);
+    // A thread with a mark of its own neither sees nor changes the process's.
+    let _a = EarlyScope::enter(true);
+    std::thread::spawn(|| {
+        own_small_step();
+        assert!(!small_step());
+        {
+            let _b = EarlyScope::enter(true);
+            assert!(small_step());
+        }
+        assert!(!small_step());
+        let _c = EarlyScope::enter(false);
+        assert!(SMALL_STEP.load(Ordering::Relaxed));
+    })
+    .join()
+    .unwrap();
 }
 
 /// Captures on reuse (#836): a marked graph is captured behind its second run, where an early

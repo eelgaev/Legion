@@ -53,7 +53,7 @@ fn checks_the_tiny_model() {
     assert!(r.cuda_types.is_empty(), "{:?}", r.cuda_types);
 }
 
-fn max_diff(a: &[f32], b: &[f32]) -> (f32, f32) {
+pub(super) fn max_diff(a: &[f32], b: &[f32]) -> (f32, f32) {
     assert_eq!(a.len(), b.len());
     // f32::max skips a NaN, so a non-finite logit would pass unseen.
     assert!(
@@ -236,6 +236,21 @@ fn two_sequences(
     Vec<Vec<f32>>,
     Option<crate::residency::experts::ResidencyStats>,
 ) {
+    let buft = Backend::cpu().unwrap().buffer_type();
+    let m = Model::load(g, |_| buft).unwrap();
+    two_sequences_of(m, attention, split, cache)
+}
+
+/// [`two_sequences`] of a loaded model (one rank's, for [`tp`]'s tests).
+pub(super) fn two_sequences_of(
+    m: Model,
+    attention: crate::model::core::Attention,
+    split: Option<usize>,
+    cache: Option<u64>,
+) -> (
+    Vec<Vec<f32>>,
+    Option<crate::residency::experts::ResidencyStats>,
+) {
     use crate::model::core::{Executor, Logits, SeqInput};
     let cpu = || {
         let mut b = Backend::cpu().unwrap();
@@ -243,7 +258,6 @@ fn two_sequences(
         b
     };
     let b = cpu();
-    let m = Model::load(g, |_| b.buffer_type()).unwrap();
     let n_layer = m.hp.n_layer;
     let stages = match split {
         Some(at) => vec![(b, 0..at), (cpu(), at..n_layer)],
@@ -490,6 +504,34 @@ fn expert_cache_takes_gateless_experts() {
             assert!(
                 diff <= 1e-5 * scale.max(1.0),
                 "{split:?} row {i}: max |diff| {diff} of {scale}"
+            );
+        }
+    }
+}
+
+/// With `--control-vector-override`'s weights: a layer split and the expert cache give the
+/// logits of one stage without a cache, and not the unchanged model's.
+#[test]
+fn changed_weights_run_split_and_over_the_expert_cache() {
+    use crate::model::core::Attention;
+    use crate::model::core::cvec::{ControlVector, weights};
+    let dir = tempfile::tempdir().unwrap();
+    let mut g = tiny_model(&dir, 11, 8);
+    let (stock, _) = two_sequences(&g, Attention::Paged, None, None);
+    let hp = Hparams::from_gguf(&g).unwrap();
+    let o = weights::tests::vector(&dir, tiny::E as usize, hp.n_layer);
+    let v = ControlVector::open(&o, &hp, ARCH).unwrap();
+    weights::change_weights(&mut g, &hp, &v, Default::default()).unwrap();
+    let (want, _) = two_sequences(&g, Attention::Paged, None, None);
+    assert!(max_diff(&stock[0], &want[0]).0 > 1e-2);
+    for (split, cache) in [(Some(3), None), (None, Some(3)), (Some(3), Some(3))] {
+        let (got, _) = two_sequences(&g, Attention::Paged, split, cache);
+        assert_eq!(want.len(), got.len());
+        for (i, (a, b)) in want.iter().zip(&got).enumerate() {
+            let (diff, scale) = max_diff(a, b);
+            assert!(
+                diff <= 1e-5 * scale.max(1.0),
+                "{split:?} {cache:?} row {i}: max |diff| {diff} of {scale}"
             );
         }
     }

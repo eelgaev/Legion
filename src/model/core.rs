@@ -2087,6 +2087,11 @@ impl Model {
         }
     }
 
+    /// This model's rank (0 or 1) in a pair of GPUs ([`Self::set_tp_pair`]); `None` without.
+    pub(crate) fn tp_rank(&self) -> Option<usize> {
+        self.tp_pair.as_ref().map(|(_, rank)| *rank)
+    }
+
     /// Whether this model is one rank's share and sums its partial outputs
     /// ([`Self::set_tp_comm`], [`Self::set_tp_pair`]).
     pub(crate) fn tp_active(&self) -> bool {
@@ -4903,14 +4908,17 @@ impl Model {
             // value heads fill the GPU (#1375: Qwen3.8-Flash-Next's 48 on a GB10's 48 SMs, GDN
             // per 8K prompt 206 -> 162 ms). Not where a `--dense-fp8-prompt` GEMM reads qkv or
             // the norm (the qkv GEMM's conv epilogue and the norm's FP8 codes are the unfolded
-            // nodes').
+            // nodes'), except on a tensor parallel rank: it gets neither of those two (the
+            // epilogue is not for its GEMMs, and its few heads run the value slices, which make
+            // no norm), and its heads leave SMs idle for `gdn_pipe` (#1456).
             if let Some(w) = gn_w
                 && conv_norm
                 && nt == n
                 && ns == 1
                 && sh.captures.is_empty()
-                && !self.twin_prompt_reads(il, "attn_qkv.weight", h)
-                && !self.twin_prompt_reads(il, "ssm_out.weight", qkv)
+                && (self.tp_on()
+                    || !self.twin_prompt_reads(il, "attn_qkv.weight", h)
+                        && !self.twin_prompt_reads(il, "ssm_out.weight", qkv))
             {
                 let es = qkv.element_size();
                 let row = qkv_dim as usize * es;

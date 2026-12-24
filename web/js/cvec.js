@@ -23,10 +23,14 @@ export function toStep(x) {
   return Math.min(MAX_STRENGTH, Math.max(MIN_STRENGTH, Math.round(x * 10) / 10));
 }
 
-// The capability of a /v1/models entry as {defaultOn}, or null when it has no control vector.
+// The capability of a /v1/models entry as {defaultOn, fixed}, or null when it has no control
+// vector. A `fixed` one is part of the weights: always on, so there is nothing to show or send,
+// but replies still say they were written with it.
 export function vectorCapability(model) {
   const cap = model?.capabilities?.control_vector;
-  return cap?.supported === true ? { defaultOn: cap.default === "on" } : null;
+  if (cap?.supported !== true) return null;
+  const fixed = cap.fixed === true;
+  return { defaultOn: fixed || cap.default === "on", fixed };
 }
 
 const valid = (s) =>
@@ -63,7 +67,7 @@ function parse(raw) {
 }
 
 let cap = null; // the selected model's capability, null: no control vector
-let setting = null; // what the controls show, null without the capability
+let setting = null; // what the controls show, null without the capability or with a fixed vector
 let chat = {}; // the open conversation's settings by model id
 let saveChat = updateConversation;
 
@@ -77,10 +81,12 @@ function persist() {
   if (state.convId) saveChat(state.convId, { controlVector: chat });
 }
 
-// For the request being built: {cap, value}, or null when the model has no control vector.
+// For the request being built: {cap, value}, or null when the model has no control vector; no
+// value for a fixed one.
 // The chat and the next new chat remember what was used.
 export function useControlVector() {
   if (!cap) return null;
+  if (cap.fixed) return { cap };
   persist();
   return { cap, value: fieldValue(setting) };
 }
@@ -112,7 +118,7 @@ export function initControlVector({ save = updateConversation } = {}) {
     plus.disabled = setting.strength >= MAX_STRENGTH;
   };
   const load = () => {
-    setting = cap && pickSetting(cap, chat[state.model], readLast()[state.model]);
+    setting = cap && !cap.fixed ? pickSetting(cap, chat[state.model], readLast()[state.model]) : null;
     show();
   };
   const change = (changes) => {

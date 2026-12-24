@@ -22,6 +22,7 @@
 //! their projections. Qwen3.8-Flash-Next (`qwen4exp`) and its MTP head: [`qwen4`]. Dense
 //! Qwen3.5+ (`qwen35`, Qwen3.8-27B) and its MTP head: [`qwen35`]. GLM-5.3-Flash
 //! (`glm5-next`) and its MTP block: [`glm5`]. DeepSeek-V4.1-Flash (`deepseek41`): [`deepseek41`].
+//! NemoChonk (`nemochonk`) and its MTP head: [`nemochonk`].
 //!
 //! A safetensors checkpoint's tensors that are computed at load (NVFP4
 //! repacks) are made whole on every rank and then cut, so each rank reads and repacks the
@@ -37,6 +38,7 @@ use crate::gguf::{Compute, GgufFile, GgufWriter, Recipe, TensorInfo, Value};
 
 pub mod deepseek41;
 pub mod glm5;
+pub mod nemochonk;
 pub mod qwen35;
 pub mod qwen4;
 
@@ -237,6 +239,7 @@ pub fn view(gguf: &GgufFile, rank: usize, n: usize) -> Result<GgufFile, String> 
         Some("qwen35" | "qwen35moe") => return qwen35::view(gguf, rank, n),
         Some("glm5-next") => return glm5::view(gguf, rank, n),
         Some("deepseek41") => return deepseek41::view(gguf, rank, n),
+        Some("nemochonk") => return nemochonk::view(gguf, rank, n),
         _ => {}
     }
     check(gguf)?;
@@ -410,7 +413,7 @@ fn share(
 
 /// All of `t`'s bytes in `gguf` (backed by `paths`), as the loader would make them: its recipe
 /// (a safetensors checkpoint's), else its byte range. Checked against its size.
-fn whole_bytes(gguf: &GgufFile, paths: &[PathBuf], t: &TensorInfo) -> Compute {
+pub(crate) fn whole_bytes(gguf: &GgufFile, paths: &[PathBuf], t: &TensorInfo) -> Compute {
     use std::os::unix::fs::FileExt;
     let read = |path: &PathBuf, offset: u64, len: u64| -> Result<Vec<u8>, String> {
         let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
