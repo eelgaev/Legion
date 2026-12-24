@@ -392,14 +392,17 @@ fn cuda_hc_post_norm_started_early_keeps_the_bits() {
         let mut graph = ctx.new_graph(16 * layers + 16);
         let (mut res, mut inject, mut weights) = (first, inj, Vec::new());
         let mut xn = None;
+        // In memory of their own: the graph's allocator gives an input's memory to later nodes.
+        let own = Context::new(2 * layers, 0);
         for _ in 0..layers {
-            let g = ctx.new_tensor(types::F32, &[e * hc]).as_input();
-            let w = ctx.new_tensor(types::F32, &[e * hc, n_inj]).as_input();
+            let g = own.new_tensor(types::F32, &[e * hc]);
+            let w = own.new_tensor(types::F32, &[e * hc, n_inj]);
             let p = hc_post_norm(&ctx, res, out, inject, g, w, 1e-6, None, false);
             (res, inject) = (p.res, p.inject);
             xn = Some(p.xn);
             weights.push((g, w));
         }
+        own.alloc_tensors(gpu.buffer_type()).unwrap();
         let ends = [res, xn.unwrap(), inject].map(|t| ctx.cont(t).as_output());
         for t in ends {
             graph.expand(t);
@@ -437,7 +440,14 @@ fn cuda_hc_post_norm_started_early_keeps_the_bits() {
             assert!(c.iter().all(|v| v.is_finite()), "{n} rows: not finite");
             let same =
                 |x: &[f32], y: &[f32]| x.iter().zip(y).all(|(x, y)| x.to_bits() == y.to_bits());
-            assert!(same(a, b) && same(a, c), "{n} rows: other bits");
+            assert!(
+                same(b, c),
+                "{n} rows: one after the other, not the generic kernel's bits"
+            );
+            assert!(
+                same(a, b),
+                "{n} rows: early, not the bits of one after the other"
+            );
         }
     }
 }
