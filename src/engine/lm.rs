@@ -6481,6 +6481,12 @@ impl LmEngine {
         } else {
             0
         });
+        // Several sequences' listed pools padded too (`--qsa-pool-pad-steps`), or a full batch's
+        // verify graphs change shape every few steps: 16 users who get 256 tokens each at 1-6 drafts
+        // go through ~100 shapes at 64 pools, 10 at 64 steps (#1467). Masked: the same bits.
+        if verify_warm && cfg.switches.qsa_pool_pad_steps.is_none() {
+            crate::model::qwen4::set_step_pool_steps(verify_warmup::SEVERAL_PAD_STEPS);
+        }
         // `--spec-gate-cost-model` not given: the MTP head's cost model, not the gate, decides
         // its drafts at large batches where that is the default (#1374), before anything
         // below sizes for the drafting batch.
@@ -8476,6 +8482,9 @@ impl LmEngine {
                 "kept verify graphs' budget per stage (--verify-kept-mib)"
             );
             exec.set_verify_budget(budget);
+            // One buffer for all of them where two GPUs without peer access run the ranks (#1467).
+            let far = cfg.tp_pair.as_ref().is_some_and(|p| p.sum.over_host());
+            exec.set_verify_shared(cfg.switches.verify_shared_buffer.unwrap_or(far));
         }
         tracing::info!(
             model = %id,

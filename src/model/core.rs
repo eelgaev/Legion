@@ -249,6 +249,8 @@ pub enum ModelError {
     Layout(String),
     #[error("{needed} tokens do not fit the {max_ctx}-token context")]
     ContextFull { needed: usize, max_ctx: usize },
+    #[error("a verify graph built ahead needs a bigger buffer than the one a running graph is in")]
+    BuildAheadGrows,
     #[error(
         "out of GPU memory on {device}: a {tokens}-token step needs a {need_mib} MiB compute \
          buffer and {free_mib} MiB are free with the other step graphs dropped; lower \

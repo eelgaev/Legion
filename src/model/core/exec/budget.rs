@@ -75,7 +75,9 @@ impl Executor {
         }
         let sizes: Vec<usize> = buffers(st, &st.mixed).collect();
         // The shared buffers in use stay whichever graphs go: with the decode graphs' part.
-        let decode = buffers(st, &st.decode).sum::<usize>() + st.lanes_used_bytes();
+        let decode = buffers(st, &st.decode).sum::<usize>()
+            + st.lanes_used_bytes()
+            + st.verify_lanes.bytes();
         let n = evictions(&sizes, decode, mixed, budget);
         if n > 0 {
             st.mixed.drain(..n);
