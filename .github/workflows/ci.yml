@@ -12,6 +12,7 @@ on:
       - '.coderabbit.yaml'
       - 'web/**'
       - 'tests/web_*.test.mjs'
+      - 'benchmarks/**'
   # Docs-only pull requests build nothing; web-only ones are frontend.yml's.
   pull_request:
     paths-ignore:
@@ -22,6 +23,7 @@ on:
       - '.coderabbit.yaml'
       - 'web/**'
       - 'tests/web_*.test.mjs'
+      - 'benchmarks/**'
   workflow_dispatch:
 # A newer push to a pull request cancels its older run; pushes to main queue instead, so every
 # main commit gets its build.

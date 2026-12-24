@@ -15,6 +15,8 @@ Which tests can run here follows from their ignore reasons, clauses separated by
   needs a model (which files)        skipped: set up by hand
   timing                             only with --timings, alone, at the end
   writes files (what for)            skipped: a tool, not a check
+  run by another test (why)          skipped: that test starts it
+  needs a build without the cuda feature     skipped: this builds with it
   known failure (why)                skipped; a cfg_attr limits it to where it fails
   note: anything
 --check-reasons checks every reason in the source against this (CI runs it).
@@ -47,6 +49,8 @@ CLAUSES = (
     r"needs a model \(.+\)",
     r"timing",
     r"writes files \(.+\)",
+    r"run by another test \(.+\)",
+    r"needs a build without the cuda feature",
     r"known failure \(.+\)",
     r"note: .+",
 )
@@ -73,7 +77,7 @@ class Test:
         for c in self.clauses:
             if not any(re.fullmatch(p, c) for p in CLAUSES):
                 return f'"{c}" is not a known clause'
-        if not any(self.has(s) for s in ("needs ", "timing", "writes files", "known failure")):
+        if not any(self.has(s) for s in ("needs ", "timing", "writes files", "run by another test", "known failure")):
             return "says neither what it needs nor why it does not run"
 
     @property
@@ -208,7 +212,7 @@ def cap_ok(test, gpu):
 def why_not(t, gpus, timings):
     """Why `t` does not run here, or None."""
     for c in t.clauses:
-        if c.startswith(("needs a model", "writes files", "known failure")):
+        if c.startswith(("needs a model", "needs a build without", "writes files", "run by another test", "known failure")):
             return c  # by hand
     if t.has("needs two GPUs"):
         if not two_gpus(t, gpus):

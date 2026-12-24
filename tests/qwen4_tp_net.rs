@@ -41,6 +41,14 @@ fn config(path: &std::path::Path, tp_net: Option<TpNetConfig>) -> LmConfig {
     }
 }
 
+/// [`request`] steered by `factor`.
+fn steered_request(prompt: &str, factor: f64) -> GenerateRequest {
+    let mut r = request(prompt);
+    r.template_kwargs
+        .insert(legion::engine::CONTROL_VECTOR_KWARG.into(), factor.into());
+    r
+}
+
 fn request(prompt: &str) -> GenerateRequest {
     GenerateRequest {
         model: "tiny".into(),
@@ -296,6 +304,91 @@ async fn two_ranks_split_the_tokens_in_micro_batches() {
     }
 }
 
+/// A control vector for every layer of the tiny model.
+fn vector(path: &std::path::Path) {
+    use legion::gguf::{GgufWriter, Value};
+    let mut w = GgufWriter::new();
+    let arch = Value::String("controlvector".into());
+    w.set("general.architecture", &arch).unwrap();
+    for il in 0..tiny::N_LAYER {
+        let v: Vec<u8> = (0..tiny::E as usize)
+            .flat_map(|i| (((i + il + 1) * 48 % 101) as f32 / 50.0 - 1.0).to_le_bytes())
+            .collect();
+        let name = format!("direction.{il}");
+        w.add_tensor(&name, legion::ggml::types::F32, &[tiny::E], &v)
+            .unwrap();
+    }
+    w.write(path).unwrap();
+}
+
+/// A control vector over machines (#1435): off, on and a negative factor in shared steps give one
+/// rank's text, with all-reduces, with `--tp-seq-par` (each rank steers its share of the tokens by
+/// their own factors) and with `--tp-overlap` (which steered steps leave out).
+#[tokio::test(flavor = "multi_thread")]
+async fn two_ranks_steer_as_one() {
+    use legion::model::core::cvec::{Mode, Options};
+    let dir = tempfile::tempdir().unwrap();
+    let (path, v) = (dir.path().join("q4.gguf"), dir.path().join("v.gguf"));
+    tiny::write_tp(&path, None, 11).unwrap();
+    vector(&v);
+    legion::tp_net::micro::set_min_cols(1);
+    let steered = |tp_net| LmConfig {
+        control_vector: Some(Options {
+            path: v.clone(),
+            scale: 0.2,
+            layers: None,
+            mode: Some(Mode::Add),
+            default_on: false,
+            override_weights: false,
+        }),
+        max_seqs: 4,
+        ..config(&path, tp_net)
+    };
+    let run = async |e: &LmEngine| {
+        let p = &prompts()[0];
+        let mut streams: Vec<_> = [0.0, 1.0, -0.7, 0.0]
+            .into_iter()
+            .map(|f| e.generate(steered_request(p, f)).unwrap())
+            .collect();
+        let mut out = Vec::new();
+        for s in &mut streams {
+            out.push(collect(s).await.0);
+        }
+        out
+    };
+    let one = run(&LmEngine::load(steered(None)).unwrap()).await;
+    assert!(one[0] == one[3] && one[0] != one[1] && one[1] != one[2]);
+    for (seq_par, overlap) in [
+        (0, Overlap::Off),
+        (4, Overlap::Off),
+        (4, Overlap::Mixers),
+        (4, Overlap::Ffn),
+    ] {
+        let peers = free_ports(2);
+        let cfg = |rank| {
+            steered(Some(TpNetConfig {
+                rank,
+                peers: peers.clone(),
+                timeout: Duration::from_secs(60),
+                seq_par,
+                overlap,
+                ..Default::default()
+            }))
+        };
+        let c = cfg(1);
+        let follower = std::thread::spawn(move || LmEngine::load(c).err().map(|e| e.to_string()));
+        let c = cfg(0);
+        let lead = tokio::task::spawn_blocking(move || LmEngine::load(c))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(run(&lead).await, one, "seq-par {seq_par}, {overlap:?}");
+        drop(lead);
+        let e = follower.join().unwrap().expect("rank 1 stops with rank 0");
+        assert!(e.contains("rank 0 disconnected"), "{e}");
+    }
+}
+
 /// `--spec mtp`: the MTP head's attention and MoE split like the target's layers.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_ranks_draft_with_a_split_mtp_head() {
@@ -377,6 +470,9 @@ async fn two_ranks_take_in_prompt_rows_from_their_own_copy() {
 /// weights) and on the fused op (its table skips the other half), plain and drafting with the
 /// MTP head cut the same way, with the tokens split too.
 #[tokio::test(flavor = "multi_thread")]
+// With CUDA built in, prompt steps take the fused expert op on the CPU too, which refuses experts
+// this small.
+#[cfg_attr(feature = "cuda", ignore = "needs a build without the cuda feature")]
 async fn two_ranks_split_the_experts() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("q4.gguf");
@@ -406,6 +502,9 @@ async fn two_ranks_split_the_experts() {
 /// and out of order on some layers and the MTP head (block `N_LAYER`), contiguous on the
 /// others; still the output of one rank, on both expert paths.
 #[tokio::test(flavor = "multi_thread")]
+// With CUDA built in, prompt steps take the fused expert op on the CPU too, which refuses experts
+// this small.
+#[cfg_attr(feature = "cuda", ignore = "needs a build without the cuda feature")]
 async fn two_ranks_split_the_experts_by_a_placement() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("q4.gguf");

@@ -30,6 +30,10 @@ const STEPS_AHEAD: usize = 2;
 /// Answers left unread before a mirrored state change reads the oldest ones.
 const MIRRORS_AHEAD: usize = 16;
 
+/// How long rank 0 waits for a pair's rank 1 to change its KV pools ([`TpLead::call_kv`]): most
+/// of a second at most, unless its GPU no longer answers.
+const KV_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// The prompt tokens before a read-ahead chunk sent with it ([`Executor::tp_prefetch_rows`]).
 const PREFETCH_BEFORE: usize = 32;
 
@@ -137,10 +141,22 @@ enum LeadComm {
 }
 
 impl LeadComm {
+    fn is_pair(&self) -> bool {
+        matches!(self, Self::Pair(_))
+    }
+
     fn error(&self) -> Option<String> {
         match self {
             Self::Net(c) => c.comm().error(),
             Self::Pair(s) => s.error(),
+        }
+    }
+
+    /// After a failed step here: the other rank of a pair may still run it, and must not take
+    /// this rank's next step for the rest of it ([`PairSum::abort`]).
+    fn abort_pair(&self, e: &ModelError) {
+        if let Self::Pair(s) = self {
+            s.abort(format!("rank 0: {e}"));
         }
     }
 
@@ -413,6 +429,26 @@ impl TpLead {
             .collect()
     }
 
+    /// [`Self::call`] for a change of the KV pools' blocks or a lend for whole experts, which this
+    /// rank makes (or uses) only once the others have. A pair's rank 1 that does not answer within [`KV_WAIT`] stops the pair, and
+    /// nothing asks it again.
+    fn call_kv(&mut self, req: &Request) -> Result<(), ModelError> {
+        self.failed()?;
+        let (LeadComm::Pair(sum), [RankLink::Local(l)]) = (&self.comm, &mut self.links[..]) else {
+            return self.call(req).map(|_| ());
+        };
+        self.since_run += 1;
+        l.call_within(req.clone(), KV_WAIT).map_err(|e| {
+            if l.owed() > 0 {
+                sum.abort(format!(
+                    "rank 1, at a change of its KV pool or expert cache: {e}"
+                ));
+            }
+            err(format!("rank 1: {e}"))
+        })?;
+        Ok(())
+    }
+
     /// Queues a state change the others mirror; its answers are read with a later step's.
     fn mirror(&mut self, req: &Request) {
         // A step reads one answer before it sends: mirrors (one per new sequence on a model
@@ -463,6 +499,32 @@ impl Executor {
         (self.tp.as_mut().expect("tensor-parallel lead")).wire(groups)
     }
 
+    /// Writes the control vector's factor of every sequence, its slot's here, into the step the
+    /// other ranks run ([`Self::take_steer`] there).
+    fn steer_wire(&self, wire: &mut [WireGroup]) {
+        if self.model.has_control_vector() {
+            let rec = &self.stages[0].rec;
+            for g in wire {
+                for (slot, s) in (g.slot as usize..).zip(&mut g.seqs) {
+                    s.steer = rec.steer(slot).to_bits();
+                }
+            }
+        }
+    }
+
+    /// Steers this rank's slots as rank 0's step says, before it runs: the graph's key
+    /// ([`GroupShape::steer`](crate::model::core::GroupShape)) and the factors every token reads
+    /// are then the same on both.
+    pub fn take_steer(&mut self, wire: &[WireGroup]) {
+        if self.model.has_control_vector() {
+            for g in wire {
+                for (slot, s) in (g.slot as usize..).zip(&g.seqs) {
+                    self.set_steer(slot, f32::from_bits(s.steer));
+                }
+            }
+        }
+    }
+
     /// [`Self::step`] on every rank (see the module docs).
     pub(super) fn tp_step(&mut self, groups: &[Group<'_>]) -> Result<StepOutput, ModelError> {
         // A greedy decode or verify step's output head, half the vocabulary on each of two
@@ -480,8 +542,10 @@ impl Executor {
             (Some(_), Some(from)) => from as u64 + 1,
             _ => 0,
         };
+        let mut wire = self.tp_wire(groups)?;
+        self.steer_wire(&mut wire);
         let req = Request::TpStep {
-            groups: self.tp_wire(groups)?,
+            groups: wire,
             micro: self.pipeline_micro as u32,
             taper: self.micro_taper as u32,
             gather_budget: self.gather_budget as u64,
@@ -681,6 +745,17 @@ impl Executor {
             let laps = self.step_laps.take();
             lead.profile.record(&comm, t0.elapsed(), send, laps);
         }
+        #[cfg(test)]
+        let out = match &lead.comm {
+            LeadComm::Pair(s) if s.fail_step.load(std::sync::atomic::Ordering::Acquire) => {
+                Err(err("a step failed by the test".into()))
+            }
+            _ => out,
+        };
+        if let Err(e) = &out {
+            lead.comm.abort_pair(e);
+            return out;
+        }
         lead.failed()?;
         out
     }
@@ -688,12 +763,13 @@ impl Executor {
     /// Whether the next step leaves its captured rows on the device for the DFlash drafter as
     /// asked ([`Executor::set_hidden_on_device`] without [`Executor::set_hidden_on_device_from`],
     /// a decode or verify step's), every rank alike: with `--tp-draft-split`, where every
-    /// rank's share of the drafter takes them in ([`draft_device_rows`], #1133). Without the
-    /// split they are read back, as before.
+    /// rank's share of the drafter takes them in ([`draft_device_rows`], #1133), and on a pair
+    /// of GPUs, where the drafter sits on rank 0's and reads them there (#1467). Over machines
+    /// without the split they are read back, as before.
     pub(super) fn tp_keeps_draft_rows(&self) -> bool {
         self.hidden_on_device.is_some()
             && self.hidden_dev_from.is_none()
-            && self.tp.as_ref().is_some_and(|l| l.draft_split)
+            && (self.tp.as_ref()).is_some_and(|l| l.draft_split || l.comm.is_pair())
             && draft_device_rows()
     }
 
@@ -748,6 +824,13 @@ impl Executor {
         }
     }
 
+    /// Asks the other rank whether its expert cache is lent for whole experts too, and waits for
+    /// the answer ([`Executor::whole_experts_agreed`]).
+    pub(super) fn tp_whole_agreed(&mut self) -> Result<(), ModelError> {
+        self.tp_call_all(&Request::TpExperts(crate::node::ExpertsOp::Whole))
+            .map_err(err)
+    }
+
     /// Before this rank maps the KV pool's lent tail (`--kv-vmm-keep`): the other ranks map
     /// theirs, waited for, since the next step writes blocks there. An error: one could not (and
     /// mapped none of it); nothing without other ranks.
@@ -763,9 +846,27 @@ impl Executor {
         self.tp_call_all(&Request::TpKvShrink { held })
     }
 
+    /// Before this rank copies KV blocks ([`Self::copy_kv_blocks`]): the other ranks copy the same
+    /// pairs, waited for, so that the caller uses the copies only once every rank has them.
+    pub(super) fn tp_kv_copy(&mut self, pairs: &[(u32, u32)]) -> Result<(), ModelError> {
+        let Some(lead) = self.tp.as_mut() else {
+            return Ok(());
+        };
+        lead.call_kv(&Request::TpKvCopy {
+            pairs: pairs.to_vec(),
+        })?;
+        #[cfg(test)]
+        if let LeadComm::Pair(s) = &lead.comm
+            && s.fails_copy(0)
+        {
+            return Err(err("a block copy failed by the test".into()));
+        }
+        Ok(())
+    }
+
     fn tp_call_all(&mut self, req: &Request) -> Result<(), String> {
         match self.tp.as_mut() {
-            Some(lead) => lead.call(req).map(|_| ()).map_err(|e| e.to_string()),
+            Some(lead) => lead.call_kv(req).map_err(|e| e.to_string()),
             None => Ok(()),
         }
     }

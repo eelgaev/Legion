@@ -16,6 +16,15 @@
 //! message `v + 2` only after it took message `v + 1`, which the other sent after it took `v`.
 //! An F32 sum of two terms is the same bits in either order, so both GPUs hold the same sum.
 //!
+//! # Through host memory
+//!
+//! Two GPUs without peer access (two PCIe cards behind a host that doesn't route between them,
+//! #1467) have their inboxes in pinned host memory ([`PairSum::through_host`]). The same
+//! protocol with a flag per 16 KB chunk instead of one per message: block `c` writes chunk `c`,
+//! raises its flag, waits for the other's chunk `c` and adds it. No block waits for another of
+//! its own GPU, a small sum is one block, and in a big one both directions of the link are busy
+//! at once. The counters stay in each GPU's own memory, so these sums are captured too.
+//!
 //! **Host order.** Each GPU's graph launches on its own thread. Before either thread enqueues
 //! a sum's kernels, both have queued everything before it (`arrived`), and neither goes past
 //! it before the other has queued its kernels too (`queued`). A GPU therefore only ever waits
@@ -35,6 +44,7 @@
 
 #[cfg(feature = "cuda")]
 use std::os::raw::c_void;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -79,22 +89,43 @@ struct Inbox {
     _ctx: Context,
     hdr: usize,
     slots: usize,
+    /// Its GPU's own words (block counters, count of finished messages) at [`SENT_AT`] and so on:
+    /// the header itself, or a block of the GPU's memory when the header is in host memory.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    own: usize,
+    _own: Option<Context>,
 }
+
+/// Host inboxes: the bytes handed over at a time, each chunk with a flag of its own.
+pub const HOST_CHUNK: usize = 16 << 10;
+/// Host inboxes: the chunk flags of one slot are this far apart (a cache line each).
+const HOST_FLAG_STRIDE: usize = 64;
 
 /// The inboxes and counts of the two GPUs (ranks 0 and 1).
 pub struct PairSum {
     slot: usize,
     inbox: [Inbox; 2],
+    /// The inboxes are in pinned host memory ([`Self::through_host`]).
+    host: bool,
     /// Holds the error word (u32 at its start).
     _status: Context,
     err: usize,
     /// Per rank: the messages it has sent (pieces) through the CPU op; a GPU counts its own.
     sent: [AtomicU64; 2],
-    /// Per rank: the sums its thread has reached, and has queued (GPU sums).
+    /// Per rank: the sums its thread has reached (GPU sums), and has queued (the CPU op counts its
+    /// own here too, [`Self::all_reduces`]).
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     arrived: [AtomicU64; 2],
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     queued: [AtomicU64; 2],
+    /// Why the pair stopped, where a rank said so ([`Self::abort`]).
+    why: OnceLock<String>,
+    /// Rank 0's next step fails (tests).
+    #[cfg(test)]
+    pub(crate) fail_step: std::sync::atomic::AtomicBool,
+    /// Per rank: its next KV block copy fails (tests).
+    #[cfg(test)]
+    pub(crate) fail_copy: [std::sync::atomic::AtomicBool; 2],
 }
 
 // SAFETY: the contexts are only read after construction (their tensors' addresses); the
@@ -107,6 +138,30 @@ fn data(t: Tensor<'_>) -> usize {
     unsafe { (*t.raw()).data as usize }
 }
 
+/// `t` is really in `buft`'s memory.
+fn pinned(t: Tensor<'_>, buft: BufferType) -> Result<(), GgmlError> {
+    // SAFETY: an allocated tensor of ours.
+    let got = unsafe { ffi::ggml_backend_buffer_get_type((*t.raw()).buffer) };
+    if got == buft.raw() {
+        Ok(())
+    } else {
+        Err(GgmlError::External(
+            "no pinned host memory for the GPUs' all-reduce".into(),
+        ))
+    }
+}
+
+/// The header of a host inbox: both slots' chunk flags.
+fn host_hdr(slot_bytes: usize) -> usize {
+    2 * slot_bytes.div_ceil(HOST_CHUNK) * HOST_FLAG_STRIDE
+}
+
+/// The blocks of a sum of `bytes` through host memory: one per chunk, up to the kernel's most.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn host_blocks(bytes: usize) -> u32 {
+    bytes.div_ceil(HOST_CHUNK).clamp(1, MAX_BLOCKS) as u32
+}
+
 impl PairSum {
     /// The inboxes of ranks 0 and 1 in `bufts` (each GPU's own memory; host memory for graphs
     /// on the CPU), slots of `slot_bytes` (a multiple of 16). `status`: memory the host and
@@ -116,19 +171,55 @@ impl PairSum {
         status: BufferType,
         slot_bytes: usize,
     ) -> Result<Self, GgmlError> {
+        Self::with(bufts, None, status, slot_bytes)
+    }
+
+    /// Two GPUs without peer access: the inboxes in `host`, pinned memory both reach, each GPU's
+    /// counters in its own (`gpus`), so captured sums replay as over NVLink.
+    pub fn through_host(
+        gpus: [BufferType; 2],
+        host: BufferType,
+        slot_bytes: usize,
+    ) -> Result<Self, GgmlError> {
+        Self::with([host, host], Some(gpus), host, slot_bytes)
+    }
+
+    fn with(
+        bufts: [BufferType; 2],
+        gpus: Option<[BufferType; 2]>,
+        status: BufferType,
+        slot_bytes: usize,
+    ) -> Result<Self, GgmlError> {
         assert!(slot_bytes >= 16 && slot_bytes.is_multiple_of(16));
-        let inbox = bufts.map(|buft| {
+        let host = gpus.is_some();
+        let hdr_bytes = if host { host_hdr(slot_bytes) } else { HDR };
+        let inbox = [0, 1].map(|r| {
+            let buft = bufts[r];
             let ctx = Context::new(2, 0);
-            let hdr = ctx.new_tensor(types::I8, &[HDR as i64]).named("hdr");
+            let hdr = ctx.new_tensor(types::I8, &[hdr_bytes as i64]).named("hdr");
             let slots = ctx
                 .new_tensor(types::I8, &[2 * slot_bytes as i64])
                 .named("slots");
             ctx.alloc_tensors(buft)?;
             ctx.clear_buffers(0);
+            let own = gpus
+                .map(|g| {
+                    // ggml hands out pageable memory when pinning fails: no GPU reaches that.
+                    pinned(slots, buft)?;
+                    let own = Context::new(1, 0);
+                    let words = own.new_tensor(types::I8, &[HDR as i64]);
+                    own.alloc_tensors(g[r])?;
+                    own.clear_buffers(0);
+                    Ok::<_, GgmlError>((data(words), own))
+                })
+                .transpose()?;
+            let hdr = data(hdr);
             Ok::<_, GgmlError>(Inbox {
-                hdr: data(hdr),
+                hdr,
                 slots: data(slots),
                 _ctx: ctx,
+                own: own.as_ref().map_or(hdr, |o| o.0),
+                _own: own.map(|o| o.1),
             })
         });
         let [a, b] = inbox;
@@ -137,15 +228,34 @@ impl PairSum {
         let word = st.new_tensor(types::I32, &[64]);
         st.alloc_tensors(status)?;
         st.clear_buffers(0);
+        // Here, so that a process without such sums never looks for them in its captures.
+        crate::ggml::stage_graph::set_meeting(&MEETING);
         Ok(Self {
             slot: slot_bytes,
             inbox,
+            host,
             err: data(word),
             _status: st,
             sent: Default::default(),
             arrived: Default::default(),
             queued: Default::default(),
+            why: OnceLock::new(),
+            #[cfg(test)]
+            fail_step: Default::default(),
+            #[cfg(test)]
+            fail_copy: Default::default(),
         })
+    }
+
+    /// Whether the parts meet in pinned host memory instead of the GPUs' own.
+    pub fn over_host(&self) -> bool {
+        self.host
+    }
+
+    /// Whether rank `rank`'s KV block copy fails now ([`Self::fail_copy`]).
+    #[cfg(test)]
+    pub(crate) fn fails_copy(&self, rank: usize) -> bool {
+        self.fail_copy[rank].swap(false, Ordering::AcqRel)
     }
 
     /// The bytes of one slot: a bigger sum goes in pieces of this.
@@ -153,16 +263,35 @@ impl PairSum {
         self.slot
     }
 
-    /// Whether a wait timed out: every sum since has failed.
+    /// Whether a wait timed out or a rank gave up ([`Self::abort`]): every sum since has failed.
     pub fn failed(&self) -> bool {
-        self.err_word().load(Ordering::Relaxed) != 0
+        self.err_word().load(Ordering::Acquire) != 0
+    }
+
+    /// A rank's step failed: the ranks' counts may no longer pair up, so every sum fails from
+    /// here on, and whoever waits for that rank (thread or kernel) stops waiting. Without this
+    /// the failed rank's next step could meet the other's old one, each adding the other's wrong
+    /// sum with no error. The server then ends ([`crate::engine::Engine::stopped`]) with the
+    /// first `why`.
+    pub fn abort(&self, why: impl Into<String>) {
+        let _ = self.why.set(why.into());
+        self.err_word().store(1, Ordering::Release);
     }
 
     /// The failure, if any, as an error message.
     pub fn error(&self) -> Option<String> {
         self.failed().then(|| {
-            "the GPUs' all-reduce timed out (one GPU stopped sending its partial sums)".into()
+            let why = self
+                .why
+                .get()
+                .map_or("a GPU stopped sending its partial sums", |w| w);
+            format!("the GPUs' all-reduce stopped, the server has to restart: {why}")
         })
+    }
+
+    /// The sums rank `rank` has queued (on the CPU: run) so far.
+    pub fn all_reduces(&self, rank: usize) -> u64 {
+        self.queued[rank].load(Ordering::Acquire)
     }
 
     fn err_word(&self) -> &AtomicU32 {
@@ -205,10 +334,11 @@ impl PairSum {
                 return Err(self.error().unwrap_or_default());
             }
             if t0.elapsed() > HOST_TIMEOUT {
-                self.err_word().store(1, Ordering::Relaxed);
-                return Err(format!(
+                let why = format!(
                     "the other GPU's thread did not reach all-reduce {k} in {HOST_TIMEOUT:?}"
-                ));
+                );
+                self.abort(&why[..]);
+                return Err(why);
             }
             spins += 1;
             if spins < 4096 {
@@ -217,7 +347,8 @@ impl PairSum {
                 std::thread::yield_now();
             }
         }
-        Ok(())
+        // The other may have got here before the ranks gave up.
+        self.error().map_or(Ok(()), Err)
     }
 }
 
@@ -260,6 +391,7 @@ unsafe fn cpu_sum(dst: &ffi::ggml_tensor, ith: usize, _nth: usize) {
     unsafe {
         let (s, me) = node_of(dst);
         let other = 1 - me;
+        s.queued[me].fetch_add(1, Ordering::AcqRel);
         let x = (*dst.src[0]).data as *const u8;
         let out = dst.data as *mut u8;
         for (off, bytes) in s.pieces(ffi::ggml_nbytes(dst)) {
@@ -267,12 +399,19 @@ unsafe fn cpu_sum(dst: &ffi::ggml_tensor, ith: usize, _nth: usize) {
             std::ptr::copy_nonoverlapping(x.add(off), s.slot_of(other, v) as *mut u8, bytes);
             s.flag(other, v).store(v, Ordering::Release);
             let t0 = Instant::now();
+            let mut ready = true;
             while s.flag(me, v).load(Ordering::Acquire) != v {
                 if s.failed() || t0.elapsed() > TIMEOUT {
-                    s.err_word().store(1, Ordering::Relaxed);
+                    s.abort("a rank stopped sending its partial sums");
+                    ready = false;
                     break;
                 }
                 std::hint::spin_loop();
+            }
+            if !ready {
+                // As the kernel: a slot that was never sent is not added.
+                std::ptr::write_bytes(out.add(off), 0, bytes);
+                continue;
             }
             let own = x.add(off) as *const f32;
             let part = s.slot_of(me, v) as *const f32;
@@ -284,7 +423,7 @@ unsafe fn cpu_sum(dst: &ffi::ggml_tensor, ith: usize, _nth: usize) {
     }
 }
 
-#[cfg(feature = "cuda")]
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 const MAX_BLOCKS: usize = 80;
 #[cfg(feature = "cuda")]
 const THREADS: u32 = 256;
@@ -324,6 +463,7 @@ struct Dim3 {
 #[cfg(feature = "cuda")]
 unsafe extern "C" {
     static legion_pair_sum_kernel: *const c_void;
+    static legion_pair_sum_host_kernel: *const c_void;
     fn cudaLaunchKernel(
         func: *const c_void,
         grid: Dim3,
@@ -357,19 +497,28 @@ unsafe fn launch(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), Stri
                 slot_bytes: s.slot as i64,
                 peer_flags: (peer.hdr + FLAG_AT[0]) as *mut u8,
                 flags: (mine.hdr + FLAG_AT[0]) as *mut u8,
-                flag_stride: (FLAG_AT[1] - FLAG_AT[0]) as i64,
-                count: (mine.hdr + COUNT_AT) as *mut u64,
-                sent: (mine.hdr + SENT_AT) as *mut u32,
-                done: (mine.hdr + DONE_AT) as *mut u32,
+                flag_stride: if s.host {
+                    HOST_FLAG_STRIDE
+                } else {
+                    FLAG_AT[1] - FLAG_AT[0]
+                } as i64,
+                count: (mine.own + COUNT_AT) as *mut u64,
+                sent: (mine.own + SENT_AT) as *mut u32,
+                done: (mine.own + DONE_AT) as *mut u32,
                 err: s.err as *mut u32,
                 timeout_ns: TIMEOUT.as_nanos() as i64,
             };
-            let grid = bytes.div_ceil(BLOCK_BYTES).clamp(1, MAX_BLOCKS) as u32;
+            let (kernel, grid) = if s.host {
+                (legion_pair_sum_host_kernel, host_blocks(bytes))
+            } else {
+                let grid = bytes.div_ceil(BLOCK_BYTES).clamp(1, MAX_BLOCKS) as u32;
+                (legion_pair_sum_kernel, grid)
+            };
             let one = |x: u32| Dim3 { x, y: 1, z: 1 };
             let mut args = [(&raw mut k).cast::<c_void>()];
             // The runtime copies the parameter block at launch.
             let e = cudaLaunchKernel(
-                legion_pair_sum_kernel,
+                kernel,
                 one(grid),
                 one(THREADS),
                 args.as_mut_ptr(),
@@ -394,8 +543,7 @@ unsafe fn cuda_sum(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), St
         }
         before(dst, 1)?;
         let queued = launch(dst, stream);
-        // Even after a failed launch: the other thread must not wait here for two minutes.
-        let met = after(dst, 1);
+        let met = after(dst, 1, queued.is_ok());
         queued?;
         met
     }
@@ -427,18 +575,25 @@ unsafe fn before(dst: &ffi::ggml_tensor, _sums: u64) -> Result<(), String> {
 
 /// After the kernels of `sums` sums were queued: waits until the other thread has queued its own
 /// of them, so this thread makes no CUDA call that might wait behind a kernel of this GPU that
-/// waits for work not queued yet.
+/// waits for work not queued yet. Not `launched`: they were not queued, so they count for
+/// nothing and the ranks give up ([`PairSum::abort`]).
 ///
 /// # Safety
 /// As for [`before`].
-unsafe fn after(dst: &ffi::ggml_tensor, sums: u64) -> Result<(), String> {
+unsafe fn after(dst: &ffi::ggml_tensor, sums: u64, launched: bool) -> Result<(), String> {
     // SAFETY: the caller's.
     let (s, me) = unsafe { node_of(dst) };
+    if !launched {
+        s.abort(format!("a launch failed on rank {me}"));
+        return Err("pair_sum: the launch failed".into());
+    }
     let k = s.queued[me].load(Ordering::Relaxed) + sums;
     // The other thread may launch these sums one by one: it need not wait for this one again.
     s.arrived[me].store(k, Ordering::Release);
     s.meet(&s.queued, me, k)
 }
 
+#[cfg(feature = "cuda")]
+pub mod bench;
 #[cfg(test)]
 mod tests;

@@ -41,6 +41,15 @@ pub struct Switches {
     /// That folded kernel split into producers and consumers
     /// ([`crate::model::core::set_gdn_pipe`]).
     pub gdn_pipe: Option<bool>,
+    /// A GB10's DeltaNet and mixer prompt kernels on Ada GPUs too
+    /// ([`crate::hw::per_device::set_ada_prompt`]).
+    pub ada_prompt: Option<bool>,
+    /// The NVFP4 prompt GEMMs' weight prefetch into L2 on Ada
+    /// ([`crate::model::nvfp4_mm::set_ada_prefetch`]).
+    pub nvfp4_ada_prefetch: Option<bool>,
+    /// `--hc-fp8`'s mixers of this many to 16 tokens on the tensor cores ([`crate::model::qwen4::hc_fp8::set_mma`];
+    /// off by default).
+    pub hc_fp8_mma: Option<i64>,
     /// Gated DeltaNet verify and commit steps' delta rule as Legion's op
     /// ([`crate::model::core::set_gdn`]).
     pub gdn: Option<bool>,
@@ -161,6 +170,9 @@ pub struct Switches {
     /// The router op's kernel on a side stream beside the shared expert
     /// ([`crate::model::core::router_mv::set_router_side`]); `None` is automatic (an RTX 40).
     pub router_side: Option<bool>,
+    /// Small steps' shared expert on a side stream beside the routed experts
+    /// ([`crate::model::core::shexp_side::set_shexp_side`]).
+    pub shexp_side: Option<bool>,
     /// The decode weight read-ahead into L2 ([`crate::model::core::read_ahead::set_mode`],
     /// #1427); `None` is automatic (an RTX 40).
     pub read_ahead: Option<bool>,
@@ -690,6 +702,13 @@ pub struct Switches {
     /// Verify shapes each stage keeps apart from prompt shapes
     /// ([`crate::model::core::set_verify_kept_graphs`]; 0 by default: shared).
     pub verify_kept_graphs: Option<usize>,
+    /// The kept verify graphs share their compute buffers
+    /// ([`crate::model::core::Executor::set_verify_shared`]); `None`: on two GPUs without peer access
+    /// (`--tp 2`) only.
+    pub verify_shared_buffer: Option<bool>,
+    /// One sequence's verify graphs built before the first request (`--verify-warmup`, #1467);
+    /// `None`: on two GPUs without peer access (`--tp 2`) only.
+    pub verify_warmup: Option<bool>,
     /// MiB each stage's kept verify graphs may hold before the least recently run go
     /// ([`crate::model::core::Executor::set_verify_budget`]; `None`: an eighth of the free
     /// memory after the load, at most 2 GiB; 0: no limit).
@@ -725,10 +744,9 @@ pub struct Switches {
 fn apply_stage_graphs(on: bool) {
     use crate::ggml::stage_graph;
     stage_graph::set_safe_ops(crate::model::core::stage_ops::capture_safe);
+    stage_graph::set_fork_of(crate::model::core::l2_prefetch::fork_of);
     #[cfg(feature = "cuda")]
     stage_graph::set_capture_edge(crate::model::core::read_ahead::settle);
-    #[cfg(feature = "cuda")]
-    stage_graph::set_meeting(&crate::model::core::pair::sum::MEETING);
     let ggml_off = std::env::var_os("GGML_CUDA_DISABLE_GRAPHS").is_some();
     if on && !ggml_off {
         tracing::warn!("--stage-graphs needs GGML_CUDA_DISABLE_GRAPHS set before CUDA starts; off");
@@ -764,6 +782,14 @@ impl Switches {
         set(self.gdn_ahead, core::set_gdn_ahead);
         set(self.gdn_conv_fold, core::set_gdn_conv_fold);
         set(self.gdn_pipe, core::set_gdn_pipe);
+        set(self.ada_prompt, crate::hw::per_device::set_ada_prompt);
+        set(
+            self.nvfp4_ada_prefetch,
+            crate::model::nvfp4_mm::set_ada_prefetch,
+        );
+        if let Some(from) = self.hc_fp8_mma {
+            qwen4::hc_fp8::set_mma(from);
+        }
         set(self.gdn, core::set_gdn);
         set(self.gdn_decode, core::set_gdn_decode);
         set(self.gdn_replay_staged, core::set_gdn_replay_staged);
@@ -847,6 +873,7 @@ impl Switches {
         );
         set(self.router_mv, core::set_router_mv);
         set(self.router_side, core::router_mv::set_router_side);
+        set(self.shexp_side, core::shexp_side::set_shexp_side);
         core::read_ahead::set_mode(self.read_ahead);
         set(self.mvf_ab, core::set_mvf_ab);
         set(self.router_join, core::set_router_join);

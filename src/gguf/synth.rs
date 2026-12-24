@@ -169,19 +169,17 @@ impl GgufFile {
     /// elsewhere (host tensors pointed into a file mapping) stay; anything read later comes
     /// from the file again, so the bytes are the same.
     pub fn release_page_cache(&self) {
-        use std::os::fd::AsRawFd;
-        if let Some(c) = self.synth.as_ref().and_then(|s| s.checkpoint.as_ref()) {
-            c.release_pages();
-        }
-        for p in self.shard_paths() {
-            if let Ok(f) = std::fs::File::open(p) {
-                let _ = nix::fcntl::posix_fadvise(
-                    f.as_raw_fd(),
-                    0,
-                    0,
-                    nix::fcntl::PosixFadviseAdvice::POSIX_FADV_DONTNEED,
-                );
-            }
+        self.file_cache().release();
+    }
+
+    /// The model's files, for [`FileCache::release`] from another thread.
+    pub fn file_cache(&self) -> FileCache {
+        FileCache {
+            checkpoint: self.checkpoint(),
+            paths: self
+                .shard_paths()
+                .map(std::path::Path::to_path_buf)
+                .collect(),
         }
     }
 
@@ -206,5 +204,31 @@ impl GgufFile {
     /// Whether this model was synthesized (e.g. from a safetensors checkpoint).
     pub fn is_synthetic(&self) -> bool {
         self.synth.is_some()
+    }
+}
+
+/// A model's files as [`GgufFile::release_page_cache`] drops them.
+pub struct FileCache {
+    checkpoint: Option<Arc<Checkpoint>>,
+    paths: Vec<std::path::PathBuf>,
+}
+
+impl FileCache {
+    /// See [`GgufFile::release_page_cache`].
+    pub fn release(&self) {
+        use std::os::fd::AsRawFd;
+        if let Some(c) = &self.checkpoint {
+            c.release_pages();
+        }
+        for p in &self.paths {
+            if let Ok(f) = std::fs::File::open(p) {
+                let _ = nix::fcntl::posix_fadvise(
+                    f.as_raw_fd(),
+                    0,
+                    0,
+                    nix::fcntl::PosixFadviseAdvice::POSIX_FADV_DONTNEED,
+                );
+            }
+        }
     }
 }

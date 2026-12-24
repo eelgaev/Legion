@@ -29,6 +29,7 @@ fn step() -> Request {
                         ring: 0,
                         logits: (1, 0),
                         media: 0,
+                        steer: 0,
                     },
                     WireSeq {
                         tokens: vec![],
@@ -37,6 +38,7 @@ fn step() -> Request {
                         ring: 2,
                         logits: (4, 7),
                         media: u32::MAX,
+                        steer: 0.7f32.to_bits(),
                     },
                 ],
             },
@@ -60,7 +62,7 @@ fn requests_round_trip() {
         Request::CopyStates {
             copies: vec![(1, 2, 0, 3), (0, 9, 1, 0)],
         },
-        tp_hello(3, 2, 60, 999, 1120, 3),
+        tp_hello(3, 2, 60, 999, 1120, 3, u64::MAX - 5),
         Request::TpStep {
             groups: match step() {
                 Request::Step { groups, .. } => groups,
@@ -122,11 +124,16 @@ fn requests_round_trip() {
         Request::TpExperts(ExpertsOp::Restore),
         Request::TpExperts(ExpertsOp::StepUnlent),
         Request::TpExperts(ExpertsOp::Refill),
+        Request::TpExperts(ExpertsOp::Whole),
         Request::TpKvGrow { reserve: 3 << 30 },
         Request::TpKvShrink {
             held: vec![128, 129, 4000],
         },
         Request::TpKvShrink { held: vec![] },
+        Request::TpKvCopy {
+            pairs: vec![(3, 600), (4, 601)],
+        },
+        Request::TpKvCopy { pairs: vec![] },
         Request::TpMediaDrop { ids: vec![7, 2] },
         Request::TpMediaDrop { ids: vec![] },
         Request::TpMtpChain {
@@ -274,6 +281,19 @@ fn tp_hello_checks_the_build_ranks_and_model() {
     assert!(check_tp_hello((VERSION, 3, 1, 60), mine).is_err());
     assert!(check_tp_hello((VERSION, 2, 0, 60), mine).is_err());
     assert!(check_tp_hello((VERSION, 2, 1, 48), mine).is_err());
+}
+
+/// Every rank loads rank 0's control vector (#1435), or none.
+#[test]
+fn tp_hello_checks_the_ranks_steer_by_one_vector() {
+    assert!(check_tp_cvec(0, 0).is_ok() && check_tp_cvec(7, 7).is_ok());
+    for (theirs, mine, what) in [(0, 7, "no control"), (7, 0, "none"), (7, 8, "another")] {
+        let e = check_tp_cvec(theirs, mine).unwrap_err();
+        assert!(
+            e.contains(what) && e.contains("--control-vector-mode"),
+            "{e}"
+        );
+    }
 }
 
 /// Every rank reads the `--dense-fp8` copies in the same steps as rank 0 (#1183), or none.

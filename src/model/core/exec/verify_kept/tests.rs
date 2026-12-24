@@ -24,6 +24,7 @@ fn group(n_tok: usize, verify: bool, n_pool: usize) -> GroupShape {
         captures: Vec::new(),
         fold_at: 0,
         steer: false,
+        tail_apart: false,
     }
 }
 
@@ -118,6 +119,22 @@ fn the_oldest_verify_graphs_go_past_the_budget() {
     // The newest verify graph stays even alone over the budget.
     assert_eq!(over_budget(&kept, 100), vec![0, 2, 3]);
     assert_eq!(over_budget(&[(true, 500)], 100), Vec::<usize>::new());
+}
+
+/// Graphs in a shared buffer hold none of their own (#1467): those with one go, the others stay.
+#[test]
+fn graphs_without_a_buffer_of_their_own_are_not_dropped_for_the_budget() {
+    let kept = [
+        (true, 0),
+        (true, 100),
+        (false, 900),
+        (true, 0),
+        (true, 200),
+        (true, 0),
+    ];
+    assert_eq!(over_budget(&kept, 250), vec![1]);
+    assert_eq!(over_budget(&kept, 1), vec![1, 4]);
+    assert!(over_budget(&kept, 300).is_empty());
 }
 
 #[test]

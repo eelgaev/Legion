@@ -1,0 +1,15 @@
+[
+ {
+  "name": "NVIDIA GeForce RTX 4090",
+  "used": true,
+  "vram_mib": 24564,
+  "power_w": 450,
+  "pcie": {
+   "gen": 1,
+   "lanes": 16,
+   "gen_max": 4,
+   "lanes_max": 16
+  },
+  "addressing": "hmm"
+ }
+]

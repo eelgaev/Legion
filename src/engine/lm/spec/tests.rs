@@ -38,6 +38,7 @@ fn kinds_pick_their_drafters() {
             Default::default(),
             None,
             false,
+            false,
             false
         ),
         Ok(Drafting::Off)
@@ -49,6 +50,7 @@ fn kinds_pick_their_drafters() {
             Default::default(),
             None,
             false,
+            false,
             false
         ),
         Ok(Drafting::Tokens(_))
@@ -59,6 +61,7 @@ fn kinds_pick_their_drafters() {
             &info,
             Default::default(),
             None,
+            false,
             false,
             false
         ),

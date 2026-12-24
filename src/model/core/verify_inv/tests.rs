@@ -24,6 +24,7 @@ fn group(n_tok: usize, verify: bool) -> GroupShape {
         captures: Vec::new(),
         fold_at: 0,
         steer: false,
+        tail_apart: false,
     }
 }
 

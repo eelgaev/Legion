@@ -1396,8 +1396,10 @@ pub struct KeptGraph {
     ctx: Context,
     /// What a run of the graph must read of the weights ([`Self::set_model_bytes`]).
     model_bytes: super::model_bytes::GraphBytes,
-    /// Its stage-graph cache entry between unchanged runs ([`Self::kept_run`]).
-    stage: super::stage_graph::kept_words::KeptSlot,
+    /// Its stage-graph cache entry between unchanged runs ([`Self::kept_run`]). Boxed: a
+    /// [`super::Launcher`] on another thread points at it while this struct may move in its
+    /// stage's list (a round's next graph built ahead, #1467).
+    stage: Box<super::stage_graph::kept_words::KeptSlot>,
     /// Its entry in the input check across graphs, while it is kept (`--audit-graph-inputs`).
     _audit: super::input_audit::Registration,
 }
@@ -2473,6 +2475,13 @@ impl ComputeAllocator {
         Self::over(buft, super::padded::Pad::Light).with_unbacked_plans()
     }
 
+    /// [`Self::new`] whose buffer has `floor` bytes at least, where the device has the room: graphs
+    /// of different sizes that take each other's allocators then never make it grow (a `cudaFree`,
+    /// which waits for the device's running work, and a `cudaMalloc`; #1467).
+    pub fn at_least(buft: BufferType, floor: usize) -> Self {
+        Self::over(buft, super::padded::Pad::AtLeast(floor))
+    }
+
     /// This allocator planning the graphs a relayout rewrites as built in a [`Shadow`] (address
     /// space only), so its buffer is sized by the plans its graphs run in: as rewritten, or as
     /// built where the rewrite is not taken or undone. The layouts are the same as without it.
@@ -2557,7 +2566,7 @@ impl ComputeAllocator {
 
 /// The compute buffer `graph`'s intermediates need in `buft`, planned by a fresh allocator
 /// without allocating (what an allocation that failed asked for).
-fn graph_buffer_size(buft: BufferType, graph: &Graph<'_>) -> usize {
+pub(crate) fn graph_buffer_size(buft: BufferType, graph: &Graph<'_>) -> usize {
     let a = ComputeAllocator::new(buft);
     let mut size = 0usize;
     // SAFETY: a fresh allocator of one buffer (null buffer ids: all in buffer 0) plans the

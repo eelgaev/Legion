@@ -255,6 +255,8 @@ fn load_fixture() -> LoadReport {
             slots_min: 60,
             slots_max: 68,
             fetch: "in-place".into(),
+            on_disk: false,
+            ssd_slots: None,
         }),
         ngram: Some(NgramPlacement {
             bytes: 27 * GIB,

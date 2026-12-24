@@ -159,8 +159,9 @@ With `prompt_logprobs: k` the choice carries `prompt_logprobs`: for each of the 
 `prompt_logprobs_last` tokens (the first prompt token is never scored) its position, token id, log probability
 given the prompt before it, and the `k` most likely `[token id, log probability]` pairs at that position. Use it
 for perplexity and KL-divergence checks (teacher-forced: the prompt is the reference text). The rows come from
-the same prompt steps that serve the request (same chunks and kernels); each scored position is a full logits
-row on the GPU, hence the 1024 cap. Positions served from the prefix cache ran no step and have no entry.
+the same prompt steps that serve the request (same chunks and kernels). The logits are computed 64 or 128 positions
+at a time and only the scores are kept; should the GPU have no memory left even for that, this request fails with an
+error that says so and the others go on. Positions served from the prefix cache ran no step and have no entry.
 
 ```json
 "prompt_logprobs": {
@@ -682,6 +683,11 @@ request in that slot (a context meter divides it by `n_ctx`). Same API-key rule 
 
 ### Fields honoured
 None. This is a `GET` endpoint.
+
+With `--tp 2` and one rank per GPU, a GPU that fails stops both for good. `/health` then answers 503 with
+`"status": "stopped"` and the reason in `error`. After a grace period of five seconds the server shuts down and the
+process ends with status 1, so a supervisor (systemd's `Restart=on-failure`) can start it again. If the shutdown
+hangs, for example on a GPU that no longer answers, the process is forced to exit 15 seconds after the stop.
 
 ### Example
 

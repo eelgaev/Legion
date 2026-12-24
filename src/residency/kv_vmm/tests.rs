@@ -96,3 +96,23 @@ fn a_block_across_two_pieces_keeps_both() {
     // An empty piece holds nothing.
     assert!(held_pieces(&[(0, 0)], row, block, &[0]).is_empty());
 }
+
+#[test]
+fn a_gpus_unmap_times_are_its_tensors_together() {
+    let ms = Duration::from_millis;
+    let one = UnmapTimes {
+        gpu: ms(1),
+        pin: ms(20),
+        pinned: 4 * MIB,
+        copy: ms(300),
+        map: ms(4000),
+    };
+    let mut all = UnmapTimes::default();
+    all.add(&one);
+    all.add(&UnmapTimes { pin: ms(5), ..one });
+    assert_eq!((all.gpu, all.pin), (ms(2), ms(25)));
+    assert_eq!(
+        (all.pinned, all.copy, all.map),
+        (8 * MIB, ms(600), ms(8000))
+    );
+}

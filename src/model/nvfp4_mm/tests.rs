@@ -597,6 +597,11 @@ fn gemm_bench_times_each_default_on_its_exact_grid() {
         assert!(of_op[1].exact && !of_op[1].is_default());
         assert_eq!(of_op.iter().filter(|v| v.exact).count(), 1);
         assert!(of_op[1].name().ends_with("exact"));
+        // The prefetch on Ada (#1467): one run an op, never the reference.
+        let ada: Vec<_> = of_op.iter().filter(|v| v.ada).collect();
+        assert_eq!(ada.len(), 1);
+        assert!(!ada[0].is_default() && !ada[0].exact);
+        assert!(ada[0].name().ends_with("ada-pf"));
     }
     // The diagnostic GEMMs (#1176 r35) are never the reference, each named once.
     let diags: Vec<_> = variants.iter().filter(|v| v.diag != 0).collect();
@@ -2182,4 +2187,15 @@ fn check_expert_counts() {
     assert!(check::expert_counts(8, 8).is_ok());
     assert!(check::expert_counts(2, 3).is_err());
     assert!(check::expert_counts(8, 0).is_err());
+}
+
+/// The Ada weight prefetch's bit: only on 8.9, and apart from the activation prefetch's.
+#[test]
+fn ada_prefetch_is_adas_only() {
+    for cc in [None, Some(70), Some(80), Some(90), Some(121)] {
+        assert_eq!(with_ada(DOWN_XPF, true, cc), DOWN_XPF, "{cc:?}");
+    }
+    assert_eq!(with_ada(DOWN_XPF, false, Some(89)), DOWN_XPF);
+    assert_eq!(with_ada(DOWN_XPF, true, Some(89)), DOWN_XPF | XPF_ADA);
+    assert_eq!(DOWN_XPF & XPF_ADA, 0);
 }

@@ -1158,6 +1158,24 @@ impl Comm {
             .join(", ")
     }
 
+    /// How the partials travel, for a benchmark file (#1470): the RDMA devices of the first link,
+    /// or TCP when a link has none.
+    pub fn in_use(&self) -> crate::hw::machine::network::InUse {
+        use crate::hw::machine::network::InUse;
+        let mut links = (0..self.n)
+            .filter(|&p| p != self.rank)
+            .map(|p| self.rdma[p].as_ref());
+        match links.next().flatten() {
+            Some((ep, rail, _)) if links.all(|l| l.is_some()) => InUse::Rdma(
+                std::iter::once(ep)
+                    .chain(rail)
+                    .map(|e| e.device_name().to_string())
+                    .collect(),
+            ),
+            _ => InUse::Tcp(None),
+        }
+    }
+
     /// Whether any peer's partials travel by RDMA.
     #[cfg(test)]
     pub(super) fn has_rdma(&self) -> bool {

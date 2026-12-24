@@ -102,6 +102,36 @@ pub(in crate::cli) struct SwitchArgs {
     /// same arithmetic, so the same bits). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_gdn_pipe: bool,
+    /// CUDA, compute capability 8.9 (RTX 40, L40S), prompt steps of qwen4exp models with BF16
+    /// mixer weights (the NVFP4 checkpoints) and of gated DeltaNet models: the kernels chosen on
+    /// a GB10 by default, instead of cuBLAS and ggml's: the mixers' up matmul and gated mix as
+    /// one op that rebuilds the normed streams, and the DeltaNet's staged kernels. With it
+    /// --hc-bf16 also acts there (faster prompts on an L40S). Off by default: cuBLAS may sum
+    /// the mixers' up matmul in another order, so greedy text can differ.
+    #[arg(long, help_heading = HEADING)]
+    ada_prompt_kernels: bool,
+    /// CUDA, compute capability 8.9 (RTX 40, L40S), NVFP4 routed experts, prompt steps: the GEMMs
+    /// prefetch each weight row into L2 a few blocks ahead, as they always do from sm_90 on. The
+    /// same output; an L40S's gate/up GEMM takes about half the time where a step uses most of
+    /// 512 experts, and prompts read 5-7% faster. Off by default.
+    #[arg(long, help_heading = HEADING)]
+    nvfp4_ada_prefetch: bool,
+    /// With --hc-fp8, CUDA, compute capability 8.0+: the hyper-connection mixers of steps of
+    /// TOKENS (5 without a value) to 16 tokens (verify steps, several users) on tensor-core
+    /// kernels that hold a whole matrix in flight. Part of --fp8-all.
+    /// Steps of 9-16 tokens then read the FP8 copies too, not the BF16 matrices. Their activations
+    /// are rounded to BF16 and the sums round in another order, so greedy text can differ from
+    /// --hc-fp8's alone. Off by default.
+    #[arg(
+        long,
+        help_heading = HEADING,
+        value_name = "TOKENS",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "5",
+        value_parser = clap::value_parser!(u8).range(1..=16)
+    )]
+    hc_fp8_mma: Option<u8>,
     /// CUDA, gated DeltaNet layers in MTP verify and commit steps: ggml's gated_delta_net
     /// instead of Legion's op (the default: the same bits; the verify step skips the final
     /// states it never reads, the commit writes them in place instead of computing the rows and
@@ -432,6 +462,12 @@ pub(in crate::cli) struct SwitchArgs {
     /// experts (see --router-side). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_router_side: bool,
+    /// CUDA, MoE layers with FP8 copies of the shared expert (--dense-fp8), steps of 1-9 tokens:
+    /// the shared expert as two kernels on a side stream beside the routed experts, instead of
+    /// six launches after them (#1456, after vLLM). Its gate logit is summed in another order
+    /// than ggml's, so output can move. Off by default.
+    #[arg(long, help_heading = HEADING)]
+    shexp_side: bool,
     /// Read a decode step's dense weights into L2 ahead of their matvecs (#1427, after
     /// NInfer-all's weight read-ahead): at each layer's start a small grid on a lane beside the
     /// compute stream reads the layer's output projection, mixers, router and shared expert and
@@ -1373,7 +1409,7 @@ pub(in crate::cli) struct SwitchArgs {
     /// Opt-in, moves output. qwen4exp passes where every sequence is in its prompt (steps of
     /// 256+ tokens), on compute capability 12.x GPUs (GB10, RTX 50, where the BF16 up-mix kernel
     /// runs) with BF16 mixer weights (the NVFP4 checkpoints; no effect elsewhere, with
-    /// --hc-xn-written, or with --tp-seq-par splitting the step): keep the hyper-connection
+    /// --hc-xn-written, or in --tp-overlap's micro-batches): keep the hyper-connection
     /// residual streams in BF16 between the mixers instead of F32, so the combine-and-norm (with
     /// the MoE output folded in) and the up-mix kernel move half the stream bytes. Math stays F32
     /// inside each kernel; each new stream value is rounded to BF16. In steps of 2048+ tokens
@@ -1865,6 +1901,24 @@ pub(in crate::cli) struct SwitchArgs {
     /// N verify buffers of device or unified memory per stage. The same kernels (the same bits).
     #[arg(long, help_heading = HEADING, value_name = "GRAPHS", value_parser = clap::value_parser!(u16).range(0..=256))]
     verify_kept_graphs: Option<u16>,
+    /// The kept verify graphs (--verify-kept-graphs) share one compute buffer for one user and one for
+    /// several, as only one of them runs at a time, instead of a buffer each; then as many are kept for
+    /// each of the two. The same output. For comparisons; default: on for --tp 2 over two GPUs without
+    /// peer access, off elsewhere.
+    #[arg(long, hide = true, value_name = "on|off", action = clap::ArgAction::Set,
+          value_parser = clap::builder::BoolishValueParser::new())]
+    verify_shared_buffer: Option<bool>,
+    /// Qwen3.8-Flash-Next with --spec mtp or dflash and kept verify graphs: before taking requests,
+    /// run verify steps of one sequence at every draft depth and at up to three context lengths (a
+    /// short one, one past the sparse attention's top-k, one past 8K tokens), so that a chat does not
+    /// wait for its graphs to be built and captured in its first seconds. One sequence's steps then
+    /// list the context's pools padded to 2,048, so the graphs last ~8K tokens instead of 256. A few
+    /// seconds at start, and at most --verify-kept-graphs graphs of memory; the log says how much.
+    /// The same output. Default: on for --tp 2 over two GPUs without peer access,
+    /// off elsewhere.
+    #[arg(long, help_heading = HEADING, value_name = "on|off", action = clap::ArgAction::Set,
+          value_parser = clap::builder::BoolishValueParser::new())]
+    verify_warmup: Option<bool>,
     /// MiB of compute buffers each pipeline stage's kept verify graphs (--verify-kept-graphs)
     /// may hold; past it the least recently run verify graphs go, the others stay kept. Default
     /// (not given): an eighth of the memory the stage's device has free after the load, at most
@@ -2009,6 +2063,9 @@ impl SwitchArgs {
             gdn_ahead: self.no_gdn_ahead.then_some(false),
             gdn_conv_fold: self.no_gdn_conv_fold.then_some(false),
             gdn_pipe: self.no_gdn_pipe.then_some(false),
+            ada_prompt: self.ada_prompt_kernels.then_some(true),
+            nvfp4_ada_prefetch: self.nvfp4_ada_prefetch.then_some(true),
+            hc_fp8_mma: self.hc_fp8_mma.map(i64::from),
             gdn: self.gdn_ggml.then_some(false),
             gdn_decode: self.gdn_decode_ggml.then_some(false),
             gdn_replay_staged: self.gdn_replay_smem.then_some(true),
@@ -2074,6 +2131,7 @@ impl SwitchArgs {
             } else {
                 self.no_router_side.then_some(false)
             },
+            shexp_side: self.shexp_side.then_some(true),
             read_ahead: if self.read_ahead {
                 Some(true)
             } else {
@@ -2308,6 +2366,8 @@ impl SwitchArgs {
             stage_graph_exec_steal_ms: self.stage_graph_exec_steal_ms.map(u64::from),
             mtp_kept_graphs: self.mtp_kept_graphs.map(usize::from),
             verify_kept_graphs: self.verify_kept_graphs.map(usize::from),
+            verify_shared_buffer: self.verify_shared_buffer,
+            verify_warmup: self.verify_warmup,
             verify_kept_mib: self.verify_kept_mib.map(|m| m as usize),
             mtp_take_in_sort: self.no_mtp_take_in_sort.then_some(false),
             mtp_take_in_now: if self.mtp_take_in_now {

@@ -41,6 +41,8 @@ clauses, joined with `; `. CI checks them (`scripts/gpu-tests --check-reasons`).
 | `needs a model (which files)` | no: by hand, as the test's comment says |
 | `timing` | with `--timings`, alone, at the end |
 | `writes files (what for)` | no: a tool |
+| `run by another test (why)` | no: that test starts it in a process of its own |
+| `needs a build without the cuda feature` | no: the script builds with it |
 | `known failure (why)` | no; inside a `cfg_attr` that limits it to where it fails |
 | `note: ...` | says something to the reader only |
 

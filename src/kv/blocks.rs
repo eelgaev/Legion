@@ -318,6 +318,13 @@ impl BlockTable {
         &self.blocks
     }
 
+    /// Puts `block`, whose one reference the table takes over, in the last block's place and
+    /// gives that one's reference back: the caller copied its contents.
+    pub fn replace_last(&mut self, pool: &mut BlockPool, block: BlockId) {
+        let last = self.blocks.last_mut().expect("a table with blocks");
+        pool.decref(std::mem::replace(last, block));
+    }
+
     pub fn num_tokens(&self) -> u32 {
         self.num_tokens
     }

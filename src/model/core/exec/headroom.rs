@@ -20,12 +20,14 @@ pub(super) fn roomy(kind: DeviceKind, decode: bool) -> bool {
 
 /// A new compute allocator for a step graph in `buft`: padded while the expert cache is `lent`
 /// (as a staged pass, [`ComputeAllocator::pass`], under the bounded host tier: `pass`), with
-/// headroom when `roomy`, else exact.
+/// headroom when `roomy`, with at least `floor` bytes when that is set
+/// ([`super::Executor::set_prompt_floor`]), else exact.
 pub(super) fn step_allocator(
     buft: BufferType,
     lent: bool,
     roomy: bool,
     pass: bool,
+    floor: usize,
 ) -> ComputeAllocator {
     if lent && pass {
         ComputeAllocator::pass(buft)
@@ -33,6 +35,8 @@ pub(super) fn step_allocator(
         ComputeAllocator::padded(buft)
     } else if roomy {
         ComputeAllocator::headroom(buft)
+    } else if floor > 0 {
+        ComputeAllocator::at_least(buft, floor)
     } else {
         ComputeAllocator::new(buft)
     }

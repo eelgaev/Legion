@@ -36,6 +36,7 @@ pub use backend::{
 };
 #[cfg_attr(not(feature = "cuda"), allow(unused_imports))]
 pub(crate) use context::cuda_device_of;
+pub(crate) use context::graph_buffer_size;
 pub use context::{
     ComputeAllocator, Context, Graph, KeptGraph, KeptParts, SharedAllocator, Tensor, TensorSlot,
     fresh_plans, mapped_tail_padding, set_fresh_plans,

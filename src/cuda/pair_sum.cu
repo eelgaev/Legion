@@ -57,7 +57,8 @@ __device__ __forceinline__ bool last_block(uint32_t * counter) {
 }
 
 // Once one wait timed out (the error word), the rest give up at once: the step fails anyway.
-__device__ void await_flag(const legion_pair_sum & p, volatile uint64_t * flag, uint64_t v) {
+// Whether the flag came.
+__device__ bool await_flag(const legion_pair_sum & p, volatile uint64_t * flag, uint64_t v) {
     const uint64_t t0       = now_ns();
     volatile uint32_t * err = (volatile uint32_t *) p.err;
     int polls               = 0;
@@ -65,10 +66,13 @@ __device__ void await_flag(const legion_pair_sum & p, volatile uint64_t * flag, 
         // The error word is host memory: read now and then only.
         if ((++polls & 255) == 0 && (*err != 0 || (int64_t) (now_ns() - t0) > p.timeout_ns)) {
             *err = 1;
-            break;
+            return false;
         }
     }
-    __threadfence();
+    // Another GPU wrote the flag and the slot: a release and an acquire only pair up if the scope
+    // of each holds both threads (PTX ISA, 8.7 and 8.9.4).
+    __threadfence_system();
+    return true;
 }
 
 // T: float4 where the addresses and the length allow, else float. A thread sends and adds the
@@ -117,21 +121,189 @@ __global__ void __launch_bounds__(THREADS) pair_sum_kernel(const legion_pair_sum
         send_part<float>(p, to);
     }
     // Every thread's writes reach the other GPU before its block counts itself done; the last
-    // block raises the flag once all of them have.
-    __threadfence_system();
+    // block raises the flag once all of them have. One fence a block is enough: the barrier
+    // synchronizes the other threads' writes with thread 0, and a release covers what comes
+    // before its fence in causality order, which is transitive (PTX ISA, 8.8, 8.9.4 and 8.9.5).
     __syncthreads();
+    bool ready = true;
     if (threadIdx.x == 0) {
+        __threadfence_system();
         if (last_block(p.sent)) {
             __threadfence_system();
             *(volatile uint64_t *) (p.peer_flags + slot * p.flag_stride) = v;
         }
-        await_flag(p, (volatile uint64_t *) (p.flags + slot * p.flag_stride), v);
+        ready = await_flag(p, (volatile uint64_t *) (p.flags + slot * p.flag_stride), v);
     }
-    __syncthreads();
-    if (wide) {
+    if (!__syncthreads_and(ready)) {
+        // Never sent, or still being written: not added (the step fails).
+        for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < p.n;
+             i += (int64_t) gridDim.x * blockDim.x) {
+            p.dst[i] = 0.0f;
+        }
+    } else if (wide) {
         add_part<float4>(p, from);
     } else {
         add_part<float>(p, from);
+    }
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0 && last_block(p.done)) {
+        *(volatile uint64_t *) p.count = v;
+    }
+}
+
+// The same exchange through pinned host memory, for GPUs that cannot reach each other (#1467).
+// Chunk c of a message has a flag of its own, flag_stride apart, and one block does all of it:
+// write, raise the flag, wait for the other GPU's chunk c, add. Its own values stay in registers.
+constexpr int64_t HOST_CHUNK = 16384;  // must match pair/sum.rs
+
+template <typename T>
+__device__ bool host_chunk(const legion_pair_sum & p, uint64_t v, int64_t c, char * to, const char * from,
+                           char * raise, const char * wait) {
+    constexpr int PER = HOST_CHUNK / (sizeof(T) * THREADS);
+    const int64_t n   = p.n * sizeof(float) / sizeof(T);
+    const int64_t at  = c * (HOST_CHUNK / (int64_t) sizeof(T)) + threadIdx.x;
+    const T * x       = (const T *) p.x;
+    T * d             = (T *) p.dst;
+    T own[PER];
+#pragma unroll
+    for (int k = 0; k < PER; k++) {
+        const int64_t i = at + (int64_t) k * THREADS;
+        if (i < n) {
+            own[k] = x[i];
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < PER; k++) {
+        const int64_t i = at + (int64_t) k * THREADS;
+        if (i < n) {
+            ((T *) to)[i] = own[k];
+        }
+    }
+    // As in pair_sum_kernel: every thread's writes, then thread 0's fence, then the flag.
+    __threadfence_system();
+    __syncthreads();
+    bool ready = true;
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        *(volatile uint64_t *) (raise + c * p.flag_stride) = v;
+        ready = await_flag(p, (volatile uint64_t *) (wait + c * p.flag_stride), v);
+    }
+    if (!__syncthreads_and(ready)) {
+        // The sender may still be writing the slot.
+#pragma unroll
+        for (int k = 0; k < PER; k++) {
+            const int64_t i = at + (int64_t) k * THREADS;
+            if (i < n) {
+                d[i] = T{};
+            }
+        }
+        return false;
+    }
+    T part[PER];
+#pragma unroll
+    for (int k = 0; k < PER; k++) {
+        const int64_t i = at + (int64_t) k * THREADS;
+        if (i < n) {
+            part[k] = __ldcv((const T *) from + i);
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < PER; k++) {
+        const int64_t i = at + (int64_t) k * THREADS;
+        if (i < n) {
+            d[i] = plus(own[k], part[k]);
+        }
+    }
+    return true;
+}
+
+// Moves chunk c of T: this GPU's values to `to` (SEND), or the sum of them and `from` to dst,
+// zeros where the other's never came.
+template <typename T, bool SEND>
+__device__ void host_move(const legion_pair_sum & p, int64_t c, char * to, const char * from, bool ready) {
+    constexpr int PER = HOST_CHUNK / (sizeof(T) * THREADS);
+    const int64_t n   = p.n * sizeof(float) / sizeof(T);
+    const int64_t at  = c * (HOST_CHUNK / (int64_t) sizeof(T)) + threadIdx.x;
+    const T * x       = (const T *) p.x;
+    T own[PER];
+    T part[PER];
+#pragma unroll
+    for (int k = 0; k < PER; k++) {
+        const int64_t i = at + (int64_t) k * THREADS;
+        if (i < n) {
+            own[k] = x[i];
+            if (!SEND && ready) {
+                part[k] = __ldcv((const T *) from + i);
+            }
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < PER; k++) {
+        const int64_t i = at + (int64_t) k * THREADS;
+        if (i < n) {
+            if (SEND) {
+                ((T *) to)[i] = own[k];
+            } else {
+                ((T *) p.dst)[i] = ready ? plus(own[k], part[k]) : T{};
+            }
+        }
+    }
+}
+
+// A sum of more chunks than blocks. All blocks write at the same time and then all read, which
+// leaves one direction of the link idle; so a block's next chunk goes out while it reads this one.
+// The next chunk's flag follows once its writes have landed.
+template <typename T>
+__device__ void host_chunks(const legion_pair_sum & p, uint64_t v, int64_t chunks, char * to, const char * from,
+                            char * raise, const char * wait) {
+    const auto sent = [&](int64_t c) {
+        __threadfence_system();
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            __threadfence_system();
+            *(volatile uint64_t *) (raise + c * p.flag_stride) = v;
+        }
+    };
+    int64_t c = blockIdx.x;
+    host_move<T, true>(p, c, to, from, true);
+    sent(c);
+    for (; c < chunks; c += gridDim.x) {
+        const int64_t next = c + gridDim.x;
+        if (next < chunks) {
+            host_move<T, true>(p, next, to, from, true);
+        }
+        const bool ready =
+            threadIdx.x != 0 || await_flag(p, (volatile uint64_t *) (wait + c * p.flag_stride), v);
+        host_move<T, false>(p, c, to, from, __syncthreads_and(ready));
+        if (next < chunks) {
+            sent(next);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(THREADS) pair_sum_host_kernel(const legion_pair_sum p) {
+    const uint64_t v     = *(volatile uint64_t *) p.count + 1;
+    const int slot       = (int) (v & 1);
+    char * to            = p.peer_slots + slot * p.slot_bytes;
+    const char * from    = p.slots + slot * p.slot_bytes;
+    const int64_t flags  = slot * ((p.slot_bytes + HOST_CHUNK - 1) / HOST_CHUNK) * p.flag_stride;
+    const int64_t chunks = (p.n * (int64_t) sizeof(float) + HOST_CHUNK - 1) / HOST_CHUNK;
+    const bool wide =
+        (((uintptr_t) p.x | (uintptr_t) p.dst | (uintptr_t) to | (uintptr_t) from | (uintptr_t) (p.n * 4)) % 16) == 0;
+    char * raise         = p.peer_flags + flags;
+    const char * wait    = p.flags + flags;
+    // After a timeout the error word is set, so the chunks left give up at their next look.
+    if (chunks > gridDim.x) {
+        if (wide) {
+            host_chunks<float4>(p, v, chunks, to, from, raise, wait);
+        } else {
+            host_chunks<float>(p, v, chunks, to, from, raise, wait);
+        }
+    } else if (wide) {
+        host_chunk<float4>(p, v, blockIdx.x, to, from, raise, wait);
+    } else {
+        host_chunk<float>(p, v, blockIdx.x, to, from, raise, wait);
     }
     __threadfence();
     __syncthreads();
@@ -144,3 +316,4 @@ __global__ void __launch_bounds__(THREADS) pair_sum_kernel(const legion_pair_sum
 
 // The kernel as the CUDA runtime knows it, for Rust's cudaLaunchKernel (see gate_q8.cu).
 extern "C" const void * const legion_pair_sum_kernel = reinterpret_cast<const void *>(&pair_sum_kernel);
+extern "C" const void * const legion_pair_sum_host_kernel = reinterpret_cast<const void *>(&pair_sum_host_kernel);

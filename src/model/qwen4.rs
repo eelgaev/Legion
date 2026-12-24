@@ -93,6 +93,7 @@ use crate::model::core::state::{KvPool, QSA_SCRATCH};
 use crate::model::core::{
     Arch, ArchRef, Attention, Group, GroupShape, Hparams, InputSink, Inputs, Model, ModelError,
     Pass, SpecPool, StatePool, TokenConv, cols, concat_cols, mmq_preq, norm_rope, shared_q8,
+    step_marks,
 };
 use crate::model::dense_mv;
 use crate::model::q8_mmq;
@@ -596,6 +597,26 @@ pub(crate) fn step_pools_listed(g: &Group<'_>, kpool: usize, steps: usize) -> us
         .map(|s| (s.n_past + s.tokens.len()) / kpool)
         .sum();
     (real + 1).div_ceil(pad).max(1) * pad
+}
+
+/// Pools one sequence's decode and verify steps list a multiple of ([`set_one_seq_pool_pad`]); 0: as
+/// [`step_pools_listed`].
+static ONE_SEQ_POOL_PAD: AtomicUsize = AtomicUsize::new(0);
+
+/// Pads the pools that decode and verify steps of one sequence list to a multiple of `pools` in graphs
+/// built from now on (#1467; 0: off), so that their graphs last longer as the context grows. The
+/// padding is masked ([`step_pools_listed`]): the same bits.
+pub fn set_one_seq_pool_pad(pools: usize) {
+    ONE_SEQ_POOL_PAD.store(pools, Ordering::Relaxed);
+}
+
+/// `listed` pools of `g` padded to a multiple of `pad` where `g` is one sequence's decode or verify step.
+pub(crate) fn one_seq_pools(g: &Group<'_>, listed: usize, pad: usize) -> usize {
+    let one = g.seqs.len() == 1 && (g.verify || g.seqs[0].tokens.len() == 1);
+    if pad == 0 || listed == 0 || !one {
+        return listed;
+    }
+    listed.next_multiple_of(pad)
 }
 
 /// [`Qwen4Params::group_depth`] for passes of `pass_r` positions: the passes of `pass_r` the
@@ -1874,6 +1895,8 @@ impl Model {
         };
         let last = layers.end == hp.n_layer;
         // A draft model's taps: the block inputs this stage computes, then the final mixer's.
+        // A recording lists every row's outputs of the last layer too.
+        let capture_rows = capture || tap.last.is_some();
         // (Of any rank's draft model: the last layer's sums run over the same rows on every rank.)
         let draft_taps: &[usize] = if pass.mtp { &[] } else { self.draft_taps() };
         let final_tap =
@@ -1927,9 +1950,9 @@ impl Model {
         // the mixers and combines on those only; each block's input is gathered from every
         // rank's share and its partial output reduce-scattered to them.
         let sp = if tap.on { None } else { self.tp_seq_par(n) };
-        // `--hc-bf16` (#1183): BF16 streams between the mixers, in prompt-only passes without
-        // the sequence-parallel split.
-        let bf16 = hc_norm::hc_bf16() && pass.prompt_only() && sp.is_none() && !tap.on;
+        // `--hc-bf16` (#1183): BF16 streams between the mixers, in prompt-only passes; under
+        // `--tp-seq-par` in each rank's share (#1456; not in `--tp-overlap`'s micro-batches).
+        let bf16 = hc_norm::hc_bf16() && pass.prompt_only() && !tap.on;
         let ple_layer = q4.ple.as_ref().map(|p| p.layer);
         let (mut split, n_all) = (false, n);
         // `--tp-overlap` (#758): the split layers in two micro-batches.
@@ -2016,7 +2039,9 @@ impl Model {
                 pending = pending.map(|(out, inject)| (cols(out), cols(inject)));
                 split = true;
                 let draft_taps = sp.is_some_and(|(c, ..)| crate::tp_net::micro::draft_taps(c));
-                if micro_with_taps(taps, draft_taps) {
+                // (A steered step combines whole shares: the control vector comes between the sum
+                // and the mixer.)
+                if micro_with_taps(taps, draft_taps) && pass.steer.is_none() {
                     micro = self.micro_split(sp, n_all, res, &mut pending, ctx);
                 }
             }
@@ -2074,7 +2099,7 @@ impl Model {
                 pass.graph.borrow_mut().expand(j);
             }
             if il + 1 == hp.n_layer
-                && !capture
+                && !capture_rows
                 && !final_tap
                 && let Some(rows) = pass.out_rows
             {
@@ -2088,6 +2113,13 @@ impl Model {
             }
             // A rank's share of the heads gives a partial output (`--tp-rank`, #733).
             let attn = self.tp_sum_split(ctx, attn, sp.filter(|_| split));
+            // The rows left, for the control vector's factors.
+            let rows = pass.out_rows.filter(|_| n != pass.n);
+            let steered = |sub: &str, out: Tensor<'a>| match sp.filter(|_| split) {
+                Some((_, r, n)) => pass.sublayer_split(self, il, sub, out, Some((r, n))),
+                None => pass.sublayer_rows(self, il, sub, out, rows),
+            };
+            let attn = steered("attn", attn);
             pending = Some((attn, inject));
             let pre = format!("blk.{il}.hc_ffn");
             let (r, h, inject) = self.hc_mix_after(ctx, res, pending.take(), &pre, bf16)?;
@@ -2106,6 +2138,7 @@ impl Model {
                 }
             };
             let ffn = self.tp_sum_split(ctx, ffn, sp.filter(|_| split));
+            let ffn = steered("ffn", ffn);
             match ra {
                 // The stage's last layer joins its own read.
                 Some(node) if il + 1 == layers_end => {
@@ -2120,6 +2153,10 @@ impl Model {
                 res = flush(res, &mut pending);
             }
             tap.tap("l_last", il, res);
+            if tap.last.is_some() {
+                res = flush(res, &mut pending);
+                tap.streams(il, res);
+            }
         }
         if split {
             if let Some(st) = micro.take() {
@@ -2153,7 +2190,7 @@ impl Model {
         if n_out == 0 {
             return Ok((res, all, tapped));
         }
-        if (capture || final_tap)
+        if (capture_rows || final_tap)
             && let Some(rows) = pass.out_rows
         {
             let flat = ctx.get_rows(ctx.reshape_2d(res, e * hc.n, n), rows);
@@ -2466,8 +2503,11 @@ impl Model {
 
     /// Reads the per-layer n-gram table's rows through `table` (opened on
     /// [`Self::ngram_table_info`]) instead of the weights' host memory.
-    pub fn set_ngram_table(&mut self, table: crate::residency::lookup_table::LookupTable) {
-        self.ngram = Some(std::sync::Arc::new(table));
+    pub fn set_ngram_table(
+        &mut self,
+        table: impl Into<std::sync::Arc<crate::residency::lookup_table::LookupTable>>,
+    ) {
+        self.ngram = Some(table.into());
     }
 
     /// [`Self::ngram_table`], shared: tensor parallelism's rows connection reads it for the
@@ -2556,6 +2596,7 @@ impl Model {
         let (Some(ple), Some(t)) = (ple, inputs.ple) else {
             return;
         };
+        step_marks::mark("before the n-gram rows");
         let rows = ngram_rows(ple, groups, |g, slot, tokens| {
             if g.verify {
                 let spec = spec.expect("a verify group needs the replay pool");
@@ -2584,6 +2625,7 @@ impl Model {
             return;
         }
         drop(late);
+        step_marks::mark("n-gram hashes");
         // Gathered while the round before computed (`Self::gather_ple_ahead`).
         let ahead = self
             .ple_ahead
@@ -2591,7 +2633,9 @@ impl Model {
             .unwrap_or_else(|e| e.into_inner())
             .take(&rows);
         let values = ahead.unwrap_or_else(|| self.gather_ple(&rows));
+        step_marks::mark("n-gram dequantize");
         sink.f32(t, &values);
+        step_marks::mark("n-gram rows to pinned");
         // The sinks copy the values before they return: the buffer is the next gather's.
         self.ple_ahead
             .lock()
@@ -2748,6 +2792,7 @@ impl Model {
                 rows.iter().map(|&r| r as usize).collect(),
             ),
         };
+        step_marks::mark("n-gram table reads");
         // Big steps dequantize on several threads; with the weights' own memory they also wait
         // on page faults at once. Every value is written below: a big step's buffer is the one
         // the last big gather used (`PleAhead::buffer`, #1402).
@@ -3419,6 +3464,10 @@ impl Arch for Qwen4Params {
         same_as(self, other)
     }
 
+    fn control_vectors(&self) -> bool {
+        true
+    }
+
     fn is_recurrent(&self, hp: &Hparams, il: usize) -> bool {
         crate::model::qwen35::is_delta_net(hp, il)
     }
@@ -3478,8 +3527,9 @@ impl Arch for Qwen4Params {
 
     fn group_pools(&self, g: &Group<'_>) -> (usize, usize) {
         let kpool = self.qsa.as_ref().map_or(0, |q| q.kpool);
+        let listed = step_pools_listed(g, kpool, STEP_POOL_STEPS.load(Ordering::Relaxed));
         (
-            step_pools_listed(g, kpool, STEP_POOL_STEPS.load(Ordering::Relaxed)),
+            one_seq_pools(g, listed, ONE_SEQ_POOL_PAD.load(Ordering::Relaxed)),
             step_pools_new(g, kpool),
         )
     }

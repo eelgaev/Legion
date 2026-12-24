@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod muse;
+
 fn cfg(tp: usize) -> LmConfig {
     LmConfig {
         tp,
@@ -87,6 +89,46 @@ fn each_rank_takes_its_own_end_once() {
     assert!(r1.take_end().is_none());
     // Both ranks hold the same all-reduce.
     assert!(Arc::ptr_eq(&r0.sum, &r1.sum));
+}
+
+#[test]
+fn whole_experts_need_nemochonk_on_a_pair_with_the_cache() {
+    use super::super::TpPrefill;
+    use crate::residency::{ExpertMode, ResidencyConfig};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.gguf");
+    crate::model::nemochonk::tiny::write(&path, 3, 4096).unwrap();
+    let ask = |tp: usize, device, mode| LmConfig {
+        tp,
+        tp_prefill: TpPrefill::Experts,
+        residency: ResidencyConfig {
+            mode,
+            ..Default::default()
+        },
+        ..LmConfig::new(&path, device)
+    };
+    let ok = ask(2, DeviceChoice::Cuda, ExpertMode::Cache);
+    assert_eq!(whole_refused(&ok), None);
+    let e = whole_refused(&ask(1, DeviceChoice::Cuda, ExpertMode::Cache)).unwrap();
+    assert!(e.contains("--tp 2"), "{e}");
+    let e = whole_refused(&ask(2, DeviceChoice::Cuda, ExpertMode::Auto)).unwrap();
+    assert!(e.contains("--experts cache"), "{e}");
+    let other = LmConfig {
+        model_path: "m.gguf".into(),
+        ..ok.clone()
+    };
+    assert!(whole_refused(&other).unwrap().contains("NemoChonk"));
+    // Both ranks' caches stage whole experts, and no prompt borrows them as a short one.
+    for r in rank_configs(&ok, cpu_sum(), 0) {
+        assert!(r.residency.whole_prompts && whole_refused(&r).is_none());
+        assert_eq!(r.long_prompts.short_min_tokens, Some(0));
+    }
+    let rows = LmConfig {
+        tp_prefill: TpPrefill::Rows,
+        ..ok
+    };
+    assert_eq!(whole_refused(&rows), None);
+    assert!(!rank_configs(&rows, cpu_sum(), 0)[0].residency.whole_prompts);
 }
 
 /// Greedy replies of `cfg`'s engine to a few prompts, all at once, then one of them again.
@@ -176,5 +218,96 @@ async fn nemochonk_ranks_give_one_ranks_text() {
         let one = replies(cfg(1)).await;
         let two = replies(cfg(2)).await;
         assert_eq!(one, two, "mtp {mtp}");
+    }
+}
+
+/// `--tp 2` of a tiny `qwen4exp` (#1443: DeltaNet, sparse attention, hyper-connections, routed
+/// experts), through the engine: two ranks without `--tp-per-gpu`, plain and with `--spec mtp`,
+/// give one rank's text.
+#[tokio::test(flavor = "multi_thread")]
+async fn qwen4exp_ranks_give_one_ranks_text() {
+    use crate::model::qwen4::tiny;
+    use crate::spec::{SpecConfig, SpecKind};
+    let dir = tempfile::tempdir().unwrap();
+    let (m, h) = (dir.path().join("m.gguf"), dir.path().join("h.gguf"));
+    tiny::write_tp(&m, Some(&h), 3).unwrap();
+    let four = LmConfig {
+        tp: 4,
+        ..LmConfig::new(&m, DeviceChoice::Cpu)
+    };
+    let refused = LmEngine::load(four).err().unwrap().to_string();
+    assert!(refused.contains("--tp 2"), "{refused}");
+    for mtp in [false, true] {
+        let cfg = |tp: usize| LmConfig {
+            model_name: Some("tiny".into()),
+            ctx_size: 512,
+            threads: 2,
+            max_seqs: 2,
+            max_batch_tokens: 40,
+            prefill_chunk: 16,
+            tp,
+            spec: SpecConfig {
+                kind: if mtp { SpecKind::Mtp } else { SpecKind::None },
+                draft: mtp.then(|| h.clone()),
+                k: if mtp { 2 } else { 0 },
+                fixed: mtp,
+                ..Default::default()
+            },
+            ..LmConfig::new(&m, DeviceChoice::Cpu)
+        };
+        assert!(implied(&cfg(2)) && !implied(&cfg(1)));
+        let one = replies(cfg(1)).await;
+        let two = replies(cfg(2)).await;
+        assert_eq!(one, two, "mtp {mtp}");
+    }
+}
+
+/// `--verify-shared-buffer` (#1467): a tiny `qwen4exp`'s MTP verify graphs of one and of several
+/// sequences in shared compute buffers give the text they give in buffers of their own.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_verify_buffers_give_the_same_text() {
+    use crate::model::qwen4::tiny;
+    use crate::spec::{SpecConfig, SpecKind};
+    let dir = tempfile::tempdir().unwrap();
+    let (m, h) = (dir.path().join("m.gguf"), dir.path().join("h.gguf"));
+    tiny::write_tp(&m, Some(&h), 3).unwrap();
+    let cfg = |shared: bool, tp: usize| {
+        let mut cfg = LmConfig {
+            model_name: Some("tiny".into()),
+            ctx_size: 512,
+            threads: 2,
+            max_seqs: 2,
+            max_batch_tokens: 40,
+            prefill_chunk: 16,
+            tp,
+            spec: SpecConfig {
+                kind: SpecKind::Mtp,
+                draft: Some(h.clone()),
+                k: 2,
+                fixed: true,
+                ..Default::default()
+            },
+            ..LmConfig::new(&m, DeviceChoice::Cpu)
+        };
+        cfg.switches.verify_shared_buffer = Some(shared);
+        cfg
+    };
+    for tp in [1, 2] {
+        let own = replies(cfg(false, tp)).await;
+        assert_eq!(replies(cfg(true, tp)).await, own, "--tp {tp}");
+    }
+}
+
+#[test]
+fn a_panic_on_rank_1_stops_the_pair() {
+    for panics in [false, true] {
+        let sum = cpu_sum();
+        let guard = AbortOnPanic(sum.clone());
+        let rank1 = std::thread::spawn(move || {
+            let _guard = guard;
+            assert!(!panics, "rank 1 stopped in a step");
+        });
+        assert_eq!(rank1.join().is_err(), panics);
+        assert_eq!(sum.failed(), panics);
     }
 }

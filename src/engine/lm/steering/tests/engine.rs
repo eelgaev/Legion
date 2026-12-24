@@ -7,33 +7,15 @@ use futures::StreamExt;
 use serde_json::{Value as Json, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::engine::lm::{DeviceChoice, LmConfig, LmEngine};
+use crate::engine::lm::{DeviceChoice, LmConfig, LmEngine, TpPrefill};
 use crate::engine::{
     CONTROL_VECTOR_KWARG, Engine, GenerateRequest, Prompt, SamplingParams, TokenEvent,
 };
-use crate::ggml::types;
-use crate::gguf::{GgufWriter, Value};
 use crate::model::core::cvec::{self, Options};
-use crate::model::nemochonk::tiny;
+use crate::model::nemochonk::tiny::{
+    self, control_vector as vector, control_vector_for as vector_for,
+};
 use crate::spec::{SpecConfig, SpecKind};
-
-/// A direction for every layer, `seed`'s, added at twice a sub-layer's usual size.
-fn vector(dir: &Path, seed: usize) -> PathBuf {
-    let mut w = GgufWriter::new();
-    w.set("general.architecture", &Value::String(cvec::ARCH.into()))
-        .unwrap();
-    for il in 0..tiny::MIXERS.len() {
-        let v: Vec<u8> = (0..tiny::E as usize)
-            .map(|i| (((i + il + 1) * (seed * 37 + 11)) % 101) as f32 / 50.0 - 1.0)
-            .flat_map(f32::to_le_bytes)
-            .collect();
-        w.add_tensor(&format!("direction.{il}"), types::F32, &[tiny::E], &v)
-            .unwrap();
-    }
-    let path = dir.join(format!("v{seed}.gguf"));
-    w.write(&path).unwrap();
-    path
-}
 
 fn config(model: &Path, vector: Option<PathBuf>) -> LmConfig {
     LmConfig {
@@ -302,4 +284,101 @@ async fn mtp_keeps_the_steered_text() {
     }
     assert_eq!(texts[0], texts[1]);
     assert_ne!(texts[0].0, texts[0].1);
+}
+
+/// `--tp 2`, one executor per rank: rank 1 steers every sequence as rank 0 says, so replies are one
+/// executor's, with off, on and a factor in one batch, plain and with `--spec mtp`; prefixes are
+/// cached per setting on both.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_ranks_give_one_executors_steered_text() {
+    two_ranks(TpPrefill::Rows).await;
+}
+
+/// The same with the prompts' experts whole on one rank each (`--tp-prefill experts`): vectors,
+/// drafts and the prefix cache need nothing of their own.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_ranks_with_whole_experts_give_the_same_text() {
+    use crate::model::core::whole_experts::RAN;
+    let ran = RAN.load(std::sync::atomic::Ordering::Relaxed);
+    two_ranks(TpPrefill::Experts).await;
+    assert!(RAN.load(std::sync::atomic::Ordering::Relaxed) > ran);
+}
+
+/// The same for Qwen4. Of a model whose texts stay the same when every sub-layer is nudged by a
+/// rounding error (seed 3's do not: one rank with a factor of 1e-7 parts from itself as two ranks
+/// part from one, by 0.17 in log probability at the second token).
+#[tokio::test(flavor = "multi_thread")]
+async fn two_qwen4_ranks_give_one_executors_steered_text() {
+    use crate::model::qwen4::tiny;
+    let dir = tempfile::tempdir().unwrap();
+    let (model, head) = (dir.path().join("m.gguf"), dir.path().join("mtp.gguf"));
+    tiny::write_tp(&model, Some(&head), 5).unwrap();
+    let v = vector_for(dir.path(), 1, tiny::E, tiny::N_LAYER);
+    check_two_ranks(&model, &head, v, TpPrefill::Rows).await;
+}
+
+async fn two_ranks(prefill: TpPrefill) {
+    let dir = tempfile::tempdir().unwrap();
+    let (model, head) = (dir.path().join("m.gguf"), dir.path().join("mtp.gguf"));
+    tiny::write_with_mtp(&model, &head, 13, 4096).unwrap();
+    check_two_ranks(&model, &head, vector(dir.path(), 1), prefill).await;
+}
+
+async fn check_two_ranks(model: &Path, head: &Path, v: PathBuf, prefill: TpPrefill) {
+    for (mtp, mode) in [(false, cvec::Mode::Add), (true, cvec::Mode::Project)] {
+        let load = |tp: usize, steered: bool| {
+            let mut cfg = config(model, steered.then(|| v.clone()));
+            if let Some(o) = &mut cfg.control_vector {
+                o.mode = Some(mode);
+                // At full strength every steered reply is one token over and over.
+                o.scale = 0.2;
+            }
+            cfg.tp = tp;
+            if tp == 2 {
+                cfg.tp_prefill = prefill;
+            }
+            cfg.max_seqs = 4;
+            if mtp {
+                cfg.spec = SpecConfig {
+                    kind: SpecKind::Mtp,
+                    draft: Some(head.to_path_buf()),
+                    k: 2,
+                    fixed: true,
+                    ..Default::default()
+                };
+            }
+            LmEngine::load(cfg).unwrap()
+        };
+        let p = prompt();
+        let texts = async |e: &LmEngine| {
+            let ((off, _), (on, _), (part, _)) = tokio::join!(
+                ask(e, &p, json!(false)),
+                ask(e, &p, Json::Null),
+                ask(e, &p, json!(-0.7)),
+            );
+            [off, on, part]
+        };
+        let one = texts(&load(1, true)).await;
+        let stock = load(2, false);
+        let (plain, _) = ask(&stock, &p, Json::Null).await;
+        drop(stock);
+        let e = load(2, true);
+        let two = texts(&e).await;
+        assert_eq!(one, two, "mtp {mtp}");
+        assert_eq!(
+            two[0], plain,
+            "mtp {mtp}: off is the server without a vector"
+        );
+        assert!(two[0] != two[1] && two[1] != two[2], "mtp {mtp}: {two:?}");
+        // Again, from each setting's own cached prefix; a new factor finds none.
+        for (c, want) in [json!(false), json!(true), json!(-0.7)]
+            .into_iter()
+            .zip(&two)
+        {
+            let (text, cached) = ask(&e, &p, c).await;
+            assert_eq!(&text, want, "mtp {mtp}: resumed");
+            assert!(cached > 0);
+        }
+        assert_eq!(ask(&e, &p, json!(0.5)).await.1, 0);
+    }
 }
