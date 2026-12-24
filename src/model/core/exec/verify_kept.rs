@@ -112,6 +112,11 @@ impl super::Executor {
         self.verify_budget = per_stage;
     }
 
+    /// The kept verify graphs share their compute buffers from now on ([`super::verify_lane`]).
+    pub fn set_verify_shared(&mut self, on: bool) {
+        self.verify_shared = on;
+    }
+
     /// Stage `s`'s kept verify graphs: how many, the bytes of their compute buffers, and the memory its
     /// device has free.
     pub fn verify_kept_memory(&self, s: usize) -> (usize, usize, usize) {
@@ -126,12 +131,12 @@ impl super::Executor {
 
     /// The bytes stage `s`'s kept verify graphs hold in their own compute buffers.
     pub fn verify_buffer_bytes(&self, s: usize) -> usize {
-        self.stages[s]
-            .mixed
-            .iter()
+        let st = &self.stages[s];
+        let own: usize = (st.mixed.iter())
             .filter(|(x, _)| is_verify(x))
-            .map(|(_, k)| k.allocator_size())
-            .sum()
+            .map(|(_, k)| st.graph_bytes(k))
+            .sum();
+        own + st.verify_lanes.bytes()
     }
 
     /// After stage `s` kept a mixed graph: drops its least recently run verify graphs while
@@ -141,7 +146,7 @@ impl super::Executor {
         let kept: Vec<(bool, usize)> = st
             .mixed
             .iter()
-            .map(|(x, k)| (is_verify(x), k.allocator_size()))
+            .map(|(x, k)| (is_verify(x), st.graph_bytes(k)))
             .collect();
         let drop = over_budget(&kept, budget);
         if drop.is_empty() {

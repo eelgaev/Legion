@@ -2566,7 +2566,7 @@ impl ComputeAllocator {
 
 /// The compute buffer `graph`'s intermediates need in `buft`, planned by a fresh allocator
 /// without allocating (what an allocation that failed asked for).
-fn graph_buffer_size(buft: BufferType, graph: &Graph<'_>) -> usize {
+pub(crate) fn graph_buffer_size(buft: BufferType, graph: &Graph<'_>) -> usize {
     let a = ComputeAllocator::new(buft);
     let mut size = 0usize;
     // SAFETY: a fresh allocator of one buffer (null buffer ids: all in buffer 0) plans the
