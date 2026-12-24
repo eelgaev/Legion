@@ -1061,6 +1061,8 @@ fn handle(
             exec.set_pipeline_micro(micro as usize);
             exec.set_micro_taper(taper as usize);
             exec.set_gather_budget(gather_budget as usize);
+            // Rank 0 reads a long scored tail's logits itself (#1468).
+            exec.set_tail_use(crate::model::core::TailUse::Unread);
             exec.take_steer(&groups);
             let wire = groups;
             let mut groups = groups_of(&wire, media)?;

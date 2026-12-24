@@ -358,6 +358,8 @@ impl Executor {
         );
         for g in &mut shape {
             g.par = true;
+            // Its graph has the head's rows as asked (`Model::glm_par_stage`).
+            g.tail_apart = false;
         }
         let n: usize = shape.iter().map(GroupShape::tokens).sum();
         for s in 0..n_stages {
