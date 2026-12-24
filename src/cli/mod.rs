@@ -17,6 +17,7 @@ mod fp8_sliced_bench;
 mod gdn_bench;
 mod gguf;
 mod hc_down_bench;
+mod hc_fp8_bench;
 mod hc_lazy_bench;
 mod hc_mix_bench;
 mod hc_mv1_check;
@@ -40,6 +41,7 @@ mod nvfp4_mvq_bench;
 mod nvfp4_once_bench;
 mod paged_qm_bench;
 mod paged_split_bench;
+mod pair_sum_bench;
 mod q4k_head_bench;
 mod q4k_mv_bench;
 mod q8_group_check;
@@ -185,6 +187,12 @@ enum Command {
     /// Check and time qwen4exp's hyper-connection mixer op in its kernel variants (development).
     #[command(hide = true)]
     HcMixBench(hc_mix_bench::HcMixBenchArgs),
+    /// Times --hc-fp8's mixer kernels against --hc-fp8-mma's on one GPU (#1467).
+    #[command(hide = true)]
+    HcFp8Bench(hc_fp8_bench::HcFp8BenchArgs),
+    /// Check and time the all-reduce of `--tp 2`'s two ranks between GPUs 0 and 1 (development).
+    #[command(hide = true)]
+    PairSumBench(pair_sum_bench::PairSumBenchArgs),
     /// Check and time qwen4exp's mixer down matmul with xn rebuilt from BF16 streams against
     /// the norm's BF16 xn and cuBLAS (development).
     #[command(hide = true)]
@@ -361,7 +369,9 @@ async fn run(cli: Cli, numa: Option<legion::hw::numa_bind::Placement>) -> anyhow
         Command::QSmallMBench(args) => q_small_m_bench::run(args),
         Command::Q8HeadBench(args) => q8_head_bench::run(args),
         Command::HcMixBench(args) => hc_mix_bench::run(args),
+        Command::HcFp8Bench(args) => hc_fp8_bench::run(args),
         Command::HcDownBench(args) => hc_down_bench::run(args),
+        Command::PairSumBench(args) => pair_sum_bench::run(args),
         Command::I8MmBench(args) => i8_mm_bench::run(args),
         Command::HcUpMixBench(args) => hc_up_mix_bench::run(args),
         Command::HcLazyBench(args) => hc_lazy_bench::run(args),

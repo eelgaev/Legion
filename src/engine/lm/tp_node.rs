@@ -186,6 +186,9 @@ impl Start {
     }
 }
 
+/// How [`follow`]'s answer ends on a pair's rank 1 when the server stops.
+pub(super) const LEAD_STOPPED: &str = "rank 0 stopped";
+
 fn device(e: impl std::fmt::Display) -> LoadError {
     LoadError::Device(format!("tensor parallelism over machines: {e}"))
 }
@@ -219,15 +222,18 @@ pub(super) fn check_config(cfg: &LmConfig) -> Result<(), LoadError> {
         return no("--node-rank");
     }
     if cfg.tp_pair.is_some() {
-        // Of the drafter models, NemoChonk's DFlash runs on rank 0 alone, as over machines
+        // Of the drafter models, NemoChonk's and Flash-Next's DFlash run on rank 0 alone, as over machines
         // ([`rank0_drafting`], #1439); it is untried with the other architectures' pairs.
         if cfg.spec.enabled()
             && !super::drafts_with_mtp_head(&cfg.spec)
             && !(cfg.spec.kind == crate::spec::SpecKind::Dflash
                 && drafts_on_rank0(cfg)
-                && super::tp_pair::is_arch(cfg, &[crate::model::nemochonk::ARCH]))
+                && (super::tp_pair::is_arch(cfg, &[crate::model::nemochonk::ARCH])
+                    || super::tp_pair::flash_next_checkpoint(&cfg.model_path)))
         {
-            return no("speculative decoding other than --spec mtp (NemoChonk: mtp|dflash)");
+            return no(
+                "speculative decoding other than --spec mtp (NemoChonk, Flash-Next: mtp|dflash)",
+            );
         }
     } else if cfg.spec.enabled() && !super::drafts_with_mtp_head(&cfg.spec) && !drafts_on_rank0(cfg)
     {
@@ -491,12 +497,14 @@ pub(super) fn check_exec(exec: &Executor, host_tier: bool) -> Result<(), LoadErr
 /// Rank 0: connects to the other ranks once they have loaded and makes `exec` lead them.
 /// Returns the KV blocks every rank keeps (the fewest of any) and the pinned exchange buffers
 /// made at load ([`tp_net::presize_buffers`]), and each other rank's router miss as its hello
-/// said ([`Reply::Hello`], by rank; #1183).
+/// said ([`Reply::Hello`], by rank; #1183). `pair_head_split`: `--tp-head-split` for the ranks of
+/// one process.
 pub(super) fn lead(
     exec: &mut Executor,
     start: Start,
     n_blocks: usize,
     kv: Option<&KvLend>,
+    pair_head_split: bool,
 ) -> Result<RankHellos, LoadError> {
     let n_layer = exec.model().hp.n_layer;
     // Every rank's rings must hold rank 0's whole-image steps (#1217).
@@ -577,6 +585,10 @@ pub(super) fn lead(
                 h.join(exec, 0).map_err(device)?;
             }
             exec.set_tp_lead(TpLead::pair(link, sum, rank1));
+            if pair_head_split {
+                let on = exec.set_tp_head_split(true);
+                tracing::info!(on, "--tp-head-split: half the vocabulary on each GPU");
+            }
             2
         }
     };
@@ -686,7 +698,7 @@ pub(super) fn follow(
                 }
                 answer.unwrap_or_else(Reply::Error)
             });
-            return device(format!("--tp-per-gpu: rank {rank}: rank 0 stopped"));
+            return device(format!("--tp-per-gpu: rank {rank}: {LEAD_STOPPED}"));
         }
     };
     let Some(mut control) = control else {
@@ -1112,7 +1124,11 @@ fn handle(
             // A DFlash prompt step: the rows from rank 0's first one read back on, the ones
             // this rank's share of the drafter takes in (#1133); a 16K step of a 32K prompt
             // read 1.7 GB back here (five captured layers), its last 4,096 rows or none now.
-            let rows_from = rows_from as usize;
+            let mut rows_from = rows_from as usize;
+            // Rank 0's drafter alone reads its own rows: nobody asks for this rank's (#1467).
+            if draft_dev && drafter.is_none() {
+                rows_from = usize::MAX;
+            }
             exec.set_hidden_from(rows_from);
             rows.from = rows_from;
             let out = exec.step(&groups).map_err(|e| e.to_string())?;

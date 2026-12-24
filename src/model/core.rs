@@ -112,6 +112,7 @@ pub(crate) mod shexp_side;
 mod spec;
 pub(crate) mod stable_fusions;
 pub mod stage_ops;
+pub(crate) mod step_marks;
 pub use stable_fusions::set_stable_fusions;
 pub(crate) mod legion_router;
 pub mod route_rec;

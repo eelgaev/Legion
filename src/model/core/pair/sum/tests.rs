@@ -135,6 +135,29 @@ fn threads_meet_at_the_same_sum() {
     assert!(!sum.failed());
 }
 
+#[test]
+fn chunks_of_a_host_sum() {
+    // Both slots' flags, one per chunk, never shared between the slots.
+    assert_eq!(host_hdr(SLOT_BYTES), 2 * 1024 * HOST_FLAG_STRIDE);
+    assert_eq!(host_hdr(HOST_CHUNK + 16), 2 * 2 * HOST_FLAG_STRIDE);
+    // One Flash-Next token is one block, 16 are ten, a prompt step takes the most.
+    assert_eq!(host_blocks(16), 1);
+    assert_eq!(host_blocks(2560 * 4), 1);
+    assert_eq!(host_blocks(16 * 2560 * 4), 10);
+    assert_eq!(host_blocks(SLOT_BYTES), MAX_BLOCKS as u32);
+}
+
+#[test]
+fn a_host_pair_keeps_its_counters_apart() {
+    let cpu = Backend::cpu().unwrap().buffer_type();
+    let near = PairSum::new([cpu, cpu], cpu, 64).unwrap();
+    assert!(!near.over_host());
+    assert!(near.inbox.iter().all(|i| i.own == i.hdr));
+    let far = PairSum::through_host([cpu, cpu], cpu, 64).unwrap();
+    assert!(far.over_host());
+    assert!(far.inbox.iter().all(|i| i.own != i.hdr));
+}
+
 /// A launch that failed counts for nothing and stops the pair: the other thread, which got to
 /// the same sums already, neither waits nor goes on as if they had been queued.
 #[test]
