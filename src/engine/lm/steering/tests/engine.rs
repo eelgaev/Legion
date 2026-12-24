@@ -7,7 +7,7 @@ use futures::StreamExt;
 use serde_json::{Value as Json, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::engine::lm::{DeviceChoice, LmConfig, LmEngine};
+use crate::engine::lm::{DeviceChoice, LmConfig, LmEngine, TpPrefill};
 use crate::engine::{
     CONTROL_VECTOR_KWARG, Engine, GenerateRequest, Prompt, SamplingParams, TokenEvent,
 };
@@ -48,6 +48,7 @@ fn config(model: &Path, vector: Option<PathBuf>) -> LmConfig {
             layers: None,
             mode: None,
             default_on: true,
+            override_weights: false,
         }),
         ..LmConfig::new(model, DeviceChoice::Cpu)
     }
@@ -151,6 +152,57 @@ async fn settings_never_share_a_cached_prefix() {
     assert_eq!(text, plain);
 }
 
+/// `--control-vector-override`: the text of the same vector per request, requests that would
+/// change it are refused, prefixes are cached, and the files stay as they are.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_vector_in_the_weights_gives_the_steered_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("m.gguf");
+    tiny::write(&model, 5, 4096).unwrap();
+    let v = vector(dir.path(), 1);
+    let files = || (std::fs::read(&model).unwrap(), std::fs::read(&v).unwrap());
+    let before = files();
+    let load = |fixed: bool, mode| {
+        let mut cfg = config(&model, Some(v.clone()));
+        let o = cfg.control_vector.as_mut().unwrap();
+        (o.mode, o.scale) = (Some(mode), 0.2);
+        o.override_weights = fixed;
+        LmEngine::load(cfg)
+    };
+    let p = prompt();
+    let hook = load(false, cvec::Mode::Project).unwrap();
+    let (on, _) = ask(&hook, &p, json!(true)).await;
+    let (off, _) = ask(&hook, &p, json!(false)).await;
+    assert_ne!(on, off);
+    drop(hook);
+
+    let e = load(true, cvec::Mode::Project).unwrap();
+    let shown = e.models()[0].meta.control_vector.clone().unwrap();
+    assert!(shown.fixed);
+    assert_eq!(
+        (shown.default.as_str(), shown.mode.as_str()),
+        ("on", "project")
+    );
+    assert_eq!(ask(&e, &p, Json::Null).await, (on.clone(), 0));
+    let (again, cached) = ask(&e, &p, json!(true)).await;
+    assert_eq!(again, on);
+    assert!(cached > 0);
+    for no in [json!(false), json!(0.5)] {
+        let err = e.generate(request(&p, no)).err().expect("refused");
+        assert!(
+            err.to_string().contains("--control-vector-override"),
+            "{err}"
+        );
+    }
+    drop(e);
+    let err = load(true, cvec::Mode::Add)
+        .err()
+        .expect("refused")
+        .to_string();
+    assert!(err.contains("project"), "{err}");
+    assert!(files() == before, "a file was written");
+}
+
 /// Under one setting, a prompt that differs from a cached one in its first token only starts from
 /// nothing, and answers as a server that never saw the other.
 #[tokio::test(flavor = "multi_thread")]
@@ -250,4 +302,85 @@ async fn mtp_keeps_the_steered_text() {
     }
     assert_eq!(texts[0], texts[1]);
     assert_ne!(texts[0].0, texts[0].1);
+}
+
+/// `--tp 2`, one executor per rank: rank 1 steers every sequence as rank 0 says, so replies are one
+/// executor's, with off, on and a factor in one batch, plain and with `--spec mtp`; prefixes are
+/// cached per setting on both.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_ranks_give_one_executors_steered_text() {
+    two_ranks(TpPrefill::Rows).await;
+}
+
+/// The same with the prompts' experts whole on one rank each (`--tp-prefill experts`): vectors,
+/// drafts and the prefix cache need nothing of their own.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_ranks_with_whole_experts_give_the_same_text() {
+    use crate::model::core::whole_experts::RAN;
+    let ran = RAN.load(std::sync::atomic::Ordering::Relaxed);
+    two_ranks(TpPrefill::Experts).await;
+    assert!(RAN.load(std::sync::atomic::Ordering::Relaxed) > ran);
+}
+
+async fn two_ranks(prefill: TpPrefill) {
+    let dir = tempfile::tempdir().unwrap();
+    let (model, head) = (dir.path().join("m.gguf"), dir.path().join("mtp.gguf"));
+    tiny::write_with_mtp(&model, &head, 13, 4096).unwrap();
+    let v = vector(dir.path(), 1);
+    for (mtp, mode) in [(false, cvec::Mode::Add), (true, cvec::Mode::Project)] {
+        let load = |tp: usize, steered: bool| {
+            let mut cfg = config(&model, steered.then(|| v.clone()));
+            if let Some(o) = &mut cfg.control_vector {
+                o.mode = Some(mode);
+                // At full strength every steered reply is one token over and over.
+                o.scale = 0.2;
+            }
+            cfg.tp = tp;
+            if tp == 2 {
+                cfg.tp_prefill = prefill;
+            }
+            cfg.max_seqs = 4;
+            if mtp {
+                cfg.spec = SpecConfig {
+                    kind: SpecKind::Mtp,
+                    draft: Some(head.clone()),
+                    k: 2,
+                    fixed: true,
+                    ..Default::default()
+                };
+            }
+            LmEngine::load(cfg).unwrap()
+        };
+        let p = prompt();
+        let texts = async |e: &LmEngine| {
+            let ((off, _), (on, _), (part, _)) = tokio::join!(
+                ask(e, &p, json!(false)),
+                ask(e, &p, Json::Null),
+                ask(e, &p, json!(-0.7)),
+            );
+            [off, on, part]
+        };
+        let one = texts(&load(1, true)).await;
+        let stock = load(2, false);
+        let (plain, _) = ask(&stock, &p, Json::Null).await;
+        drop(stock);
+        let e = load(2, true);
+        let two = texts(&e).await;
+        assert_eq!(one, two, "mtp {mtp}");
+        assert_eq!(
+            two[0], plain,
+            "mtp {mtp}: off is the server without a vector"
+        );
+        assert!(two[0] != two[1] && two[1] != two[2], "mtp {mtp}: {two:?}");
+        // Again, from each setting's own cached prefix; a new factor finds none.
+        for (c, want) in [json!(false), json!(true), json!(-0.7)]
+            .into_iter()
+            .zip(&two)
+        {
+            let (text, cached) = ask(&e, &p, c).await;
+            assert_eq!(&text, want, "mtp {mtp}: resumed");
+            assert!(cached > 0);
+        }
+        assert_eq!(ask(&e, &p, json!(0.5)).await.1, 0);
+    }
 }

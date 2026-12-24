@@ -660,7 +660,10 @@ impl Follower {
             | Request::TpMedia { .. }
             | Request::TpMediaDrop { .. }
             | Request::TpDraft { .. }
-            | Request::TpDraftRelease { .. } => {
+            | Request::TpDraftRelease { .. }
+            | Request::TpExperts(_)
+            | Request::TpKvGrow { .. }
+            | Request::TpKvShrink { .. } => {
                 return Err(
                     "a request of tensor parallelism over machines (--tp-rank): this rank \
                         runs a model split by layers (--node-rank)"

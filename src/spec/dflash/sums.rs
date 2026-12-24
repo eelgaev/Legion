@@ -44,7 +44,7 @@ impl DraftSums {
     pub(crate) fn all_reduces(&self, rank: usize) -> Option<u32> {
         match self {
             Self::Net(c) => Some(tp_net::comm(*c)?.all_reduces()),
-            Self::Pair(s) => Some(s.all_reduces(rank)),
+            Self::Pair(s) => Some(s.all_reduces(rank) as u32),
         }
     }
 
@@ -64,7 +64,7 @@ impl DraftSums {
                     c.abort(e);
                 }
             }
-            Self::Pair(s) => s.abort(),
+            Self::Pair(s) => s.abort(e),
         }
     }
 }

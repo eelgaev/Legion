@@ -25,8 +25,8 @@ fn f32s(g: &GgufFile, name: &str) -> Vec<f32> {
             b
         }
     };
-    (bytes.chunks_exact(4))
-        .map(|b| f32::from_ne_bytes(b.try_into().unwrap()))
+    (bytes.as_chunks::<4>().0.iter())
+        .map(|b| f32::from_ne_bytes(*b))
         .collect()
 }
 

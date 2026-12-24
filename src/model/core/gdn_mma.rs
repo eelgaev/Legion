@@ -336,9 +336,10 @@ pub(super) fn gpu_for_by(
 }
 
 /// Compute capability 12.0 (RTX 50) and 12.1 (the GB10): the consumer Blackwell GPUs ggml-cuda
-/// gives its chunked kernel to (`GGML_CUDA_CC_BLACKWELL`, `GGML_CUDA_CC_DGX_SPARK`).
+/// gives its chunked kernel to (`GGML_CUDA_CC_BLACKWELL`, `GGML_CUDA_CC_DGX_SPARK`); an RTX 40 /
+/// L40S too under `--ada-prompt-kernels` (#1467).
 fn staged_gpu(cc: Option<(i32, i32)>) -> bool {
-    matches!(cc, Some((12, 0 | 1)))
+    matches!(cc, Some((12, 0 | 1))) || crate::hw::per_device::ada_prompt(cc)
 }
 
 /// Whether device `dev` (the state's, or the launch's) is one [`STAGED`] takes ggml-cuda's

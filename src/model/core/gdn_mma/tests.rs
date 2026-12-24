@@ -1142,7 +1142,8 @@ impl Drop for KeepPipe {
 /// a Basalt pack's Qwen4-35B-A3B heads (16 key, 32 value: two value heads a key head) at a prompt
 /// step (4096), the ring wrapped many times over with a short last chunk (777), the fewest
 /// tokens the op takes (64: four chunks, fewer than the ring's slots) and a one-token last chunk
-/// (65); 8 key and 24 value heads (three a key head; 300); each norm form. A case the device
+/// (65); 8 key and 24 value heads (three a key head, one of two ranks' share of
+/// Qwen3.8-Flash-Next; 300 and, #1456, an 8K prompt in one step); each norm form. A case the device
 /// would not run `gdn_pipe` for ([`launch::pipe_runs`]: too few SMs past the heads, no
 /// cooperative launch or no room for the grid) is reported unsupported and skipped; the others
 /// must run it.
@@ -1156,6 +1157,7 @@ fn cuda_pipe_matches_conv_then_delta_rule() {
         (16, 32, 4096),
         (16, 32, 777),
         (8, 24, 300),
+        (8, 24, 8238),
         (16, 32, 64),
         (16, 32, 65),
     ] {

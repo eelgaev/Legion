@@ -44,6 +44,7 @@ runs had `--max-seqs 16`. The ~10K-token chat is three prompts behind one docume
   into host memory.
 - Prefill is about the layer split's: each GPU does half the work, but every layer's sums cross NVLink twice.
 - `--spec dspark`, `eagle3` and `draft` are refused under `--tp`; so are `--gpus` and `--layer-split`.
+- A [control vector](../../serving.md#control-vectors) works with `--tp 2`, with or without the drafter.
 
 ## What each flag does
 

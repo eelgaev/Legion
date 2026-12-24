@@ -68,7 +68,7 @@ Supported devices: `cpu` or `cuda`.
 | `--keep-vram-free <SIZE>` | - | `0` | Model engine: VRAM left free on every discrete GPU for other programs (a video encoder, a desktop), e.g. `512M` or `1G`. Taken off each GPU's free memory before the KV pool, the expert cache and its lends are sized, apart from `--compute-headroom`. Ignored on a GPU sharing the host's memory (GB10), where `--uma-free-gib` is that share. A `--ctx-size` or `--kv-cache-tokens` that would need that memory is refused, and long prompts' lends of the expert cache never count it free. Omitted, loads are as before; set, it can change expert placement. |
 | `--auto-recover-memory <IDLE>` | - | off | Model engine: after IDLE with no request running or queued (`30s`, `2m`, `500ms`; a plain number is seconds), the steps' compute buffers (kept step graphs, the prompt buffers reserved at load) go back to the GPU, for GPUs shared with other programs (a game, a video encoder). The KV cache, weights and saved states stay; ggml's CUDA memory pool and cuBLAS workspaces stay too. The next request takes the memory back (its first steps build their graphs again). If another program took it meanwhile, a prompt step that no longer fits runs again in smaller steps (halved down to 256 tokens, on one GPU) instead of failing; a 256-token step that does not fit fails with an error saying so. Each release and re-take is logged with its MiB and time. Not with `--tp-per-gpu`, `--tp-rank` or `--node-rank` (the other ranks would keep their buffers): refused at load. Omitted, nothing changes; set, greedy text can differ after a release (graphs planned anew). |
 | `--kv-host-tokens` | `LEGION_KV_HOST_TOKENS` | automatic | Model engine: KV cache tokens past what fits in GPU memory, in pinned memory on each GPU's NUMA node, read over the link (0: none). Automatic: a tier only when the context does not fit in a discrete GPU's memory, sized to the rest of the cache and capped by each node's free memory less a margin of 16 GiB or 10% of the node, whichever is more. A node's free memory is `MemFree` plus the page cache the kernel can drop for the pinned tier, from `/sys/devices/system/node/nodeN/meminfo`: `Active(file)` + `Inactive(file)` less `Mapped` (files mapped by a process, e.g. a model loaded by mmap), `Dirty` and `Writeback` (pages that need a disk write first), at least 0, the sum at most `MemTotal` (#541). Only half of that page cache counts, and all the automatic tiers of one process (every stage, `--tp-per-gpu` rank and `--tp-replicas` replica) pin at most half of a node together, from one budget per node (#1163: two starts that counted all the page cache pinned 223 and 228 GiB of a 255.5 GiB node and froze the machine). A tier pinned as its sequences fill it (the `--tp` per-sequence slots, when their host tier is backed lazily) counts against a looser cap instead: all tiers of the process at most 80% of a node, so a long `--tp` context is not cut to half the node by memory it pins only once every sequence is long. When that cuts the pool short, every context still fits and sequences wait for room past it; the startup log says by how much. The startup log and the error when the context does not fit print each node's figure, how much of it is page cache and the tier's budget there; the memory plan's `kv host tier` lines give the whole process's pinned plan per node. Every host block is read once per decoded token (~68.5 GB/s on an AC922's NVLink, PCIe about 3x slower). |
-| `--prefix-cache-states` | - | `8` | Model engine: saved recurrent states for prefix caching; 0 turns prefix caching off. |
+| `--prefix-cache-states` | - | `8` | Model engine: saved recurrent states for prefix caching; 0 turns prefix caching off. Models with recurrent layers keep two more, saved where the last steps of a long prompt end (on several GPUs, between its last micro-chunks), so the same prompt with its end edited resumes there. |
 | `--deterministic` | - | off | Model engine: the same bytes for the same request from run to run, whatever the server served before (greedy or seeded). Turns prefix caching off, fixes the draft depth as `--spec-fixed` does (with `--spec-p-min` `0` unless given, so every step verifies `--spec-k` drafts and the text does not follow the draft head, #1261) and plans every step graph's memory afresh (#459); refuses `--expert-mv-vram` 1 and 2 and a nonzero `--prefix-cache-states` (`0` is accepted). Admits requests in waves (`--deterministic-gather-ms`), so requests sent together give the same bytes too. See [Deterministic output](#deterministic-output). |
 | `--deterministic-gather-ms` | - | `200` | With `--deterministic`: an idle server gathers requests until none has arrived for this many milliseconds (at most 20 windows), admits them together ordered by prompt and limits, and holds requests that arrive meanwhile until they are all done (#836). A client that sends its next request when one finishes must make it within the window (~50 ms seen on a POWER9 host). `0`: admit requests as they arrive; requests decoded at the same time then follow their arrival timing. |
 | `--prefix-states-vram` | - | off | Model engine, `--experts cache` on discrete GPUs: keep the saved prefix-caching states in VRAM. By default they live in pinned host memory there, and the expert cache takes their VRAM (Qwen3.8-Flash-Next on two V100s: 0.44 GiB per GPU, 5,050 -> 5,346 slots); a save or resume then copies one state over the host link. Outputs are the same either way. |
@@ -102,6 +102,7 @@ Supported devices: `cpu` or `cuda`.
 | `--tool-grammar` | - | off | Constrain every tool call of a request with tools (unless its `tool_choice` is `none`), not only `strict` tools' calls: declared names, the schema's parameters where the grammar can follow it. Changes what the model writes. See [Constrained output](#constrained-output-json-and-strict-tool-calls). |
 | `--stop-on-reasoning-close` | - | off | A chat reply ends (finish reason `stop`, the token left out) when the model writes its end of reasoning (`</think>`, Gemma 4's `<channel\|>`) with no reasoning open: a second close after the reasoning closed, or any close with thinking off. For checkpoints that end a reply with `</think>` before the end-of-turn token and, when sampled, run on in one answer after another (Fara1.5). |
 | `--control-vector`, `--control-vector-layers`, `--control-vector-mode`, `--control-vector-default` | - | off | Steer replies with a control vector file (requests opt in). See [Control vectors](#control-vectors). |
+| `--control-vector-override` | - | off | Apply the control vector to the weights at load instead: no cost per step, always on. See [In the weights](#in-the-weights---control-vector-override). |
 | `--api-key` | `LEGION_API_KEY` | - | Require this API key (`Authorization: Bearer <key>` or `x-api-key: <key>`) on every route except GET /health. |
 | `--admin-key` | `LEGION_ADMIN_KEY` | - | Require this admin key on the admin routes (`/v1/stats`, `/v1/stats/stream`, `/v1/logs/stream`: `legion top` and the web UI's Dashboard). Repeatable; an admin key also works on the chat routes, an `--api-key` gets 403 on the admin routes. Without it the admin routes answer callers on this machine only (not through a reverse proxy that sends `Forwarded`, `X-Forwarded-For` or `X-Real-IP`). See [dashboard.md](dashboard.md#access). |
 | `--cors` | - | - | Allow this origin in CORS responses, e.g. `http://localhost:3000`. |
@@ -180,6 +181,7 @@ They replace `LEGION_*` environment variables, which are no longer read (#737; s
 | `--no-dense-mv-ab` | off | Keeps a GDN layer's alpha and beta projections (BF16, 48 rows each: NVFP4 checkpoints of Qwen3.8-Flash-Next) on ggml's cuBLAS GEMM in decode steps of 9-16 tokens. By default (CUDA, compute capability 9.0+) they ride along in the layer's qkv+z dense op as chain weights computed in cuBLAS's order, without the two ~18 us latency-bound cuBLAS launches per layer (#836): the same bits on Blackwell (12.x, checked on the DGX Spark). Hopper (9.x) also takes the chain path, but its cuBLAS order was never checked, so it may not match bit for bit there (#1215). For comparisons, and on Hopper when you need cuBLAS's exact bits. |
 | `--no-router-mv` | off | Keeps a MoE layer's router in steps of 1-3 tokens (decode at 1-3 sequences, MTP verify steps at one sequence, draft passes) as three launches: ggml's F32 matmul, then the top-k and the weights ops. By default (CUDA, compute capability 8.9 or 9.0+) one kernel computes the logits as ggml's `mul_mat_vec_f` does and its last CTA selects the experts as the two ops do: the same bits, two launches fewer per MoE layer; on a GB10 the router's weight rows load while the kernel ahead still runs (#836). For comparisons. |
 | `--router-side` / `--no-router-side` | on for compute capability 8.9 | Runs the one-kernel router of `--no-router-mv` on a side stream while the shared expert, which reads the same input, runs on the compute stream: the MoE layer builds its shared expert before its routed experts, which wait for the router. The same kernels and sums, so the same bits; only the launch order changes (#1371: an RTX 40 has no programmatic dependent launch, so the router's launch and ramp are hidden this way; +3% 1-user decode there). `--router-side` turns it on elsewhere, `--no-router-side` off. |
+| `--shexp-side` | off | CUDA, MoE layers whose shared expert has FP8 copies (`--dense-fp8`), steps of 1-9 tokens: runs the shared expert as two kernels on a side stream beside the routed experts instead of six launches after them (#1456, after vLLM). The gate logit is summed in another order than ggml's, so output can move. |
 | `--no-router-join` | off | Runs a MoE layer's expert selection as two CUDA launches, the top-k and then the weights. By default (CUDA, routers outside `--no-router-mv`'s one-op router, without `--nvfp4-once`'s routing plan or `--decode-fuse`) one launch picks the experts and makes their weights from the logits it picked: the same bits, one launch fewer per MoE layer (#814). For comparisons. |
 | `--no-router-bf16` | off | Keeps reading the MoE routers' F32 weights in decode and verify steps (1-16 tokens). By default (CUDA, compute capability 8.9 or 9.0+) a router whose F32 values are all exact in BF16 (a BF16 checkpoint's router widened to F32) gets a BF16 copy that the 1-3 token router kernel and the 4-16 token F32 matmul read instead, widening each value back to its F32 bits: the same bits from half the bytes (~126 MB more GPU memory for 49 routers of 512 x 2560). Routers not exact in BF16 keep the F32 reads (#836). For comparisons, or to save that memory. |
 | `--no-router-tf32` | off | Keeps ggml-cuda's cuBLAS matmuls for the F32 MoE routers' prompt-step logits. By default, where a router is exact in BF16, the whole `--prompt-step-grid` cells of a step run in one TF32 tensor-core launch in cuBLAS's order (its split-K slices included), so with cuBLAS's bits, and the step's last part stays on cuBLAS; no per-cell launches or concats. Only on GPUs, router shapes and call sizes checked bit for bit against cuBLAS (a DGX Spark with Qwen4-35B-A3B's router; #1402), and only if the load's one-time check of the op against the linked cuBLAS (one 4,096-token call on the model's first router, every logit's bits) passes; otherwise one log line says so and the run keeps cuBLAS. For comparisons. |
@@ -665,7 +667,8 @@ in with a `control_vector` field:
 The field works on `/v1/chat/completions`, `/v1/completions`, `/v1/messages` and `/v1/responses`.
 Without `--control-vector` a request that asks for steering gets a 400. `/v1/models` says whether the
 server has one and its default (`capabilities.control_vector`); `/props` and the startup log also give
-the file's name, mode, scale and layers.
+the file's name, mode, scale and layers. The web UI shows a Control vector switch and a strength stepper
+(0.1 to 2) in the message box when the server has one, and then sends the field with every message.
 
 ```sh
 legion serve --model NemoChonk.gguf --device cuda --control-vector style.gguf:0.8 --control-vector-layers 8-31
@@ -695,14 +698,43 @@ written; llama.cpp adds its vector once per block, to the stream itself, so the 
 want another scale here. A file of another width, for another model, or with a direction past the
 model's last layer is refused at load, as is one split over several files and one whose metadata assigns its directions to different phases of a reply: it does not say how they combine.
 
-- Only NemoChonk so far; other architectures, tensor parallelism and models split over machines refuse
-  the flag.
+- NemoChonk and Muse Glimmer so far, also with `--tp 2`, where both GPUs load the vector and steer the summed
+  outputs. Muse Glimmer is steered after its post norms. A step with a steered sequence then runs them unfused on a
+  GPU, so an unsteered reply that shares its steps can round differently.
+  Other architectures and models split over machines by layers refuse the flag.
 - Requests with different settings share batches; each sequence has its own factor.
 - Requests that are not steered give the output of a server without the flag, and share its prefix
   cache. Prefix cache blocks, saved recurrent states and the conversation disk tier are never shared
   between different settings (the file's directions, mode, layers and the resulting factor).
 - Speculative decoding (`mtp`, `dflash`) stays on: drafts come from the unsteered drafter, every token
   is verified by the steered model. Fewer drafts may be accepted.
+
+#### In the weights: `--control-vector-override`
+
+With this flag Legion applies the vector to the weights while it loads them, in memory only: neither the
+model file nor the vector file is written. Steps then run the graph and kernels of a server without a
+vector.
+
+```sh
+legion serve --model NemoChonk.gguf --device cuda --control-vector style.gguf:0.8 --control-vector-override
+```
+
+- The vector is always on, at the file's `SCALE`. Requests leave `control_vector` out or send `true`;
+  `false` or another number gets a 400. `/v1/models` says `"fixed": true` in
+  `capabilities.control_vector`, and the web UI hides its switch.
+- It changes every matrix that writes to the residual stream, once, by its layer's directions:
+  `W -= s · Σ αᵢ uᵢ (uᵢᵀ W)`. In NemoChonk those are each mixer's output projection, the dense FFNs'
+  down projection, and in the MoE layers the experts' projection back up from the latent width and the
+  shared expert's down projection. That equals steering the outputs, up to rounding.
+- A changed matrix is rounded again to the type it's stored in (F32, F16, BF16 or Q8_0). Coarser GGUF
+  types are kept as Q8_0, because rounding to 4 bits a second time loses more than the vector changes;
+  that takes more memory. In a UD-Q4_K_XL NemoChonk all of them are Q8_0 already: 100 matrices, 832 MiB
+  before and after, 0.5% rounding error (4 bits: 8.8%).
+- `project` vectors only: `add` would need a bias. NemoChonk only so far. Models that norm a sub-layer's
+  output before adding it (Gemma 4, Muse Glimmer) can't be done this way and say so; matrices stored
+  with separate scales (NVFP4, FP8) are refused too.
+- Prefix cache and conversation disk entries are never shared with the plain model or with the same
+  vector used per request.
 
 `legion activations` records what each sub-layer writes at the last tokens of a list of prompts to a
 safetensors file; `legion activations --help` has the options.

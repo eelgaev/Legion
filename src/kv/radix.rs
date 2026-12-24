@@ -165,6 +165,113 @@ impl RadixCache {
         freed
     }
 
+    /// [`Self::evict`] for blocks that can be handed out ([`BlockPool::allocatable`]): evicts
+    /// until at least `n` of them became free, least recently used first among the entries that
+    /// give one back. An entry whose blocks are all in use by sequences or past the slow
+    /// limit gives none back and stays, unless a shorter prefix under it does.
+    pub fn evict_allocatable(&mut self, pool: &mut BlockPool, n: u32) -> u32 {
+        let start = pool.allocatable();
+        loop {
+            let freed = pool.allocatable() - start;
+            if freed >= n {
+                return freed;
+            }
+            let gives = |node: &Node| {
+                (node.blocks.iter()).any(|&b| pool.ref_count(b) == 1 && pool.frees_allocatable(b))
+            };
+            let victim = (self.nodes.iter())
+                .filter(|(id, node)| **id != 0 && node.locks == 0 && node.children.is_empty())
+                .filter_map(|(&id, node)| {
+                    let mut at = node;
+                    let mut depth = 0;
+                    while !gives(at) {
+                        if at.parent == 0 {
+                            return None;
+                        }
+                        (at, depth) = (&self.nodes[&at.parent], 1);
+                        if at.locks > 0 {
+                            return None;
+                        }
+                    }
+                    Some((depth, node.last_access, id))
+                })
+                .min();
+            let Some((_, _, id)) = victim else {
+                return freed;
+            };
+            self.remove_leaf(pool, id);
+        }
+    }
+
+    /// Removes the unlocked leaf `id`, giving its blocks' references back.
+    fn remove_leaf(&mut self, pool: &mut BlockPool, id: usize) {
+        let node = self.nodes.remove(&id).unwrap();
+        self.cached_blocks -= node.blocks.len() as u32;
+        for block in node.blocks {
+            pool.decref(block);
+        }
+        let parent = self.nodes.get_mut(&node.parent).unwrap();
+        parent
+            .children
+            .remove(&node.tokens[..self.block_size as usize]);
+    }
+
+    /// The blocks below `first` that only this cache holds, in the entries of prompts that reach
+    /// past it: such a block is in the entry or in a shorter prefix of it, or all the longer ones
+    /// hold one. Resuming the whole of one needs its blocks past `first` anyway, so moving the
+    /// rest there ([`Self::rename`]) costs it nothing more. An earlier turn of a chat that
+    /// has grown past `first` since is moved with it: going back to that turn then needs those
+    /// blocks too, where it did not before. Leaving every earlier turn in place would leave most
+    /// of a chat that grew turn by turn, to be evicted whole by the next short request (#1451).
+    /// A start shared with a prompt that stays below `first` does not move. Ascending.
+    pub fn movable_past(&self, pool: &BlockPool, first: u32) -> Vec<BlockId> {
+        // With whether a shorter prefix moves, parents before children.
+        let mut out = Vec::new();
+        let mut stack: Vec<(usize, bool)> = (self.nodes[&0].children.values())
+            .map(|&id| (id, false))
+            .collect();
+        while let Some((id, above)) = stack.pop() {
+            let node = &self.nodes[&id];
+            let past = above || self.needs_past(id, first);
+            if past && node.locks == 0 {
+                let own = node.blocks.iter().copied();
+                out.extend(own.filter(|&b| b.0 < first && pool.ref_count(b) == 1));
+            }
+            stack.extend(node.children.values().map(|&c| (c, past)));
+        }
+        out.sort_unstable_by_key(|b| b.0);
+        out
+    }
+
+    /// Whether entry `id` holds a block from `first` on, or has longer ones that all do.
+    fn needs_past(&self, id: usize, first: u32) -> bool {
+        // Entries still to look at; a branch ends at the first one holding such a block.
+        let mut stack = vec![id];
+        while let Some(id) = stack.pop() {
+            let node = &self.nodes[&id];
+            if node.blocks.iter().any(|b| b.0 >= first) {
+                continue;
+            }
+            if node.children.is_empty() {
+                return false;
+            }
+            stack.extend(node.children.values());
+        }
+        true
+    }
+
+    /// Replaces each cached block that is a key of `to` by its value, whose reference this cache
+    /// takes over; the caller copied the contents and gives the old blocks' references back.
+    pub fn rename(&mut self, to: &HashMap<BlockId, BlockId>) {
+        for node in self.nodes.values_mut() {
+            for b in &mut node.blocks {
+                if let Some(&new) = to.get(b) {
+                    *b = new;
+                }
+            }
+        }
+    }
+
     /// Evicts every unlocked entry that holds a block from `first` on, and the longer cached
     /// prefixes under it (they cannot stay without it): a KV pool giving its blocks past
     /// `first` back (`--kv-vmm-keep`). Returns the blocks freed.
@@ -233,15 +340,7 @@ impl RadixCache {
         let Some(id) = victim else {
             return false;
         };
-        let node = self.nodes.remove(&id).unwrap();
-        self.cached_blocks -= node.blocks.len() as u32;
-        for block in node.blocks {
-            pool.decref(block);
-        }
-        let parent = self.nodes.get_mut(&node.parent).unwrap();
-        parent
-            .children
-            .remove(&node.tokens[..self.block_size as usize]);
+        self.remove_leaf(pool, id);
         true
     }
 
@@ -254,11 +353,23 @@ impl RadixCache {
     /// adds to [`BlockPool::allocatable`] ([`Self::evict`] frees no block a sequence still
     /// holds, and a block past the slow limit stays out of reach).
     pub fn sole_blocks(&self, pool: &BlockPool) -> u32 {
+        self.sole(pool)
+            .filter(|&b| pool.frees_allocatable(b))
+            .count() as u32
+    }
+
+    /// [`Self::sole_blocks`] with those past the slow limit: what evicting every entry adds to
+    /// [`BlockPool::free_blocks`].
+    pub fn evictable_blocks(&self, pool: &BlockPool) -> u32 {
+        self.sole(pool).count() as u32
+    }
+
+    /// The blocks only this cache holds, in unlocked entries.
+    fn sole<'a>(&'a self, pool: &'a BlockPool) -> impl Iterator<Item = BlockId> + 'a {
         (self.nodes.iter())
             .filter(|(id, node)| **id != 0 && node.locks == 0)
-            .flat_map(|(_, node)| &node.blocks)
-            .filter(|&&b| pool.ref_count(b) == 1 && pool.frees_allocatable(b))
-            .count() as u32
+            .flat_map(|(_, node)| node.blocks.iter().copied())
+            .filter(|&b| pool.ref_count(b) == 1)
     }
 
     fn full_tokens<'a>(&self, tokens: &'a [u32]) -> &'a [u32] {

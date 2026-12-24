@@ -165,8 +165,20 @@ pub fn params(hp: &Hparams) -> Option<&MuseParams> {
 }
 
 impl Arch for MuseParams {
+    fn residual_writers(
+        &self,
+        _hp: &Hparams,
+        _il: usize,
+    ) -> Result<Vec<&'static str>, &'static str> {
+        Err(crate::model::core::cvec::weights::NORMED_AFTER)
+    }
+
     fn name(&self) -> &'static str {
         ARCH
+    }
+
+    fn control_vectors(&self) -> bool {
+        true
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -254,10 +266,11 @@ impl Model {
         let (ctx, tap, eps) = (pass.ctx, &pass.tap, self.hp.rms_eps);
         // `add(post_norm(t), res)`, and with `next` (the weight of the norm that reads that sum
         // next) its norm too where one kernel makes both: the ranks of tensor parallelism on
-        // V100s (#1437), right after their sum, with the bits of the ops.
+        // V100s (#1437), right after their sum, with the bits of the ops. A step that steers
+        // ([`Pass::sublayer_out`]) does so between the post norm and the add: the ops.
         let post = |t: Tensor<'a>, il: usize, name: &str, res: Tensor<'a>, next: Option<_>| {
             let w = self.lw(il, &format!("{name}.weight"))?;
-            if self.tp_on() && !tap.on && meta_ops::rank_takes(t, w, res) {
+            if self.tp_on() && !tap.on && !pass.needs_write() && meta_ops::rank_takes(t, w, res) {
                 return Ok::<_, ModelError>(match next {
                     Some(w2) if meta_ops::rank_takes_norm(t, w2) => {
                         let both = (POST_NORM_EPS, eps);
@@ -268,8 +281,10 @@ impl Model {
                 });
             }
             let t = ctx.mul(ctx.rms_norm(t, POST_NORM_EPS), w);
-            tap.tap(POST_TAPS[usize::from(name != "post_attention_norm")], il, t);
-            Ok((ctx.add(t, res), None))
+            let ffn = name != "post_attention_norm";
+            tap.tap(POST_TAPS[usize::from(ffn)], il, t);
+            let sub = if ffn { "ffn" } else { "attn" };
+            Ok((pass.add_write(self, il, sub, t, res), None))
         };
         let mut hidden = Vec::new();
         let end = layers.end;

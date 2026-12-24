@@ -11,7 +11,7 @@ mod tests;
 pub struct ControlVectorArgs {
     /// Control vector GGUF (llama.cpp's format, rank 1 or more a layer) applied to what each
     /// sub-layer writes, times SCALE (1 if not given). Requests opt in with `"control_vector": true`
-    /// or a factor (see --control-vector-default). NemoChonk only so far.
+    /// or a factor (see --control-vector-default). NemoChonk and Muse Glimmer so far.
     #[arg(long, value_name = "FILE[:SCALE]")]
     pub control_vector: Option<String>,
     /// Only these layers of the vector, first and last (0-based, e.g. 8-31); all it has when not
@@ -39,6 +39,15 @@ pub struct ControlVectorServe {
         requires = "control_vector"
     )]
     control_vector_default: Unsaid,
+    /// Apply the vector to the weights as they load, in memory only (no file is written): no cost
+    /// per step, and always on, so requests cannot turn it off or scale it. Project vectors, on
+    /// models that add a sub-layer's output to the residual stream as it is (NemoChonk so far).
+    #[arg(
+        long,
+        requires = "control_vector",
+        conflicts_with = "control_vector_default"
+    )]
+    control_vector_override: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
@@ -50,8 +59,12 @@ enum Unsaid {
 
 impl ControlVectorServe {
     pub fn options(&self) -> Option<Options> {
-        self.vector
-            .options(self.control_vector_default == Unsaid::On)
+        let fixed = self.control_vector_override;
+        let on = fixed || self.control_vector_default == Unsaid::On;
+        Some(Options {
+            override_weights: fixed,
+            ..self.vector.options(on)?
+        })
     }
 }
 
@@ -74,6 +87,7 @@ impl ControlVectorArgs {
                 ModeArg::Project => Mode::Project,
             }),
             default_on,
+            override_weights: false,
         })
     }
 }

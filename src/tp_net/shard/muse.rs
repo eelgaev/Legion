@@ -1,7 +1,7 @@
-//! One rank's share of a Muse Glimmer (`muse-glimmer`) model for tensor parallelism (`--tp`
-//! over one machine's GPUs, #1437, or over machines): the heads and FFN rows of this rank, with
-//! the metadata of the smaller model they make, so the graph of [`crate::model::muse`] runs on
-//! them unchanged and sums the attention's and the FFN's partial outputs (two all-reduces a
+//! One rank's share of a Muse Glimmer (`muse-glimmer`) model for tensor parallelism (`--tp 2`
+//! over one machine's GPU pair, #1437): the heads and FFN rows of this rank, with the
+//! metadata of the smaller model they make, so the graph of [`crate::model::muse`] runs on them
+//! unchanged and sums the attention's and the FFN's partial outputs (two all-reduces a
 //! layer), each before its post norm.
 //!
 //! - **Queries, their output gate and the output projection:** by query heads, `attn_q` and

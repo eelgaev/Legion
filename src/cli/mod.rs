@@ -96,7 +96,12 @@ enum Command {
     Top(top::TopArgs),
     /// Generate once from a local GGUF and print the result, without a server.
     Run(Box<run::RunArgs>),
-    /// Benchmark a server: TTFT, inter-token latency and throughput per concurrency level.
+    /// Measure how fast a running server answers: speed and waiting times for 1 to many users.
+    #[command(
+        long_about = bench::help::ABOUT,
+        after_help = bench::help::SHORT,
+        after_long_help = bench::help::LONG
+    )]
     Bench(bench::BenchArgs),
     /// Interactive terminal chat against an OpenAI-compatible server.
     Chat(chat::ChatArgs),

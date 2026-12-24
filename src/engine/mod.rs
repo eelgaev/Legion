@@ -152,7 +152,7 @@ pub struct PromptLogprobs {
     pub top: u32,
 }
 
-/// Largest [`PromptLogprobs::last`]: every scored position is a full logits row on the device.
+/// Largest [`PromptLogprobs::last`]: the host scores a whole vocabulary of logits per position.
 pub const MAX_PROMPT_LOGPROBS_LAST: u32 = 1024;
 /// Largest [`PromptLogprobs::top`].
 pub const MAX_PROMPT_LOGPROBS_TOP: u32 = 256;
@@ -206,6 +206,13 @@ pub const EFFORT_KWARG: &str = "legion.reasoning_effort";
 /// reasoning reaches that many tokens it closes the reasoning the way the chat format does.
 /// Without it nothing changes.
 pub const BUDGET_KWARG: &str = "legion.thinking_budget";
+
+/// `true` when the request says no thinking: `reasoning_effort` `none` or `off`,
+/// `enable_thinking: false`, Anthropic's `thinking: {"type": "disabled"}`. Carried like
+/// [`BUDGET_KWARG`] and taken out before rendering. Not the same as [`GenerateRequest::thinking`]
+/// `Some(false)`, which `minimal` and JSON output set too. The template's own off does it; for a
+/// template without one the engine closes the reasoning as soon as it opens (a budget of 0).
+pub const OFF_KWARG: &str = "legion.thinking_off";
 
 /// The request's `tool_choice` when it is `"none"`, carried like [`BUDGET_KWARG`] and taken out
 /// before rendering: `--tool-grammar` then leaves the calls unconstrained.
@@ -418,6 +425,13 @@ pub trait Engine: Send + Sync + 'static {
 
     /// The disk behind `--conv-disk`, for the panel to name (`nvme0n1 Dell PM1725b ssd`).
     fn conv_disk_desc(&self) -> Option<String> {
+        None
+    }
+
+    /// Why the engine can serve nothing any more until the process starts again (`--tp 2`: one of
+    /// the two GPUs failed); `None` while it can. The server then ends
+    /// ([`crate::server::serve`]).
+    fn stopped(&self) -> Option<String> {
         None
     }
 

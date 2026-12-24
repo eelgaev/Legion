@@ -4,6 +4,8 @@ use crate::gguf::{GgufWriter, Value};
 use crate::model::core::{Executor, Group, Logits, SeqInput};
 use crate::model::nemochonk::tiny;
 
+mod ranks;
+
 const E: usize = tiny::E as usize;
 const N_LAYER: usize = tiny::MIXERS.len();
 
@@ -46,6 +48,7 @@ fn options(path: std::path::PathBuf) -> Options {
         layers: None,
         mode: None,
         default_on: false,
+        override_weights: false,
     }
 }
 

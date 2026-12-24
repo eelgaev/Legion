@@ -116,10 +116,10 @@ pub(super) struct AdaptiveSettings {
     /// `--spec mtp` and block drafters without --spec-fixed: the most rows a verify step takes
     /// (each drafting sequence's token and its drafts). The depth policy drafts less at large
     /// batches to stay within it, and nothing once a row per sequence fills it. 0: no cap, the
-    /// default but for a block drafter under `--tp` on V100s with a GPU per rank, which gets 63
-    /// where its sequences' blocks would reach 64. Try 63 on V100s with --spec-gate-cost-model off: from 64 rows ggml runs quantized
-    /// matmuls and the output head as cuBLAS F16 GEMMs over F16 copies of the weights (2.6 GiB
-    /// per GPU for Gemma 4's head, taken from the cache). Greedy text moves as with any depth
+    /// default except for Muse Glimmer's DFlash drafter with `--tp 2` on V100s: 63 there where the
+    /// sequences' blocks would reach 64. Try 63 on V100s with --spec-gate-cost-model off: from 64
+    /// rows ggml runs quantized matmuls and the output head as cuBLAS F16 GEMMs over F16 copies of
+    /// the weights (2.6 GiB per GPU for Gemma 4's head, taken from the cache). Greedy text moves as with any depth
     /// change; --deterministic and --spec-fixed ignore it.
     #[arg(long, value_name = "ROWS")]
     pub spec_max_rows: Option<usize>,

@@ -31,6 +31,9 @@ use super::{
 use crate::ggml::model_bytes::{Kind, MAX_STAGES};
 use crate::ggml::pinned_io::PinnedIo;
 pub use capture::StateCapture;
+#[cfg(test)]
+pub(crate) use tail_head::FAIL_TAIL_ROWS;
+pub use tail_head::{TailRead, TailUse};
 
 mod after_split;
 mod budget;
@@ -60,6 +63,7 @@ mod rows_out;
 mod spare;
 mod step_fill;
 mod step_front;
+mod tail_head;
 mod take_in_stash;
 mod taper;
 mod tp_lead;
@@ -913,6 +917,12 @@ pub struct Executor {
     mtp_kv: Option<KvPool>,
     /// See [`Self::set_pipeline_micro`].
     pipeline_micro: usize,
+    /// See [`Self::set_prompt_floor`].
+    prompt_floor: Vec<usize>,
+    /// See [`Self::set_prompt_stop`].
+    prompt_stop: Option<(std::sync::Arc<std::sync::atomic::AtomicU64>, u64)>,
+    /// See [`Self::take_prompt_ran`].
+    prompt_ran: Option<usize>,
     /// See [`Self::set_pipeline_riders`].
     pipeline_riders: bool,
     /// See [`Self::set_image_step`].
@@ -1107,6 +1117,9 @@ pub struct Executor {
     /// the ones the last step took.
     captures: Vec<StateCapture>,
     applied: Vec<StateCapture>,
+    /// See [`Self::set_tail_use`], and the running step's tails ([`tail_head`]).
+    tail_use: TailUse,
+    tails: Vec<tail_head::TailRows>,
     model: Model,
 }
 
@@ -1286,6 +1299,9 @@ impl Executor {
             spare_rows: rows_out::Spare::default(),
             mtp_kv: None,
             pipeline_micro: 0,
+            prompt_floor: Vec::new(),
+            prompt_stop: None,
+            prompt_ran: None,
             pipeline_riders: false,
             image_step: 0,
             micro_taper: 0,
@@ -1368,6 +1384,8 @@ impl Executor {
             ext_rows: Default::default(),
             captures: Vec::new(),
             applied: Vec::new(),
+            tail_use: TailUse::default(),
+            tails: Vec::new(),
             model,
         })
     }
@@ -1799,9 +1817,10 @@ impl Executor {
 
     /// Whether the cold tier can address every pool's host tier: a tensor-parallel
     /// tier's host part lives in per-GPU meta slices the dump cannot name, so the
-    /// tier stays off there.
+    /// tier stays off there. So it does with one executor per rank (`--tp-per-gpu`,
+    /// `--tp-rank`): the dumps and a restore cover this rank's blocks and states only.
     pub fn conv_tiers_addressable(&self) -> bool {
-        self.kv_tiers.iter().flatten().all(|t| t.split.is_none())
+        !self.model.tp_active() && self.kv_tiers.iter().flatten().all(|t| t.split.is_none())
     }
 
     /// The CUDA index a stage's blocks live on, for the cold tier's device copies.
@@ -1923,6 +1942,27 @@ impl Executor {
     /// ([`KvPool::block_tensors`]). The MTP head's own pool is not among them.
     pub fn kv_block_tensors(&self) -> Vec<Vec<Tensor<'_>>> {
         self.stages.iter().map(|s| s.kv.block_tensors()).collect()
+    }
+
+    /// Copies KV block `from` over block `to` for each pair, in every stage's pool and the MTP
+    /// head's own, once nothing queued runs any more. No block may be in two pairs. False
+    /// (nothing copied) where another process or rank holds part of the pools, or with a host tier.
+    pub fn copy_kv_blocks(&mut self, pairs: &[(u32, u32)]) -> Result<bool, ModelError> {
+        let tiered = self.kv_tiers.iter().any(Option::is_some);
+        if self.remote.is_some() || self.tp.is_some() || tiered {
+            return Ok(false);
+        }
+        self.quiesce()?;
+        for s in &mut self.stages {
+            s.kv.copy_blocks(&mut s.backend, pairs)?;
+        }
+        if let (Some(m), Some(last)) = (&self.mtp_kv, self.stages.last_mut()) {
+            m.copy_blocks(&mut last.backend, pairs)?;
+        }
+        for s in &mut self.stages {
+            s.backend.synchronize();
+        }
+        Ok(true)
     }
 
     /// Waits until no queued step, commit or deferred pass of any stage still runs: before
@@ -2501,6 +2541,15 @@ impl Executor {
     /// on all of a step's rows, whatever its logits rows.
     pub fn captures_hidden(&self) -> bool {
         !self.hidden.is_empty()
+    }
+
+    /// Whether a step's captures make every layer run on all its rows. Not a hyper-connection
+    /// model's captures for a draft model that leave the last layer out
+    /// ([`Model::set_draft_taps`]): that layer then runs on the output rows only.
+    pub fn captures_run_all_rows(&self) -> bool {
+        let last = self.model.hp.n_layer - 1;
+        self.captures_hidden()
+            && (self.model.draft_taps().is_empty() || self.model.draft_taps().contains(&last))
     }
 
     /// Hands a step's captured rows ([`StepOutput::hidden`]) back once read: the next step
@@ -3729,6 +3778,39 @@ impl Executor {
         self.pipeline_micro = tokens;
     }
 
+    /// Per stage, the least bytes a prompt graph's own compute buffer gets from now on (#1467): the
+    /// biggest micro-chunk's. A new graph takes over the oldest kept one's buffer; where it needed
+    /// more, the buffer was freed and allocated again, and the free waits for the graph the stage's
+    /// GPU is running: a prompt of a new length lost ~60 ms on two L40S. Drops the kept prompt
+    /// graphs, whose buffers have no such floor.
+    pub fn set_prompt_floor(&mut self, bytes: Vec<usize>) {
+        self.prompt_floor = bytes;
+        self.drop_mixed();
+    }
+
+    /// The next step, if it is one prompt chunk pipelined in rounds over this machine's stages,
+    /// may end early (#1467): once `count` passes `seen`, the first stage starts no further micro-chunk
+    /// and the ones under way finish, as if the chunk had ended there. [`Self::take_prompt_ran`]
+    /// then says how much of it ran. Only the next step reads it.
+    pub fn set_prompt_stop(
+        &mut self,
+        count: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        seen: u64,
+    ) {
+        self.prompt_stop = Some((count, seen));
+    }
+
+    /// Whether [`Self::set_prompt_stop`] can act: not in dataflow steps, which have no rounds.
+    pub fn prompt_steps_stop(&self) -> bool {
+        self.takes_prompt_cuts()
+    }
+
+    /// The tokens the last step ran of its prompt chunk when [`Self::set_prompt_stop`] ended it
+    /// early (no logits then); `None` when it ran whole.
+    pub fn take_prompt_ran(&mut self) -> Option<usize> {
+        self.prompt_ran.take()
+    }
+
     /// The next step's single prompt chunk is the engine's consecutive steps ending at `cuts`
     /// (offsets into the chunk): over several stages it runs as the micro-chunks those steps
     /// would ([`taper::cut_sizes`]), pipelined, where a step of each would wait for the one
@@ -4046,6 +4128,8 @@ impl Executor {
         let t_entry = std::time::Instant::now();
         self.step_laps = None;
         self.step_partial = false;
+        self.prompt_ran = None;
+        self.tails.clear();
         // Read by this step only (`prompt_ahead`).
         let prompt_next = self.prompt_next.take();
         let prompt_next_ids = std::mem::take(&mut self.prompt_next_ids);
@@ -4104,6 +4188,14 @@ impl Executor {
         // since it planned, the step runs in rounds so the copies still happen.
         let cut_copies = self.cut_copies(&micros);
         self.annotate_captures(&micros, &mut shapes);
+        // Where it may end early ([`Self::set_prompt_stop`]): one prompt chunk that asks for no
+        // rows of its middle, no states saved inside it, every stage here.
+        let stop = self.prompt_stop.take().filter(|_| {
+            matches!(groups, [g] if matches!(&g.seqs[..], [s] if s.logits.last_only()))
+                && self.captures.is_empty()
+                && cut_copies.is_empty()
+                && self.remote.is_none()
+        });
         // The engine's fold (`set_prompt_fold`): a lone prompt chunk in one graph only.
         let fold = std::mem::take(&mut self.prompt_fold);
         if let [shape] = &mut shapes[..]
@@ -4197,8 +4289,24 @@ impl Executor {
             self.step_dataflow(flow, sinks)?;
             n_rounds = 0;
         }
+        // The micro-chunks to run: all of them, unless the step ends early.
+        let mut run = n_micro;
+        let stopped = || {
+            (stop.as_ref()).is_some_and(|(count, seen)| {
+                count.load(std::sync::atomic::Ordering::Acquire) > *seen
+            })
+        };
         for round in 0..n_rounds {
-            let active = round_active(round, n_stages, n_micro);
+            if round >= n_rounds {
+                break;
+            }
+            // Not once the first stage's next inputs are filled: the fill advanced the slot's
+            // token history (`Model::fill_ple`), so that micro-chunk has to run.
+            if round > 0 && round < run && early[0] == Early::No && stopped() {
+                run = round;
+            }
+            n_rounds = run + n_stages - 1;
+            let active = round_active(round, n_stages, run);
             // Rounds after the first: some of the step ran (`step_partial`).
             self.step_partial = round > 0;
             // Round 0 ran it beside its stage (below); the last stage's layers need it first.
@@ -4335,8 +4443,8 @@ impl Executor {
                     launchers.push((s, unsafe { backend.launcher(kept)? }));
                 }
                 t_launch = t0.elapsed();
-                let next = if round + 1 < n_rounds {
-                    round_active(round + 1, n_stages, n_micro)
+                let mut next = if round + 1 < n_rounds {
+                    round_active(round + 1, n_stages, run)
                 } else {
                     Vec::new()
                 };
@@ -4363,6 +4471,11 @@ impl Executor {
                     drop(tx);
                     // Before any stage is done (a round of a prompt runs for hundreds of ms).
                     self.gather_ahead(&next, &micros);
+                    for &(s, k) in active.iter().rev() {
+                        if k + 1 < run {
+                            self.build_round_ahead(s, &shapes[k], &shapes[k + 1]);
+                        }
+                    }
                     let mut first_err = None;
                     for (s, r, at) in rx.iter() {
                         done_at[s] = Some(at);
@@ -4390,6 +4503,11 @@ impl Executor {
                         finished[s] = true;
                         output_ms += t.elapsed().as_secs_f64() * 1e3;
                         let t = std::time::Instant::now();
+                        // The step ends early: before the first stage's next inputs are filled.
+                        if round + 1 < run && early[0] == Early::No && stopped() {
+                            run = round + 1;
+                            next.retain(|&(_, k)| k < run);
+                        }
                         let progress = EarlyProgress {
                             next: &next,
                             ran: &ran,
@@ -4537,7 +4655,7 @@ impl Executor {
                     }
                 }
                 if round + 1 < n_rounds {
-                    self.gather_ahead(&round_active(round + 1, n_stages, n_micro), &micros);
+                    self.gather_ahead(&round_active(round + 1, n_stages, run), &micros);
                 }
                 t_launch = t0.elapsed();
                 for &(s, k) in &active {
@@ -4631,6 +4749,12 @@ impl Executor {
             tail_output_ms += output_ms;
         }
         let tail_at = launched_at.map(|t| (t, std::time::Instant::now()));
+        if run < n_micro {
+            self.prompt_ran = Some(shapes[..run].iter().flatten().map(|g| g.tokens()).sum());
+            hidden.truncate(run);
+            deferred.cut(run, &mut hidden);
+            tracing::debug!(run, of = n_micro, "a prompt step ended early for a request");
+        }
         deferred.join(None, &mut hidden);
         // Captured layers in the order asked for, the micro-chunks' rows one after another.
         out.hidden = self
@@ -4692,6 +4816,7 @@ impl Executor {
                 }
             }
         }
+        self.run_tails(&mut out);
         Ok(out)
     }
 
@@ -4998,6 +5123,10 @@ impl Executor {
             .flatten()
             .unwrap_or_else(|| stage.backend.buffer_type());
         let roomy = headroom::roomy(stage.backend.device().kind(), decode);
+        let floor = match self.prompt_floor.get(s) {
+            Some(&f) if !decode && !verify_kept::is_verify(shape) && !self.exact_steps => f,
+            _ => 0,
+        };
         let shared = meta.then(|| {
             stage.shared[usize::from(!decode)]
                 .get_or_insert_with(|| {
@@ -5051,7 +5180,9 @@ impl Executor {
                         Some(a)
                     })
                     // Long prompts' graphs grow a little with every chunk: headroom.
-                    .unwrap_or_else(|| headroom::step_allocator(buft, padded, roomy, passes)),
+                    .unwrap_or_else(|| {
+                        headroom::step_allocator(buft, padded, roomy, passes, floor)
+                    }),
             ),
         };
         let mut allocator = allocator;
@@ -5110,7 +5241,8 @@ impl Executor {
                                 "out of memory for a step's compute buffer: the lent slots' \
                                  VRAM released, allocating again"
                             );
-                            allocator = Some(headroom::step_allocator(buft, padded, roomy, passes));
+                            allocator =
+                                Some(headroom::step_allocator(buft, padded, roomy, passes, floor));
                             continue;
                         }
                         // The graphs a restore hands its thread may still hold the memory.
@@ -5124,7 +5256,8 @@ impl Executor {
                                 "out of memory for a step's compute buffer: waited for the \
                                  restore to free the prompt's graphs, allocating again"
                             );
-                            allocator = Some(headroom::step_allocator(buft, padded, roomy, passes));
+                            allocator =
+                                Some(headroom::step_allocator(buft, padded, roomy, passes, floor));
                             continue;
                         }
                         Err(GgmlError::Alloc { bytes, .. }) => {
@@ -5151,7 +5284,7 @@ impl Executor {
                                         a
                                     } else {
                                         drop(a);
-                                        headroom::step_allocator(buft, padded, roomy, passes)
+                                        headroom::step_allocator(buft, padded, roomy, passes, floor)
                                     };
                                     tracing::debug!(
                                         stage = s,
@@ -5178,8 +5311,9 @@ impl Executor {
                                 stage.decode.clear();
                                 stage.mixed.clear();
                                 retry = false;
-                                allocator =
-                                    Some(headroom::step_allocator(buft, padded, roomy, passes));
+                                allocator = Some(headroom::step_allocator(
+                                    buft, padded, roomy, passes, floor,
+                                ));
                                 continue;
                             }
                             // `--auto-recover-memory` (#1397): a step whose largest prompt
@@ -5244,8 +5378,9 @@ impl Executor {
                                      shared buffers dropped, built in a buffer of its own"
                                 );
                                 lane = None;
-                                allocator =
-                                    Some(headroom::step_allocator(buft, padded, roomy, passes));
+                                allocator = Some(headroom::step_allocator(
+                                    buft, padded, roomy, passes, floor,
+                                ));
                                 continue;
                             }
                             Err(e) => return Err(e.into()),
@@ -5522,9 +5657,19 @@ impl Executor {
         {
             r.push_rows(read_rows(bounce, bounce_small, spare, backend, t));
         }
+        // The head's input of a long scored tail ([`tail_head`]). Not through the round's bounce
+        // buffers: a deferred copy may still read them.
+        let unread = matches!(self.tail_use, TailUse::Unread);
+        let head_in = inputs.head_in.filter(|_| !unread).map(|t| {
+            match bounce_for(bounce_small, backend, t.nbytes().max(BOUNCE_MIN_BYTES)) {
+                Some(via) => t.to_f32_via(via),
+                None => t.to_f32(),
+            }
+        });
         if s + 1 == n_stages {
             // The micro-chunks' rows one after another (a prompt's earlier micro-chunks have
             // none).
+            let first_row = out.rows.len();
             match shape.first().map_or(0, |g| g.head_half) {
                 0 => out.argmax.extend(o.argmax),
                 // A split head's graph returns its share's candidates in the argmaxes' place
@@ -5533,19 +5678,53 @@ impl Executor {
                 half => {
                     let off = super::head_split::range(n_vocab, half).0 as u32;
                     let arch = &self.model.hp.arch;
-                    let (cols, vals) = arch
-                        .head_share_best(&o.argmax, o.rows.len())
-                        .unwrap_or_else(|| {
-                            crate::model::cluster_select::join_best(&o.argmax, o.rows.len())
-                        });
-                    out.argmax.extend(
-                        cols.into_iter()
-                            .map(|c| if c == u32::MAX { c } else { c + off }),
-                    );
+                    let own = arch.head_share_best(&o.argmax, o.rows.len());
+                    let slices = own.is_none();
+                    let (cols, vals) = own.unwrap_or_else(|| {
+                        crate::model::cluster_select::join_best(&o.argmax, o.rows.len())
+                    });
+                    let mut cols: Vec<u32> = (cols.into_iter())
+                        .map(|c| if c == u32::MAX { c } else { c + off })
+                        .collect();
+                    let mut vals = vals;
+                    // Rows below `min_tokens` whose candidate is a stop token pick again.
+                    if let Some(logits) = inputs.logits {
+                        let width = logits.ne()[0] as usize;
+                        for (r, masked) in super::head_split::masked_rows(group).iter().enumerate()
+                        {
+                            if *masked && self.stop_tokens.contains(&cols[r]) {
+                                if slices {
+                                    // Only the slices a stop token won are read back: a
+                                    // share of rare tokens has one in nearly every row (#1456).
+                                    let per = o.argmax.len() / o.rows.len();
+                                    let stop: Vec<usize> = (self.stop_tokens.iter())
+                                        .filter_map(|&s| Some(s.checked_sub(off)? as usize))
+                                        .collect();
+                                    let (c, v) = crate::model::cluster_select::join_best_without(
+                                        &o.argmax[r * per..(r + 1) * per],
+                                        width,
+                                        &stop,
+                                        |first, n| logits.f32_range(r * width + first, n),
+                                    );
+                                    let c = if c == u32::MAX { c } else { c + off };
+                                    (cols[r], vals[r]) = (c, v);
+                                    continue;
+                                }
+                                let row = logits.f32_range(r * width, width);
+                                (cols[r], vals[r]) =
+                                    super::head_split::repick(row, off, &self.stop_tokens);
+                            }
+                        }
+                    }
+                    out.argmax.extend(cols);
                     self.head_vals.extend(vals);
                 }
             }
             out.rows.extend(o.rows);
+            if let Some(x) = head_in {
+                self.tails
+                    .push(tail_head::leave_room(shape, first_row, x, out));
+            }
         }
     }
 
@@ -5567,6 +5746,12 @@ impl Executor {
         if self.model.experts().is_some_and(|r| r.is_lent()) {
             return Ok(true);
         }
+        let lean = self.model.experts().is_some_and(|r| r.lean_lend());
+        self.tp_mirror_experts(crate::node::ExpertsOp::Lend {
+            tokens: tokens as u64,
+            longest: longest as u64,
+            lean,
+        });
         self.keep_spares();
         self.drop_mixed();
         // The shared prompt buffers too (#836): the lend wants their memory. Graphs kept after
@@ -5582,13 +5767,62 @@ impl Executor {
         // stage, not one per shape kept.
         self.mixed_kept = LENT_MIXED_KEPT;
         self.cache_lent = true;
-        self.model
-            .experts_mut()
-            .expect("checked above")
-            .lend_for(tokens, longest)
-            .map_err(|e| ModelError::Ggml(GgmlError::External(format!("expert cache: {e}"))))?;
+        let lent = (self.model.experts_mut().expect("checked above")).lend_for(tokens, longest);
+        if let Err(e) = lent {
+            // The other ranks lent theirs. The caller's restore tells them nothing where this
+            // rank's cache is not lent.
+            self.tp_mirror_experts(crate::node::ExpertsOp::Restore);
+            let e = format!("expert cache: {e}");
+            return Err(ModelError::Ggml(GgmlError::External(e)));
+        }
+        // Whole experts (#1465): both ranks' steps compute them, or neither's. The other rank is
+        // asked only once this one can, and if it cannot, this one does not either. An error is
+        // the lend's: the engine takes it back on both, and prompts run without staging.
+        if self.tp.is_some() && self.model.experts().is_some_and(|r| r.whole_lend()) {
+            self.whole_experts_agreed()?;
+            if let Err(e) = self.tp_whole_agreed() {
+                (self.model.experts_mut().expect("checked above")).whole_refused();
+                return Err(e);
+            }
+        }
         self.alloc_spares();
         Ok(true)
+    }
+
+    /// Both ranks' expert caches are lent for whole experts: this rank's steps compute them until
+    /// the restore ([`ExpertResidency::whole_agreed`]).
+    ///
+    /// [`ExpertResidency::whole_agreed`]: crate::residency::experts::ExpertResidency::whole_agreed
+    pub fn whole_experts_agreed(&mut self) -> Result<(), ModelError> {
+        let r = self.model.experts_mut().ok_or("no expert cache".into());
+        r.and_then(|r| r.whole_agreed())
+            .map_err(|e: String| ModelError::Ggml(GgmlError::External(e)))
+    }
+
+    /// Where this rank's halves of the routed experts are, for the other rank of the pair on CUDA
+    /// device `peer` (`--tp-prefill experts`, [`crate::residency::whole`]).
+    pub fn half_stacks(&self, peer: usize) -> Result<crate::residency::whole::HalfStacks, String> {
+        self.model.half_stacks(peer)
+    }
+
+    /// Prompt steps compute whole experts, half of them on this rank ([`Model::set_whole_experts`]):
+    /// on a GPU in the prompts that borrow the expert cache, on the CPU in steps of at least
+    /// `min_tokens` tokens.
+    pub fn set_whole_experts(
+        &mut self,
+        rank: usize,
+        peer: crate::residency::whole::HalfStacks,
+        min_tokens: usize,
+    ) -> Result<(), String> {
+        let gpu = self.last().backend.device().kind() != crate::ggml::DeviceKind::Cpu;
+        if gpu && !self.model.experts().is_some_and(|r| r.can_lend()) {
+            return Err(
+                "whole experts in prompts need an expert cache that prompts borrow \
+                        (--experts cache)"
+                    .into(),
+            );
+        }
+        self.model.set_whole_experts(rank, peer, min_tokens)
     }
 
     /// Makes the next [`Self::lend_experts`] lean ([`ExpertResidency::set_lean_lend`], #1369):
@@ -5630,6 +5864,7 @@ impl Executor {
         if !self.model.experts().is_some_and(|r| r.lean_left()) {
             return Ok(0);
         }
+        self.tp_mirror_experts(crate::node::ExpertsOp::LendRest);
         self.wait_commit();
         self.flush_deferred()?;
         self.model
@@ -5650,6 +5885,7 @@ impl Executor {
         if self.model.experts().is_none_or(|r| r.short_lend() == on) {
             return Ok(());
         }
+        self.tp_mirror_experts(crate::node::ExpertsOp::ShortLend(on));
         self.wait_commit();
         self.flush_deferred()?;
         self.drop_mixed();
@@ -5768,6 +6004,7 @@ impl Executor {
         if !self.model.experts().is_some_and(|r| r.is_lent()) {
             return Ok(());
         }
+        self.tp_mirror_experts(crate::node::ExpertsOp::Restore);
         let t = std::time::Instant::now();
         // Decode graphs big enough to have staged in this lend read its staging, which the
         // restore releases ([`lend_decode`]): built again on their next step.
@@ -5824,6 +6061,7 @@ impl Executor {
         if !self.model.experts().is_some_and(|r| r.refill_at_admit()) {
             return Ok(());
         }
+        self.tp_mirror_experts(crate::node::ExpertsOp::StepUnlent);
         self.wait_commit();
         self.flush_deferred()?;
         match self.model.experts_mut() {
@@ -5862,6 +6100,7 @@ impl Executor {
     /// Refills the expert slots [`Self::restore_experts_leaving`] left without VRAM, while the
     /// cache is not lent (the steps' graphs stay: they look experts up in the tables).
     pub fn refill_experts(&mut self) -> Result<(), ModelError> {
+        self.tp_mirror_experts(crate::node::ExpertsOp::Refill);
         self.wait_commit();
         self.flush_deferred()?;
         match self.model.experts_mut() {

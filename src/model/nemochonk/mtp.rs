@@ -138,7 +138,9 @@ impl Model {
                 },
             ));
         }
-        let residual = ctx.add(x, self.nemochonk_attention(&pass, il, cur, false)?);
+        let attn = self.nemochonk_attention(&pass, il, cur, false)?;
+        // Under `--tp`: each rank's part of the attention, then of the experts, summed.
+        let residual = ctx.add(x, self.tp_sum(ctx, attn));
         // The take-in rows only had to write their K/V (the attention above did): the FFN and
         // the head run on the output rows alone. Every op from here is per token.
         let (residual, x, n) = match inputs.out_rows {
@@ -147,7 +149,8 @@ impl Model {
         };
         let shared_in = normed(residual, "ffn_norm.weight")?;
         let routed = normed(x, "ffn_pre_exp_norm.weight")?;
-        let ffn = self.nemochonk_moe(&pass, il, shared_in, routed, n)?;
+        let sum = self.tp_sum(ctx, self.nemochonk_routed(&pass, il, routed, n)?);
+        let ffn = self.nemochonk_moe_out(&pass, il, shared_in, sum, n)?;
         let cur = normed(ctx.add(residual, ffn), "nextn.shared_head_norm.weight")?;
 
         let mut graph = pass.graph.into_inner();

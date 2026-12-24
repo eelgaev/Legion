@@ -70,6 +70,9 @@ sm_80+ and traps elsewhere.
 `cvec.cu` (control vectors, `src/model/core/cvec.rs`, #1435) is plain SIMT code for every target,
 kernels only, launched from Rust.
 
+`whole_experts.cu` (`--tp-prefill experts`, `src/model/core/whole_experts.rs`, #1465) is plain SIMT
+code for every target, kernels only, launched from Rust; it includes ggml-cuda's `dequantize.cuh`.
+
 `mmq_few.cu` (`--expert-mmq-few`, `src/model/core/mmq_few.rs`, #1414) is a port of llama.cpp's
 few-row MMQ for MUL_MAT_ID (ggml-org/llama.cpp#31533, #32065, #34768; MIT): MXFP4, Q8_0 and Q4_K
 experts at 2-24 tokens on `cp.async` and int8 `mma.sync.m16n8k32`, compiled for sm_80+ (older

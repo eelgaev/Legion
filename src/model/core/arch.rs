@@ -163,9 +163,21 @@ pub trait Arch: Debug + Send + Sync + Any {
     }
 
     /// Whether the layers hand each sub-layer's output to [`Pass::sublayer_out`] before writing
-    /// it to the residual stream: control vectors ([`super::cvec`]) work.
+    /// it to the residual stream, summed over the ranks under tensor parallelism: control vectors
+    /// ([`super::cvec`]) work, and with `--tp` on one executor per rank nothing else is needed.
     fn control_vectors(&self) -> bool {
         false
+    }
+
+    /// The matrices (`<name>` of `blk.<il>.<name>.weight`) whose products sum to what layer
+    /// `il`'s sub-layers write, with nothing but the sum after them: what
+    /// `--control-vector-override` changes ([`super::cvec::weights`]). Or why it cannot.
+    fn residual_writers(
+        &self,
+        _hp: &Hparams,
+        _il: usize,
+    ) -> Result<Vec<&'static str>, &'static str> {
+        Err("its matrices that write to the residual stream are not listed yet")
     }
 
     // Inputs and state.
