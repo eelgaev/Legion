@@ -1098,7 +1098,11 @@ fn handle(
             // A DFlash prompt step: the rows from rank 0's first one read back on, the ones
             // this rank's share of the drafter takes in (#1133); a 16K step of a 32K prompt
             // read 1.7 GB back here (five captured layers), its last 4,096 rows or none now.
-            let rows_from = rows_from as usize;
+            let mut rows_from = rows_from as usize;
+            // Rank 0's drafter alone reads its own rows: nobody asks for this rank's (#1467).
+            if draft_dev && drafter.is_none() {
+                rows_from = usize::MAX;
+            }
             exec.set_hidden_from(rows_from);
             rows.from = rows_from;
             let out = exec.step(&groups).map_err(|e| e.to_string())?;

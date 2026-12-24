@@ -6427,7 +6427,10 @@ impl LmEngine {
             .mtp_window
             .unwrap_or_else(|| default_mtp_window(model.hp.arch.name(), mtp, integrated));
         // Before the executor reads them.
-        if let Some((m, v)) = default_kept_graphs(model.hp.arch.name(), mtp) {
+        // On a pair DFlash's verify steps too: its depth moves from round to round, and three
+        // shared slots rebuilt the step's graph on both GPUs each time (#1467).
+        let pair_dflash = cfg.tp_pair.is_some() && cfg.spec.kind == crate::spec::SpecKind::Dflash;
+        if let Some((m, v)) = default_kept_graphs(model.hp.arch.name(), mtp || pair_dflash) {
             if cfg.switches.mtp_kept_graphs.is_none() {
                 crate::model::core::set_mtp_kept_graphs(m);
             }
