@@ -142,15 +142,15 @@ fn lo_act_is_scaled_silu() {
     assert!((v - 2.0 / (1.0 + (-2.0f32).exp())).abs() < 1e-6);
 }
 
-/// The tensor-core kernels take Flash-Next's and Qwen4-35B-A3B's mixers at 1-16 tokens, and their node
+/// The tensor-core kernels take Flash-Next's and Qwen4-35B-A3B's mixers at 1-32 tokens, and their node
 /// holds the down kernel's column pieces for whole tiles of 8 tokens.
 #[test]
 fn mma_shapes_and_tail() {
     for (k, rank) in [(10_240i64, 320i64), (8192, 256)] {
-        for n in 1..=20 {
+        for n in 1..=36 {
             assert_eq!(
                 mma_shape(k, rank, n),
-                (1..=16).contains(&n),
+                (1..=32).contains(&n),
                 "{k} x {rank}, {n}"
             );
         }
@@ -163,8 +163,44 @@ fn mma_shapes_and_tail() {
             tail_values(k, rank, 9, true),
             rank * 9 + k / 1024 * 16 * rank
         );
+        assert_eq!(
+            tail_values(k, rank, 28, true),
+            rank * 28 + k / 1024 * 32 * rank
+        );
     }
     assert!(!mma_shape(10_240 + 512, 320, 7), "columns");
     assert!(!mma_shape(10_240, 328, 7), "rank");
     assert!(!mma_shape(10_240, 576, 7), "rank too wide");
+}
+
+/// `--hc-fp8-mma` alone ends at 16 tokens as before; a higher `--hc-fp8-mma-max` adds the steps up to
+/// it, and without `--hc-fp8-mma` none run there.
+#[test]
+fn mma_range() {
+    let takes = |from, to| -> Vec<i64> { (1..=40).filter(|&n| in_range(from, to, n)).collect() };
+    assert_eq!(takes(3, MMA_TOKENS), (3..=16).collect::<Vec<_>>());
+    assert_eq!(takes(3, MMA_MAX_TOKENS), (3..=32).collect::<Vec<_>>());
+    assert!(takes(0, MMA_MAX_TOKENS).is_empty());
+}
+
+/// On a GPU, the tensor-core kernels agree with the F32 ones at every tile count, whole and partial
+/// tiles, to the BF16 rounding of the activations.
+#[test]
+#[ignore = "needs a GPU (compute capability 8.0+)"]
+fn mma_agrees_with_the_f32_kernels() {
+    if !mma_supported() {
+        eprintln!("skipped: this build has no code for the GPU's BF16 tensor cores");
+        return;
+    }
+    let dev = crate::ggml::gpu_device().expect("a CUDA device");
+    let mut gpu = dev.init().expect("the GPU's backend");
+    let tokens = [1, 7, 8, 9, 16, 17, 23, 24, 25, 28, 31, 32];
+    for (e, rank) in [(2560, 320), (2048, 256)] {
+        let rows = bench::run(&mut gpu, e, rank, &tokens, 2, 1).unwrap();
+        let mma: Vec<_> = rows.iter().filter(|r| r.kernel == "mma").collect();
+        assert_eq!(mma.len(), tokens.len());
+        for r in mma {
+            assert!(r.err < 0.05, "{e} x {rank}, {} tokens: {}", r.tokens, r.err);
+        }
+    }
 }

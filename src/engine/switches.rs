@@ -50,6 +50,8 @@ pub struct Switches {
     /// `--hc-fp8`'s mixers of this many to 16 tokens on the tensor cores ([`crate::model::qwen4::hc_fp8::set_mma`];
     /// off by default).
     pub hc_fp8_mma: Option<i64>,
+    /// The most tokens of a step those take ([`crate::model::qwen4::hc_fp8::set_mma_max`]; 16 by default).
+    pub hc_fp8_mma_max: Option<i64>,
     /// Gated DeltaNet verify and commit steps' delta rule as Legion's op
     /// ([`crate::model::core::set_gdn`]).
     pub gdn: Option<bool>,
@@ -789,6 +791,9 @@ impl Switches {
         );
         if let Some(from) = self.hc_fp8_mma {
             qwen4::hc_fp8::set_mma(from);
+        }
+        if let Some(to) = self.hc_fp8_mma_max {
+            qwen4::hc_fp8::set_mma_max(to);
         }
         set(self.gdn, core::set_gdn);
         set(self.gdn_decode, core::set_gdn_decode);

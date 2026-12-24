@@ -1,8 +1,8 @@
 //! `legion hc-fp8-bench` (#1467): the mixer after its norm on its FP8 copies, by kernel, on one GPU: the
-//! F32 kernels (steps over [`super::MAX_TOKENS`] tokens as two nodes) and the tensor-core ones, each
+//! F32 kernels (steps over [`super::MAX_TOKENS`] tokens as several nodes) and the tensor-core ones, each
 //! mixer with weights of its own, so that none is in L2 when its turn comes.
 
-use super::{HC, MAX_TOKENS, mix_on, mma_shape, mma_supported};
+use super::{HC, MAX_TOKENS, MMA_MAX_TOKENS, mix_on, mma_shape, mma_supported};
 use crate::ggml::{Backend, ComputeAllocator, Context, types};
 
 /// One kernel pair at one step size.
@@ -38,7 +38,7 @@ fn codes(rng: &mut Rng, n: usize) -> Vec<u8> {
 }
 
 /// Times both kernel pairs for mixers of `HC` streams of `e` values and a gate of rank `rank`, `copies`
-/// of them a graph, at each of `tokens` (1-16).
+/// of them a graph, at each of `tokens` (1 to [`MMA_MAX_TOKENS`]).
 pub fn run(
     gpu: &mut Backend,
     e: usize,
@@ -50,8 +50,12 @@ pub fn run(
     let hc = HC as usize;
     let k = hc * e;
     let shapes_ok = e.is_multiple_of(16) && rank.is_multiple_of(64) && (64..=512).contains(&rank);
-    if !shapes_ok || tokens.iter().any(|n| !(1..=16).contains(n)) {
-        return Err("widths a multiple of 16, ranks of 64-512 in 64s, 1-16 tokens".into());
+    if !shapes_ok
+        || tokens
+            .iter()
+            .any(|n| !(1..=MMA_MAX_TOKENS as usize).contains(n))
+    {
+        return Err("widths a multiple of 16, ranks of 64-512 in 64s, 1-32 tokens".into());
     }
     let err = |e: &dyn std::fmt::Display| e.to_string();
     let weights = Context::new(4 * copies, 0);
@@ -93,9 +97,9 @@ pub fn run(
             .collect();
         let mut reference: Vec<f32> = Vec::new();
         for (name, mma) in kernels {
-            let ctx = Context::new(16 * copies + 8, 16 * copies + 8);
+            let ctx = Context::new(32 * copies + 8, 32 * copies + 8);
             let x = ctx.new_tensor(types::F32, &[k as i64, n as i64]).as_input();
-            let mut graph = ctx.new_graph(16 * copies + 8);
+            let mut graph = ctx.new_graph(32 * copies + 8);
             // Per mixer its outputs, tokens in order.
             let mut outs = Vec::new();
             for &(down, up) in &w {

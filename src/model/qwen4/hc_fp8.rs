@@ -19,9 +19,10 @@
 //! verify; with `--dense-fp8-prompt` prompt steps of up to [`MAX_TOKENS`] tokens too). The CPU
 //! implementation is the reference (plain F32 sums).
 //!
-//! `--hc-fp8-mma` (#1467, [`set_mma`]): steps from a given size to [`MMA_MAX_TOKENS`] tokens run
-//! both matrices on the tensor cores instead (compute capability 8.0+), so steps of 9-16 tokens
-//! read the FP8 copies too. The normed streams and the low-rank gate are rounded to BF16 there, and
+//! `--hc-fp8-mma` (#1467, [`set_mma`]): steps from a given size to [`MMA_TOKENS`] tokens
+//! (`--hc-fp8-mma-max`, #1456: up to [`MMA_MAX_TOKENS`]) run both matrices on the tensor cores
+//! instead (compute capability 8.0+), so steps of more than [`MAX_TOKENS`] tokens read the FP8
+//! copies too. The normed streams and the low-rank gate are rounded to BF16 there, and
 //! the sums round in another order: opt-in, output-moving.
 
 #[cfg(feature = "cuda")]
@@ -45,7 +46,10 @@ static HC_FP8_MIX: ExternalOp = ExternalOp {
 pub const MAX_TOKENS: i64 = 8;
 
 /// Most tokens of a step the tensor-core kernels take (`MMA_MAX_TOK` of `src/cuda/hc_fp8.cu`).
-pub const MMA_MAX_TOKENS: i64 = 16;
+pub const MMA_MAX_TOKENS: i64 = 32;
+
+/// Most tokens of a step that takes them unless [`set_mma_max`] says otherwise.
+pub const MMA_TOKENS: i64 = 16;
 
 /// Columns a down CTA of the tensor-core kernels takes (`DM_K` there): the streams' width is a
 /// multiple of it, and each such piece's sums are kept in the node's tail until they are added.
@@ -58,10 +62,25 @@ const MMA_MAX_RANK: i64 = 512;
 /// ([`set_mma`]).
 static MMA_FROM: AtomicI64 = AtomicI64::new(0);
 
-/// Runs the mixers of steps of `from` to [`MMA_MAX_TOKENS`] tokens on the tensor cores in graphs built
-/// from now on (`legion serve --hc-fp8-mma`, #1467); 0, the default: none.
+/// Most tokens of a step that takes them in graphs built from now on ([`set_mma_max`]).
+static MMA_TO: AtomicI64 = AtomicI64::new(MMA_TOKENS);
+
+/// Runs the mixers of steps of `from` tokens or more, up to [`set_mma_max`]'s, on the tensor cores in
+/// graphs built from now on (`legion serve --hc-fp8-mma`, #1467); 0, the default: none.
 pub fn set_mma(from: i64) {
     MMA_FROM.store(from, Ordering::Relaxed);
+}
+
+/// The most tokens of a step [`set_mma`] takes in graphs built from now on (`legion serve
+/// --hc-fp8-mma-max`, #1456), at most [`MMA_MAX_TOKENS`]; [`MMA_TOKENS`] by default. Four users'
+/// verify steps have 24-32 rows, whose mixers ggml otherwise runs from the BF16 matrices.
+pub fn set_mma_max(to: i64) {
+    MMA_TO.store(to.min(MMA_MAX_TOKENS), Ordering::Relaxed);
+}
+
+/// Whether a step of `n` tokens is one of those `from` (0: none) to `to` allow.
+fn in_range(from: i64, to: i64, n: i64) -> bool {
+    from > 0 && (from..=to).contains(&n)
 }
 
 /// Whether the tensor-core kernels take streams of `k` values, a gate of rank `rank` and `n` tokens.
@@ -173,8 +192,11 @@ fn shape_fits(
 
 /// Whether [`mix`] runs on the tensor-core kernels ([`set_mma`]).
 fn takes_mma(k: i64, rank: i64, n: i64) -> bool {
-    let from = MMA_FROM.load(Ordering::Relaxed);
-    from > 0 && n >= from && mma_shape(k, rank, n) && mma_supported()
+    let (from, to) = (
+        MMA_FROM.load(Ordering::Relaxed),
+        MMA_TO.load(Ordering::Relaxed),
+    );
+    in_range(from, to, n) && mma_shape(k, rank, n) && mma_supported()
 }
 
 /// The mixed block input `scale · Σ_c xn_c · sigmoid(up · silu(down · xn / hc))` (`[e, n]` F32)

@@ -170,6 +170,7 @@ pub const CHANGES_OUTPUT: &[(&str, &[&str])] = &[
     ("shexp-side", &[]),
     ("fp8-all", &[]),
     ("hc-fp8-mma", &[]),
+    ("hc-fp8-mma-max", &["16"]),
 ];
 
 /// Switches, numbers and choices: nothing private fits in them, and the value is checked too.
@@ -403,6 +404,7 @@ pub const PLAIN: &[&str] = &[
     "no-gdn-pipe",
     "ada-prompt-kernels",
     "hc-fp8-mma",
+    "hc-fp8-mma-max",
     "verify-shared-buffer",
     "verify-warmup",
     "nvfp4-ada-prefetch",

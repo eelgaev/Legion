@@ -283,7 +283,7 @@ void launch(const legion_hc_fp8 & p, cudaStream_t st) {
 }
 
 // The tensor-core pair's shapes; src/model/qwen4/hc_fp8.rs holds the same.
-constexpr int MMA_MAX_TOK  = 16;
+constexpr int MMA_MAX_TOK  = 32;
 constexpr int DM_K         = 1024;  // columns a down CTA takes
 constexpr int DM_WARPS     = 16;    // 64 columns each
 constexpr int DM_THREADS   = 32 * DM_WARPS;
@@ -557,7 +557,13 @@ extern "C" int legion_hc_fp8_mix_launch(const legion_hc_fp8 * p, void * stream) 
             p->rank % 64 != 0 || p->rank > UM_MAX_RANK || p->n < 1 || p->n > MMA_MAX_TOK) {
             return (int) cudaErrorInvalidValue;
         }
-        return p->n <= 8 ? launch_mma<1>(*p, (cudaStream_t) stream) : launch_mma<2>(*p, (cudaStream_t) stream);
+        const auto st = (cudaStream_t) stream;
+        switch ((p->n + 7) / 8) {
+            case 1: return launch_mma<1>(*p, st);
+            case 2: return launch_mma<2>(*p, st);
+            case 3: return launch_mma<3>(*p, st);
+            default: return launch_mma<4>(*p, st);
+        }
     }
     if (p->k < 16 || p->k % 16 != 0 || p->k != HC * p->e || p->rank < 8 || p->rank % 8 != 0 ||
         p->rank > UP_IT * 256 || p->rank % DOWN_ROWS != 0 || p->n < 1 || p->n > MAX_TOK) {

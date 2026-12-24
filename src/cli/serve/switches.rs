@@ -132,6 +132,12 @@ pub(in crate::cli) struct SwitchArgs {
         value_parser = clap::value_parser!(u8).range(1..=16)
     )]
     hc_fp8_mma: Option<u8>,
+    /// With --hc-fp8-mma: steps of up to TOKENS tokens take those kernels (16-32, default 16). A
+    /// verify step of 4 users has 24-32 rows; past the limit its mixers read the BF16 matrices.
+    /// Greedy text can differ, as with --hc-fp8-mma.
+    #[arg(long, help_heading = HEADING, value_name = "TOKENS",
+          value_parser = clap::value_parser!(u8).range(16..=32))]
+    hc_fp8_mma_max: Option<u8>,
     /// CUDA, gated DeltaNet layers in MTP verify and commit steps: ggml's gated_delta_net
     /// instead of Legion's op (the default: the same bits; the verify step skips the final
     /// states it never reads, the commit writes them in place instead of computing the rows and
@@ -2066,6 +2072,7 @@ impl SwitchArgs {
             ada_prompt: self.ada_prompt_kernels.then_some(true),
             nvfp4_ada_prefetch: self.nvfp4_ada_prefetch.then_some(true),
             hc_fp8_mma: self.hc_fp8_mma.map(i64::from),
+            hc_fp8_mma_max: self.hc_fp8_mma_max.map(i64::from),
             gdn: self.gdn_ggml.then_some(false),
             gdn_decode: self.gdn_decode_ggml.then_some(false),
             gdn_replay_staged: self.gdn_replay_smem.then_some(true),

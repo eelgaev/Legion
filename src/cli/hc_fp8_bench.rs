@@ -8,8 +8,8 @@ use legion::model::qwen4::hc_fp8::bench;
 
 #[derive(Args)]
 pub struct HcFp8BenchArgs {
-    /// Tokens per step, comma separated (1-16; past 8 the F32 kernels run twice).
-    #[arg(long, value_delimiter = ',', default_values_t = [1usize, 2, 3, 4, 5, 7, 8, 12, 16])]
+    /// Tokens per step, comma separated (1-32; past 8 the F32 kernels run once per 8).
+    #[arg(long, value_delimiter = ',', default_values_t = [1usize, 2, 3, 4, 5, 7, 8, 12, 16, 24, 28, 32])]
     tokens: Vec<usize>,
     /// The model's width (Qwen3.8-Flash-Next's 2560; Qwen4-35B-A3B: 2048).
     #[arg(long, default_value_t = 2560)]
