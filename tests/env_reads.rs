@@ -43,7 +43,8 @@ const INDIRECT: &[&str] = &[
     "src/model/inkling2/tests.rs",
 ];
 
-/// The inputs of ignored tests (a model's path): any `tests.rs` may read them.
+/// The inputs of ignored tests (a model's path): any `tests.rs` may read one with a row in
+/// docs/debug-env.md, its own or a `LEGION_TEST_X_*` one.
 const TEST_PREFIX: &str = "LEGION_TEST_";
 
 /// The calls that read the environment, in Rust and in the CUDA/C sources.
@@ -94,8 +95,25 @@ fn reads(text: &str) -> Vec<Option<String>> {
     found
 }
 
-/// The `LEGION_DEBUG_*` names of `doc`'s table rows: those spelled in a row's first cell.
-fn debug_rows(doc: &str) -> Vec<String> {
+/// The names of `text` that are string literals starting with `prefix`.
+fn quoted(text: &str, prefix: &str) -> Vec<String> {
+    text.split('"')
+        .filter(|s| {
+            s.starts_with(prefix) && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// Whether `rows` has `name`, or a row for all names of its kind (`LEGION_TEST_X_*`, read as
+/// `LEGION_TEST_X_`).
+fn has_row(rows: &[String], name: &str) -> bool {
+    rows.iter()
+        .any(|r| r == name || (r.ends_with('_') && name.starts_with(r.as_str())))
+}
+
+/// The names starting with `prefix` of `doc`'s table rows: those spelled in a row's first cell.
+fn doc_rows(doc: &str, prefix: &str) -> Vec<String> {
     let mut names = Vec::new();
     for line in doc.lines() {
         let Some(cell) = line
@@ -106,7 +124,7 @@ fn debug_rows(doc: &str) -> Vec<String> {
             continue;
         };
         let mut rest = cell;
-        while let Some(at) = rest.find(DEBUG_PREFIX) {
+        while let Some(at) = rest.find(prefix) {
             rest = &rest[at..];
             let end = rest
                 .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
@@ -122,15 +140,14 @@ fn debug_rows(doc: &str) -> Vec<String> {
 fn legion_variables_are_read_only_where_allowed() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let doc = std::fs::read_to_string(root.join("docs/debug-env.md")).unwrap();
-    let rows = debug_rows(&doc);
+    let rows = doc_rows(&doc, DEBUG_PREFIX);
+    let test_rows = doc_rows(&doc, TEST_PREFIX);
     let mut files = Vec::new();
     sources(&root.join("src"), &mut files);
     files.sort();
     let mut bad = Vec::new();
     let mut seen = Vec::new();
     let mut seen_debug = Vec::new();
-    // Documented switches named in a file that passes the names on.
-    let mut named = Vec::new();
     for path in &files {
         let rel = path
             .strip_prefix(root)
@@ -138,10 +155,27 @@ fn legion_variables_are_read_only_where_allowed() {
             .to_string_lossy()
             .replace('\\', "/");
         let text = std::fs::read_to_string(path).unwrap();
+        let found = reads(&text);
+        // A file that passes names on: every one it spells needs its row too.
         if INDIRECT.contains(&rel.as_str()) {
-            named.extend((rows.iter().filter(|n| text.contains(&format!("\"{n}\"")))).cloned());
+            assert!(
+                found.contains(&None),
+                "{rel} no longer reads a variable named elsewhere: drop it from INDIRECT"
+            );
+            for name in quoted(&text, DEBUG_PREFIX) {
+                if rows.contains(&name) {
+                    seen_debug.push(name);
+                } else {
+                    bad.push(format!("{rel}: names {name}, which has no row"));
+                }
+            }
+            for name in quoted(&text, TEST_PREFIX) {
+                if !has_row(&test_rows, &name) {
+                    bad.push(format!("{rel}: names {name}, which has no row"));
+                }
+            }
         }
-        for read in reads(&text) {
+        for read in found {
             match read {
                 Some(name) if name.starts_with(DEBUG_PREFIX) => {
                     if rows.contains(&name) {
@@ -153,7 +187,13 @@ fn legion_variables_are_read_only_where_allowed() {
                     }
                 }
                 Some(name) if name.starts_with(TEST_PREFIX) && rel.ends_with("/tests.rs") => {
-                    seen.push((rel.clone(), name));
+                    if has_row(&test_rows, &name) {
+                        seen.push((rel.clone(), name));
+                    } else {
+                        bad.push(format!(
+                            "{rel}: reads {name}, which has no row in docs/debug-env.md"
+                        ));
+                    }
                 }
                 Some(name) if name.starts_with("LEGION_") => {
                     if ALLOWED.contains(&(rel.as_str(), name.as_str())) {
@@ -185,7 +225,7 @@ fn legion_variables_are_read_only_where_allowed() {
     // So do the doc's rows.
     for name in &rows {
         assert!(
-            seen_debug.contains(name) || named.contains(name),
+            seen_debug.contains(name),
             "nothing reads {name} any more: drop its row from docs/debug-env.md"
         );
     }
@@ -213,9 +253,18 @@ Text naming `LEGION_DEBUG_PROSE=1` outside a table.
 | `LEGION_OP_PROFILE=1` | Not a debug switch. |
 ";
     assert_eq!(
-        debug_rows(doc),
+        doc_rows(doc, DEBUG_PREFIX),
         ["LEGION_DEBUG_A", "LEGION_DEBUG_B", "LEGION_DEBUG_C"]
     );
+    let rows = doc_rows(
+        "| `LEGION_TEST_ONE=<dir>`, `LEGION_TEST_KV_*` | Inputs. |",
+        TEST_PREFIX,
+    );
+    assert!(has_row(&rows, "LEGION_TEST_ONE") && has_row(&rows, "LEGION_TEST_KV_MODEL"));
+    assert!(!has_row(&rows, "LEGION_TEST_ONE_MORE") && !has_row(&rows, "LEGION_TEST_TWO"));
+    // A name passed on, not a message that mentions one.
+    let text = r#"["LEGION_DEBUG_A", "LEGION_DEBUG_B is off"]"#;
+    assert_eq!(quoted(text, DEBUG_PREFIX), ["LEGION_DEBUG_A"]);
 }
 
 #[test]
