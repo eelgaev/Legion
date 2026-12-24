@@ -1318,6 +1318,26 @@ fn ggml_layers_are_the_refused_stacks() {
     assert!(!on(types::NVFP4, types::NVFP4, false, true));
 }
 
+/// #1430: routed experts without a gate stack (NemoChonk, Nemotron-H) always count: the fused op
+/// is a gated one, so their graphs call `mul_mat_id` whatever the types. Never an NVFP4 stack.
+#[test]
+fn gateless_layers_run_on_ggml() {
+    for ty in [types::MXFP4, types::Q4_K, types::IQ4_XS, types::BF16] {
+        assert!(gateless_on_ggml([ty, ty], false), "{ty}");
+        assert!(!gateless_on_ggml([ty, ty], true), "{ty} own dispatch");
+    }
+    assert!(!gateless_on_ggml([types::NVFP4, types::NVFP4], false));
+
+    // A NemoChonk file: every MoE layer, with and without `--moe-kernel graph`.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nc.gguf");
+    crate::model::nemochonk::tiny::write(&path, 3, 4096).unwrap();
+    let g = crate::gguf::GgufFile::open(&path).unwrap();
+    assert_eq!(ggml_layers(&g, false, false), vec![2, 3, 5]);
+    assert_eq!(ggml_layers(&g, false, true), vec![2, 3, 5]);
+    assert!(ggml_layers(&g, true, false).is_empty());
+}
+
 /// #1430: GLM-5.3-Flash, GLM-5, DeepSeek-V4.1 and Kimi K3 dispatch their experts themselves,
 /// with no ggml `mul_mat_id` path: `--moe-kernel graph` keeps them on the fused op, and the
 /// BF16 MTP experts of GLM-5.3-Flash's NVFP4 release take Legion's BF16 expert matmul.

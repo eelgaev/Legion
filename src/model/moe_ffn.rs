@@ -263,7 +263,9 @@ pub fn own_expert_dispatch(arch: &str) -> bool {
 /// The layers of `g` whose routed experts (`blk.N.ffn_{up,gate,down}_exps.weight`) prompt steps
 /// run on ggml-cuda's `mul_mat_id` (#1430): stacks the fused op refuses by type or shape
 /// ([`supported`]), or every stack with `graph` (`--moe-kernel graph`), and none for an
-/// architecture with its own expert dispatch (`own`, [`own_expert_dispatch`]). ggml's MMQ and
+/// architecture with its own expert dispatch (`own`, [`own_expert_dispatch`]). A layer without
+/// a gate stack (NemoChonk, Nemotron-H: up and down only, [`gateless_on_ggml`]) counts whatever
+/// its types: the fused op is a gated one, so its graph calls `mul_mat_id`. ggml's MMQ and
 /// MMF paths group a step's tokens by expert in shared memory, 4 bytes a token, and abort past
 /// what a block may opt into. Stacks with per-expert scales or of NVFP4 are left out: they take
 /// Legion's FP8 and NVFP4 kernels.
@@ -279,21 +281,33 @@ pub fn ggml_layers(g: &crate::gguf::GgufFile, own: bool, graph: bool) -> Vec<usi
             continue;
         };
         let get = |k: &str| g.tensor(&format!("blk.{il}.ffn_{k}_exps.weight"));
-        let (Some(gate), Some(down)) = (get("gate"), get("down")) else {
+        let Some(down) = get("down") else {
             continue;
         };
+        let gate = get("gate");
         let scaled = ["up", "gate", "down"]
             .iter()
             .any(|k| g.tensor(&format!("blk.{il}.ffn_{k}_exps.scale")).is_some());
         let stack = |t: &crate::gguf::TensorInfo| {
             (t.ggml_type, t.shape.iter().map(|&d| d as i64).collect())
         };
-        if !scaled && on_ggml([stack(&t), stack(&gate), stack(&down)], own, graph) {
+        let on = match gate {
+            Some(gate) => on_ggml([stack(&t), stack(&gate), stack(&down)], own, graph),
+            None => gateless_on_ggml([t.ggml_type, down.ggml_type], own),
+        };
+        if !scaled && on {
             out.push(il);
         }
     }
     out.sort_unstable();
     out
+}
+
+/// Whether a layer's routed experts without a gate (the types of up and down) run on ggml's
+/// `mul_mat_id` in prompt steps ([`ggml_layers`]): all but NVFP4 stacks and an architecture's
+/// `own` dispatch.
+pub(crate) fn gateless_on_ggml(stacks: [ffi::ggml_type; 2], own: bool) -> bool {
+    !own && !stacks.contains(&types::NVFP4)
 }
 
 /// Whether a layer's routed experts (up, gate and down: type and shape each) run on ggml's
