@@ -2,6 +2,8 @@
 
 use super::*;
 
+mod muse;
+
 fn cfg(tp: usize) -> LmConfig {
     LmConfig {
         tp,

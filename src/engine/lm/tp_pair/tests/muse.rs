@@ -3,15 +3,15 @@
 //! tiny `muse-glimmer`: batched, with a warm sequence, on a second run, with a DFlash 2 drafter
 //! split over the ranks, and steered by a control vector.
 
+use crate::engine::lm::{DeviceChoice, LmConfig, LmEngine};
+use crate::engine::{Engine, GenerateRequest, Prompt, SamplingParams, TokenEvent};
+use crate::ggml::types;
+use crate::gguf::{GgufWriter, Value};
+use crate::model::core::cvec;
+use crate::model::muse::tiny;
+use crate::spec::dflash::tiny::{TINY_V2, TinyDraft, write_gguf};
+use crate::spec::{SpecConfig, SpecKind};
 use futures::StreamExt;
-use legion::engine::lm::{DeviceChoice, LmConfig, LmEngine};
-use legion::engine::{Engine, GenerateRequest, Prompt, SamplingParams, TokenEvent};
-use legion::ggml::types;
-use legion::gguf::{GgufWriter, Value};
-use legion::model::core::cvec;
-use legion::model::muse::tiny;
-use legion::spec::dflash::tiny::{TINY_V2, TinyDraft, write_gguf};
-use legion::spec::{SpecConfig, SpecKind};
 use tokio_util::sync::CancellationToken;
 
 const MAX_TOKENS: u32 = 48;
