@@ -40,6 +40,10 @@ binding removed; `--port 8090` added). All requests use temperature 0.
 - [Qwen4-35B-A3B NVFP4 (RadixArk), 1x DGX Spark](spark/qwen4-35b-a3b-nvfp4-1x.md)
 - [Qwen4-35B-A3B Q5_K_M, 1x DGX Spark](spark/qwen4-35b-a3b-q5-k-m-1x.md)
 
+## NVIDIA L40S
+
+- [Qwen3.8-Flash-Next NVFP4, 2x L40S (tensor parallel)](l40s/qwen38-flash-next-nvfp4-2x-tp.md)
+
 ## Not benchmarked yet
 
 - [GLM-5 and GLM-5.4 (`glm-dsa`, loop transformer)](glm-5.4.md)

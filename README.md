@@ -88,7 +88,7 @@ vLLM for NVFP4, Strata on gaming PCs; at 1 user by median). Legion's greedy outp
 says otherwise. Every command, Legion's and the other engines', is
 in [Run commands](#run-commands).
 
-Engines: Legion `main`; llama.cpp b12062 (`29c720e`, 2026-11-02, stock build); vLLM 0.33.0 (0.35.0 where a row says so; DGX Spark only; vLLM does not
+Engines: Legion `main`; llama.cpp b12062 (`29c720e`, 2026-11-02, stock build); vLLM 0.33.0 (0.35.0 where a row says so; DGX Spark and L40S only; vLLM does not
 support the V100); [Project Maya](https://github.com/mw00/project-maya) v1.1.51, the engine the Maya-S GGUFs are made
 for (AC922, Maya-S only, its recommended setup: one sequence, its own MTP drafting); [Strata](https://github.com/Niko1221/Strata)
 v0.2.13.1 (`628f749`, gaming PCs only, its recommended setup). All with 16 sequences (`--max-seqs 16`, `-np 16 -kvu`, `--max-num-seqs 16`) and prefix caching
@@ -116,6 +116,16 @@ off. llama.cpp runs across two DGX Sparks with its RPC backend (layer split).
 | Legion | NVFP4, 8-bit copies of the BF16 weights | DFlash 2 ³² | 61-107 | 134.5 | **280.8** | 3,820 | 3,841 | — |
 | vLLM 0.33.0 | NVFP4 | MTP ⁶ | 43-58 | 116.8 | 248.5 | 3,174 | 3,257 | 3,135 |
 | vLLM 0.35.0, [WeCodePixels' recipe](https://github.com/WeCodePixels/qwen38-flash-next-dual-spark) | NVFP4, FP8 dense projections and mixers | DFlash 2 ³³ | 58-122 | 141.7 | 252.7 | 4,508 | 4,699 | — |
+
+#### 2x NVIDIA L40S
+
+| Engine | Weights | Drafting | Decode, 1 user | 4 users | 16 users | Prefill 8K | 32K | 123K |
+|---|---|---|--:|--:|--:|--:|--:|--:|
+| Legion, `--tp 2` | NVFP4, 8-bit copies of the BF16 weights | MTP ³⁵ | 134-239 | 330.7 | **613.2** | — | — | — |
+| Legion, `--tp 2` | NVFP4, 8-bit copies of the BF16 weights | DFlash 2 ³⁵ | **131-263** | 311.4 | 595.8 | — | — | — |
+| Legion, layer split | NVFP4, 8-bit copies of the BF16 weights | none ³⁵ | — | — | — | **10,415** | **12,467** | — |
+| vLLM 0.35.0 | NVFP4, FP8 mixers | DFlash 2 ³⁶ | 113-254 | 322.7 | 330.0 | — | — | — |
+| vLLM 0.35.0 | NVFP4 | none ³⁶ | 82 | 237.4 | 590.9 | 8,962 | 8,892 | — |
 
 #### AC922, 2x V100
 
@@ -258,6 +268,13 @@ Long context on the same DGX Spark, one request each, no drafting ²⁶:
 | Legion | [NVFP4 (Meta)](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) | none | 14.8 | 52.2 | 167.0 | 1,229 | 1,167 | 810 |
 | Legion | NVFP4 (Meta) | DFlash 2 ²¹ | 39-75 | 99.6 | 164.4 | 1,228 | 1,171 | 808 |
 
+#### AC922, 2x V100
+
+| Engine | Weights | Drafting | Decode, 1 user | 4 users | 16 users | Prefill 8K | 32K | 260K |
+|---|---|---|--:|--:|--:|--:|--:|--:|
+| Legion | UD-Q4_K_XL GGUF | none | 55.5-56.5 | 134 | 305 | 1,480 | 1,341 | - |
+| Legion | UD-Q4_K_XL GGUF | DFlash 2 ³⁴ | 60-104 | 136-140 | 240-273 | 1,553 | 1,391 | 486 |
+
 ### NemoChonk-Nano-95B-A7B (Mistral 5 Nano)
 
 #### DGX Spark
@@ -399,7 +416,17 @@ starts: decode is the median of both, prefill the better one (the other read 2,7
 prefills at 3,463 tok/s. Prose / code: 93 / 159 tok/s at 1 user, 175 / 300 at 4 and 386 / 584 at 16; its authors
 report 97 / 159, 185 / 326 and 393 / 588 on their Sparks.
 
-Measured 2026-10-20 to 2026-12-23. Each new speed record is added here.
+³⁴ Tensor parallel (`--tp 2`), ²¹'s drafter split over the two GPUs too, with Q8_0 copies of its BF16 matrices. 1 user is the range over 8 prompts; in a
+~10K-token chat it is 57-73, 48 without drafting. The 8K and 32K prompts are 4,360 and 16,964 Muse tokens, the full
+context 260,064 at `--ctx-size 262144` (not measured without the drafter).
+
+³⁵ Without peer access between the cards. Opt-in and output-moving flags; replies and long prompts have a command each (see the
+run command). Medians of three starts. 1 user with DFlash 2 took turns with vLLM (median prompt 172.7 against 167.4 tok/s), as did both prefill
+cells (7.9K and 31.8K tokens). MTP at 4 and 16 users ran in another session than vLLM; 4 users is a tie (vLLM with MTP: 327.7).
+
+³⁶ Tensor parallel 2 with CUDA graphs, three starts, DFlash 2 at 6 drafts a step. Without drafting, 1 user is from another session.
+
+Measured 2026-10-20 to 2026-12-24. Each new speed record is added here.
 
 ## Roadmap
 
@@ -445,6 +472,10 @@ The exact `legion serve` command behind every row of the tables, and how it was 
 - [Qwen4-35B-A3B NVFP4 (RadixArk), 1x Spark](docs/run/spark/qwen4-35b-a3b-nvfp4-1x.md)
 - [Qwen4-35B-A3B Q5_K_M, 1x Spark](docs/run/spark/qwen4-35b-a3b-q5-k-m-1x.md)
 
+**NVIDIA L40S**
+
+- [Qwen3.8-Flash-Next NVFP4, 2x L40S (tensor parallel)](docs/run/l40s/qwen38-flash-next-nvfp4-2x-tp.md)
+
 **IBM AC922**
 
 - [Qwen3.8-Flash-Next UD-Q4_K_XL, 4x V100 SXM2 16 GB](docs/run/ac922/qwen38-flash-next-ud-q4-k-xl-4x.md)
@@ -454,6 +485,7 @@ The exact `legion serve` command behind every row of the tables, and how it was 
 - [Gemma 4 31B QAT UD-Q4_K_XL, 2x V100 SXM2 16 GB](docs/run/ac922/gemma-4-31b-qat-ud-q4-k-xl-2x.md)
 - [Qwen3.8-27B UD-Q4_K_XL, 2x V100 SXM2 16 GB](docs/run/ac922/qwen38-27b-ud-q4-k-xl-2x.md)
 - [NemoChonk-Nano-95B-A7B UD-Q4_K_XL, 2x V100 SXM2 16 GB](docs/run/ac922/nemochonk-nano-95b-a7b-2x.md)
+- [Muse Glimmer 1.5 30B UD-Q4_K_XL, 2x V100 SXM2 16 GB](docs/run/ac922/muse-glimmer-15-ud-q4-k-xl-2x.md)
 
 **Gaming PCs**
 

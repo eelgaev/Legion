@@ -22,6 +22,7 @@
 //! their projections. Qwen3.8-Flash-Next (`qwen4exp`) and its MTP head: [`qwen4`]. Dense
 //! Qwen3.5+ (`qwen35`, Qwen3.8-27B) and its MTP head: [`qwen35`]. GLM-5.3-Flash
 //! (`glm5-next`) and its MTP block: [`glm5`]. DeepSeek-V4.1-Flash (`deepseek41`): [`deepseek41`].
+//! Muse Glimmer (`muse-glimmer`): [`muse`].
 //! NemoChonk (`nemochonk`) and its MTP head: [`nemochonk`].
 //!
 //! A safetensors checkpoint's tensors that are computed at load (NVFP4
@@ -38,6 +39,7 @@ use crate::gguf::{Compute, GgufFile, GgufWriter, Recipe, TensorInfo, Value};
 
 pub mod deepseek41;
 pub mod glm5;
+pub mod muse;
 pub mod nemochonk;
 pub mod qwen35;
 pub mod qwen4;
@@ -212,7 +214,7 @@ fn check(gguf: &GgufFile) -> Result<(), String> {
     let arch = gguf.architecture().unwrap_or_default();
     if arch != "gemma4" {
         return Err(format!(
-            "architecture {arch:?}: dense Gemma 4, dense qwen35, qwen4exp and glm5-next only for now"
+            "architecture {arch:?}: dense Gemma 4, dense qwen35, muse-glimmer, qwen4exp and glm5-next only for now"
         ));
     }
     let n = |k: &str| gguf.get_u64(&format!("gemma4.{k}")).unwrap_or(0);
@@ -239,6 +241,7 @@ pub fn view(gguf: &GgufFile, rank: usize, n: usize) -> Result<GgufFile, String> 
         Some("qwen35" | "qwen35moe") => return qwen35::view(gguf, rank, n),
         Some("glm5-next") => return glm5::view(gguf, rank, n),
         Some("deepseek41") => return deepseek41::view(gguf, rank, n),
+        Some(crate::model::muse::ARCH) => return muse::view(gguf, rank, n),
         Some("nemochonk") => return nemochonk::view(gguf, rank, n),
         _ => {}
     }
@@ -252,7 +255,11 @@ pub fn view(gguf: &GgufFile, rank: usize, n: usize) -> Result<GgufFile, String> 
             even(&format!("layer {il} kv heads"), n_kv, n, rank).map(|r| Value::I32(r.1 as i32))
         })
         .collect::<Result<_, _>>()?;
-    share(gguf, &heads, "gemma4", Some(kv), rank, n)
+    let meta = [
+        head_count(&heads, n, rank)?,
+        ("attention.head_count_kv", Value::Array(kv)),
+    ];
+    share(gguf, &heads, "gemma4", &meta, &|t| cut(&heads, t, n, rank))
 }
 
 /// Rank `rank`'s share over `n` ranks of `gguf`, a Gemma 4 MTP assistant
@@ -308,40 +315,40 @@ pub fn assistant_view(
             .ok_or_else(|| key("attention.head_count"))?,
         n_ff: n_ff[..n_layer].to_vec(),
     };
-    share(gguf, &heads, ARCH, None, rank, n)
+    let meta = [head_count(&heads, n, rank)?];
+    share(gguf, &heads, ARCH, &meta, &|t| cut(&heads, t, n, rank))
 }
 
-/// Rank `rank`'s share of `gguf` (architecture `arch`) over `n` ranks, cut by `heads`, with
-/// `kv` its per-layer kv heads (the target's own layers; `None`: none, an assistant's).
+/// Rank `rank`'s even share of the query heads, as metadata for [`share`].
+fn head_count(heads: &Heads, n: usize, rank: usize) -> Result<(&'static str, Value), String> {
+    let (_, here) = even("query heads", heads.n_head, n, rank)?;
+    Ok(("attention.head_count", Value::U32(here as u32)))
+}
+
+/// One rank's share of `gguf` (architecture `arch`): its tensors cut by `cut`, with `set_here`
+/// the metadata (without the architecture's prefix) that says what the rank has, and the FFN
+/// rows of its down projections.
 fn share(
     gguf: &GgufFile,
     heads: &Heads,
     arch: &str,
-    kv: Option<Vec<Value>>,
-    rank: usize,
-    n: usize,
+    set_here: &[(&str, Value)],
+    cut: &dyn Fn(&TensorInfo) -> Result<Cut, String>,
 ) -> Result<GgufFile, String> {
     let n_layer = heads.layers.len();
     let mut meta = GgufWriter::new();
     for (k, v) in gguf.metadata() {
         meta.set(&k, &v).map_err(|e| format!("{k}: {e}"))?;
     }
-    let (_, heads_here) = even("query heads", heads.n_head, n, rank)?;
-    set(
-        &mut meta,
-        arch,
-        "attention.head_count",
-        Value::U32(heads_here as u32),
-    )?;
-    if let Some(kv) = kv {
-        set(&mut meta, arch, "attention.head_count_kv", Value::Array(kv))?;
+    for (k, v) in set_here {
+        set(&mut meta, arch, k, v.clone())?;
     }
     let paths: Vec<PathBuf> = gguf.shard_paths().map(|p| p.to_path_buf()).collect();
     let mut tensors = Vec::new();
     let mut recipes = HashMap::new();
     let mut ffn_here = vec![0u64; n_layer];
     for t in gguf.tensors() {
-        let c = cut(heads, &t, n, rank)?;
+        let c = cut(&t)?;
         let mut s = t.clone();
         let recipe = gguf.recipe(&t.name);
         match c {
@@ -395,7 +402,12 @@ fn share(
             .and_then(|s| s.parse::<usize>().ok())
             && t.name.ends_with(".ffn_down.weight")
         {
-            ffn_here[il] = s.shape[0];
+            *ffn_here.get_mut(il).ok_or_else(|| {
+                format!(
+                    "{}: past the {n_layer} layers of {arch}.block_count",
+                    t.name
+                )
+            })? = s.shape[0];
         }
         tensors.push(s);
     }
@@ -409,6 +421,57 @@ fn share(
         .map_err(|e| e.to_string())?;
     out.set_checkpoint(gguf.checkpoint());
     Ok(out)
+}
+
+/// `gguf`, a drafter of architecture `arch`, with only rows `start..start + len` of every
+/// layer's `n_ff` FFN rows (the gate and up projections' rows, the down projection's columns):
+/// one rank's share of a split DFlash drafter ([`crate::spec::dflash::TpShare`]). Everything
+/// else stays whole.
+pub fn drafter_view(
+    gguf: &GgufFile,
+    arch: &str,
+    n_ff: u64,
+    (start, len): (u64, u64),
+) -> Result<GgufFile, String> {
+    let n_layer = gguf
+        .get_u64(&format!("{arch}.block_count"))
+        .ok_or_else(|| format!("{arch}.block_count"))? as usize;
+    let heads = Heads {
+        layers: vec![(0, 0); n_layer],
+        n_head: 0,
+        n_ff: vec![n_ff; n_layer],
+    };
+    share(gguf, &heads, arch, &[], &|t| {
+        let name = t.name.strip_prefix("blk.").and_then(|r| r.split_once('.'));
+        let (axis, cut) = match name.map(|n| n.1) {
+            Some("ffn_gate.weight" | "ffn_up.weight") => (1, Cut::Rows { start, len }),
+            Some("ffn_down.weight") => (0, Cut::Cols { start, len }),
+            _ => return Ok(Cut::Mirrored),
+        };
+        let il = name.and_then(|n| n.0.parse::<usize>().ok());
+        if il.is_none_or(|il| il >= n_layer) {
+            return Err(format!(
+                "{}: past the {n_layer} layers of {arch}.block_count",
+                t.name
+            ));
+        }
+        if t.shape.len() != 2 || t.shape[axis] != n_ff {
+            return Err(format!(
+                "{}: {:?}, expected {n_ff} FFN rows",
+                t.name, t.shape
+            ));
+        }
+        // SAFETY: a pure lookup in ggml's type table.
+        let block = unsafe { ffi::ggml_blck_size(t.ggml_type) } as u64;
+        if axis == 0 && !(start.is_multiple_of(block) && len.is_multiple_of(block)) {
+            return Err(format!(
+                "{}: FFN rows {start}..{} are not whole blocks of {block}",
+                t.name,
+                start + len
+            ));
+        }
+        Ok(cut)
+    })
 }
 
 /// All of `t`'s bytes in `gguf` (backed by `paths`), as the loader would make them: its recipe

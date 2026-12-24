@@ -14,7 +14,7 @@ use crate::model::qwen35::tiny::*;
 
 const ARCH: &str = "qwen4exp";
 pub const N_LAYER: usize = 4;
-const E: i64 = 64;
+pub const E: i64 = 64;
 const HC: i64 = 4;
 const HC_RANK: i64 = 32;
 const N_HEAD: i64 = 4;

@@ -28,6 +28,7 @@ use crate::ggml::{Context, Tensor, types};
 use crate::gguf::GgufFile;
 use crate::model::core::arch::same_as;
 use crate::model::core::{Arch, ArchRef, Hparams, Model, ModelError, Pass};
+use crate::model::gemma4::meta_ops;
 
 /// The GGUF architecture id.
 pub const ARCH: &str = "muse-glimmer";
@@ -38,6 +39,9 @@ const ROPE_NORM: i32 = 0;
 
 /// The eps of the post-attention and post-FFN norms (llama.cpp's `post_norm_eps`).
 const POST_NORM_EPS: f32 = 1e-8;
+
+/// The tap names of the post-attention and post-FFN norms.
+const POST_TAPS: [&str; 2] = ["attn_post_norm", "ffn_post_norm"];
 
 /// llama.cpp's `load_swa_pattern(ml, 4)` default when the GGUF has no pattern.
 const DEFAULT_SWA_PATTERN: usize = 4;
@@ -173,6 +177,10 @@ impl Arch for MuseParams {
         ARCH
     }
 
+    fn control_vectors(&self) -> bool {
+        true
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -255,31 +263,67 @@ impl Model {
         capture: &[usize],
         layers: Range<usize>,
     ) -> Result<(Tensor<'a>, Vec<(usize, Tensor<'a>)>), ModelError> {
-        let (ctx, tap) = (pass.ctx, &pass.tap);
-        let post_norm = |t: Tensor<'a>, il: usize, name: &str| -> Result<Tensor<'a>, ModelError> {
-            Ok(ctx.mul(ctx.rms_norm(t, POST_NORM_EPS), self.lw(il, name)?))
+        let (ctx, tap, eps) = (pass.ctx, &pass.tap, self.hp.rms_eps);
+        // `add(post_norm(t), res)`, and with `next` (the weight of the norm that reads that sum
+        // next) its norm too where one kernel makes both: the ranks of tensor parallelism on
+        // V100s (#1437), right after their sum, with the bits of the ops. A step that steers
+        // ([`Pass::sublayer_out`]) does so between the post norm and the add: the ops.
+        let post = |t: Tensor<'a>, il: usize, name: &str, res: Tensor<'a>, next: Option<_>| {
+            let w = self.lw(il, &format!("{name}.weight"))?;
+            if self.tp_on() && !tap.on && !pass.needs_write() && meta_ops::rank_takes(t, w, res) {
+                return Ok::<_, ModelError>(match next {
+                    Some(w2) if meta_ops::rank_takes_norm(t, w2) => {
+                        let both = (POST_NORM_EPS, eps);
+                        let (r, h) = meta_ops::norm_add_norm(ctx, t, w, res, None, w2, both);
+                        (r, Some(h))
+                    }
+                    _ => (meta_ops::norm_add(ctx, t, w, res, POST_NORM_EPS), None),
+                });
+            }
+            let t = ctx.mul(ctx.rms_norm(t, POST_NORM_EPS), w);
+            let ffn = name != "post_attention_norm";
+            tap.tap(POST_TAPS[usize::from(ffn)], il, t);
+            let sub = if ffn { "ffn" } else { "attn" };
+            Ok((pass.add_write(self, il, sub, t, res), None))
         };
         let mut hidden = Vec::new();
+        let end = layers.end;
+        // This layer's input norm, where the last layer's last op made it.
+        let mut normed: Option<Tensor<'a>> = None;
         for il in layers {
-            let h = self.norm_mul(pass, x, self.lw(il, "attn_norm.weight")?);
+            let h = match normed.take() {
+                Some(h) => h,
+                None => self.norm_mul(pass, x, self.lw(il, "attn_norm.weight")?),
+            };
             tap.tap("attn_norm", il, h);
-            let o = self.muse_attention(pass, il, h)?;
-            let o = post_norm(o, il, "post_attention_norm.weight")?;
-            tap.tap("attn_post_norm", il, o);
-            let ffn_inp = ctx.add(o, x);
+            // Each rank of tensor parallelism has its heads' and FFN rows' part
+            // (`tp_net::shard::muse`): summed before the post norm.
+            let o = self.tp_sum(ctx, self.muse_attention(pass, il, h)?);
+            let ffn_norm = self.lw(il, "ffn_norm.weight")?;
+            let (ffn_inp, h) = post(o, il, "post_attention_norm", x, Some(ffn_norm))?;
             tap.tap("ffn_inp", il, ffn_inp);
 
-            let h = self.norm_mul(pass, ffn_inp, self.lw(il, "ffn_norm.weight")?);
+            let h = h.unwrap_or_else(|| self.norm_mul(pass, ffn_inp, ffn_norm));
             tap.tap("ffn_norm", il, h);
-            let ffn = self.ffn(ctx, il, h)?;
+            let ffn = self.tp_sum(ctx, self.ffn(ctx, il, h)?);
             tap.tap("ffn_out", il, ffn);
-            let ffn = post_norm(ffn, il, "post_ffw_norm.weight")?;
-            tap.tap("ffn_post_norm", il, ffn);
-            x = ctx.add(ffn, ffn_inp);
+            // What reads this layer's output: the next layer's norm, or the final one.
+            let next = if il + 1 < end {
+                self.lw(il + 1, "attn_norm.weight").ok()
+            } else if il + 1 == self.hp.n_layer {
+                self.w("output_norm.weight").ok()
+            } else {
+                None
+            };
+            (x, normed) = post(ffn, il, "post_ffw_norm", ffn_inp, next)?;
             tap.tap("l_out", il, x);
             if capture.contains(&il) {
                 hidden.push((il, x));
             }
+        }
+        // The last layer's op made the final norm too.
+        if let Some(h) = normed {
+            pass.final_norm.set(Some(h));
         }
         Ok((x, hidden))
     }

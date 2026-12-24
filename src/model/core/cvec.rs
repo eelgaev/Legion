@@ -23,14 +23,17 @@
 //! without a vector.
 //!
 //! An architecture opts in ([`Arch::control_vectors`]) and calls [`Pass::sublayer_out`] on each
-//! sub-layer's output before writing it.
+//! sub-layer's output before writing it, or [`Pass::added`] on the residual right after, where one
+//! kernel norms and adds the output.
 //!
 //! Under tensor parallelism with one executor per rank (`--tp-per-gpu`, `--tp-rank`) every rank
 //! loads the whole vector ([`Model::control_vector_id`]: checked at the hello), rank 0 sends each
 //! sequence's factor with the step ([`crate::node::WireSeq::steer`]) and both build the same steered
 //! graph. All an architecture does is call [`Pass::sublayer_out`] on the *summed* output, after
 //! [`Model::tp_sum`]: `add` on each rank's part would count once per rank. Both ranks then steer
-//! the same bits the same way.
+//! the same bits the same way. Where a rank sums its share of the tokens only (`--tp-seq-par`,
+//! `--tp-prefill tokens`), [`Pass::sublayer_split`] takes that share's factors. Steered steps leave out what adds and
+//! norms inside the exchange, and `--tp-overlap`.
 //!
 //! With `--control-vector-override` the change is made to the weights at load instead ([`weights`]).
 //!
@@ -38,6 +41,7 @@
 //! [`Inputs::steer`]: super::Inputs::steer
 //! [`Arch::control_vectors`]: super::Arch::control_vectors
 //! [`Pass::sublayer_out`]: super::Pass::sublayer_out
+//! [`Pass::added`]: super::Pass::added
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::FileExt;
@@ -346,7 +350,11 @@ impl Model {
         type Rows<'v> = Vec<(usize, &'v Directions)>;
         let mut by_buft: Vec<(BufferType, Rows<'_>)> = Vec::new();
         for (&il, d) in &v.layers {
-            let w = self.lw(il, "attn_norm.weight")?;
+            // A small weight every layer has where the layer runs.
+            let w = ["attn_norm.weight", "hc_attn_up.weight", "attn_norm.bias"]
+                .iter()
+                .find_map(|name| self.lw(il, name).ok())
+                .map_or_else(|| self.w("output_norm.weight"), Ok)?;
             // SAFETY: a loaded weight's buffer; reads its type.
             let buft = unsafe {
                 std::ptr::NonNull::new(ffi::ggml_backend_buffer_get_type((*w.raw()).buffer))
@@ -402,6 +410,38 @@ impl Model {
 }
 
 impl<'a> Pass<'a> {
+    /// The directions layer `il`'s sub-layer outputs are steered by in this step, if they are.
+    fn steering(&self, m: &'a Model, il: usize) -> Option<(Tensor<'a>, Tensor<'a>, Mode)> {
+        let (coef, v) = (self.steer?, m.cvec.as_ref()?);
+        Some((v.layer(il)?, coef, v.mode))
+    }
+
+    /// Whether a sub-layer's output is needed on its own, before the residual add: the step
+    /// steers, or its outputs are recorded ([`Model::prompt_writes`]).
+    pub(crate) fn needs_write(&self) -> bool {
+        self.steer.is_some() || self.tap.last.is_some()
+    }
+
+    /// [`Self::sublayer_out`] of `out` added to `residual`, for stacks with one residual stream.
+    /// The plain `add` in a step that neither steers nor records.
+    pub(crate) fn add_write(
+        &self,
+        m: &'a Model,
+        il: usize,
+        sub: &str,
+        out: Tensor<'a>,
+        residual: Tensor<'a>,
+    ) -> Tensor<'a> {
+        if !self.needs_write() {
+            return self.ctx.add(out, residual);
+        }
+        let x = self.ctx.add(self.sublayer_out(m, il, sub, out), residual);
+        if self.tap.last.is_some() && sub == "ffn" {
+            self.tap.sublayer("resid", il, x);
+        }
+        x
+    }
+
     /// What sub-layer `sub` (`attn`, `ffn`) of layer `il` writes to the residual stream: `out`
     /// (`[n_embd, n]`), steered by the model's control vector in a step that steers and a layer
     /// the vector has. Under tensor parallelism the ranks' sum, not one rank's part of it.
@@ -412,15 +452,104 @@ impl<'a> Pass<'a> {
         sub: &str,
         out: Tensor<'a>,
     ) -> Tensor<'a> {
-        let out = match (self.steer, &m.cvec) {
-            (Some(coef), Some(v)) => match v.layer(il) {
-                Some(dirs) => apply(self.ctx, out, dirs, coef, v.mode),
-                None => out,
-            },
-            _ => out,
-        };
+        let out = self.steered(m, il, out);
         self.tap.sublayer(sub, il, out);
         out
+    }
+
+    /// [`Self::sublayer_out`] where `out` holds the step's output rows `rows` only.
+    pub(crate) fn sublayer_rows(
+        &self,
+        m: &'a Model,
+        il: usize,
+        sub: &str,
+        out: Tensor<'a>,
+        rows: Option<Tensor<'a>>,
+    ) -> Tensor<'a> {
+        let (Some(rows), Some((dirs, coef, mode))) = (rows, self.steering(m, il)) else {
+            return self.sublayer_out(m, il, sub, out);
+        };
+        let ctx = self.ctx;
+        let coef = ctx.get_rows(ctx.reshape_2d(coef, 1, coef.ne()[0]), rows);
+        let coef = ctx.reshape_1d(coef, coef.ne()[1]);
+        apply(ctx, out, dirs, coef, mode, None)
+    }
+
+    /// [`Self::sublayer_out`] where `out` holds one rank's share of the step's tokens only:
+    /// rank `r` of `n`'s with `Some((r, n))` ([`crate::tp_net::seq_par::share`]).
+    pub(crate) fn sublayer_split(
+        &self,
+        m: &'a Model,
+        il: usize,
+        sub: &str,
+        out: Tensor<'a>,
+        share: Option<(usize, usize)>,
+    ) -> Tensor<'a> {
+        let (Some((rank, ranks)), Some((dirs, coef, mode))) = (share, self.steering(m, il)) else {
+            return self.sublayer_out(m, il, sub, out);
+        };
+        let (a, n) = crate::tp_net::seq_par::share(self.n as usize, rank, ranks);
+        let coef = self.ctx.view_1d(coef, n as i64, a * coef.nb()[0]);
+        apply(self.ctx, out, dirs, coef, mode, None)
+    }
+
+    /// In a recording, [`Self::sublayer_out`]; every other pass of an architecture that calls it
+    /// steers after the residual sum ([`Self::added`]).
+    pub(crate) fn recorded(
+        &self,
+        m: &'a Model,
+        il: usize,
+        sub: &str,
+        out: Tensor<'a>,
+    ) -> Tensor<'a> {
+        if self.tap.last.is_some() {
+            self.sublayer_out(m, il, sub, out)
+        } else {
+            out
+        }
+    }
+
+    /// [`Self::sublayer_out`] of an output recordings do not list.
+    pub(crate) fn steered(&self, m: &'a Model, il: usize, out: Tensor<'a>) -> Tensor<'a> {
+        match self.steering(m, il) {
+            Some((dirs, coef, mode)) => {
+                // (Some sub-layers give their rows per sequence, `[n_embd, tokens, sequences]`.)
+                let [e, n, seqs, _] = out.ne();
+                let out = match (seqs, out.is_contiguous()) {
+                    (1, _) => out,
+                    (_, true) => self.ctx.reshape_2d(out, e, n * seqs),
+                    (_, false) => self.ctx.cont_2d(out, e, n * seqs),
+                };
+                apply(self.ctx, out, dirs, coef, mode, None)
+            }
+            None => out,
+        }
+    }
+
+    /// Whether [`Self::added`] changes layer `il`'s residual: its reader then comes after it, not
+    /// in the kernel that makes the sum.
+    pub(crate) fn steers(&self, m: &'a Model, il: usize) -> bool {
+        self.steering(m, il).is_some()
+    }
+
+    /// [`Self::sublayer_out`] for an architecture whose sub-layer output `out` is added to the
+    /// residual `x` in one kernel with its norm: from the sum `r = x + out` (`[n_embd, n]`, read
+    /// by nothing else yet), the residual with the steered output. `out` is taken as `r - x`, so
+    /// the kernel stays and unsteered rows keep their bits. A recording reads the output itself
+    /// ([`Tap::last`]) and steers it before the sum instead.
+    ///
+    /// [`Tap::last`]: super::Tap
+    pub(crate) fn added(
+        &self,
+        m: &'a Model,
+        il: usize,
+        x: Tensor<'a>,
+        r: Tensor<'a>,
+    ) -> Tensor<'a> {
+        match self.steering(m, il).filter(|_| self.tap.last.is_none()) {
+            Some((dirs, coef, mode)) => apply(self.ctx, r, dirs, coef, mode, Some(x)),
+            None => r,
+        }
     }
 }
 
@@ -437,13 +566,15 @@ static CVEC: ExternalOp = ExternalOp {
 /// by `mode` with factor `coef[t]` (F32 `[n]`), in place: columns with factor 0 are not touched.
 /// In place so that the step's other tensors keep the memory they have in the plain step: where
 /// buffers overlap decides which chains ggml-cuda fuses, and with it the rounding of every row
-/// ([`super::stable_fusions`]). Only for an `x` nothing else reads.
+/// ([`super::stable_fusions`]). Only for an `x` nothing else reads. With `base` (`x`'s shape) the
+/// column a projection is taken of is `x - base`, the change still made to `x`.
 pub(crate) fn apply<'a>(
     ctx: &'a Context,
     x: Tensor<'a>,
     dirs: Tensor<'a>,
     coef: Tensor<'a>,
     mode: Mode,
+    base: Option<Tensor<'a>>,
 ) -> Tensor<'a> {
     let [e, n, n2, n3] = x.ne();
     assert!(
@@ -454,7 +585,16 @@ pub(crate) fn apply<'a>(
         dirs.ne()[0] == e && dirs.ne()[1] <= MAX_RANK as i64 && coef.ne()[0] == n,
         "cvec: operands"
     );
-    ctx.external_inplace(&CVEC, x, &[dirs, coef], &[i32::from(mode == Mode::Project)])
+    let mut args = vec![dirs, coef];
+    // Adding a vector does not read the output.
+    if let Some(b) = base.filter(|_| mode == Mode::Project) {
+        assert!(
+            b.ty() == types::F32 && b.ne() == x.ne() && b.nb()[0] == 4,
+            "cvec: the base is not of the output's shape"
+        );
+        args.push(b);
+    }
+    ctx.external_inplace(&CVEC, x, &args, &[i32::from(mode == Mode::Project)])
 }
 
 unsafe fn cpu_cvec(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
@@ -475,6 +615,12 @@ unsafe fn cpu_cvec(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                 e,
             );
             h.copy_from_slice(out);
+            if let Some(b) = dst.src[3].as_ref() {
+                let row = (b.data as *const u8).add(t * b.nb[1]) as *const f32;
+                for (h, b) in h.iter_mut().zip(std::slice::from_raw_parts(row, e)) {
+                    *h -= b;
+                }
+            }
             for v in v.chunks_exact(e) {
                 let f = if project {
                     -c * h.iter().zip(v).map(|(a, b)| a * b).sum::<f32>()
@@ -496,7 +642,9 @@ struct Args {
     x: *mut f32,
     dirs: *const f32,
     coef: *const f32,
+    base: *const f32,
     x_ld: i64,
+    base_ld: i64,
     e: i32,
     r: i32,
     project: i32,
@@ -529,11 +677,14 @@ unsafe fn cuda_cvec(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), S
     // SAFETY: a node made by `apply`, device tensors of the stream's device.
     unsafe {
         let (x, dirs, coef) = (&*dst.src[0], &*dst.src[1], &*dst.src[2]);
+        let base = dst.src[3].as_ref();
         let mut a = Args {
             x: dst.data as *mut f32,
             dirs: dirs.data as *const f32,
             coef: coef.data as *const f32,
+            base: base.map_or(std::ptr::null(), |b| b.data as *const f32),
             x_ld: x.nb[1] as i64 / 4,
+            base_ld: base.map_or(0, |b| b.nb[1] as i64 / 4),
             e: x.ne[0] as i32,
             r: dirs.ne[1] as i32,
             project: crate::ggml::external_params(dst)[0],

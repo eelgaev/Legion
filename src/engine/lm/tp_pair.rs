@@ -176,14 +176,21 @@ pub(super) fn check(cfg: &LmConfig) -> Result<(), LoadError> {
 
 /// Whether `cfg` runs as two ranks without `--tp-per-gpu` asked for: `--tp 2` on a GGUF of an
 /// architecture the meta device does not split, dense `qwen35` (Qwen3.8-27B, #1163), `nemochonk`
-/// (#1439) and `qwen4exp` (Qwen4-35B-A3B, #1443), or on a Qwen3.8-Flash-Next safetensors checkpoint
+/// (#1439), `qwen4exp` (Qwen4-35B-A3B, #1443) and Muse Glimmer (#1437), or on a Qwen3.8-Flash-Next safetensors checkpoint
 /// (#1467).
 pub(super) fn implied(cfg: &LmConfig) -> bool {
     cfg.tp == 2
         && cfg.tp_pair.is_none()
         && cfg.tp_net.is_none()
-        && (is_arch(cfg, &["qwen35", crate::model::nemochonk::ARCH, "qwen4exp"])
-            || flash_next_checkpoint(&cfg.model_path))
+        && (is_arch(
+            cfg,
+            &[
+                "qwen35",
+                crate::model::nemochonk::ARCH,
+                "qwen4exp",
+                crate::model::muse::ARCH,
+            ],
+        ) || flash_next_checkpoint(&cfg.model_path))
 }
 
 /// Whether `path` is a safetensors checkpoint of Qwen3.8-Flash-Next (`qwen4exp`).
@@ -194,13 +201,15 @@ pub fn flash_next_checkpoint(path: &std::path::Path) -> bool {
 }
 
 /// Why `cfg`'s `--tp` cannot run its model: more than two GPUs of an architecture that sums
-/// over a pair only, NemoChonk and `qwen4exp` (`None`: it can, or the model is another).
+/// over a pair only, NemoChonk, `qwen4exp` and Muse Glimmer (`None`: it can, or the model is another).
 pub(super) fn pair_only_refused(cfg: &LmConfig) -> Option<String> {
     let of = |arch: &str| cfg.tp > 2 && is_arch(cfg, &[arch]);
     let name = if of(crate::model::nemochonk::ARCH) {
         "NemoChonk"
     } else if of("qwen4exp") {
         "qwen4exp (Qwen4-35B-A3B)"
+    } else if of(crate::model::muse::ARCH) {
+        "Muse Glimmer"
     } else {
         return None;
     };

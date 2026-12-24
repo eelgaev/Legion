@@ -120,8 +120,9 @@ impl Source {
         self.load_share(buft, weights, None)
     }
 
-    /// [`Self::load`] with only `ffn`'s share of every layer's FFN (`--tp-draft-split`; a
-    /// Hugging Face checkpoint of float matrices only).
+    /// [`Self::load`] with only `ffn`'s share of every layer's FFN (a drafter split over
+    /// tensor-parallel ranks, [`super::TpShare`]): a GGUF's in whole blocks of its types, a
+    /// Hugging Face checkpoint's float matrices only.
     pub fn load_share(
         &self,
         buft: BufferType,
@@ -129,10 +130,16 @@ impl Source {
         ffn: Option<&FfnCut>,
     ) -> Result<Store, String> {
         match self {
-            Source::Gguf(_) if ffn.is_some() => {
-                Err("--tp-draft-split: the drafter must be a Hugging Face checkpoint".into())
-            }
             Source::Gguf(g) => {
+                let share = ffn
+                    .map(|f| {
+                        let arch = g.architecture().unwrap_or_default();
+                        let rows = (f.rows.start as u64, f.rows.len() as u64);
+                        crate::tp_net::shard::drafter_view(g, &arch, f.n_ff as u64, rows)
+                            .map_err(|e| format!("the drafter's share: {e}"))
+                    })
+                    .transpose()?;
+                let g = share.as_ref().unwrap_or(g);
                 let q8 = (weights == DraftWeights::Q8_0).then(|| floats_as_q8(g));
                 let q8 = q8.transpose()?.flatten();
                 let g = q8.as_ref().unwrap_or(g);
@@ -294,22 +301,16 @@ pub(super) fn floats_as_q8(gguf: &GgufFile) -> Result<Option<GgufFile>, String> 
     let paths: Vec<std::path::PathBuf> = gguf.shard_paths().map(Path::to_path_buf).collect();
     let mut recipes = std::collections::HashMap::new();
     for t in &mut tensors {
-        if let Some(r) = gguf.recipe(&t.name) {
-            recipes.insert(t.name.clone(), r.clone());
-            continue;
-        }
         if !takes(t) {
+            if let Some(r) = gguf.recipe(&t.name) {
+                recipes.insert(t.name.clone(), r.clone());
+            }
             continue;
         }
-        let (path, offset, size) = (paths[t.file_index].clone(), t.offset, t.size as usize);
+        // A tensor made at load too (a rank's columns of a down projection).
+        let whole = crate::tp_net::shard::whole_bytes(gguf, &paths, t);
         let (k, ty) = (t.shape[0] as usize, t.ggml_type);
-        let make = move || -> Result<Vec<u8>, String> {
-            let err = |e: std::io::Error| format!("{}: {e}", path.display());
-            let mut b = vec![0u8; size];
-            let f = std::fs::File::open(&path).map_err(err)?;
-            f.read_exact_at(&mut b, offset).map_err(err)?;
-            Ok(to_q8(ty, &b, k))
-        };
+        let make = move || whole().map(|b| to_q8(ty, &b, k));
         recipes.insert(t.name.clone(), Recipe::Computed(std::sync::Arc::new(make)));
         t.ggml_type = types::Q8_0;
         t.size = (crate::ggml::row_size(types::Q8_0, k) as u64) * t.shape[1];

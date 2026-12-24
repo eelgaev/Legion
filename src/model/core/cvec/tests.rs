@@ -144,11 +144,12 @@ fn refuses_split_files() {
 fn other_architectures_say_so() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("q.gguf");
-    crate::model::qwen35::tiny::write(&path, &Default::default()).unwrap();
+    use crate::model::glm_dsa::tiny;
+    tiny::write_gguf(&path, 3, tiny::Form::Plain).unwrap();
     let hp = Hparams::from_gguf(&GgufFile::open(&path).unwrap()).unwrap();
     let v = file(&dir, &[(0, 1, vec![1.0; hp.n_embd as usize])], &[]);
-    let e = ControlVector::open(&options(v), &hp, "qwen35").unwrap_err();
-    assert!(e.contains("not supported for qwen35"), "{e}");
+    let e = ControlVector::open(&options(v), &hp, "glm-dsa").unwrap_err();
+    assert!(e.contains("not supported for glm-dsa"), "{e}");
 }
 
 #[test]
@@ -213,7 +214,16 @@ fn check_op(b: &mut Backend) {
             .map(|i| ((i * 7919) % 1009) as f32 / 300.0 - 1.5)
             .collect();
         let coef: Vec<f32> = (0..n).map(|t| [0.0, 1.0, -0.5][t % 3]).collect();
-        for mode in [Mode::Add, Mode::Project] {
+        // `x` alone, then `x` as a sum whose first term is the base.
+        let base: Vec<f32> = (0..e * n)
+            .map(|i| ((i * 31) % 257) as f32 / 90.0 - 1.4)
+            .collect();
+        for (mode, with_base) in [
+            (Mode::Add, false),
+            (Mode::Add, true),
+            (Mode::Project, false),
+            (Mode::Project, true),
+        ] {
             if mode == Mode::Add && r > 1 {
                 continue;
             }
@@ -221,7 +231,8 @@ fn check_op(b: &mut Backend) {
             let tx = ctx.new_tensor(types::F32, &[e as i64, n as i64]).as_input();
             let tv = ctx.new_tensor(types::F32, &[e as i64, r as i64]).as_input();
             let tc = ctx.new_tensor(types::F32, &[n as i64]).as_input();
-            let y = apply(&ctx, tx, tv, tc, mode).as_output();
+            let tb = ctx.new_tensor(types::F32, &[e as i64, n as i64]).as_input();
+            let y = apply(&ctx, tx, tv, tc, mode, with_base.then_some(tb)).as_output();
             let mut g = ctx.new_graph(16);
             g.expand(y);
             let a = crate::ggml::ComputeAllocator::new(b.buffer_type());
@@ -229,6 +240,9 @@ fn check_op(b: &mut Backend) {
             tx.set_f32(&x);
             tv.set_f32(&v);
             tc.set_f32(&coef);
+            if with_base && mode == Mode::Project {
+                tb.set_f32(&base);
+            }
             b.compute(&g).unwrap();
             let got = y.to_f32();
             for t in 0..n {
@@ -240,8 +254,12 @@ fn check_op(b: &mut Backend) {
                 }
                 let mut want: Vec<f64> = h.iter().map(|&x| f64::from(x)).collect();
                 for d in v.chunks_exact(e) {
-                    let dot: f64 = (h.iter().zip(d))
-                        .map(|(a, b)| f64::from(*a) * f64::from(*b))
+                    let b = &base[t * e..][..e];
+                    let dot: f64 = (h.iter().zip(b).zip(d))
+                        .map(|((a, b), d)| {
+                            let b = if with_base { f64::from(*b) } else { 0.0 };
+                            (f64::from(*a) - b) * f64::from(*d)
+                        })
                         .sum();
                     let f = match mode {
                         Mode::Add => f64::from(coef[t]),
@@ -274,6 +292,7 @@ fn projecting(dir: &tempfile::TempDir, b: &Backend) -> Model {
 
 #[test]
 fn projection_removes_the_direction_and_off_is_stock() {
+    let _one = bits();
     let dir = tempfile::tempdir().unwrap();
     let mut b = cpu();
     let stock = Model::load(&tiny_gguf(&dir), |_| b.buffer_type()).unwrap();
@@ -356,8 +375,17 @@ fn pair(m: Model, b: Backend, steer: [f32; 2]) -> [Vec<Vec<f32>>; 2] {
     out
 }
 
+/// Held by the tests that compare bits: one sets the process's CUDA switch, which picks the ops
+/// a graph is built of.
+static BITS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn bits() -> std::sync::MutexGuard<'static, ()> {
+    BITS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[test]
 fn sequences_of_a_batch_keep_their_own_setting() {
+    let _one = bits();
     check_batches(cpu);
 }
 
@@ -365,6 +393,7 @@ fn sequences_of_a_batch_keep_their_own_setting() {
 #[test]
 #[ignore = "needs a GPU"]
 fn sequences_of_a_batch_keep_their_own_setting_on_cuda() {
+    let _one = bits();
     // Legion's kernels, as served: ggml's own weighted sum rounds by the step's memory layout.
     crate::model::cluster_select::set_cuda(true);
     check_batches(|| crate::ggml::backend_by_name("CUDA0").unwrap());
@@ -387,4 +416,157 @@ fn check_batches(backend: impl Fn() -> Backend) {
     assert_eq!(mixed[1], stock[1]);
     assert_ne!(on[0], stock[0]);
     assert_ne!(on[1], stock[1]);
+}
+
+/// A unit direction of width `e`.
+fn direction(e: usize, seed: usize) -> Vec<f32> {
+    let v: Vec<f32> = (0..e)
+        .map(|i| (((i + 1) * (seed * 37 + 11)) % 101) as f32 - 50.0)
+        .collect();
+    let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    v.into_iter().map(|x| x / n).collect()
+}
+
+/// What every architecture that opts in must do, on its tiny model `g`, with a direction
+/// projected out in every layer: off is the stock model bit for bit; on, no sub-layer writes
+/// along the direction; the served path gives the recorded path's logits; and two sequences of
+/// a batch keep their own setting.
+fn check_arch(g: &GgufFile, arch: &str) {
+    check_arch_on(g, arch, cpu);
+}
+
+fn check_arch_on(g: &GgufFile, arch: &str, backend: impl Fn() -> Backend) {
+    let _one = bits();
+    let dir = tempfile::tempdir().unwrap();
+    let hp = Hparams::from_gguf(g).unwrap();
+    let e = hp.n_embd as usize;
+    let dirs: Vec<_> = (0..hp.n_layer)
+        .map(|il| (il, 1, direction(e, il)))
+        .collect();
+    let path = file(&dir, &dirs, &[("controlvector.mode_hint", "project")]);
+    let load = |b: &Backend, vector: bool| {
+        let mut m = Model::load(g, |_| b.buffer_type()).unwrap();
+        if vector {
+            let v = ControlVector::open(&options(path.clone()), &hp, arch).unwrap();
+            m.set_control_vector(Some(&v)).unwrap();
+        }
+        m
+    };
+    let mut b = backend();
+    let (stock, m) = (load(&b, false), load(&b, true));
+    let toks: Vec<u32> = (0..20).map(|i| (i * 11 + 5) % 60).collect();
+    let mut run = |m: &Model, c: f32, trace| {
+        let mut st = m.new_state(b.buffer_type(), 64).unwrap();
+        st.set_steer(c);
+        m.run(&mut b, &mut None, &mut st, &toks, trace, true)
+            .unwrap()
+    };
+    use super::super::Traced;
+    let writes = Traced::Writes(toks.len());
+    let (plain, off, on) = (
+        run(&stock, 0.0, writes),
+        run(&m, 0.0, writes),
+        run(&m, 1.0, writes),
+    );
+    let served = run(&m, 1.0, Traced::Nothing).0;
+    assert_eq!(plain.0, off.0);
+    let along = |t: &super::super::TracedTensor| -> f32 {
+        let u = direction(e, t.name.rsplit('-').next().unwrap().parse().unwrap());
+        (t.data.chunks(e))
+            .map(|h| h.iter().zip(&u).map(|(a, b)| a * b).sum::<f32>().abs())
+            .fold(0.0, f32::max)
+    };
+    let mut before = 0f32;
+    let mut subs = std::collections::BTreeSet::new();
+    for ((p, f), n) in plain.1.iter().zip(&off.1).zip(&on.1) {
+        assert_eq!((&p.name, &p.data), (&f.name, &f.data));
+        let sub = p.name.split("_write-").next().unwrap();
+        if sub != "resid" {
+            subs.insert(sub.to_string());
+            before = before.max(along(p));
+            let size = n.data.iter().fold(1f32, |m, x| m.max(x.abs()));
+            assert!(along(n) < 1e-5 * size, "{arch} {}: {}", n.name, along(n));
+        }
+    }
+    assert!(subs.contains("attn") && subs.contains("ffn"), "{subs:?}");
+    assert!(before > 1e-3, "{arch}: nothing to remove: {before}");
+    let far = |a: &[f32], b: &[f32]| (a.iter().zip(b)).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+    let effect = far(&on.0, &plain.0);
+    assert!(
+        far(&served, &on.0) < 0.02 * effect,
+        "{arch}: served {} of {effect}",
+        far(&served, &on.0)
+    );
+
+    let batch = |vector, steer| {
+        let b = backend();
+        pair(load(&b, vector), b, steer)
+    };
+    let stock = batch(false, [0.0; 2]);
+    let (on, mixed) = (batch(true, [1.0; 2]), batch(true, [1.0, 0.0]));
+    assert_eq!(batch(true, [0.0; 2]), stock);
+    assert_eq!(mixed[0], on[0]);
+    assert_eq!(mixed[1], stock[1]);
+    assert_ne!(on[0], stock[0]);
+}
+
+#[test]
+fn nemochonk_opts_in() {
+    let dir = tempfile::tempdir().unwrap();
+    check_arch(&tiny_gguf(&dir), "nemochonk");
+}
+
+#[test]
+fn qwen35_opts_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.gguf");
+    crate::model::qwen35::tiny::write(&path, &Default::default()).unwrap();
+    check_arch(&GgufFile::open(&path).unwrap(), "qwen35");
+}
+
+#[test]
+fn qwen4_opts_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.gguf");
+    crate::model::qwen4::tiny::write(&path, None, 3).unwrap();
+    check_arch(&GgufFile::open(&path).unwrap(), "qwen4exp");
+}
+
+#[test]
+fn muse_opts_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.gguf");
+    crate::model::muse::tiny::write(&path, 3).unwrap();
+    check_arch(&GgufFile::open(&path).unwrap(), "muse-glimmer");
+}
+
+#[test]
+fn nemotron_h_opts_in() {
+    use crate::model::nemotron_h::tiny;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.gguf");
+    tiny::write(&path, 3).unwrap();
+    let g = GgufFile::open(&path).unwrap();
+    check_arch(&g, &g.architecture().unwrap());
+    tiny::write_puzzle(&path, 3, tiny::Latent::Random).unwrap();
+    let g = GgufFile::open(&path).unwrap();
+    check_arch(&g, &g.architecture().unwrap());
+}
+
+#[test]
+fn deepseek41_opts_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.gguf");
+    crate::model::deepseek41::tiny::write(&path, 3).unwrap();
+    check_arch(&GgufFile::open(&path).unwrap(), "deepseek41");
+}
+
+#[test]
+fn inkling2_opts_in() {
+    use crate::model::inkling2::tiny;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.gguf");
+    tiny::write(&path, 3, tiny::Layout::Mainline).unwrap();
+    let g = GgufFile::open(&path).unwrap();
+    check_arch(&g, &g.architecture().unwrap());
 }

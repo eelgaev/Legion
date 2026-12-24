@@ -702,6 +702,10 @@ pub struct Switches {
     /// Verify shapes each stage keeps apart from prompt shapes
     /// ([`crate::model::core::set_verify_kept_graphs`]; 0 by default: shared).
     pub verify_kept_graphs: Option<usize>,
+    /// The kept verify graphs share their compute buffers
+    /// ([`crate::model::core::Executor::set_verify_shared`]); `None`: on two GPUs without peer access
+    /// (`--tp 2`) only.
+    pub verify_shared_buffer: Option<bool>,
     /// One sequence's verify graphs built before the first request (`--verify-warmup`, #1467);
     /// `None`: on two GPUs without peer access (`--tp 2`) only.
     pub verify_warmup: Option<bool>,
