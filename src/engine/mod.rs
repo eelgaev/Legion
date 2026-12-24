@@ -152,7 +152,7 @@ pub struct PromptLogprobs {
     pub top: u32,
 }
 
-/// Largest [`PromptLogprobs::last`]: every scored position is a full logits row on the device.
+/// Largest [`PromptLogprobs::last`]: the host scores a whole vocabulary of logits per position.
 pub const MAX_PROMPT_LOGPROBS_LAST: u32 = 1024;
 /// Largest [`PromptLogprobs::top`].
 pub const MAX_PROMPT_LOGPROBS_TOP: u32 = 256;
