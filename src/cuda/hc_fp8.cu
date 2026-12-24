@@ -50,13 +50,20 @@ struct legion_hc_fp8 {
     float *         lo;      // F32 [n][rank], the activated low-rank gate (the node's tail)
     float *         dst;     // F32 [n][e]
     float *         part;    // mma: F32 [k / DM_K][8 NT][rank], the down kernel's column pieces
+                             // (wide: [WIDE_SPLIT][rank][tokens, whole tiles], and lo is BF16)
     int32_t         k;       // hc * e, a multiple of 16
     int32_t         rank;    // a multiple of 8, at most UP_IT * 256
     int32_t         e;
-    int32_t         n;       // tokens, 1-8 (mma: 1-MMA_MAX_TOK)
-    int32_t         mma;     // nonzero: the tensor-core pair
+    int32_t         n;       // tokens, 1-8 (mma: 1-MMA_MAX_TOK, wide: 1-WIDE_MAX_TOK)
+    int32_t         mma;     // 1: the tensor-core pair, 2: its wide kernels
     float           lo_scale;  // the SiLU's input scale (1 / hc)
     float           scale;     // the mix's scale (1 / hc)
+    // The wide kernels' other form of xn (null: xn is read): BF16 for the down kernel, and for the mix
+    // (res * scales) * gamma, the norm's own two multiplies.
+    const uint16_t * xnb;     // BF16 [n][hc][e]
+    const float *    res;     // F32 [n][hc][e], the streams the norm normed
+    const float *    scales;  // F32 [n][hc]
+    const float *    gamma;   // F32 [hc][e]
 };
 
 // Launch both kernels on `stream`; return a cudaError_t.
@@ -545,6 +552,356 @@ int launch_mma(const legion_hc_fp8 & p, cudaStream_t st) {
     return (int) cudaGetLastError();
 }
 
+// The wide pair (`--hc-fp8-mma-max` past 32, #1456; steps of up to WIDE_MAX_TOK tokens): the 16-row
+// pair above reads all of xn again for every 16 rows, which costs more with every token. Here a CTA
+// takes 128 or 160 rows x 32 or 64 tokens, so xn is read twice.
+// - `hc_fp8_down_wide<WR, TW, XB>`: WR x TW warps of 32 rows x 32 tokens, over one of WIDE_SPLIT slices of
+//   the columns; its sums go to the node's tail.
+// - `hc_fp8_down_sum`: adds the slices in order, the row scale and the activation, and writes lo as
+//   BF16, the up kernel's operand.
+// - `hc_fp8_up_wide<TW, XB>`: 32 values i of the HC streams (a stream TW warps) x 32 TW tokens over the
+//   whole rank; the gates meet in shared memory and the CTA writes the mix.
+// The tiles, the split K with its own epilogue and the gates of all streams in one CTA are the design
+// of vLLM's qwen4_exp mixer kernels (Apache-2.0, vllm/models/qwen4_exp/nvidia/ops/hc.py).
+constexpr int WIDE_MAX_TOK = 128;
+constexpr int WIDE_SPLIT   = 16;
+constexpr int WK           = 64;  // columns a step
+
+constexpr int down_wide_smem(int wr, int tw) {
+    return 32 * wr * WK + 32 * tw * WK * 2;
+}
+
+constexpr int up_wide_smem(int tw) {
+    // The step's operands, then (in their place) the gates.
+    const int step = 32 * HC * WK + 32 * tw * WK * 2, gates = HC * 32 * 32 * tw * 4;
+    return step > gates ? step : gates;
+}
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+// A warp's products of one step: its 32 rows of codes at `codes`, its 32 tokens at `acts`.
+__device__ __forceinline__ void wide_step(float (&acc)[2][4][4], const unsigned char * codes, const uint16_t * acts,
+                                          int lane) {
+    const int gid = lane / 4, lid = lane % 4;
+#pragma unroll
+    for (int ks = 0; ks < WK / 16; ++ks) {
+        // (Rows two apart share a memory bank's line without the swizzle.)
+        const auto pair = [&](int r, int col) {
+            return e4m3x2_to_bf16x2(
+                *(const uint16_t *) (codes + r * WK + ((col / 16) ^ ((r >> 1) & 3)) * 16 + col % 16));
+        };
+        const int col = ks * 16 + lid * 2;
+        uint32_t  a[2][4];
+#pragma unroll
+        for (int m = 0; m < 2; ++m) {
+            const int r = m * 16 + gid;
+            a[m][0]     = pair(r, col);
+            a[m][1]     = pair(r + 8, col);
+            a[m][2]     = pair(r, col + 8);
+            a[m][3]     = pair(r + 8, col + 8);
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int t = j * 8 + lane % 8, c8 = ks * 2 + lane / 8 % 2;
+#pragma unroll
+            for (int m = 0; m < 2; ++m) {
+                mma16(acc[m][j], a[m], acts + t * WK + (c8 ^ (t & 7)) * 8);
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ void store_codes(unsigned char * codes, int r, int ch, uint4 v) {
+    *(uint4 *) (codes + r * WK + (ch ^ ((r >> 1) & 3)) * 16) = v;
+}
+#endif
+
+// Grid (rank / (32 WR), WIDE_SPLIT, ceil(n / (32 TW))). XB: the streams from xnb.
+template <int WR, int TW, bool XB>
+__global__ void __launch_bounds__(WR * TW * 32) hc_fp8_down_wide(const legion_hc_fp8 p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int T = WR * TW * 32;
+    constexpr int CW = 4 / TW;                 // 16-byte chunks of codes a thread and step
+    constexpr int XV = XB ? 8 : 4;             // values of xn in 16 bytes
+    constexpr int XN = 32 * TW * WK / XV;      // 16-byte chunks of xn a step
+    constexpr int CX = (XN + T - 1) / T;
+    extern __shared__ __align__(16) unsigned char smem[];
+    unsigned char * codes = smem;
+    uint16_t *      acts  = (uint16_t *) (smem + 32 * WR * WK);
+    const int       tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    const int       r0 = blockIdx.x * 32 * WR, t0 = blockIdx.z * 32 * TW;
+    const int       slice = p.k / WIDE_SPLIT, k0 = blockIdx.y * slice, steps = slice / WK;
+
+    uint4 w[2][CW], x[2][CX];
+    const auto load_w = [&](int b, int s) {
+#pragma unroll
+        for (int i = 0; i < CW; ++i) {
+            const int c = tid + i * T;
+            w[b][i] = __ldg((const uint4 *) (p.down + (int64_t) (r0 + c / 4) * p.k + k0 + s * WK) + c % 4);
+        }
+    };
+    const auto load_x = [&](int b, int s) {
+#pragma unroll
+        for (int i = 0; i < CX; ++i) {
+            const int     c = tid + i * T, t = t0 + c / (WK / XV);
+            const int64_t at = (int64_t) t * p.k + k0 + s * WK;
+            x[b][i] = c < XN && t < p.n ?
+                          __ldg((XB ? (const uint4 *) (p.xnb + at) : (const uint4 *) (p.xn + at)) + c % (WK / XV)) :
+                          make_uint4(0, 0, 0, 0);
+        }
+    };
+    const auto store = [&](int b) {
+#pragma unroll
+        for (int i = 0; i < CW; ++i) {
+            const int c = tid + i * T;
+            store_codes(codes, c / 4, c % 4, w[b][i]);
+        }
+#pragma unroll
+        for (int i = 0; i < CX; ++i) {
+            const int c = tid + i * T, t = c / (WK / XV), col = c % (WK / XV) * XV;
+            if (c < XN) {
+                uint32_t * d = (uint32_t *) (acts + t * WK + ((col / 8) ^ (t & 7)) * 8 + col % 8);
+                if constexpr (XB) {
+                    *(uint4 *) d = x[b][i];
+                } else {
+                    const float4 v = *(const float4 *) &x[b][i];
+                    d[0]           = bf16x2(v.x, v.y);
+                    d[1]           = bf16x2(v.z, v.w);
+                }
+            }
+        }
+    };
+    // The first weights while the norm that writes xn still runs: no kernel writes them.
+    load_w(0, 0);
+    if (steps > 1) {
+        load_w(1, 1);
+    }
+    pdl_enter();
+    load_x(0, 0);
+    if (steps > 1) {
+        load_x(1, 1);
+    }
+    float acc[2][4][4];
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        acc[i / 16][i / 4 % 4][i % 4] = 0.0f;
+    }
+    const unsigned char * mine_w = codes + warp / TW * 32 * WK;
+    const uint16_t *      mine_x = acts + warp % TW * 32 * WK;
+    // Two steps in flight: each half stores the values that came, asks for the ones two steps on, and
+    // multiplies.
+    for (int s = 0; s < steps; s += 2) {
+#pragma unroll
+        for (int b = 0; b < 2; ++b) {
+            if (s + b < steps) {
+                store(b);
+                if (s + b + 2 < steps) {
+                    load_w(b, s + b + 2);
+                    load_x(b, s + b + 2);
+                }
+                __syncthreads();
+                wide_step(acc, mine_w, mine_x, lane);
+                __syncthreads();
+            }
+        }
+    }
+    // An m16n8 tile's values 0, 1 are row gid's at tokens 2 lid + 0, 1, values 2, 3 row gid + 8's.
+    const int     pad = (p.n + 32 * TW - 1) / (32 * TW) * 32 * TW;
+    const int     gid = lane / 4, lid = lane % 4;
+    float * const out = p.part + (int64_t) blockIdx.y * p.rank * pad;
+#pragma unroll
+    for (int m = 0; m < 2; ++m)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int r = r0 + warp / TW * 32 + m * 16 + gid, t = t0 + warp % TW * 32 + j * 8 + lid * 2;
+            *(float2 *) (out + (int64_t) r * pad + t)       = make_float2(acc[m][j][0], acc[m][j][1]);
+            *(float2 *) (out + (int64_t) (r + 8) * pad + t) = make_float2(acc[m][j][2], acc[m][j][3]);
+        }
+#else
+    __trap();
+#endif
+}
+
+constexpr int DS_ROWS = 64, DS_TOK = 32;
+
+// Grid (rank / DS_ROWS, pad / DS_TOK): a thread adds two rows' slices at four tokens.
+__global__ void __launch_bounds__(DS_ROWS / 2 * DS_TOK / 4) hc_fp8_down_sum(const legion_hc_fp8 p, const int pad) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    pdl_enter();
+    const int r  = blockIdx.x * DS_ROWS + threadIdx.x / (DS_TOK / 4) * 2;
+    const int t0 = blockIdx.y * DS_TOK + threadIdx.x % (DS_TOK / 4) * 4;
+    if (t0 >= p.n) {
+        return;
+    }
+    float4 v[WIDE_SPLIT][2];
+#pragma unroll
+    for (int s = 0; s < WIDE_SPLIT; ++s) {
+        const float * at = p.part + ((int64_t) s * p.rank + r) * pad + t0;
+        v[s][0]          = __ldg((const float4 *) at);
+        v[s][1]          = __ldg((const float4 *) (at + pad));
+    }
+    float4 a = v[0][0], b = v[0][1];
+#pragma unroll
+    for (int s = 1; s < WIDE_SPLIT; ++s) {
+        a.x += v[s][0].x, a.y += v[s][0].y, a.z += v[s][0].z, a.w += v[s][0].w;
+        b.x += v[s][1].x, b.y += v[s][1].y, b.z += v[s][1].z, b.w += v[s][1].w;
+    }
+    const float  sa = p.down_s[r], sb = p.down_s[r + 1];
+    const float  va[4] = { a.x, a.y, a.z, a.w }, vb[4] = { b.x, b.y, b.z, b.w };
+    uint16_t *   lo = (uint16_t *) p.lo;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        if (t0 + i < p.n) {
+            *(uint32_t *) (lo + (int64_t) (t0 + i) * p.rank + r) =
+                bf16x2(legion_hc_lo_act(va[i] * sa, p.lo_scale, 0.0f), legion_hc_lo_act(vb[i] * sb, p.lo_scale, 0.0f));
+        }
+    }
+#else
+    __trap();
+#endif
+}
+
+// Grid (e / 32, ceil(n / (32 TW))). XB: xn rebuilt from the streams.
+template <int TW, bool XB>
+__global__ void __launch_bounds__(HC * TW * 32) hc_fp8_up_wide(const legion_hc_fp8 p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int T  = HC * TW * 32;
+    constexpr int CW = 4 / TW;
+    constexpr int CX = 32 * TW * (WK / 8) / T;  // 16-byte chunks of lo a thread and step
+    static_assert(CX * T == 32 * TW * (WK / 8), "whole chunks a thread");
+    extern __shared__ __align__(16) unsigned char smem[];
+    unsigned char * codes = smem;
+    uint16_t *      acts  = (uint16_t *) (smem + 32 * HC * WK);
+    const int       tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    const int       i0 = blockIdx.x * 32, t0 = blockIdx.y * 32 * TW;
+    const int       steps = p.rank / WK;
+
+    uint4      w[2][CW], x[2][CX];
+    const auto load_w = [&](int b, int s) {
+#pragma unroll
+        for (int i = 0; i < CW; ++i) {
+            const int     c = tid + i * T, r = c / 4;
+            const int64_t row = (int64_t) (r / 32) * p.e + i0 + r % 32;
+            w[b][i]           = __ldg((const uint4 *) (p.up + row * p.rank + s * WK) + c % 4);
+        }
+    };
+    const auto load_x = [&](int b, int s) {
+#pragma unroll
+        for (int i = 0; i < CX; ++i) {
+            const int c = tid + i * T, t = t0 + c / (WK / 8);
+            x[b][i] = t < p.n ? __ldg((const uint4 *) ((const uint16_t *) p.lo + (int64_t) t * p.rank + s * WK) +
+                                      c % (WK / 8)) :
+                                make_uint4(0, 0, 0, 0);
+        }
+    };
+    const auto store = [&](int b) {
+#pragma unroll
+        for (int i = 0; i < CW; ++i) {
+            const int c = tid + i * T;
+            store_codes(codes, c / 4, c % 4, w[b][i]);
+        }
+#pragma unroll
+        for (int i = 0; i < CX; ++i) {
+            const int c = tid + i * T, t = c / (WK / 8), ch = c % (WK / 8);
+            *(uint4 *) (acts + t * WK + (ch ^ (t & 7)) * 8) = x[b][i];
+        }
+    };
+    load_w(0, 0);
+    if (steps > 1) {
+        load_w(1, 1);
+    }
+    pdl_enter();
+    load_x(0, 0);
+    if (steps > 1) {
+        load_x(1, 1);
+    }
+    float acc[2][4][4];
+#pragma unroll
+    for (int i = 0; i < 32; ++i) {
+        acc[i / 16][i / 4 % 4][i % 4] = 0.0f;
+    }
+    const unsigned char * mine_w = codes + warp / TW * 32 * WK;
+    const uint16_t *      mine_x = acts + warp % TW * 32 * WK;
+    for (int s = 0; s < steps; s += 2) {
+#pragma unroll
+        for (int b = 0; b < 2; ++b) {
+            if (s + b < steps) {
+                store(b);
+                if (s + b + 2 < steps) {
+                    load_w(b, s + b + 2);
+                    load_x(b, s + b + 2);
+                }
+                __syncthreads();
+                wide_step(acc, mine_w, mine_x, lane);
+                __syncthreads();
+            }
+        }
+    }
+    // The gates [HC][32][32 TW] in the operands' place.
+    float *   gates = (float *) smem;
+    const int gid = lane / 4, lid = lane % 4;
+#pragma unroll
+    for (int m = 0; m < 2; ++m)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int r = warp / TW * 32 + m * 16 + gid, t = warp % TW * 32 + j * 8 + lid * 2;
+            *(float2 *) (gates + r * 32 * TW + t)       = make_float2(acc[m][j][0], acc[m][j][1]);
+            *(float2 *) (gates + (r + 8) * 32 * TW + t) = make_float2(acc[m][j][2], acc[m][j][3]);
+        }
+    __syncthreads();
+    // Eight outputs a thread, at one value i.
+    const int i = tid % 32;
+    float     sc[HC], ga[HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        sc[c] = __ldg(p.up_s + c * p.e + i0 + i);
+        ga[c] = XB ? __ldg(p.gamma + c * p.e + i0 + i) : 1.0f;
+    }
+#pragma unroll
+    for (int o = 0; o < 32 * 32 * TW / T; ++o) {
+        const int t = tid / 32 + o * (T / 32);
+        if (t0 + t < p.n) {
+            const float * xn  = (XB ? p.res : p.xn) + (int64_t) (t0 + t) * p.k + i0 + i;
+            float         sum = 0.0f;
+#pragma unroll
+            for (int c = 0; c < HC; ++c) {
+                float v = __ldg(xn + c * p.e);
+                if constexpr (XB) {
+                    v = __fmul_rn(__fmul_rn(v, __ldg(p.scales + (int64_t) (t0 + t) * HC + c)), ga[c]);
+                }
+                const float gate = gates[(c * 32 + i) * 32 * TW + t] * sc[c];
+                sum += v * (1.0f / (1.0f + expf(-gate)));
+            }
+            p.dst[(int64_t) (t0 + t) * p.e + i0 + i] = p.scale * sum;
+        }
+    }
+#else
+    __trap();
+#endif
+}
+
+template <int WR, int TW, bool XB>
+int launch_wide(const legion_hc_fp8 & p, cudaStream_t st) {
+    static std::atomic<int8_t> down_opt[GGML_CUDA_MAX_DEVICES], up_opt[GGML_CUDA_MAX_DEVICES];
+    if (!legion_device::smem_opt_in(down_opt, hc_fp8_down_wide<WR, TW, XB>, down_wide_smem(WR, TW)) ||
+        !legion_device::smem_opt_in(up_opt, hc_fp8_up_wide<TW, XB>, up_wide_smem(TW))) {
+        return (int) cudaErrorInvalidValue;
+    }
+    const int tiles = (p.n + 32 * TW - 1) / (32 * TW), pad = tiles * 32 * TW;
+    launch_pdl(hc_fp8_down_wide<WR, TW, XB>, dim3(p.rank / (32 * WR), WIDE_SPLIT, tiles), dim3(WR * TW * 32),
+               down_wide_smem(WR, TW), st, p);
+    launch_pdl(hc_fp8_down_sum, dim3(p.rank / DS_ROWS, pad / DS_TOK), dim3(DS_ROWS / 2 * DS_TOK / 4), 0, st, p, pad);
+    launch_pdl(hc_fp8_up_wide<TW, XB>, dim3(p.e / 32, tiles), dim3(HC * TW * 32), up_wide_smem(TW), st, p);
+    return (int) cudaGetLastError();
+}
+
+template <bool XB>
+int launch_wide_for(const legion_hc_fp8 & p, bool five, cudaStream_t st) {
+    if (p.n <= 64) {
+        return five ? launch_wide<5, 1, XB>(p, st) : launch_wide<4, 1, XB>(p, st);
+    }
+    return five ? launch_wide<5, 2, XB>(p, st) : launch_wide<4, 2, XB>(p, st);
+}
+
 }  // namespace
 
 int legion_hc_fp8_mma_supported(void) {
@@ -552,6 +909,15 @@ int legion_hc_fp8_mma_supported(void) {
 }
 
 extern "C" int legion_hc_fp8_mix_launch(const legion_hc_fp8 * p, void * stream) {
+    if (p->mma == 2) {
+        const bool five = p->rank % 160 == 0;
+        if (p->k != HC * p->e || p->k <= 0 || p->k % (WIDE_SPLIT * WK) != 0 || p->e % 32 != 0 || p->rank <= 0 ||
+            p->rank % WK != 0 || (!five && p->rank % 128 != 0) || p->n < 1 || p->n > WIDE_MAX_TOK) {
+            return (int) cudaErrorInvalidValue;
+        }
+        const auto st = (cudaStream_t) stream;
+        return p->xnb != nullptr ? launch_wide_for<true>(*p, five, st) : launch_wide_for<false>(*p, five, st);
+    }
     if (p->mma != 0) {
         if (p->k != HC * p->e || p->k <= 0 || p->k % DM_K != 0 || p->e % 16 != 0 || p->rank < 64 ||
             p->rank % 64 != 0 || p->rank > UM_MAX_RANK || p->n < 1 || p->n > MMA_MAX_TOK) {
