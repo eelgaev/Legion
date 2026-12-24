@@ -101,6 +101,15 @@ pub fn left_out(
     (found.into_iter().map(|(n, _)| n).collect(), bytes)
 }
 
+/// Whether the load leaves out the BF16 output head because every reader takes its copy ([`HEAD`],
+/// #1467): the file has one (`copied`), prompt steps read the copies (`prompt_reads`, as for
+/// [`left_out`]), and an MTP head drafts with a 4-bit copy of the head, which is then made from the
+/// FP8 one (`drafts_with_it` false: no MTP head, or that copy). A DFlash drafter reads its rows from the
+/// file.
+pub fn head_left_out(copied: bool, prompt_reads: bool, drafts_with_it: bool) -> bool {
+    copied && prompt_reads && !drafts_with_it
+}
+
 /// The per-layer weights `--dense-fp8` copies (`blk.<il>.<name>.weight`).
 pub const PROJECTIONS: &[&str] = &[
     "attn_q",
@@ -126,7 +135,8 @@ pub const PROJECTIONS: &[&str] = &[
 
 /// `--head-fp8` (#1375): the output head, copied as a projection is (one scale per vocabulary
 /// row) on `qwen4_exp` checkpoints. Its copy is not listed under [`KEY`]: the BF16 head stays
-/// loaded, and only the core's head reads the copy, in the graphs of the steps that read the
+/// loaded unless nothing reads it ([`head_left_out`]), and only the core's head reads the copy,
+/// in the graphs of the steps that read the
 /// projections' copies ([`crate::model::core::Model::head_twin`]). On Qwen4-35B-A3B the head is
 /// ~0.95 GiB of the ~4.8 GiB a decode step reads with the BF16 dense weights.
 pub const HEAD: &str = "output.weight";

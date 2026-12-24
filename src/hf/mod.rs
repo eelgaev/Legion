@@ -538,7 +538,7 @@ impl Builder {
             kv.push((dense_fp8::KEY, Value::Array(names)));
         }
         // `--head-fp8`'s copy of the output head, last. Not under `dense_fp8::KEY`: the BF16
-        // head stays loaded for every other reader (drafters, the draft head), and only the
+        // head stays loaded while anything reads it ([`dense_fp8::head_left_out`]), and only the
         // core's head reads the copy ([`crate::model::core`]).
         if let Some(shape) = self.head_fp8_shape.take() {
             let (codes, scale) = dense_fp8::copy_names(dense_fp8::HEAD);

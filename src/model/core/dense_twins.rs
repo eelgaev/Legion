@@ -46,6 +46,9 @@ pub(crate) struct DenseTwins {
     /// The weights with copies were left out of the load (`--dense-fp8-prompt`,
     /// [`dense_fp8::left_out`]): every read gives the copy, in a graph build or not.
     bare: bool,
+    /// The output head was left out of the load for its copy (`--head-fp8` with
+    /// `--dense-fp8-prompt`, [`dense_fp8::head_left_out`]): every read gives the copy.
+    bare_head: bool,
     /// A graph of a step that reads the copies is being built.
     active: Cell<bool>,
 }
@@ -59,7 +62,11 @@ impl DenseTwins {
         Self {
             on,
             prompt: false,
-            bare: on && originals_left_out(&dense_fp8::listed(g), loaded),
+            bare_head: on
+                && g.tensor(&dense_fp8::copy_names(dense_fp8::HEAD).0)
+                    .is_some()
+                && !loaded(dense_fp8::HEAD),
+            bare: on && originals_left_out(&dense_fp8::listed(g), &loaded),
             active: Cell::new(false),
         }
     }
@@ -103,11 +110,24 @@ impl DenseTwins {
         self.active.get()
     }
 
+    /// Whether the output head's copy stands in for it everywhere, as it was not loaded.
+    pub(crate) fn head_left_out(&self) -> bool {
+        self.bare_head
+    }
+
     /// The tensor to read for `name` now: its copy's ([`copy_name`]) in the graph of a step
     /// that reads them, or always where the originals were left out ([`Self::from_gguf`]), else
     /// `None` (the tensor itself). A name the file has no copy of (the MTP layer's) is then
     /// looked up as itself.
     pub(crate) fn copy_of(&self, name: &str) -> Option<String> {
+        if self.bare_head {
+            let (codes, scale) = dense_fp8::copy_names(dense_fp8::HEAD);
+            match name {
+                dense_fp8::HEAD => return Some(codes),
+                "output.scale" => return Some(scale),
+                _ => {}
+            }
+        }
         if !(self.active.get() || self.bare) {
             return None;
         }
