@@ -342,6 +342,7 @@ fn draft(
         drafter: drafter(|d| &d.name),
         drafter_file: drafter(|d| &d.file),
         drafter_link: drafter(|d| &d.link),
+        comparison: None,
         command: setup.command.clone(),
         experts_on_gpu: setup.experts_on_gpu,
         changes_output: setup.changes_output.clone(),

@@ -257,6 +257,45 @@ fn links_go_to_hugging_face_only() {
 }
 
 #[test]
+fn a_comparison_is_a_file_of_this_repo() {
+    let blob = "https://github.com/eelgaev/Legion/blob";
+    assert!(is_comparison(&format!("{blob}/main/docs/run/a-1.md")));
+    for bad in [
+        String::new(),
+        "docs/run/a.md".into(),
+        format!("{blob}/main.md"),
+        format!("{blob}/main/a.html"),
+        format!("{blob}/main/a.md?plain=1"),
+        format!("{blob}/main/a.md#x"),
+        format!("{blob}/main/../a.md"),
+        format!("{blob}/main//a.md"),
+        "https://github.com/other/Legion/blob/main/a.md".into(),
+        "https://github.com/eelgaev/Legion/raw/main/a.md".into(),
+        "https://github.com.example.org/eelgaev/Legion/blob/main/a.md".into(),
+    ] {
+        assert!(!is_comparison(&bad), "{bad}");
+    }
+    let mut file = example("2x-gb10");
+    file.comparison = Some("https://example.org/a.md".into());
+    assert!(check(&file).unwrap_err().starts_with("comparison:"));
+}
+
+/// Only Legion's results: the version is a commit, not the name of something else.
+#[test]
+fn the_version_is_a_commit() {
+    for (bad, other) in [
+        ("vLLM 0.33", None),
+        ("unknown", None),
+        ("a49f607b", Some("b12062")),
+    ] {
+        let mut file = example("2x-gb10");
+        file.software.legion = bad.into();
+        file.machine.other[0].legion = other.map(String::from);
+        assert!(check(&file).unwrap_err().contains("no commit"), "{bad}");
+    }
+}
+
+#[test]
 fn a_cache_path_names_repo_and_commit() {
     let commit = "0123456789abcdef0123456789abcdef01234567";
     let hub = "/home/john/.cache/huggingface/hub/models--unsloth--Qwen3.8-27B-GGUF/snapshots";

@@ -43,6 +43,9 @@ not in the file.
   don't slow it down.
 - Results only stand next to each other when model file, prompts, users and prompt length are the
   same. Your own sizes are fine too, also 1M tokens.
+- Only Legion's results go here. If this repo has a comparison with other engines for your test, you can
+  link it: `comparison = "https://github.com/eelgaev/Legion/blob/main/docs/run/<file>.md"`, above
+  `command`.
 - Found a better command? Send in another file, the old one can stay.
 - What each field means: [docs/bench.md](../docs/bench.md#send-in-a-result).
 

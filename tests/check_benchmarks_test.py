@@ -163,6 +163,34 @@ class Checker(unittest.TestCase):
             self.assertIsNotNone(cb.link(bad), bad)
         self.assertIsNone(cb.link(f"{hf}/a/b"))
 
+    def test_comparison(self):
+        blob = "https://github.com/eelgaev/Legion/blob"
+        for good in (f"{blob}/main/docs/bench.md", f"{blob}/a49f607b/docs/run/gone.md"):
+            self.assertIsNone(cb.comparison(good), good)
+        for bad in (
+            "",
+            "docs/bench.md",
+            1,
+            f"{blob}/main/docs/gone.md",
+            f"{blob}/main.md",
+            f"{blob}/main/build.rs",
+            f"{blob}/main/docs/bench.md?plain=1",
+            f"{blob}/main/docs/bench.md#two-machines",
+            f"{blob}/main/docs/../README.md",
+            f"{blob}/main//README.md",
+            "https://github.com/other/Legion/blob/main/README.md",
+            "https://github.com.example.org/eelgaev/Legion/blob/main/README.md",
+        ):
+            self.assertIsNotNone(cb.comparison(bad), bad)
+        line = f'comparison = "{blob}/main/docs/bench.md"\nchanges_output'
+        self.assertEqual("", self.problems("changes_output", line))
+
+    def test_only_legion(self):
+        self.assertIn("legion serve", self.problems("legion serve", "vllm serve"))
+        self.assertIn("no such field", self.problems("format = 1", 'format = 1\nengine = "vllm"'))
+        for bad in ("vLLM 0.33", "unknown", "b12062"):
+            self.assertIn("software.legion", self.problems('"a49f607b"', f'"{bad}"'))
+
     def test_numbers(self):
         self.assertIn("cached_tokens", self.problems("cached_tokens = 0", "cached_tokens = 64"))
         self.assertIn("failed", self.problems("failed = 0", "failed = 1"))

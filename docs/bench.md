@@ -112,6 +112,7 @@ legion bench --submit --concurrency 1,2 --prompt-tokens 8192,131072    # your ow
 | `experts_on_gpu` | MoE models: the share of the experts in GPU memory |
 | `changes_output` | Options in the command that change the numbers (other precision, other order of sums), so replies can differ slightly |
 | `pcie_gen`, `pcie_lanes` | What the card really uses, read while the test runs: at rest a card drops to generation 1. `_max` is what card and slot can do together. |
+| `comparison` | Optional, added by hand: a link to a `.md` file in this repo that compares Legion with other engines. The files here hold Legion's results only. |
 | `gpu_to_gpu` | How the cards reach each other: `nvlink`, `pcie`, or `none` when they can't read each other's memory and everything goes through the host's |
 | `virtual_machine` | Only there, as `true`, when the server sees that it runs in one. Cores and sockets are then what the machine was given. |
 

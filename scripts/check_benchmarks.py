@@ -121,6 +121,23 @@ def link(v):
     return f"must be empty or a link like https://{LINK_HOSTS[0]}/<org>/<repo>/blob/<commit>/<file>"
 
 
+def comparison(v):
+    """A Markdown file of this repo; one on main has to be there."""
+    found = isinstance(v, str) and len(v) <= MAX_LINK and re.fullmatch(
+        r"https://github\.com/eelgaev/Legion/blob/([A-Za-z0-9._-]+)((/[A-Za-z0-9._-]+)+\.md)", v
+    )
+    if not found or {".", ".."} & set(v.split("/")):
+        return "must be a link to a .md file in github.com/eelgaev/Legion"
+    if found[1] == "main" and not Path(__file__).resolve().parents[1].joinpath(found[2][1:]).is_file():
+        return "there is no such file on main"
+    return None
+
+
+def commit(v):
+    ok = isinstance(v, str) and re.fullmatch(r"[0-9a-f]{7,40}", v)
+    return None if ok else "must be the commit Legion was built from"
+
+
 def date(v):
     if type(v) is not datetime.date:
         return "must be a date like 2026-12-24, without quotes"
@@ -216,7 +233,7 @@ OTHER = {
     "ram_type": (SHORT, False),
     "ram_mts": (number(100, 100_000), False),
     "driver": (SHORT, False),
-    "legion": (SHORT, False),
+    "legion": (commit, False),
 }
 MACHINE = {
     "name": (SHORT, True),
@@ -248,7 +265,7 @@ MACHINE = {
     "other": ([OTHER], False),
 }
 SOFTWARE = {
-    "legion": (SHORT, True),
+    "legion": (commit, True),
     "distro": (SHORT, False),
     "kernel": (SHORT, False),
     "arch": (one_of("x86_64", "aarch64", "ppc64le"), True),
@@ -281,6 +298,7 @@ TOP = {
     "drafter": (hf_name(empty=True), False),
     "drafter_file": (text(empty=True), False),
     "drafter_link": (link, False),
+    "comparison": (comparison, False),
     "command": (command, True),
     "experts_on_gpu": (number(0, 1, whole=False), False),
     "changes_output": (options, True),

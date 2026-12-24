@@ -50,6 +50,10 @@ pub struct Submission {
     pub drafter_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drafter_link: Option<String>,
+    /// A Markdown file of this repo that compares Legion with other engines ([`is_comparison`]),
+    /// added by hand in the pull request. The files themselves hold Legion's results only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<String>,
     pub command: String,
     /// MoE only: the share of the experts in GPU memory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -373,6 +377,23 @@ pub fn is_weights_link(s: &str) -> bool {
             }))
 }
 
+/// Whether `s` is a link to a Markdown file of Legion's repo on GitHub.
+pub fn is_comparison(s: &str) -> bool {
+    let part = |p: &str| {
+        !["", ".", ".."].contains(&p)
+            && (p.chars()).all(|c| c.is_ascii_alphanumeric() || "-._".contains(c))
+    };
+    s.len() <= MAX_LINK
+        && s.strip_prefix("https://github.com/eelgaev/Legion/blob/")
+            .and_then(|s| s.strip_suffix(".md"))
+            .is_some_and(|s| s.contains('/') && s.split('/').all(part))
+}
+
+/// Whether `s` is a commit of Legion, as its build names it.
+fn is_commit(s: &str) -> bool {
+    (7..=40).contains(&s.len()) && s.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))
+}
+
 /// Weights as a path in the Hugging Face cache names them:
 /// `.../models--<org>--<name>/snapshots/<commit>/<file>`. Nothing of the path outside this is kept.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -538,6 +559,15 @@ pub fn check(file: &Submission) -> Result<(), String> {
     check_description(&file.description)?;
     check_command(&file.command).map_err(|e| format!("command: {e}"))?;
     let m = &file.machine;
+    let others = m.other.iter().filter_map(|o| o.legion.as_ref());
+    if let Some(l) = std::iter::once(&file.software.legion)
+        .chain(others)
+        .find(|l| !is_commit(l))
+    {
+        return Err(format!(
+            "software.legion: {l:?} is no commit; build Legion from a git checkout"
+        ));
+    }
     if m.gpu.is_none() || m.gpus == 0 || m.gpus_used == 0 {
         return Err("machine: no GPU in use".into());
     }
@@ -622,6 +652,9 @@ fn check_value(at: &str, v: &toml::Value) -> Result<(), String> {
         toml::Value::String(s) => match at {
             "title" => check_title(s),
             "description" => check_description(s),
+            "comparison" => is_comparison(s).then_some(()).ok_or_else(|| {
+                "comparison: must be a link to a .md file in github.com/eelgaev/Legion".into()
+            }),
             "weights_link" | "drafter_link" => is_weights_link(s).then_some(()).ok_or_else(|| {
                 format!(
                     "{at}: leave it empty or give an https://{}/ link",
