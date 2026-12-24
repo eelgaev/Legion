@@ -25,17 +25,18 @@ legion serve \
 
 | | Decode, 1 user | 4 users | 16 users | ~10K-token chat | Prefill 4.4K | 17K | 260K |
 |---|--:|--:|--:|--:|--:|--:|--:|
-| `--tp 2`, DFlash 2 | 69-98 | 140-145 | 259-264 | 82 / 51 / 51 | 1,485 | 1,337 | 486 |
+| `--tp 2`, DFlash 2 | 60-104 | 136-140 | 240-273 | 57 / 73 / 68 | 1,553 | 1,391 | 486 |
 | `--tp 2`, no drafter | 55.5-56.5 | 134 | 305 | 48 | 1,480 | 1,341 | not measured |
-| `--gpus 2`, DFlash 2 | 50-68 | 108 | 230-233 | 62 / 37 / 37 | 1,430 | 1,323 | 444 |
+| `--gpus 2`, DFlash 2 | 41-62 | 99-103 | 231 | 44 / 57 / 50 | 1,426 | 1,320 | 444 |
 | `--gpus 2`, no drafter | 40 | 102 | 239 | 35 | 1,502 | 1,390 | not measured |
 
-tok/s, 2026-12-23. 1 user is the range over 8 prompts (greedy, 256 tokens), 4 and 16 users are totals; the 16-user
+tok/s; the DFlash 2 rows 2026-12-24, their 260K prefills and the rows without a drafter 2026-12-23. 1 user is the range over 8 prompts (greedy, 256 tokens), 4 and 16 users are totals; the 16-user
 runs had `--max-seqs 16`. The ~10K-token chat is three prompts behind one document. The 260K prefill ran with
 `--ctx-size 262144`. With 16 users drafting costs more than it saves; for that load leave the drafter out.
 
 - The kernels' sums are taken over two halves, so greedy text differs from the layer split's at near ties: one
-  user's 8 test replies all did, first after 78-640 characters.
+  user's 8 test replies all did with `--deterministic`, first after 18-826 characters. Scored on the same texts the
+  two agree: KL 0.00016 on average over 2,758 positions, 0.05 at most.
 - `--paged-verify-split-wmma` spreads a verify step's attention over the whole GPU. Without it each of a few blocks
   walks the whole context, and at ~5K tokens a 2-row step took 52 ms under `--tp 2`; with it 23 ms at ~10K. The
   attention's bits are the same. On the layer split it costs a few percent with 4 short chats.

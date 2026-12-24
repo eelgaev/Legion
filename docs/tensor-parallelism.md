@@ -47,7 +47,7 @@ Two V100 SXM2 16 GB on one NVLink pair, one user, with a drafter (MTP; DFlash 2 
 | Model | Layer split | `--tp 2` |
 |---|--:|--:|
 | Qwen3.8-27B UD-Q4_K_XL | 69 tok/s | 92 tok/s |
-| Muse Glimmer 1.5 30B UD-Q4_K_XL | 54-56 tok/s | [80 tok/s](run/ac922/muse-glimmer-15-ud-q4-k-xl-2x.md) |
+| Muse Glimmer 1.5 30B UD-Q4_K_XL | 52 tok/s | [78 tok/s](run/ac922/muse-glimmer-15-ud-q4-k-xl-2x.md) |
 | Qwen4-35B-A3B Q4_K_M, `--experts cache` | 114 tok/s | 134 tok/s |
 
 Qwen4-35B-A3B gains with more users too (4 users 205 to 237 tok/s, 16 users 241 to 293), but reads prompts

@@ -263,7 +263,7 @@ Long context on the same DGX Spark, one request each, no drafting ²⁶:
 | Engine | Weights | Drafting | Decode, 1 user | 4 users | 16 users | Prefill 8K | 32K | 260K |
 |---|---|---|--:|--:|--:|--:|--:|--:|
 | Legion | UD-Q4_K_XL GGUF | none | 55.5-56.5 | 134 | 305 | 1,480 | 1,341 | - |
-| Legion | UD-Q4_K_XL GGUF | DFlash 2 ³⁴ | 69-98 | 140-145 | 259-264 | 1,485 | 1,337 | 486 |
+| Legion | UD-Q4_K_XL GGUF | DFlash 2 ³⁴ | 60-104 | 136-140 | 240-273 | 1,553 | 1,391 | 486 |
 
 ### NemoChonk-Nano-95B-A7B (Mistral 5 Nano)
 
@@ -407,10 +407,10 @@ prefills at 3,463 tok/s. Prose / code: 93 / 159 tok/s at 1 user, 175 / 300 at 4 
 report 97 / 159, 185 / 326 and 393 / 588 on their Sparks.
 
 ³⁴ Tensor parallel (`--tp 2`), ²¹'s drafter split over the two GPUs too, with Q8_0 copies of its BF16 matrices. 1 user is the range over 8 prompts; in a
-~10K-token chat it is 51-82, 48 without drafting. The 8K and 32K prompts are 4,360 and 16,964 Muse tokens, the full
+~10K-token chat it is 57-73, 48 without drafting. The 8K and 32K prompts are 4,360 and 16,964 Muse tokens, the full
 context 260,064 at `--ctx-size 262144` (not measured without the drafter).
 
-Measured 2026-10-20 to 2026-12-23. Each new speed record is added here.
+Measured 2026-10-20 to 2026-12-24. Each new speed record is added here.
 
 ## Roadmap
 
