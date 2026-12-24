@@ -372,6 +372,76 @@ fn cuda_hc_post_norm_register_kernel_matches_the_generic_one() {
     }
 }
 
+/// #1456: a step's 94 norms in a row at 4 users' row counts, each reading the one before it and with
+/// weights of its own: started early (the default on compute capability 12.x), one after the other and
+/// on the generic kernel they give the same bits; and the time of each.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_hc_post_norm_started_early_keeps_the_bits() {
+    let mut gpu = crate::ggml::gpu_device()
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    let (e, hc, n_inj, layers) = (2560i64, 4i64, 4i64, 94usize);
+    for n in [9i64, 28, 32] {
+        let ctx = Context::new(16 * layers + 16, 16 * layers + 16);
+        let first = ctx.new_tensor(types::F32, &[e, hc, n]).as_input();
+        let out = ctx.new_tensor(types::F32, &[e, n]).as_input();
+        let inj = ctx.new_tensor(types::F32, &[hc, n]).as_input();
+        let mut graph = ctx.new_graph(16 * layers + 16);
+        let (mut res, mut inject, mut weights) = (first, inj, Vec::new());
+        let mut xn = None;
+        for _ in 0..layers {
+            let g = ctx.new_tensor(types::F32, &[e * hc]).as_input();
+            let w = ctx.new_tensor(types::F32, &[e * hc, n_inj]).as_input();
+            let p = hc_post_norm(&ctx, res, out, inject, g, w, 1e-6, None, false);
+            (res, inject) = (p.res, p.inject);
+            xn = Some(p.xn);
+            weights.push((g, w));
+        }
+        let ends = [res, xn.unwrap(), inject].map(|t| ctx.cont(t).as_output());
+        for t in ends {
+            graph.expand(t);
+        }
+        ctx.alloc_graph(&graph, ComputeAllocator::new(gpu.buffer_type()))
+            .unwrap();
+        for (i, (g, w)) in weights.iter().enumerate() {
+            g.set_f32(&noise((e * hc) as usize, 100 + i as u64));
+            // Small, so that the streams stay finite over all layers.
+            let small: Vec<f32> = noise((e * hc * n_inj) as usize, 300 + i as u64)
+                .iter()
+                .map(|v| v * 1e-2)
+                .collect();
+            w.set_f32(&small);
+        }
+        let mut run = |mode: i32| {
+            super::force_post_norm_kernel(mode);
+            let mut best = f64::MAX;
+            for _ in 0..20 {
+                first.set_f32(&noise((e * hc * n) as usize, 41));
+                out.set_f32(&noise((e * n) as usize, 42));
+                inj.set_f32(&noise((hc * n) as usize, 43));
+                let t0 = std::time::Instant::now();
+                gpu.compute(&graph).unwrap();
+                best = best.min(t0.elapsed().as_secs_f64() * 1e6 / layers as f64);
+            }
+            (ends.map(|t| t.to_f32()), best)
+        };
+        let (generic, _) = run(1);
+        let (plain, plain_us) = run(3);
+        let (early, early_us) = run(0);
+        super::force_post_norm_kernel(0);
+        println!("{n} rows: one after the other {plain_us:.2} us a norm, early {early_us:.2} us");
+        for ((a, b), c) in early.iter().zip(&plain).zip(&generic) {
+            assert!(c.iter().all(|v| v.is_finite()), "{n} rows: not finite");
+            let same =
+                |x: &[f32], y: &[f32]| x.iter().zip(y).all(|(x, y)| x.to_bits() == y.to_bits());
+            assert!(same(a, b) && same(a, c), "{n} rows: other bits");
+        }
+    }
+}
+
 /// `hc_post_norm` without and with the F16 xn on `backend`, and the mixer's down projection
 /// both ways (Q8_0 `[e · hc, m]` weights): `mul_mat(down, xn)` and `mul_mat(down16, xn16)`.
 struct Xn16Case {
