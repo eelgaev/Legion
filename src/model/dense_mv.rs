@@ -538,16 +538,42 @@ pub fn mul_mat_wide_chains<'a>(
 /// The op parameter of [`mul_mat_wide`]'s node: its BF16 weight holds an F32 matrix's values.
 const WIDE: i32 = 1;
 
+/// Whether [`mul_mat_wide`] runs on compute capability 8.x too ([`set_wide_ada`]).
+static WIDE_ADA: AtomicBool = AtomicBool::new(false);
+
+/// Runs the MoE router of 4-16 tokens ([`mul_mat_wide`]) on compute capability 8.x too, from now
+/// on (`legion serve --router-wide-mv`, #1467), instead of ggml's F32 matmul: half the bytes read,
+/// TF32 products in the same order. The op's other matmuls stay on ggml there.
+pub fn set_wide_ada(on: bool) {
+    WIDE_ADA.store(on, Ordering::Relaxed);
+}
+
 /// Whether [`mul_mat_wide`] takes `w @ x`: [`fits_wide`], the op on ([`set_dense_mv`]), the
-/// weight in a GPU's memory and a GPU where the op runs ([`device_supported`]). Any size: the
-/// F32 matmuls it stands for are small (the MoE router).
+/// weight in a GPU's memory and a GPU where the op runs ([`device_supported`], or with
+/// [`set_wide_ada`] any [`device_runs`]). Any size: the F32 matmuls it stands for are small (the
+/// MoE router).
 pub fn takes_wide(w: Tensor<'_>, x: Tensor<'_>) -> bool {
     ON.load(Ordering::Relaxed)
         && cfg!(feature = "cuda")
         && fits_wide(w, x)
         && !w.is_host()
         && !w.is_meta()
-        && device_supported()
+        && (device_supported() || (WIDE_ADA.load(Ordering::Relaxed) && device_runs()))
+}
+
+/// Whether the current GPU can run the op's kernels at all: compute capability 8.0 or newer (false
+/// without CUDA).
+fn device_runs() -> bool {
+    #[cfg(feature = "cuda")]
+    {
+        unsafe extern "C" {
+            fn legion_dense_mv_runs() -> i32;
+        }
+        // SAFETY: queries the current device.
+        unsafe { legion_dense_mv_runs() != 0 }
+    }
+    #[cfg(not(feature = "cuda"))]
+    false
 }
 
 /// Whether the op computes `wf @ x` as ggml-cuda's `mul_mat_f<float>` would from `w`, the BF16

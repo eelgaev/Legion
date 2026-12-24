@@ -50,6 +50,9 @@ pub struct Switches {
     /// The same of the decode steps' matvecs ([`crate::model::nvfp4_mm::set_ada_mv_prefetch`];
     /// off by default).
     pub nvfp4_ada_mv_prefetch: Option<bool>,
+    /// The MoE router of 4-16 tokens on Legion's kernel on compute capability 8.x too
+    /// ([`crate::model::dense_mv::set_wide_ada`]; off by default).
+    pub router_wide_mv: Option<bool>,
     /// How long the ranks of one process poll for each other's messages before they sleep, in
     /// microseconds ([`crate::node::local::set_spin_us`]; 200 by default).
     pub tp_link_spin_us: Option<u64>,
@@ -786,6 +789,7 @@ impl Switches {
             self.nvfp4_ada_mv_prefetch,
             crate::model::nvfp4_mm::set_ada_mv_prefetch,
         );
+        set(self.router_wide_mv, crate::model::dense_mv::set_wide_ada);
         if let Some(us) = self.tp_link_spin_us {
             crate::node::local::set_spin_us(us);
         }

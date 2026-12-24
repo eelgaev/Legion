@@ -109,6 +109,10 @@ int legion_dense_mv_launch(const legion_dense_mv * p, void * stream);
 // ggml-cuda's kernels lose `__restrict__`) and a binary with sm_80+ code for the mma kernel.
 int legion_dense_mv_supported(void);
 
+// Whether the current device can run the op at all (compute capability 8.0 or newer and a binary
+// with sm_80+ code), whether it pays there or not.
+int legion_dense_mv_runs(void);
+
 // Launches every op from now on with `nta` tiles of 16 rows per CTA and `d` chunks in flight per
 // warp (nta 1 or 2, d 2, 4 or 8, nta * d at most 8), or the default choice for nta = 0: for
 // tests and tuning, the same bits either way. 0 on success, 1 for a variant the kernels lack.
@@ -400,6 +404,10 @@ int legion_dense_mv_force(int nta, int d) {
 
 int legion_dense_mv_supported(void) {
     return legion_device::compute_capability() >= 90 && mma_code() ? 1 : 0;
+}
+
+int legion_dense_mv_runs(void) {
+    return legion_device::compute_capability() >= 80 && mma_code() ? 1 : 0;
 }
 
 int legion_dense_mv_launch(const legion_dense_mv * p, void * stream) {

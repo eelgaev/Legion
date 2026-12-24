@@ -121,6 +121,12 @@ pub(in crate::cli) struct SwitchArgs {
     /// output. Off by default: not measured yet (`legion nvfp4-mv-bench`).
     #[arg(long, help_heading = HEADING)]
     nvfp4_ada_mv_prefetch: bool,
+    /// CUDA, compute capability 8.x (RTX 40, L40S), MoE routers whose values are exact in BF16:
+    /// steps of 4-16 tokens (verify steps, 4-16 users) get their router logits from Legion's
+    /// kernel, which reads the BF16 copy, instead of ggml's F32 matmul, as from sm_90 on. The same
+    /// output. Off by default: not measured yet (`legion dense-mv-bench`).
+    #[arg(long, help_heading = HEADING)]
+    router_wide_mv: bool,
     /// With --tp 2 and one rank per GPU: how long the second GPU's thread polls for its next step
     /// before it sleeps, in microseconds. Longer keeps a core busy between steps and saves waking
     /// it, which can be slow on a virtual machine. The same output.
@@ -2041,6 +2047,7 @@ impl SwitchArgs {
             ada_prompt: self.ada_prompt_kernels.then_some(true),
             nvfp4_ada_prefetch: self.no_nvfp4_ada_prefetch.then_some(false),
             nvfp4_ada_mv_prefetch: self.nvfp4_ada_mv_prefetch.then_some(true),
+            router_wide_mv: self.router_wide_mv.then_some(true),
             tp_link_spin_us: self.tp_link_spin_us.map(u64::from),
             gdn: self.gdn_ggml.then_some(false),
             gdn_decode: self.gdn_decode_ggml.then_some(false),
