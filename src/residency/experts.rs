@@ -4437,6 +4437,11 @@ impl ExpertResidency {
         self.lean_next = on;
     }
 
+    /// Whether the next lend is lean ([`Self::set_lean_lend`]).
+    pub fn lean_lend(&self) -> bool {
+        self.lean_next
+    }
+
     /// Makes the next [`Self::lend_for`] wait for a restore's refill that is still under way
     /// to finish (#1369), as with `settle`, instead of stopping it at its next layer: a stopped
     /// refill leaves a mix of slots the lend's staging cannot map ([`Self::refill_in_flight`]),

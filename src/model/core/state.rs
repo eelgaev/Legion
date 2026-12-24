@@ -1024,6 +1024,57 @@ impl KvPool {
         debug_assert_eq!(at, bytes.len(), "the dump and hydrate walks must agree");
     }
 
+    /// Copies block `from` over block `to` for each pair, in every tensor of the pool that holds
+    /// blocks ([`Self::block_walk`]'s), on `backend`; no block is in two pairs. Not with a host
+    /// tier (false: nothing copied).
+    pub fn copy_blocks(
+        &self,
+        backend: &mut Backend,
+        pairs: &[(u32, u32)],
+    ) -> Result<bool, GgmlError> {
+        if !self.tiers.is_empty() {
+            return Ok(false);
+        }
+        // `(from, to, blocks)`: neighbours that move together are one copy.
+        let mut runs: Vec<(usize, usize, usize)> = Vec::new();
+        for &(a, b) in pairs {
+            let (a, b) = (a as usize, b as usize);
+            match runs.last_mut() {
+                Some((x, y, n)) if *x + *n == a && *y + *n == b => *n += 1,
+                _ => runs.push((a, b, 1)),
+            }
+        }
+        let mut tensors: Vec<(Tensor<'_>, usize)> = Vec::new();
+        for (il, one_granule) in self.block_walk() {
+            let kinds: &[&str] = if one_granule {
+                &["k", "idx"]
+            } else {
+                &["k", "v", "idx"]
+            };
+            let at = |kind: &str| self.ctx.tensor(&format!("cache_{kind}-{il}"));
+            tensors.extend(kinds.iter().filter_map(|k| at(k)).map(|t| (t, 0)));
+            tensors.extend(at("pkey").map(|t| (t, self.pkey_shift(&t))));
+        }
+        for runs in runs.chunks(32) {
+            let n = tensors.len() * runs.len() * 3 + 16;
+            let ctx = Context::new(n, n);
+            let mut graph = ctx.new_graph(n);
+            for &(t, shift) in &tensors {
+                let row = t.nb()[1];
+                for &(from, to, blocks) in runs {
+                    let part = |b: usize| {
+                        let ne = [t.ne()[0], (blocks * KV_BLOCK) as i64];
+                        ctx.view_2d(t, ne, row, b * KV_BLOCK * row + shift)
+                    };
+                    graph.expand(ctx.cpy(part(from), part(to)));
+                }
+            }
+            ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))?;
+            backend.compute(&graph)?;
+        }
+        Ok(true)
+    }
+
     /// Writes a run of `blocks.len()` consecutive blocks starting at `b`: [`Self::set_block`]
     /// batched, so each tensor of the pool takes ONE queued transfer for the whole run instead of
     /// one synchronous copy per block. A synchronous copy is a `cudaStreamSynchronize` of

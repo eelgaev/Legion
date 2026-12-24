@@ -1,3 +1,5 @@
+mod engine;
+
 use super::*;
 use crate::engine::saved_states::Kind;
 use crate::kv::BlockTable;
@@ -363,6 +365,47 @@ fn a_run_of_long_chats_turns_the_next_loads_lend_off_and_short_ones_on_again() {
     assert_eq!(tier_chats_long(TIER_USE_STEPS, TIER_USE_STEPS), Some(true));
 }
 
+/// After a shrink that failed on some rank the pool hands out no block of the tail, though this
+/// rank's may still be mapped, until a grow.
+#[test]
+fn a_failed_shrink_leaves_no_tail_to_hand_out() {
+    let mut lend = KvLend {
+        dry: None,
+        keep: 4,
+        n_blocks: 10,
+        grown: true,
+        leave: vec![(0, 64)],
+        tails: Vec::new(),
+        host_budget: 0,
+        lends: 2,
+        host_held: 0,
+        host_ok: false,
+        partial: true,
+        mapped: 10,
+        stages: vec![(Some(0), 64, 0)],
+        vram_reserve: vec![0],
+    };
+    assert!(lend.full());
+    let mut pool = BlockPool::with_fast(10, 64, 4);
+    pool.set_slow_limit(lend.mapped as u32);
+    assert_eq!(pool.allocatable(), 10);
+    lend.unsure();
+    pool.set_slow_limit(lend.mapped as u32);
+    assert!(!lend.full() && !lend.grown);
+    assert_eq!(pool.allocatable(), 4);
+}
+
+/// The two ranks of a pair keep the same blocks each, out of one count of the process's: a
+/// chat's tail that fits one rank's budget fits both (it was evicted when they shared one).
+#[test]
+fn both_ranks_host_pieces_fit_the_process() {
+    let mib = 1 << 20;
+    assert_eq!(host_cap(384 * mib, 1), 384 * mib);
+    assert_eq!(host_cap(384 * mib, 2), 768 * mib);
+    assert_eq!(host_cap(384 * mib, 0), 384 * mib);
+    assert_eq!(host_cap(usize::MAX, 2), usize::MAX);
+}
+
 #[test]
 fn the_default_host_budget_is_an_eighth_of_available_memory_at_most_the_tail() {
     let gib = 1usize << 30;
@@ -451,4 +494,13 @@ fn remap_all_undoes_a_failed_grow() {
     undone.borrow_mut().clear();
     assert_eq!(remap_all(&[0, 1, 2], map(9), undo), Ok(vec![0, 10, 20]));
     assert!(undone.borrow().is_empty());
+}
+
+#[test]
+fn blocks_move_to_the_tail_as_far_as_the_host_budget_goes() {
+    let bytes = |n: usize| 100 + 10 * n;
+    assert_eq!(movable(8, 180, bytes), 8);
+    assert_eq!(movable(8, 179, bytes), 4);
+    assert_eq!(movable(8, 100, bytes), 0);
+    assert_eq!(movable(0, 0, bytes), 0);
 }
