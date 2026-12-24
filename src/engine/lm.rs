@@ -6842,12 +6842,10 @@ impl LmEngine {
                     list: dflash_list.take(),
                     conv: cfg.draft_vocab_conv,
                 };
-                // A drafter whole on the first GPU of a pair, beside half of the target (#1467): its
+                // The drafter sits on the first GPU of a pair, beside half of the target (#1467): its
                 // embeddings' VRAM goes to the target (NemoChonk with DFlash 2 on two V100s: 1,576
-                // cached experts there instead of 1,067, decode 5-7% faster). Not one split over the
-                // pair.
+                // cached experts there instead of 1,067, decode 5-7% faster).
                 let embd_host = cfg.tp_pair.is_some()
-                    && share.is_none()
                     && !integrated
                     && target.gpu
                     && model.w("output.weight").is_ok();
