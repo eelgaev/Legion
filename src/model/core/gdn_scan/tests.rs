@@ -289,6 +289,10 @@ fn cuda_gdn_scan_is_ggml() {
 #[ignore = "needs a GPU"]
 fn cuda_gdn_scan_shapes() {
     use crate::ggml::{DeviceKind, device_by_kind};
+    if crate::residency::cuda::caps(0).is_none_or(|c| c.cc_major != 7) {
+        println!("skipped: only 7.x GPUs give ggml's bits and take these shapes");
+        return;
+    }
     let mut gpu = device_by_kind(DeviceKind::Gpu)
         .expect("no GPU device")
         .init()
@@ -300,7 +304,7 @@ fn cuda_gdn_scan_shapes() {
         (48, 16, 2058, 1),
     ] {
         for shape in 0..=3 {
-            SHAPE.store(shape, Ordering::Relaxed);
+            SHAPE.set(shape);
             let (op, reference, op_ms, ref_ms) = case(&mut gpu, c, 10);
             println!("gdn_scan {c:?} shape {shape}: {op_ms:.3} ms, ggml {ref_ms:.3} ms");
             let differ = (op.iter().zip(&reference))
@@ -309,7 +313,6 @@ fn cuda_gdn_scan_shapes() {
             assert_eq!(differ, 0, "{c:?} shape {shape}");
         }
     }
-    SHAPE.store(0, Ordering::Relaxed);
 }
 
 #[test]
