@@ -3595,7 +3595,7 @@ fn fill_tp_vram(
     tracing::info!(
         steps = c.mixed.len() + c.decode.len(),
         steps_ms,
-        added_tokens = (exec.kv_slot_lend() - before) * KV_BLOCK,
+        added_tokens = exec.kv_slot_lend().saturating_sub(before) * KV_BLOCK,
         shared_device_tokens = exec.kv_slot_lend() * KV_BLOCK,
         "KV slots: more shared VRAM after the load"
     );

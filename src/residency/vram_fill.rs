@@ -198,10 +198,3 @@ pub fn cuda_indices(name: &str) -> Vec<usize> {
     out.dedup();
     out
 }
-
-/// What the shared VRAM's chunks count as in the scheduler's blocks: the most chunks any tensor
-/// took (`taken`), each `chunk_blocks` blocks. A tensor with fewer serves the rest from the
-/// host tier, which counts them against its budget ([`unlent_chunks`]).
-pub fn lent_blocks(taken: &[usize], chunk_blocks: usize) -> usize {
-    taken.iter().copied().max().unwrap_or(0) * chunk_blocks
-}

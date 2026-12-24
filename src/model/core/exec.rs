@@ -2996,13 +2996,14 @@ impl Executor {
     }
 
     /// Lends every GPU's free VRAM but `keep` bytes to the slots' shared VRAM (#1401), as far
-    /// as the slots can hold it: the fill per GPU. The shared VRAM grows by the most chunks one
-    /// cache tensor took (a tensor a chunk short serves that chunk from the host tier).
+    /// as the slots can hold it: the fill per GPU. The shared VRAM is then the most chunks one
+    /// cache tensor has (a tensor a chunk short serves that chunk from the host tier).
     /// [`Self::refill_kv_slots`] keeps `keep` too.
     pub fn fill_kv_slots(&mut self, keep: usize) -> Vec<crate::residency::vram_fill::GpuFill> {
         let chunk = crate::engine::lm::LAZY_CHUNK_BLOCKS;
-        let (fills, taken) = tier_fill(keep);
-        self.kv_slot_lend += crate::residency::vram_fill::lent_blocks(&[taken], chunk);
+        let (fills, most) = tier_fill(keep);
+        // Counted anew: the load's steps may have taken back some of what was lent before.
+        self.kv_slot_lend = most * chunk;
         fills
     }
 

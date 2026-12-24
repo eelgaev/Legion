@@ -71,12 +71,6 @@ fn keep_is_the_reserve_the_unrun_buffers_and_the_fragmentation_reserve() {
 }
 
 #[test]
-fn lent_blocks_counts_the_most_chunks_a_tensor_took() {
-    assert_eq!(lent_blocks(&[3, 2, 3], 256), 768);
-    assert_eq!(lent_blocks(&[], 256), 0);
-}
-
-#[test]
 fn cuda_indices_of_buffer_and_device_names() {
     assert_eq!(cuda_indices("CUDA1"), [1]);
     assert_eq!(cuda_indices("Meta(CUDA2,CUDA3)"), [2, 3]);

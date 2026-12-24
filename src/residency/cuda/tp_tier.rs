@@ -905,16 +905,14 @@ fn device_tensors(list: &[usize], device: usize) -> Vec<(usize, usize, usize)> {
 /// Lends each GPU's free VRAM past `keep` (of the GPU, its free bytes and the shared VRAM
 /// given back on it and not taken back) to the slots' shared pools, in whole chunks
 /// ([`crate::residency::vram_fill::plan_fill`]): up to each tensor's `cap` (`bounded`, a
-/// refill) or every chunk the slots could hold. The fills per GPU and the most chunks one
-/// tensor took.
+/// refill) or every chunk the slots could hold. The fills per GPU.
 fn fill(
     list: &[usize],
     keep: impl Fn(usize, usize, usize) -> usize,
     bounded: bool,
-) -> (Vec<TierFill>, usize) {
+) -> Vec<TierFill> {
     use crate::residency::vram_fill;
     let mut out = Vec::new();
-    let mut most_taken = 0;
     for device in lazy_devices(list) {
         let Ok(free) = raw_free_vram(device) else {
             continue;
@@ -959,7 +957,6 @@ fn fill(
                 break;
             }
         }
-        most_taken = most_taken.max(taken.iter().copied().max().unwrap_or(0));
         out.push(TierFill {
             device,
             free_before: free,
@@ -967,12 +964,12 @@ fn fill(
             free_after: raw_free_vram(device).unwrap_or(0),
         });
     }
-    (out, most_taken)
+    out
 }
 
 /// Lends every GPU's free VRAM but `keep` bytes to the slots' shared pools (#1401), after the
-/// load ran its biggest steps: the fills per GPU and the most chunks one tensor took (the
-/// shared VRAM's growth, in chunks). `keep` stays what [`tp_tier_refill`] keeps.
+/// load ran its biggest steps: the fills per GPU and the most chunks one tensor has then (the
+/// shared VRAM, in chunks: less than before plus the fill where those steps took some back). `keep` stays what [`tp_tier_refill`] keeps.
 pub fn tp_tier_fill(keep: usize) -> (Vec<TierFill>, usize) {
     let list = LAZY.lock().unwrap();
     FILL_KEEP.store(keep, std::sync::atomic::Ordering::Relaxed);
@@ -986,7 +983,7 @@ pub fn tp_tier_fill(keep: usize) -> (Vec<TierFill>, usize) {
     if least < most {
         OWED.store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    filled
+    (filled, most)
 }
 
 /// Per GPU: the steps' room the load measured (what the fake steps' dropped graphs freed past
@@ -1026,7 +1023,7 @@ pub fn tp_tier_refill() -> usize {
             .map_or((0, 0), |x| (x.1, x.2));
         vram_fill::refill_keep(keep, room, at_idle, free, given_back)
     };
-    let (fills, _) = fill(&list, keep_on, true);
+    let fills = fill(&list, keep_on, true);
     let whole = list.iter().all(|&p| {
         lazy_buffer(p)
             .lazy
