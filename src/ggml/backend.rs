@@ -986,6 +986,63 @@ impl Backend {
             ffi::ggml_backend_tensor_get_async(self.raw.as_ptr(), t.raw(), dst.cast(), 0, len)
         }
     }
+
+    /// The F32 `ranges` (start, count) of `t`, their copies queued one behind the other into
+    /// host tensor `via` (pinned) and waited for once: a read of its own each costs ~17 µs on a
+    /// GB10 (#1456). `None` where `t` cannot be read so or `via` is too small.
+    pub(crate) fn f32_ranges(
+        &mut self,
+        t: Tensor<'_>,
+        via: Tensor<'_>,
+        ranges: &[(usize, usize)],
+    ) -> Option<Vec<Vec<f32>>> {
+        let total: usize = ranges.iter().map(|r| r.1).sum();
+        let len = t.nbytes() / 4;
+        let fits = (ranges.iter()).all(|&(at, n)| at.checked_add(n).is_some_and(|e| e <= len));
+        if t.ty() != super::types::F32
+            || !fits
+            || !self.queues_reads_of(t)
+            || !via.is_host()
+            // SAFETY: a live tensor's data address, null before its allocation.
+            || unsafe { (*via.raw()).data }.is_null()
+            || via.nbytes() / 4 < total
+        {
+            return None;
+        }
+        // SAFETY: a live tensor's data address.
+        let data = unsafe { (*via.raw()).data }.cast::<f32>();
+        if !data.is_aligned() {
+            return None;
+        }
+        let mut at = 0;
+        for &(start, n) in ranges {
+            // SAFETY: `queues_reads_of` holds, the range lies in `t` (checked above), and the
+            // ranges take `via`'s first `total` floats one after another, which nothing else
+            // touches until the synchronize below.
+            unsafe {
+                ffi::ggml_backend_tensor_get_async(
+                    self.raw.as_ptr(),
+                    t.raw(),
+                    data.add(at).cast(),
+                    start * 4,
+                    n * 4,
+                );
+            }
+            at += n;
+        }
+        self.synchronize();
+        // SAFETY: `total` floats of `via`, written by the copies above.
+        let mut all = unsafe { std::slice::from_raw_parts(data, total) };
+        Some(
+            (ranges.iter())
+                .map(|&(_, n)| {
+                    let (one, rest) = all.split_at(n);
+                    all = rest;
+                    one.to_vec()
+                })
+                .collect(),
+        )
+    }
 }
 
 /// A kept graph's compute for another thread ([`Backend::launcher`]).
