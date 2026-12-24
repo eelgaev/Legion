@@ -57,6 +57,7 @@ struct legion_fp8_mm {
     int64_t sliced_k;      // sm_80+, BF16 activations of SLICED_MIN_N..SLICED_MAX_N tokens not
                            // taken by the GEMV: 0 the default GEMMs, 1 the sliced-K GEMM
                            // (fp8_gemm_sliced, its tile picked by n), 2 + i its tile i (tuning)
+    int64_t gemv_ahead;    // 1-3 tokens on fp8_gemv_ahead instead of fp8_gemv: the same bits
 };
 
 // 0 on success; 1 for an unsupported shape (k not a multiple of 16); 2 for a launch error.
@@ -168,6 +169,86 @@ __global__ void __launch_bounds__(128) fp8_gemv(const legion_fp8_mm p) {
                 const float4 v = __ldg(xv + i);
                 acc[t] += wf[4 * i] * v.x + wf[4 * i + 1] * v.y + wf[4 * i + 2] * v.z + wf[4 * i + 3] * v.w;
             }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < N; t++) {
+        float s = acc[t];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            s += __shfl_xor_sync(0xffffffff, s, o);
+        }
+        if (lane == 0) {
+            p.dst[t * p.m + row] = p.wscale ? s * p.wscale[row * p.wscale_stride] : s;
+        }
+    }
+}
+
+// fp8_gemv with a row's weights loaded AHEAD chunks a lane at once, before the first is used, and
+// the activations one chunk ahead (#1467). fp8_gemv waits for memory once a chunk: five times for a
+// row of 2,560, which on a GPU without early launches is most of a small matrix's time. The same
+// products and sums in the same order, so the same bits.
+template <int N>
+__global__ void __launch_bounds__(128) fp8_gemv_ahead(const legion_fp8_mm p) {
+    constexpr int AHEAD    = 8;
+    constexpr int64_t STEP = 32 * 16;
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int64_t row = (int64_t) blockIdx.x * 4 + warp;
+    if (row >= p.m) {
+        return;
+    }
+    const uint8_t * w = p.w + row * p.k;
+    const auto load_x = [&](float4 (&v)[N][4], int64_t k0) {
+#pragma unroll
+        for (int t = 0; t < N; t++)
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                v[t][i] = __ldg((const float4 *) (p.x + t * p.x_ld + k0) + i);
+            }
+    };
+    float acc[N];
+#pragma unroll
+    for (int t = 0; t < N; t++) {
+        acc[t] = 0.0f;
+    }
+    float4 v[N][4];
+    for (int64_t base = (int64_t) lane * 16; base < p.k; base += AHEAD * STEP) {
+        uint4 raw[AHEAD];
+#pragma unroll
+        for (int c = 0; c < AHEAD; c++) {
+            if (base + c * STEP < p.k) {
+                raw[c] = __ldg((const uint4 *) (w + base + c * STEP));
+            }
+        }
+        if (base < STEP) {
+            load_x(v, base);
+        }
+#pragma unroll
+        for (int c = 0; c < AHEAD; c++) {
+            const int64_t k0 = base + c * STEP;
+            if (k0 >= p.k) {
+                break;
+            }
+            float4 next[N][4];
+            if (k0 + STEP < p.k) {
+                load_x(next, k0 + STEP);
+            }
+            const uint16_t * pairs = (const uint16_t *) &raw[c];
+            float wf[16];
+#pragma unroll
+            for (int i = 0; i < 8; i++) {
+                const float2 f = e4m3x2_to_float2(pairs[i]);
+                wf[2 * i]     = f.x;
+                wf[2 * i + 1] = f.y;
+            }
+#pragma unroll
+            for (int t = 0; t < N; t++)
+#pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    const float4 a = v[t][i];
+                    acc[t] += wf[4 * i] * a.x + wf[4 * i + 1] * a.y + wf[4 * i + 2] * a.z + wf[4 * i + 3] * a.w;
+                    v[t][i] = next[t][i];
+                }
         }
     }
 #pragma unroll
@@ -406,6 +487,12 @@ void launch_gemm(const legion_fp8_mm & p, cudaStream_t st) {
 
 template <int N>
 void launch_gemv(const legion_fp8_mm & p, cudaStream_t st) {
+    if constexpr (N <= 3) {
+        if (p.gemv_ahead) {
+            fp8_gemv_ahead<N><<<(unsigned) ((p.m + 3) / 4), 128, 0, st>>>(p);
+            return;
+        }
+    }
     fp8_gemv<N><<<(unsigned) ((p.m + 3) / 4), 128, 0, st>>>(p);
 }
 

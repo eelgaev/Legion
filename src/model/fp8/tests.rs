@@ -812,3 +812,13 @@ fn cuda_fp8_glu_wide_store_bench() {
         }
     }
 }
+
+#[test]
+fn weights_load_ahead_on_ada_only_unless_told() {
+    assert!(gemv_ahead_by(0, || Some(89)));
+    for cc in [None, Some(70), Some(86), Some(90), Some(121)] {
+        assert!(!gemv_ahead_by(0, || cc), "{cc:?}");
+        assert!(gemv_ahead_by(1, || cc));
+    }
+    assert!(!gemv_ahead_by(2, || Some(89)));
+}

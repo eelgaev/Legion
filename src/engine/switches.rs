@@ -194,6 +194,9 @@ pub struct Switches {
     /// W8A16 FP8 matmuls of 5-64 tokens on the sliced-K GEMM
     /// ([`crate::model::fp8::set_sliced_k`]).
     pub fp8_sliced_k: Option<bool>,
+    /// FP8 matmuls of 1-3 tokens that load a row's weights at once
+    /// ([`crate::model::fp8::set_gemv_ahead`]; by default on compute capability 8.9).
+    pub fp8_gemv_ahead: Option<bool>,
     /// The shared expert's prompt-step W8A8 gate / up GEMM storing its outputs 16 bytes a
     /// thread through shared memory ([`crate::model::fp8::set_glu_wide_store`]).
     pub fp8_glu_wide_store: Option<bool>,
@@ -862,6 +865,7 @@ impl Switches {
             crate::model::fp8::set_small_batch_gemv,
         );
         set(self.fp8_sliced_k, crate::model::fp8::set_sliced_k);
+        set(self.fp8_gemv_ahead, crate::model::fp8::set_gemv_ahead);
         set(
             self.fp8_glu_wide_store,
             crate::model::fp8::set_glu_wide_store,

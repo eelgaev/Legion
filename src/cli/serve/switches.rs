@@ -535,6 +535,12 @@ pub(in crate::cli) struct SwitchArgs {
     /// can differ from the default's where such steps occur. Off by default.
     #[arg(long, help_heading = HEADING)]
     fp8_sliced_k: bool,
+    /// CUDA, FP8 W8A16 matmuls of 1-3 tokens: the kernel that uses each piece of a weight row
+    /// before it loads the next, on compute capability 8.9 (RTX 40, L40S) too. By default these
+    /// load the whole row first there, with the same sums in the same order, so the same bits.
+    /// For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_fp8_gemv_ahead: bool,
     /// CUDA, compute capability 8.9+, --dense-fp8-prompt: the shared expert's gate / up W8A8 GEMM
     /// of prompt steps stores its F32 outputs straight from the MMA fragments, 4 bytes a thread
     /// (the default on its cp.async tiles, e.g. 8,067-token steps on a GB10: staged through
@@ -2091,6 +2097,7 @@ impl SwitchArgs {
             nvfp4_mmvq_glu: self.nvfp4_mmvq_glu.then_some(true),
             fp8_small_batch_gemv: self.fp8_small_batch_gemv.then_some(true),
             fp8_sliced_k: self.fp8_sliced_k.then_some(true),
+            fp8_gemv_ahead: self.no_fp8_gemv_ahead.then_some(false),
             fp8_glu_wide_store: self.no_fp8_glu_wide_store.then_some(false),
             fp8_tma_store: self.no_fp8_tma_store.then_some(false),
             fp8_conv_tma_store: self.no_fp8_conv_tma_store.then_some(false),
