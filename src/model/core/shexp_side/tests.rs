@@ -304,3 +304,76 @@ fn which_steps_run_beside() {
     // Off past 9 tokens unless `--shexp-side-max` says otherwise.
     assert_eq!(max(), MAX_TOKENS);
 }
+
+/// Up to 9 tokens (`--shexp-side` alone) the output has the bits of the chain on
+/// `--fp8-small-batch-gemv`'s GEMV, as the module says; against the chain without that flag, whose GEMM
+/// takes 5 tokens and more, this only reports.
+#[test]
+#[ignore = "needs a GPU (compute capability 8.0+)"]
+fn narrow_steps_have_the_small_batch_gemvs_bits() {
+    let mut gpu = crate::ggml::gpu_device()
+        .expect("a CUDA device")
+        .init()
+        .unwrap();
+    for n in 1..=MAX_TOKENS as usize {
+        let op = run_narrow(&mut gpu, n);
+        for (gemv, sliced_k) in [(true, false), (false, false), (false, true)] {
+            let small = SmallBatch {
+                gemv,
+                sliced_k,
+                ..SmallBatch::default()
+            };
+            let chain = run_wide(&mut gpu, (2560, 320, 2560), n, small, false);
+            let off = (op.iter().zip(&chain))
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            if gemv {
+                assert_eq!(off, 0, "{n} tokens: other bits than the GEMV's chain");
+            } else if off > 0 {
+                eprintln!(
+                    "NOTE narrow, {n} tokens, sliced {sliced_k}: {off} of {} values differ",
+                    op.len()
+                );
+            }
+        }
+    }
+}
+
+/// [`shexp`]'s output with [`run_wide`]'s matrices at Flash-Next's sizes on a rank of two.
+fn run_narrow(b: &mut Backend, n: usize) -> Vec<f32> {
+    let (k, ff, m) = (2560usize, 320usize, 2560usize);
+    let ctx = Context::new(64, 64);
+    let mut inputs = Vec::new();
+    let mut copy = |k: usize, m: usize, seed: u64| {
+        let (codes, scales, _) = copy_of(k, m, seed);
+        let w = ctx.new_tensor(types::I8, &[k as i64, m as i64]).as_input();
+        let s = ctx.new_tensor(types::F32, &[m as i64]).as_input();
+        inputs.push((w, codes));
+        inputs.push((s, scales.iter().flat_map(|v| v.to_le_bytes()).collect()));
+        (w, s)
+    };
+    let (gate, up, down) = (copy(k, ff, 1), copy(k, ff, 2), copy(ff, m, 3));
+    let gi = ctx.new_tensor(types::F32, &[k as i64, 1]).as_input();
+    let h = ctx.new_tensor(types::F32, &[k as i64, n as i64]).as_input();
+    let mut graph = ctx.new_graph(64);
+    assert!(fits(gate, up, down, gi, h));
+    let (node, sh, _) = shexp(&ctx, gate, up, down, gi, h);
+    graph.expand(node);
+    let beside = ctx.mul(h, h);
+    graph.expand(crate::model::core::l2_prefetch::side_join(
+        &ctx,
+        beside,
+        &[node, h],
+    ));
+    let sh = ctx.cont(sh).as_output();
+    graph.expand(sh);
+    ctx.alloc_graph(&graph, ComputeAllocator::new(b.buffer_type()))
+        .unwrap();
+    for (t, bytes) in &inputs {
+        t.set_bytes(bytes);
+    }
+    gi.set_f32(&noise(k, 5, 0.1));
+    h.set_f32(&noise(k * n, 6, 2.0));
+    b.compute(&graph).unwrap();
+    sh.to_f32()
+}
