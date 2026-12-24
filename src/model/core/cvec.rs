@@ -25,14 +25,14 @@
 //! An architecture opts in ([`Arch::control_vectors`]) and calls [`Pass::sublayer_out`] on each
 //! sub-layer's output before writing it.
 //!
-//! With `--control-vector-override` the change is made to the weights at load instead ([`weights`]).
-//!
 //! Under tensor parallelism with one executor per rank (`--tp-per-gpu`, `--tp-rank`) every rank
 //! loads the whole vector ([`Model::control_vector_id`]: checked at the hello), rank 0 sends each
 //! sequence's factor with the step ([`crate::node::WireSeq::steer`]) and both build the same steered
 //! graph. All an architecture does is call [`Pass::sublayer_out`] on the *summed* output, after
 //! [`Model::tp_sum`]: `add` on each rank's part would count once per rank. Both ranks then steer
 //! the same bits the same way.
+//!
+//! With `--control-vector-override` the change is made to the weights at load instead ([`weights`]).
 //!
 //! [`Executor::set_steer`]: super::Executor::set_steer
 //! [`Inputs::steer`]: super::Inputs::steer
