@@ -27,7 +27,8 @@ fn config(model: &Path, ctx: usize, keep: Option<usize>) -> LmConfig {
         ctx_size: ctx,
         kv_cache_tokens: Some(ctx),
         kv_lend_dry: keep,
-        threads: 2,
+        // Threads that spin while they wait slow a busy runner's tests far more than they help.
+        threads: 1,
         max_seqs: 2,
         use_ref: true,
         ..LmConfig::new(model, DeviceChoice::Cpu)
