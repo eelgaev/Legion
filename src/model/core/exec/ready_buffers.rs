@@ -126,6 +126,22 @@ pub fn kept_as_reserved(kept: usize, charged_shared: bool, formed: bool) -> usiz
     }
 }
 
+/// The bytes of each of a stage's `n` reserved buffers: what the full step at the end of the
+/// context took (`measured`), or the `room` the KV fit left for each kept graph where that is
+/// more and all `n` fit in `free` device memory. The full step is not always the one that needs
+/// most: with `--max-batch-tokens 8704` on Qwen3.8-Flash-Next it took 3,121 MiB, but steps of
+/// 8,128 and 8,064 tokens at a 32K prompt's start took 3,421 and 3,394, and each of the three
+/// buffers grew once on the way, 140 to 160 ms with the GPU idle (#1456).
+pub(super) fn size(measured: usize, room: usize, n: usize, free: usize) -> usize {
+    // Each is allocated with a little headroom on top (`ComputeAllocator::headroom`).
+    let all = (room + room / 16).saturating_mul(n);
+    if measured > 0 && room > measured && fits(free, all) {
+        room
+    } else {
+        measured
+    }
+}
+
 /// Whether one more buffer of `bytes` fits in `free` device memory, leaving [`KEEP_FREE`].
 pub(super) fn fits(free: usize, bytes: usize) -> bool {
     bytes > 0 && free.saturating_sub(KEEP_FREE) >= bytes
