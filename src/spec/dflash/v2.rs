@@ -19,7 +19,8 @@
 //!
 //! The candidates, their logits and the hidden projection come out of the block pass; the walk
 //! over positions runs on the host with the codebooks there (`top_k` rows of `rank` per
-//! position: nothing to gain on the device).
+//! position). The GPU waits for it, so it sums a position's candidates side by side
+//! ([`Selector::pair_scores`], #1456).
 //!
 //! Adapted from z-lab's DFlash reference, `dflash/model.py` (`GroupedDynamicCausalConv`,
 //! `CandidateSelector`; MIT, <https://github.com/z-lab/dflash>; the checkpoints are
@@ -27,7 +28,7 @@
 //! and metadata names; MIT).
 
 use crate::engine::sampling::Rng;
-use crate::ggml::{Context, Tensor, ffi};
+use crate::ggml::{Context, Tensor, ffi, types};
 
 use super::model::floats;
 
@@ -134,6 +135,9 @@ pub fn conv<'a>(
     ctx.reshape_2d(out.expect("at least one tap"), e, n)
 }
 
+/// Candidates whose scores [`Selector::pair_scores`] sums side by side (DFlash 2 keeps 16).
+const LANES: usize = 16;
+
 /// The selector's codebooks, on the host: one row of each is read per candidate and position.
 pub struct Selector {
     pub rank: usize,
@@ -174,27 +178,63 @@ impl Selector {
         }
     }
 
-    fn row(&self, book: &[u8], token: u32) -> Vec<f32> {
+    /// Row `token` of `book`, its raw bytes.
+    fn bytes<'b>(&self, book: &'b [u8], token: u32) -> &'b [u8] {
         let bytes = crate::ggml::row_size(self.ty, self.rank);
         let at = token as usize * bytes;
-        floats(self.ty, &book[at..at + bytes], self.rank)
+        &book[at..at + bytes]
     }
 
-    /// The pairwise scores of `candidates` after `prev`, given a position's hidden projection.
-    fn pair_scores(&self, prev: u32, proj: &[f32], candidates: &[u32]) -> Vec<f32> {
+    fn row(&self, book: &[u8], token: u32) -> Vec<f32> {
+        floats(self.ty, self.bytes(book, token), self.rank)
+    }
+
+    /// The pairwise scores of `candidates` after `prev`, given a position's hidden projection:
+    /// `Σ_i pred[prev][i] · proj[i] · succ[c][i]`, each candidate's terms added in order of `i`.
+    /// [`LANES`] candidates' sums run side by side (#1456): the GPU waits for this walk, which one
+    /// candidate after the other, each a chain of additions, took ~0.2 ms a sequence on a DGX Spark.
+    /// The same additions in the same order, so the same bits. `succ` is scratch space.
+    pub(super) fn pair_scores(
+        &self,
+        prev: u32,
+        proj: &[f32],
+        candidates: &[u32],
+        succ: &mut Vec<[f32; LANES]>,
+    ) -> Vec<f32> {
         let gate: Vec<f32> = self
             .row(&self.predecessor, prev)
             .iter()
             .zip(proj)
             .map(|(a, b)| a * b)
             .collect();
-        candidates
-            .iter()
-            .map(|&c| {
-                let s = self.row(&self.successor, c);
-                gate.iter().zip(&s).map(|(a, b)| a * b).sum()
-            })
-            .collect()
+        let mut scores = Vec::with_capacity(candidates.len());
+        for group in candidates.chunks(LANES) {
+            // The group's rows, value by value: `succ[i][lane]`.
+            succ.clear();
+            succ.resize(self.rank, [0.0; LANES]);
+            for (lane, &c) in group.iter().enumerate() {
+                let row = self.bytes(&self.successor, c);
+                if self.ty == types::BF16 {
+                    for (at, b) in succ.iter_mut().zip(row.chunks_exact(2)) {
+                        let bits = u16::from_le_bytes([b[0], b[1]]);
+                        at[lane] = f32::from_bits(u32::from(bits) << 16);
+                    }
+                } else {
+                    for (at, v) in succ.iter_mut().zip(floats(self.ty, row, self.rank)) {
+                        at[lane] = v;
+                    }
+                }
+            }
+            // As `Iterator::sum` starts.
+            let mut acc = [-0f32; LANES];
+            for (&g, s) in gate.iter().zip(succ.iter()) {
+                for (a, &s) in acc.iter_mut().zip(s) {
+                    *a += g * s;
+                }
+            }
+            scores.extend_from_slice(&acc[..group.len()]);
+        }
+        scores
     }
 
     /// Chooses the drafts of `n` positions in order, from the last token `anchor`:
@@ -216,6 +256,7 @@ impl Selector {
         let mut tokens = Vec::with_capacity(n);
         let mut probs = (temperature > 0.0).then(Vec::new);
         let mut confidence = Vec::with_capacity(n);
+        let mut succ = Vec::with_capacity(self.rank);
         for p in 0..n {
             // The device's top-k comes in no particular order: best logit first (lower token
             // on a tie), so that ties between scores resolve the same on every backend.
@@ -226,7 +267,8 @@ impl Selector {
                     .then(candidates[a].cmp(&candidates[b]))
             });
             let cand: Vec<u32> = order.iter().map(|&i| candidates[i]).collect();
-            let pair = self.pair_scores(prev, &proj[p * self.rank..(p + 1) * self.rank], &cand);
+            let proj = &proj[p * self.rank..(p + 1) * self.rank];
+            let pair = self.pair_scores(prev, proj, &cand, &mut succ);
             let scores: Vec<f32> = pair
                 .iter()
                 .zip(order.iter().map(|&i| unary[i]))
