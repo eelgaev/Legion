@@ -180,16 +180,20 @@ fn run_wide(
     op: bool,
 ) -> Vec<f32> {
     let ctx = Context::new(64, 64);
+    // In memory of their own: the graph's allocator gives an input's memory to later nodes, here to
+    // one that runs beside the op.
+    let own = Context::new(6, 0);
     let mut inputs = Vec::new();
     let mut copy = |k: usize, m: usize, seed: u64| {
         let (codes, scales, _) = copy_of(k, m, seed);
-        let w = ctx.new_tensor(types::I8, &[k as i64, m as i64]).as_input();
-        let s = ctx.new_tensor(types::F32, &[m as i64]).as_input();
+        let w = own.new_tensor(types::I8, &[k as i64, m as i64]);
+        let s = own.new_tensor(types::F32, &[m as i64]);
         inputs.push((w, codes));
         inputs.push((s, scales.iter().flat_map(|v| v.to_le_bytes()).collect()));
         (w, s)
     };
     let (gate, up, down) = (copy(k, ff, 1), copy(k, ff, 2), copy(ff, m, 3));
+    own.alloc_tensors(b.buffer_type()).unwrap();
     let h = ctx.new_tensor(types::F32, &[k as i64, n as i64]).as_input();
     let mut graph = ctx.new_graph(64);
     let sh = if op {
@@ -230,8 +234,7 @@ fn wide_steps_are_the_chain_on_the_cpu() {
 }
 
 /// Beside other work, a wide step gives the bits of the nodes it stands for, every time: for Flash-Next's
-/// shared expert whole and as a rank of two holds it. (Without the sliced-K GEMM, which [`fits_wide`]
-/// does not take, this only reports what it finds.)
+/// shared expert whole and as a rank of two holds it, on both GEMMs.
 #[test]
 #[ignore = "needs a GPU (compute capability 8.0+)"]
 fn wide_steps_keep_the_chains_bits() {
@@ -240,6 +243,7 @@ fn wide_steps_keep_the_chains_bits() {
         .init()
         .unwrap();
     let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits());
+    let mut moved = 0;
     for shape in [(2560, 320, 2560), (2560, 640, 2560), (K, FF, K)] {
         for sliced_k in [true, false] {
             let small = SmallBatch {
@@ -268,14 +272,14 @@ fn wide_steps_keep_the_chains_bits() {
                      {err:e}; of 20 repeats {ops} of the op and {chains} of the chain moved",
                     op.len()
                 );
-                if sliced_k {
-                    assert!(off == 0 && ops == 0 && chains == 0, "{what}");
-                } else if off + ops + chains > 0 {
+                if off + ops + chains > 0 {
                     eprintln!("NOTE {what}");
+                    moved += 1;
                 }
             }
         }
     }
+    assert_eq!(moved, 0, "cases with other bits");
 }
 
 #[test]
@@ -343,16 +347,20 @@ fn narrow_steps_have_the_small_batch_gemvs_bits() {
 fn run_narrow(b: &mut Backend, n: usize) -> Vec<f32> {
     let (k, ff, m) = (2560usize, 320usize, 2560usize);
     let ctx = Context::new(64, 64);
+    // In memory of their own: the graph's allocator gives an input's memory to later nodes, here to
+    // one that runs beside the op.
+    let own = Context::new(6, 0);
     let mut inputs = Vec::new();
     let mut copy = |k: usize, m: usize, seed: u64| {
         let (codes, scales, _) = copy_of(k, m, seed);
-        let w = ctx.new_tensor(types::I8, &[k as i64, m as i64]).as_input();
-        let s = ctx.new_tensor(types::F32, &[m as i64]).as_input();
+        let w = own.new_tensor(types::I8, &[k as i64, m as i64]);
+        let s = own.new_tensor(types::F32, &[m as i64]);
         inputs.push((w, codes));
         inputs.push((s, scales.iter().flat_map(|v| v.to_le_bytes()).collect()));
         (w, s)
     };
     let (gate, up, down) = (copy(k, ff, 1), copy(k, ff, 2), copy(ff, m, 3));
+    own.alloc_tensors(b.buffer_type()).unwrap();
     let gi = ctx.new_tensor(types::F32, &[k as i64, 1]).as_input();
     let h = ctx.new_tensor(types::F32, &[k as i64, n as i64]).as_input();
     let mut graph = ctx.new_graph(64);
