@@ -1157,6 +1157,9 @@ __global__ void __launch_bounds__(HC_THREADS, 4) hc_post_norm_v70_kernel(legion_
             const float * a = u < gl ? p.g + u * 32 : p.w + (u - gl) * 32;
             asm volatile("prefetch.global.L2 [%0];" ::"l"(a));
         }
+        // Launched early (launch_pdl, #1456), the lines above, which no kernel writes, are on their
+        // way while the kernel ahead still runs; everything from here on waits for it.
+        pdl_enter();
     }
     float ov[PS];
     // RS: the partials' addresses, read once from the exchange's slot.
@@ -2053,16 +2056,19 @@ static void hc_post_norm_dispatch(const legion_hc_post_norm * p, cudaStream_t st
                 hc_post_norm_kernel<false><<<p->n_tok, HC_THREADS, 0, st>>>(*p);
             }
         }
+    } else if (t_hc_generic == 3 && hc_reg_ps(p) == 10) {
+        // Tests and timings: the next kernel, launched only after the one ahead has ended.
+        hc_post_norm_v70_kernel<4, 4, 10, true, Q><<<p->n_tok, HC_THREADS, 0, st>>>(*p);
     } else if (t_hc_generic == 0 && hc_reg_ps(p) == 10) {
         // qwen4exp's 4 x 2560 streams (tests: legion_hc_post_norm_force_generic(2) takes the
-        // register kernel below).
-        hc_post_norm_v70_kernel<4, 4, 10, true, Q><<<p->n_tok, HC_THREADS, 0, st>>>(*p);
+        // register kernel below). Started early on compute capability 12.x (#1456).
+        launch_pdl(hc_post_norm_v70_kernel<4, 4, 10, true, Q>, dim3(p->n_tok), dim3(HC_THREADS), 0, st, *p);
     } else if (t_hc_generic == 0 && hc_reg_ps(p) == 8) {
         // Qwen4-35B-A3B's 4 x 2048 streams (#1376): the same bits as hc_post_norm_reg_kernel<32>
         // below at 64 registers instead of 255, so four CTAs per SM instead of one: on a GB10 (48
         // SMs) a verify step of 64 tokens ran that kernel in two waves (36 -> 61 us a call from
         // 48 to 64 tokens), and the gamma / inject weights are prefetched into L2 as for 2560.
-        hc_post_norm_v70_kernel<4, 4, 8, true, Q><<<p->n_tok, HC_THREADS, 0, st>>>(*p);
+        launch_pdl(hc_post_norm_v70_kernel<4, 4, 8, true, Q>, dim3(p->n_tok), dim3(HC_THREADS), 0, st, *p);
     } else if (n % HC_THREADS == 0 && n / HC_THREADS == 40) {
         hc_post_norm_reg_kernel<40, Q><<<p->n_tok, HC_THREADS, 0, st>>>(*p);
     } else if (n % HC_THREADS == 0 && n / HC_THREADS == 32) {
