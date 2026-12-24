@@ -7082,6 +7082,53 @@ impl LmEngine {
         } else {
             cfg.compute_headroom
         };
+        // `--tp-per-gpu` (#1131) and `--tp` over a meta device (the head mirrored, #1159): each
+        // GPU holds the whole LM head, which a step of 64+ rows on a V100 runs as cuBLAS over
+        // ggml's F16 copy of it (`vram::head_pool_bytes`, 2.6 GiB for Gemma 4's). A spilled
+        // decode state leaves that room beside the reserve (`--tp-per-gpu`) or beside the
+        // measured compute buffers (`fit_tp_cache`).
+        let head_pool = if cfg.tp_pair.is_some() || cfg.tp > 1 {
+            // A fixed depth (`--deterministic`) drafts at every batch size too.
+            let ungated = cfg.spec.fixed
+                || (crate::spec::adaptive::cost_model_ungated_large(max_seqs, &cfg.spec)
+                    && matches!(drafting, Drafting::Mtp(_) | Drafting::Model(_)));
+            let rows = vram::max_head_rows(
+                max_seqs,
+                spec_k,
+                ungated,
+                cfg.spec.max_batch,
+                depth_policy_max_rows(&cfg.spec, &drafting),
+            )
+            // `--spec-gated-depth`: every sequence may draft that deep past the gate (#1377).
+            .max(gated_depth_rows(&cfg.spec, &drafting, max_seqs, spec_k));
+            let head = ["output.weight", "token_embd.weight"]
+                .into_iter()
+                .find_map(|n| model.w(n).ok());
+            match head {
+                // A meta tensor's shape is each device's: the head is mirrored (`tp::split_of`),
+                // and the meta device's GPUs are what runs it.
+                Some(w) if !w.is_host() => vram::head_pool_bytes(
+                    volta || any_volta(&layout.tp_devices),
+                    // SAFETY: a type query.
+                    unsafe { crate::ggml::ffi::ggml_is_quantized(w.ty()) },
+                    w.elements(),
+                    w.ne()[0] as usize,
+                    rows,
+                ),
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        let pair_head_pool = if cfg.tp_pair.is_some() { head_pool } else { 0 };
+        // The KV pool leaves that room too on a pair that splits its DFlash drafter: at a fixed
+        // depth (`--deterministic`) 4 sequences' blocks reach 64 rows, and the first such step ran
+        // out of memory (#1437).
+        let split_head_pool = if tp_node::splits_drafter(&cfg) {
+            pair_head_pool
+        } else {
+            0
+        };
         // `buffers`: the prompt graphs' compute buffers each stage is charged for, one per kept
         // graph ([`lean_prompt_graphs`]) or the shared ones (`charged`).
         let fit_with = |ring: Option<KvRing>, log: bool, buffers: usize| {
@@ -7101,7 +7148,8 @@ impl LmEngine {
                         chunked,
                     ) + ctx_step_reserve(dev.kind(), buffers, ctx_step())
                         + tower_kv_reserve(mode, dev.kind(), si, early_scratch)
-                        + reserve_on(dev.kind(), cfg.keep_vram_free);
+                        + reserve_on(dev.kind(), cfg.keep_vram_free)
+                        + split_head_pool;
                     let free = layout.free_for_split(si, 0);
                     let room = layout
                         .free_for_split(si, reserve)
@@ -7397,45 +7445,6 @@ impl LmEngine {
                 host_tokens = size.host * KV_BLOCK;
             }
         }
-        // `--tp-per-gpu` (#1131) and `--tp` over a meta device (the head mirrored, #1159): each
-        // GPU holds the whole LM head, which a step of 64+ rows on a V100 runs as cuBLAS over
-        // ggml's F16 copy of it (`vram::head_pool_bytes`, 2.6 GiB for Gemma 4's). A spilled
-        // decode state leaves that room beside the reserve (`--tp-per-gpu`) or beside the
-        // measured compute buffers (`fit_tp_cache`).
-        let head_pool = if cfg.tp_pair.is_some() || tp_fit {
-            // A fixed depth (`--deterministic`) drafts at every batch size too.
-            let ungated = cfg.spec.fixed
-                || (crate::spec::adaptive::cost_model_ungated_large(max_seqs, &cfg.spec)
-                    && matches!(drafting, Drafting::Mtp(_) | Drafting::Model(_)));
-            let rows = vram::max_head_rows(
-                max_seqs,
-                spec_k,
-                ungated,
-                cfg.spec.max_batch,
-                depth_policy_max_rows(&cfg.spec, &drafting),
-            )
-            // `--spec-gated-depth`: every sequence may draft that deep past the gate (#1377).
-            .max(gated_depth_rows(&cfg.spec, &drafting, max_seqs, spec_k));
-            let head = ["output.weight", "token_embd.weight"]
-                .into_iter()
-                .find_map(|n| model.w(n).ok());
-            match head {
-                // A meta tensor's shape is each device's: the head is mirrored (`tp::split_of`),
-                // and the meta device's GPUs are what runs it.
-                Some(w) if !w.is_host() => vram::head_pool_bytes(
-                    volta || any_volta(&layout.tp_devices),
-                    // SAFETY: a type query.
-                    unsafe { crate::ggml::ffi::ggml_is_quantized(w.ty()) },
-                    w.elements(),
-                    w.ne()[0] as usize,
-                    rows,
-                ),
-                _ => 0,
-            }
-        } else {
-            0
-        };
-        let pair_head_pool = if cfg.tp_pair.is_some() { head_pool } else { 0 };
         // Per stage: where its decode state goes when it does not fit beside the weights (#1131).
         let kv_spill: Vec<Option<crate::ggml::BufferType>> = layout
             .stages
