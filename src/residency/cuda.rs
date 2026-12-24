@@ -1344,9 +1344,9 @@ fn span_of(ptr: usize) -> Option<(u64, u64, &'static str)> {
 /// A spill buffer is exactly `round_up(size)` bytes of virtual range whose tail is host NUMA pages
 /// (`super::spill`), so a copy planned against a buffer that is no longer there runs off the
 /// end of what is mapped: `cudaMemcpy` answers `invalid argument` for that, and a signal 11 when the
-/// address is off every range (the micro-8192 boot's death). #314 reported that copies of
-/// straddling and all-host ranges succeed (AC922, CUDA 12.4), but not between which GPUs, nor
-/// which one was current; [`step_maps`] does not count on it (#648).
+/// address is off every range (the micro-8192 boot's death). A range that is there can fail the
+/// same two ways: with a GPU current that it is not mapped for, or between GPUs without peer
+/// access ([`step_maps`], #648).
 fn copy_spans(dst: usize, src: usize, bytes: usize) -> (String, bool) {
     let mut notes = Vec::with_capacity(2);
     let mut overrun = false;

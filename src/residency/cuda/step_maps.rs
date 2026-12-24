@@ -1,6 +1,11 @@
 //! The mapped step buffers alive now, and the copies that touch one (#648): cut and routed by
 //! [`crate::residency::step_copy`]. [`super::copy_now`] and [`super::copy_async`] come here only
 //! when an end of their copy lies in such a buffer; every other copy is one `cudaMemcpy`.
+//!
+//! What one `cudaMemcpy` did with a buffer half in VRAM, half in host memory (2x V100 of an
+//! AC922, driver 550, CUDA 12.4): right with a GPU current that the range is mapped for;
+//! `invalid argument` with another one current, also for a copy within one GPU; a crash
+//! (signal 11) between two GPUs without peer access.
 
 use super::*;
 use crate::residency::step_copy::{End, Mapped, pieces};
