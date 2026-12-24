@@ -48,6 +48,13 @@ is no other choice (ggml reads the GGUF files).
   vision tower a checkpoint ships (all three APIs and the web UI).
 - **Fast prefill.** Fused expert kernels, sparse attention and pipelined prompt chunks over several
   GPUs.
+- **Up in about a minute.** Qwen3.8-Flash-Next NVFP4 is ready for requests this long after its start. Each engine
+  runs its setup from the tables below (2026-12-23 and 24, the OS file cache as it was):
+
+  | | Legion | vLLM 0.35.0 |
+  |---|--:|--:|
+  | 2x DGX Spark | **55-73 s** | 5.6-7.6 min |
+  | 2x L40S | **25-63 s** | 2.4-4.6 min |
 - **Easy to use.** One binary: point `legion serve` at a GGUF file or a checkpoint directory.
 
 ## GGUF and safetensors, one engine
@@ -121,7 +128,7 @@ off. llama.cpp runs across two DGX Sparks with its RPC backend (layer split).
 | llama.cpp b12062 | UD-Q4_K_XL GGUF | none ⁵ | 23-26 | 47.4 | 75.0 | 1,066 | 1,064 | 1,014 |
 | Legion | NVFP4 | MTP ⁴ | 46-61 | 125.4 | **265.3** | 3,611 | 3,689 | **3,590** |
 | Legion | NVFP4 | DFlash 2 ³² | 49-86 | 126.3 | **264.8** | 3,914 | 3,955 | — |
-| Legion | NVFP4, 8-bit copies of the BF16 weights | DFlash 2 ³² | 61-107 | 134.5 | **280.8** | 3,820 | 3,841 | — |
+| Legion | NVFP4, 8-bit copies of the BF16 weights | DFlash 2 ³² | 63-123 | 142.7 | **271.3** | 4,847 | 4,919 | — |
 | vLLM 0.33.0 | NVFP4 | MTP ⁶ | 43-58 | 116.8 | 248.5 | 3,174 | 3,257 | 3,135 |
 | vLLM 0.35.0, [WeCodePixels' recipe](https://github.com/WeCodePixels/qwen38-flash-next-dual-spark) | NVFP4, FP8 dense projections and mixers | DFlash 2 ³³ | 58-122 | 141.7 | 252.7 | 4,508 | 4,699 | — |
 
@@ -417,7 +424,9 @@ with Q8_0 copies of its matrices and `--spec-k 3`, about two tokens a verify ste
 ³² [Inco AI's DFlash 2 drafter](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2) as shipped, split over the two
 Sparks, with 8-bit copies of its matrices. The second row adds FP8 copies of the BF16 weights, opt-in and output-moving
 (see the run command). A 254K-token prompt prefills at 3,658 and 3,528 tok/s. On the recipe's own prose / code prompts:
-70 / 120 tok/s at 1 user, 153 / 249 at 4 and 363 / 482 at 16, and with the 8-bit copies 86 / 143, 170 / 275 and 347 / 499.
+70 / 120 tok/s at 1 user, 153 / 249 at 4 and 363 / 482 at 16, and with the 8-bit copies 86 / 143, 170 / 275 and 347 / 499
+(both 2026-12-23). The second row is from 2026-12-24, two starts, with more flags and after a fix of the cable's MTU, which alone
+brought Legion about 3% on prompts. The vLLM row is from before that fix. 16 users read 282 on a fresh server.
 
 ³³ The same drafter at 6 drafts a step, with patches and an FP8 copy of the dense projections (see the run command). Two
 starts: decode is the median of both, prefill the better one (the other read 2,708 and 2,913). A 254K-token prompt

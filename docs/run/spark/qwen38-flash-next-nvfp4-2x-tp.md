@@ -106,13 +106,32 @@ legion serve \
 ```
 
 The fast version reads 8-bit copies of the BF16 weights, as the vLLM recipe below does for most of them (opt-in,
-output-moving; both ranks):
+output-moving; both ranks). Change two values of the command above and add the rest:
 
 ```sh
-  --dense-fp8 --dense-fp8-prompt --hc-fp8 --head-fp8 \
-  --fp8-small-batch-gemv --fp8-sliced-k \
-  --nvfp4-mm legion
+  --max-batch-tokens 8704 --warmup-prompt 26112 \
+  --dense-fp8 --dense-fp8-prompt --hc-fp8 --hc-fp8-mma=5 --head-fp8 --fp8-sliced-k \
+  --hc-bf16 --nvfp4-expert-rows-bf16 --nvfp4-mm legion \
+  --shexp-side --qsa-pool-pad-steps 64 --spec-block-window on
 ```
+
+2026-12-24, commit b3dc1e94, two starts, the fixed prompts of the other rows, without the two keep-awake flags:
+
+| | 1 user, median (range) | 4 users | 16 users | Prefill 8K | 32K |
+|---|--:|--:|--:|--:|--:|
+| this command | 82.3 (63-123) | 142.7 | 271.3 | 4,847 | 4,919 |
+| the fast command of 2026-12-23 | 73.7 (61-107) | 134.5 | 280.8 | 3,820 | 3,841 |
+
+- The older command had `--max-batch-tokens 4608 --warmup-prompt 13824`, `--fp8-small-batch-gemv`, and none of `--hc-fp8-mma`,
+  `--hc-bf16`, `--nvfp4-expert-rows-bf16`, `--shexp-side`, `--qsa-pool-pad-steps` and `--spec-block-window`.
+- Between the two, the second half of the QSFP port went from RDMA MTU 1024 to 4096 ([cable guide](../../dgx-spark-cable.md)). That
+  alone is about 3% on prompts. The vLLM numbers below are from before.
+- 16 users: 271.3 is the median of six rounds (260-283), after 1 and 4 users on the same server. On a fresh server both commands
+  read 282, eight rounds each.
+- `--hc-fp8-mma-max 32`, newer than these numbers: 4 users write 4-6% faster at a fixed depth of 6 drafts (two starts each way).
+- Against the weights as shipped, the 8-bit set has a KL divergence of 0.016 (32 texts, 12,744 positions, steps of 28 tokens).
+
+The tables below are from 2026-12-23, with the older fast command.
 
 Two DGX Sparks, 2026-12-23, greedy, 16 sequences, prefix caching off, every row on the same pair of boxes, one
 server start a row (vLLM two). Prose and code are [sparkDash](https://github.com/MiaAI-Lab/sparkDash)'s decode test,
@@ -179,8 +198,7 @@ same bits), and a round is 47 ms on code (6.8 tokens) against about 40 for vLLM 
 
 Tried and slower: a 4-bit drafter (`--spec-draft-weights q4`: 87 / 131 instead of 86 / 143), and a drafter over the
 shipped token list (1 user 73 / 117 instead of 78 / 133: too many tokens outside the list). The list was a test build:
-`--spec-draft-vocab-list` is for one machine, with `--tp-rank` it is ignored with a warning. The fast flags' effect on
-answers was not measured for this command; `--dense-fp8` and `--dense-fp8-prompt` alone are on the
+`--spec-draft-vocab-list` is for one machine, with `--tp-rank` it is ignored with a warning. `--dense-fp8` and `--dense-fp8-prompt` alone are on the
 [one-Spark page](qwen38-flash-next-nvfp4-1x.md#what-each-flag-does).
 
 ## MTP command, more options
