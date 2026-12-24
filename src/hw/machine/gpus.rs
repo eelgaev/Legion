@@ -92,8 +92,8 @@ pub fn short_name(gpu: &str) -> String {
         .join(" ")
 }
 
-/// The `[machine.gpu_link]` section; `None` without a GPU. `peer_access`: whether the GPUs in use
-/// reach each other's memory, as CUDA says.
+/// The `[machine.gpu_link]` section; `None` without a GPU. `peer_access`: whether any GPU
+/// in use reaches another one's memory, as CUDA says; if not, their links are of no use.
 pub fn link(gpus: &[GpuFacts], peer_access: Option<bool>) -> Option<GpuLink> {
     let first = gpus.iter().find(|g| g.used).or(gpus.first())?;
     // As vendors count: 3 links of 25.781 GB/s are 77.
@@ -105,12 +105,12 @@ pub fn link(gpus: &[GpuFacts], peer_access: Option<bool>) -> Option<GpuLink> {
     if gpus.len() > 1 {
         let peers = first.peer_links.iter().map(|p| p.1).max().unwrap_or(0);
         let how = match peer_access {
-            _ if peers > 0 => "nvlink",
             Some(false) => "none",
+            _ if peers > 0 => "nvlink",
             _ => "pcie",
         };
         l.gpu_to_gpu = Some(how.into());
-        if peers > 0 {
+        if how == "nvlink" {
             l.gpu_to_gpu_links = Some(peers);
             l.gpu_to_gpu_gb_s = gb(peers, first.link_mb_s);
             l.gpu_pairs = pairs(gpus);

@@ -57,9 +57,18 @@ class Checker(unittest.TestCase):
                 self.assertIn("looks like", self.problems("--device cuda", f"--x {bad}"))
 
     def test_commands(self):
-        for bad in ("--api-key x", "--host x", "--port 80", "--admin-key x"):
+        for bad in (
+            "--api-key x",
+            "--host x",
+            "--host=x",
+            "--port 80",
+            "--admin-key x",
+            "--tls-cert x",
+            "--registry-api x",
+        ):
             self.assertIn("must not have", self.problems("--device cuda", bad))
         self.assertIn("legion serve", self.problems("legion serve", "rm -rf"))
+        self.assertEqual("", self.problems("--device cuda", "--device cuda --host-experts"))
 
     def test_a_command_is_one_plain_legion_serve(self):
         for good in (

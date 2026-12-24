@@ -102,12 +102,13 @@ impl Given {
     }
 }
 
-/// Whether each of the first `gpus` CUDA devices reaches every other one's memory.
+/// Whether any of the first `gpus` CUDA devices reaches another one's memory. Not all of them have
+/// to: on an AC922 only the two GPUs of a socket do.
 #[cfg(feature = "cuda")]
 fn peer_access(gpus: usize) -> Option<bool> {
     use legion::model::core::pair::link::can_access;
     let mut pairs = (0..gpus).flat_map(|a| (0..gpus).map(move |b| (a, b)));
-    (gpus > 1).then(|| pairs.all(|(a, b)| a == b || can_access(a, b)))
+    (gpus > 1).then(|| pairs.any(|(a, b)| a != b && can_access(a, b)))
 }
 
 #[cfg(not(feature = "cuda"))]

@@ -31,7 +31,7 @@ pub struct InUse {
     /// What is read from or written to a disk now, and a path on it. The path itself never leaves
     /// the server. Empty: no look at any disk.
     pub disks: Vec<(&'static str, PathBuf)>,
-    /// Whether the GPUs in use can reach each other's memory; `None`: one GPU, or not known.
+    /// Whether any GPU in use can reach another one's memory; `None`: one GPU, or not known.
     pub peer_access: Option<bool>,
     /// The link to the other machines.
     pub network: Option<network::InUse>,

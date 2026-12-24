@@ -208,6 +208,19 @@ fn an_ac922_with_four_v100() {
     assert_eq!((s.kernel, s.container), (some("6.12.112"), false));
 }
 
+/// NVLink that CUDA doesn't let the cards use counts for nothing.
+#[test]
+fn blocked_nvlink_is_none() {
+    let cards = recorded("ac922").gpus;
+    let l = link(&cards, Some(false)).unwrap();
+    assert_eq!(l.gpu_to_gpu, some("none"));
+    let gone = (l.gpu_to_gpu_links, l.gpu_to_gpu_gb_s, l.gpu_pairs.len());
+    assert_eq!(gone, (None, None, 0));
+    // The links to the CPU are another matter.
+    assert_eq!(l.gpu_to_cpu, some("nvlink"));
+    assert_eq!(link(&cards, Some(true)), link(&cards, None));
+}
+
 /// SMT is what is switched on now; a core's other threads then have no topology folder.
 #[test]
 fn smt_follows_the_switch() {

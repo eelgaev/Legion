@@ -159,9 +159,9 @@ def command(v):
         return f"must not have {' '.join(found)}"
     if '"' in plain or "'" in plain:
         return "has a quote that is not closed"
-    for name in ("--api-key", "--admin-key", "--host", "--port", "--tls-", "--registry-"):
-        if f" {name}" in v:
-            return f"must not have {name}"
+    # Whole names: --host-experts is fine.
+    if found := re.search(r" (--(api-key|admin-key|host|port|tls-[a-z]+|registry-[a-z]+))(?![a-z-])", v):
+        return f"must not have {found[1]}"
     return text(MAX_COMMAND)(PLACEHOLDER.sub("x", v))
 
 
