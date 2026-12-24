@@ -867,6 +867,41 @@ mod gpu {
         assert_eq!(y.to_f32()[7], 2.0 * a.to_f32()[7]);
     }
 
+    /// A recurrent state advanced in place by an op whose result is placed over it, without a
+    /// view: each of the check's repeats must start from the same state.
+    #[test]
+    fn the_check_puts_a_state_back() {
+        let Some(mut gpu) = gpu().filter(|_| cc7()) else {
+            return;
+        };
+        let (ctx, mem) = (Context::new(64, 64), Context::new(8, 0));
+        let state = mem.new_tensor(types::F32, &[K, 1]);
+        let (mut g, unread) = with_unread(&ctx, &mem);
+        mem.alloc_tensors(gpu.buffer_type()).unwrap();
+        mem.clear_buffers(0);
+        state.set_f32(&vec![1.0; K as usize]);
+        let next = ctx.scale(state, 2.0);
+        // SAFETY: each value is read before it is written.
+        unsafe { next.place_in(state, 0) };
+        g.expand(next);
+        let a = ComputeAllocator::new(gpu.buffer_type()).with_relayout(Relayout {
+            wants: yes,
+            rewrite: now,
+        });
+        set_check(2);
+        ctx.alloc_graph(&g, a).unwrap();
+        set_check(0);
+        unread.set_i32(&[7; 8]);
+        let before = twin::outcome();
+        for _ in 0..5 {
+            gpu.compute(&g).unwrap();
+        }
+        let o = twin::outcome();
+        assert_eq!(o.different, before.different);
+        assert_eq!(o.checked - before.checked, 2, "{:?}", o.unchecked);
+        assert_eq!(state.to_f32()[7], 32.0);
+    }
+
     #[test]
     fn the_check_sees_a_wrong_bit() {
         let Some(mut gpu) = gpu().filter(|_| cc7()) else {

@@ -416,9 +416,12 @@ pub(crate) unsafe fn run<E: std::fmt::Display>(
         let Some(second) = twin.room(backend) else {
             return None;
         };
+        // An engine may only have queued the copies that fill the inputs.
+        ffi::ggml_backend_synchronize(backend);
         let inputs = twin.inputs();
-        // What a run may leave behind: static memory a node writes (its own result in it), or
-        // that an op of Legion's reads and may write. (Not the matmuls': those are weights.)
+        // What a run may leave behind: static memory a node writes (a view of it, or its own
+        // result placed there, as a recurrent state's), or that an op of Legion's reads and may
+        // write. (Not the matmuls': those are weights.)
         let mut seen = HashSet::new();
         let mut kept: Vec<(T, Vec<u8>)> = vec![];
         for (t, m) in &twin.built {
@@ -430,8 +433,8 @@ pub(crate) unsafe fn run<E: std::fmt::Display>(
                 ffi::ggml_op_GGML_OP_TRANSPOSE,
             ];
             let mut at = vec![];
-            if !views.contains(&m.op) && !m.view_src.is_null() {
-                at.push(m.view_src);
+            if !views.contains(&m.op) {
+                at.push(if m.view_src.is_null() { *t } else { m.view_src });
             }
             if super::op_of(*t).is_some_and(|op| op.name != "fp8_mm") {
                 at.extend(m.src.iter().filter(|s| !s.is_null()));
@@ -505,7 +508,7 @@ pub(crate) unsafe fn run<E: std::fmt::Display>(
         if let Err(e) = again(&mut compute, "as built", &first, &first_kept) {
             return Some(Err(e));
         }
-        let mut off = std::mem::take(&mut *unlike.borrow_mut());
+        let mut off = vec![];
         for (i, &t) in outputs.iter().enumerate() {
             let plain = &first[i];
             if *plain != ours[i] {
@@ -520,8 +523,19 @@ pub(crate) unsafe fn run<E: std::fmt::Display>(
                 off.push(format!("cache {} ({n} of {} bytes)", name(*t), b.len()));
             }
         }
+        off.append(&mut unlike.borrow_mut());
         if !off.is_empty() {
+            let more = off.len().saturating_sub(4);
             off.truncate(4);
+            if more > 0 {
+                off.push(format!("and {more} more"));
+            }
+            tracing::error!(
+                "graph fuse check: BITS DIFFER from the plain graph's in {}: {}; it runs as built \
+                 from here on",
+                twin.what,
+                off.join(", ")
+            );
             // It stays as built, in the second buffer, for as long as the process.
             std::mem::forget(second);
             note(|o| {
@@ -539,6 +553,9 @@ pub(crate) unsafe fn run<E: std::fmt::Display>(
         }
     });
     twin.left -= 1;
+    if twin.left == 0 {
+        tracing::info!("graph fuse check: {}: all bits equal", twin.what);
+    }
     TWINS.lock().unwrap_or_else(|e| e.into_inner()).push(twin);
     Some(Ok(()))
 }

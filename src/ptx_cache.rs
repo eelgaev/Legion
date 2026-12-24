@@ -12,6 +12,7 @@
 //! (0700, files 0600), and one that belongs to somebody else or that others may write is not
 //! used. It is kept under [`MOST_BYTES`]: past that, the files unused for longest go.
 
+use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -45,17 +46,13 @@ pub fn counts() -> (usize, usize) {
 /// unit with `CacheDirectory=`, the user's cache directory, or, without a home directory,
 /// `/var/cache/legion` for root and the account's home from the password file for others.
 pub fn default_dir() -> Option<PathBuf> {
-    let var = |n: &str| {
-        std::env::var_os(n)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
+    let path = |v: Option<OsString>| v.filter(|v| !v.is_empty()).map(PathBuf::from);
     // SAFETY: a plain query.
     let root = unsafe { libc::geteuid() } == 0;
     default_from(
-        var("CACHE_DIRECTORY"),
-        var("XDG_CACHE_HOME"),
-        var("HOME"),
+        path(std::env::var_os("CACHE_DIRECTORY")),
+        path(std::env::var_os("XDG_CACHE_HOME")),
+        path(std::env::var_os("HOME")),
         root,
         account_home(),
     )

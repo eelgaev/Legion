@@ -815,10 +815,11 @@ pub(in crate::cli) struct SwitchArgs {
     /// CUDA, decode steps of up to 8 tokens: the graph compiler (#1446). It finds ops of the
     /// model's graph that can run together and makes one kernel of them, written as PTX and
     /// compiled by the GPU's driver, with the plain graph's output bits. A startup line says
-    /// what it fused and what it left alone. Compute capability 7.5 (Turing) takes matmuls
-    /// of Q8_0, Q4_K and Q6_K weights and the small ops between them, newer GPUs the small ops;
-    /// measured on a GTX 1660 Ti only. A V100 is refused until its tests have passed there. Not with --tp, --no-stage-graphs or on graphs that route
-    /// experts: the plain graph runs there. Off by default.
+    /// what it fused and what it left alone. Compute capability 7.5 (Turing) takes matmuls of
+    /// Q8_0, Q6_K, Q5_K, Q5_0, Q4_K, BF16, FP8 and NVFP4 weights and the small ops between them,
+    /// newer GPUs the small ops only; measured on a GTX 1660 Ti only. A V100 is refused until its
+    /// tests have passed there. Not with --tp, --no-stage-graphs or on graphs that route experts:
+    /// the plain graph runs there. Off by default.
     #[arg(long, help_heading = HEADING)]
     graph_fuse: bool,
     /// With --graph-fuse: keep its compiled kernels here, so the next start loads them without
@@ -834,7 +835,8 @@ pub(in crate::cli) struct SwitchArgs {
     /// With --graph-fuse: check a model before serving it. Runs 1 to --max-seqs users at start,
     /// computes the first N steps of every kind both ways, with the compiler and as the plain
     /// graph, and compares every bit of the results and caches. The server stops with an error
-    /// if one differs, else logs what it checked and serves (N slow steps for each new kind).
+    /// if one differs, else logs what it checked and serves. A new kind of step a request brings
+    /// later is compared too (N slow steps each) and the log says how it went.
     #[arg(long, value_name = "N", requires = "graph_fuse", help_heading = HEADING)]
     pub(super) graph_fuse_check: Option<usize>,
     /// With --graph-fuse: leave these groups to ggml, by the names the log gives them, comma
