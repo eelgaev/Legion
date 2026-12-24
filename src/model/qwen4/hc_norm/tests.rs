@@ -1045,6 +1045,150 @@ fn cuda_hc_post_norm_rebuilt_xnb_bf16_streams() {
     check_rebuilt_xnb_bf16(&mut gpu, 2048, &[1, 9, 300], false);
 }
 
+/// #1456: `hc_post_norm_b16_kernel` adding the two ranks' BF16 partials itself (their addresses
+/// read from a device slot, as a deferred reduce-scatter leaves them) writes the bits it writes
+/// from their sum, rank 0's partial first, from F32 and BF16 streams, with and without the BF16
+/// `xn`.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_b16_norm_of_two_partials_is_the_norm_of_their_sum() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let gpu = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    if !crate::model::fp8::bf16_mma() {
+        println!("no BF16 tensor cores: skipped");
+        return;
+    }
+    for (e, n, res16, with_xnb) in [
+        (2560, 1, false, true),
+        (2560, 300, false, false),
+        (2560, 300, true, true),
+        (2560, 2049, true, false),
+        (2048, 77, true, true),
+    ] {
+        let (hc, n_inj) = (4i64, 4i64);
+        let k = e * hc;
+        let ctx = Context::new(64, 64);
+        let res = ctx.new_tensor(if res16 { types::BF16 } else { types::F32 }, &[e, hc, n]);
+        let out = ctx.new_tensor(types::F32, &[e, n]);
+        let parts = [0, 1].map(|_| ctx.new_tensor(types::BF16, &[e, n]));
+        let inj = ctx.new_tensor(types::F32, &[hc, n]);
+        let g = ctx.new_tensor(types::F32, &[k]);
+        let w = ctx.new_tensor(types::F32, &[k, n_inj]);
+        // Two addresses, as four F32 values' bytes.
+        let slot = ctx.new_tensor(types::F32, &[4]);
+        // The streams (BF16), then the scales, xn (BF16) and the inject weights.
+        let (at_scale, at_xnb) = (k * n / 2, k * n / 2 + hc * n);
+        let at_inj = at_xnb + k * n / 2;
+        let size = at_inj + n_inj * n;
+        let dst = [0, 1].map(|_| ctx.new_tensor(types::F32, &[size]));
+        let mut graph = ctx.new_graph(64);
+        for t in [
+            res, out, parts[0], parts[1], inj, g, w, slot, dst[0], dst[1],
+        ] {
+            graph.expand(t.as_input().as_output());
+        }
+        ctx.alloc_graph(&graph, ComputeAllocator::new(gpu.buffer_type()))
+            .unwrap();
+        let r: Vec<f32> = noise((k * n) as usize, 71)
+            .into_iter()
+            .map(bf16_round)
+            .collect();
+        if res16 {
+            res.set_bytes(&bf16_bytes(&r));
+        } else {
+            res.set_f32(&r);
+        }
+        let [a, b] = [72, 73].map(|seed| -> Vec<f32> {
+            noise((e * n) as usize, seed)
+                .into_iter()
+                .map(bf16_round)
+                .collect()
+        });
+        parts[0].set_bytes(&bf16_bytes(&a));
+        parts[1].set_bytes(&bf16_bytes(&b));
+        out.set_f32(&a.iter().zip(&b).map(|(x, y)| x + y).collect::<Vec<_>>());
+        inj.set_f32(&noise((hc * n) as usize, 74));
+        g.set_f32(&noise(k as usize, 75));
+        w.set_f32(&noise((k * n_inj) as usize, 76));
+        // SAFETY: the tensors above, allocated on the GPU; the launch's sizes are theirs.
+        let got = unsafe {
+            let data = |t: Tensor<'_>| (*t.raw()).data;
+            let at = parts.map(|t| (data(t) as u64).to_le_bytes()).concat();
+            slot.set_bytes(&at);
+            [false, true].map(|deferred| {
+                let to = dst[usize::from(deferred)];
+                to.set_f32(&vec![0.0; size as usize]);
+                let d = data(to) as *mut f32;
+                let null = std::ptr::null_mut();
+                let p = HcPostNorm {
+                    res: data(res) as *const f32,
+                    res_ld: k,
+                    // (Not read when the partials are.)
+                    out: if deferred {
+                        std::ptr::null()
+                    } else {
+                        data(out) as *const f32
+                    },
+                    out_ld: e,
+                    inj: data(inj) as *const f32,
+                    inj_ld: hc,
+                    g: data(g) as *const f32,
+                    w: data(w) as *const f32,
+                    res_new: d,
+                    xn: null,
+                    inject: d.add(at_inj as usize),
+                    xn16: std::ptr::null_mut(),
+                    e: e as i32,
+                    hc: hc as i32,
+                    n_inj: n_inj as i32,
+                    n_tok: n as i32,
+                    eps: 1e-6,
+                    scale_at: at_scale as i32,
+                    xq: std::ptr::null_mut(),
+                    xnb: if with_xnb {
+                        d.add(at_xnb as usize) as *mut u16
+                    } else {
+                        std::ptr::null_mut()
+                    },
+                    rs: if deferred {
+                        data(slot) as *const u64
+                    } else {
+                        std::ptr::null()
+                    },
+                    pre_out: std::ptr::null(),
+                    pre_out_ld: 0,
+                    pre_inj: std::ptr::null(),
+                    pre_inj_ld: 0,
+                    no_res: 0,
+                };
+                let code = legion_hc_post_norm_b16_launch(
+                    &p,
+                    std::ptr::null(),
+                    i32::from(res16),
+                    std::ptr::null_mut(),
+                );
+                assert_eq!(code, 0, "launch, deferred {deferred}");
+                to.to_f32()
+            })
+        };
+        assert!(got[0].iter().any(|&x| x != 0.0));
+        let differ = got[0]
+            .iter()
+            .zip(&got[1])
+            .filter(|(x, y)| x.to_bits() != y.to_bits())
+            .count();
+        assert_eq!(
+            differ, 0,
+            "e {e}, {n} tokens, res16 {res16}, xnb {with_xnb}"
+        );
+    }
+}
+
 /// F32 values from their bytes.
 fn floats(b: &[u8]) -> Vec<f32> {
     b.as_chunks::<4>()
