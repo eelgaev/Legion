@@ -21,7 +21,7 @@
 //!   batches (a decode step's or a draft's rows, up to `--ngram-aio-max` pages) go out as Linux
 //!   AIO from the asking thread instead ([`aio`]): no thread to wake per read. With
 //!   `--ngram-keep-awake-ms`, a helper thread keeps the SSD out of its power-saving states while
-//!   fetches come ([`keep_awake`]). Under tensor parallelism over machines the other ranks
+//!   fetches come and `--ngram-keep-awake-for` seconds longer ([`keep_awake`]). Under tensor parallelism over machines the other ranks
 //!   need the same rows as rank 0; a rank whose copy of the file is slow to read (another
 //!   machine's disk over NFS) asks rank 0 for the rows it misses instead ([`PeerRows`],
 //!   [`LookupTable::set_peer`]), which reads them from its own disk
@@ -293,6 +293,8 @@ pub struct TableOptions {
     /// The direct tier reads a page whenever no read went out for this many ms, while fetches
     /// come ([`keep_awake`]); 0: never.
     pub keep_awake_ms: u64,
+    /// With `keep_awake_ms`: how many seconds after the last fetch that goes on.
+    pub keep_awake_s: u64,
     /// The NUMA node whose memory and CPUs the table uses (the rows' GPU's).
     pub node: Option<u32>,
     /// The GPU shares this memory (GB10): its KV cache and compute buffers are allocated after
@@ -309,6 +311,7 @@ impl Default for TableOptions {
             inflight: 0,
             aio_max: DEFAULT_AIO_MAX,
             keep_awake_ms: 0,
+            keep_awake_s: keep_awake::WINDOW_S,
             node: None,
             unified: false,
         }
@@ -685,6 +688,7 @@ impl LookupTable {
                         start,
                         len,
                         interval: std::time::Duration::from_millis(opts.keep_awake_ms),
+                        window: std::time::Duration::from_secs(opts.keep_awake_s),
                     }
                 });
                 match Direct::open(&parts, cache, inflight, opts.aio_max, keep_awake, &cpus) {
@@ -1739,6 +1743,8 @@ struct PeerAsk {
     queue: Arc<Queue>,
     /// The direct tier's counters: the reads made on an error count there.
     stats: Arc<Mutex<TableStats>>,
+    /// This rank's keep-awake reads, which start once it reads the rows itself.
+    keep_awake: Option<Arc<keep_awake::Shared>>,
     urgent: bool,
     fifo: bool,
 }
@@ -1780,6 +1786,9 @@ impl PeerAsk {
                     s.reads += self.jobs.len() as u64;
                     s.read_bytes += self.jobs.iter().map(|j| j.len as u64).sum::<u64>();
                 }
+                if let Some(k) = &self.keep_awake {
+                    k.touch(!self.jobs.is_empty());
+                }
                 // The ask's job becomes the reads'.
                 st.jobs = st.jobs - 1 + self.jobs.len();
                 if st.jobs == 0 {
@@ -1799,6 +1808,8 @@ struct KeepAwakeAt {
     start: u64,
     len: u64,
     interval: std::time::Duration,
+    /// How long after the last fetch.
+    window: std::time::Duration,
 }
 
 /// A page-aligned buffer for `O_DIRECT` reads.
@@ -1899,7 +1910,7 @@ impl Direct {
                     k.start,
                     k.len,
                     k.interval,
-                    keep_awake::WINDOW,
+                    k.window,
                     cpus,
                 )
             })
@@ -1994,8 +2005,14 @@ impl Direct {
                 s.read_bytes += pages.iter().map(|(_, (len, _))| *len as u64).sum::<u64>();
             }
         }
-        if let Some(k) = &self.keep_awake {
-            k.touch(!pages.is_empty() && peer.is_none());
+        // Not where another rank reads this one's rows: that rank's drive serves both (until an ask
+        // fails, `PeerAsk::done`).
+        if let Some(k) = self
+            .keep_awake
+            .as_ref()
+            .filter(|_| self.peer.get().is_none())
+        {
+            k.touch(!pages.is_empty());
         }
         let aio = self
             .aio
@@ -2030,6 +2047,7 @@ impl Direct {
                 jobs,
                 queue: self.queue.clone(),
                 stats: self.stats.clone(),
+                keep_awake: self.keep_awake.as_ref().map(|k| k.shared()),
                 urgent: ask.urgent(),
                 fifo: self.fifo,
             };

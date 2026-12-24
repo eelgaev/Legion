@@ -262,6 +262,7 @@ pub const PLAIN: &[&str] = &[
     "ngram-inflight",
     "ngram-aio-max",
     "ngram-keep-awake-ms",
+    "ngram-keep-awake-for",
     "split-batches",
     "pipeline-groups",
     "pipeline-min-group",

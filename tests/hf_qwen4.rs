@@ -914,6 +914,7 @@ fn nvfp4_qwen4_runs_the_same_with_any_shard_order() {
             inflight: 4,
             aio_max: lookup_table::DEFAULT_AIO_MAX,
             keep_awake_ms: 0,
+            keep_awake_s: 1,
             node: None,
             unified: false,
         };
@@ -979,6 +980,7 @@ fn nvfp4_qwen4_runs_the_same_with_the_shards_over_two_files() {
             inflight: 4,
             aio_max: lookup_table::DEFAULT_AIO_MAX,
             keep_awake_ms: 0,
+            keep_awake_s: 1,
             node: None,
             unified: false,
         };
@@ -1352,6 +1354,7 @@ fn real_checkpoint_matches_the_gguf() {
         inflight: 8,
         aio_max: lookup_table::DEFAULT_AIO_MAX,
         keep_awake_ms: 0,
+        keep_awake_s: 1,
         node: None,
         unified: false,
     };
@@ -1478,6 +1481,7 @@ fn gpu_logits(g: &GgufFile, prompts: &[Vec<u32>]) -> Vec<Vec<f32>> {
         inflight: 32,
         aio_max: lookup_table::DEFAULT_AIO_MAX,
         keep_awake_ms: 0,
+        keep_awake_s: 1,
         node: None,
         unified: true,
     };

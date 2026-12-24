@@ -779,11 +779,22 @@ pub(super) struct ModelArgs {
     pub ngram_aio_max: usize,
     /// `--ngram-io direct`: while decode steps fetch rows, read one page of the table whenever no
     /// read went out for this many ms, so the SSD does not drop into a power-saving state between
-    /// steps; its wake-up cost ~2 ms per C=16 step on the GB10 (#835). Stops 1 s after the last
-    /// fetch; ~100 KB/s at 40. The rows are the same. 0: off (default); try 40 where decode steps
+    /// steps; its wake-up cost ~2 ms per C=16 step on the GB10 (#835). Stops
+    /// `--ngram-keep-awake-for` seconds after the last fetch; ~100 KB/s at 40. The rows are the same. 0: off (default); try 40 where decode steps
     /// are longer than the drive's idle timeout.
     #[arg(long, default_value_t = 0, value_name = "MS")]
     pub ngram_keep_awake_ms: u64,
+    /// With `--ngram-keep-awake-ms`: go on for this many seconds after the last fetch, also
+    /// while the server waits for requests, so a new prompt after a pause finds the SSD awake
+    /// (#1456). It keeps the SSD out of its power-saving states for as long. Only for a table
+    /// read from an SSD; ends with the server.
+    #[arg(
+        long,
+        default_value_t = 1,
+        value_name = "SECONDS",
+        requires = "ngram_keep_awake_ms"
+    )]
+    pub ngram_keep_awake_for: u64,
     /// With several GPUs, run each decode and verify batch as one micro-batch per stage, the
     /// stages on different halves at once, instead of whole on each stage in turn. Off by
     /// default: on an AC922 (4x V100) it lowered C=16 throughput (halves cost about what whole batches do).
@@ -1145,7 +1156,8 @@ pub(super) struct ModelArgs {
 
 impl ModelArgs {
     /// How the n-gram table is read (`--ngram-io`, `--ngram-ram` or its old spelling
-    /// `--ngram-ram-gib`, `--ngram-inflight`, `--ngram-aio-max`, `--ngram-keep-awake-ms`).
+    /// `--ngram-ram-gib`, `--ngram-inflight`, `--ngram-aio-max`, `--ngram-keep-awake-ms`,
+    /// `--ngram-keep-awake-for`).
     /// Contradicting pairs are errors here, before the load; a size against the table's own
     /// is checked when the table opens.
     pub(super) fn ngram_options(&self) -> anyhow::Result<lookup_table::TableOptions> {
@@ -1168,6 +1180,7 @@ impl ModelArgs {
             inflight: self.ngram_inflight,
             aio_max: self.ngram_aio_max,
             keep_awake_ms: self.ngram_keep_awake_ms,
+            keep_awake_s: self.ngram_keep_awake_for,
             node: None,
             unified: false,
         })

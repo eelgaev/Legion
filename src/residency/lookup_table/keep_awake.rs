@@ -5,8 +5,13 @@
 //! 100000). A C=16 decode step takes ~137 ms, so every step's reads met a sleeping drive and the
 //! GPU waited ~1 ms per step for its n-gram rows. With `--ngram-keep-awake-ms N`, a helper thread
 //! reads one 4 KiB page of the table (discarded) whenever no read went out for N ms, as long as
-//! the last [`KeepAwake::touch`] (a fetch) is under [`WINDOW`] old; then it sleeps until the next
-//! fetch. One page per N ms is ~100 KB/s at N = 40. The rows are unchanged: only I/O timing.
+//! the last [`KeepAwake::touch`] (a fetch) is younger than the window (`--ngram-keep-awake-for`,
+//! [`WINDOW_S`] by default); then it sleeps until the next fetch. One page per N ms is ~100 KB/s at N = 40. The rows are unchanged: only I/O timing.
+//!
+//! `--ngram-keep-awake-for SECONDS` makes that window longer, so that it covers a server waiting
+//! for its next request (#1456): on a DGX Spark the drive took ~300 ms for 97,000 random 4 KiB
+//! reads (a new 8K prompt's rows) after 5 s without reads, slow to the last one, and 150 to
+//! 200 ms with a page read every 20 ms in the pause.
 
 use std::fs::File;
 use std::sync::{Arc, Condvar, Mutex};
@@ -15,8 +20,8 @@ use std::time::{Duration, Instant};
 use super::{Aligned, PAGE, read_full};
 use crate::hw::numa::pin_current_thread;
 
-/// How long after the last fetch the drive is kept awake.
-pub(super) const WINDOW: Duration = Duration::from_secs(1);
+/// How many seconds after the last fetch the drive is kept awake by default.
+pub(super) const WINDOW_S: u64 = 1;
 
 struct State {
     /// The last fetch.
@@ -27,10 +32,27 @@ struct State {
     stop: bool,
 }
 
-struct Shared {
+pub(super) struct Shared {
     state: Mutex<State>,
     wake: Condvar,
     window: Duration,
+}
+
+impl Shared {
+    /// [`KeepAwake::touch`].
+    pub(super) fn touch(&self, read: bool) {
+        let now = Instant::now();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let idle = st.fetch.is_none_or(|f| now - f >= self.window);
+        st.fetch = Some(now);
+        if read {
+            st.read = Some(now);
+        }
+        drop(st);
+        if idle {
+            self.wake.notify_all();
+        }
+    }
 }
 
 /// The helper thread; stopped and joined on drop.
@@ -79,17 +101,12 @@ impl KeepAwake {
 
     /// A fetch: `read` when it reads the file (not only the row cache).
     pub(super) fn touch(&self, read: bool) {
-        let now = Instant::now();
-        let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-        let idle = st.fetch.is_none_or(|f| now - f >= self.shared.window);
-        st.fetch = Some(now);
-        if read {
-            st.read = Some(now);
-        }
-        drop(st);
-        if idle {
-            self.shared.wake.notify_all();
-        }
+        self.shared.touch(read);
+    }
+
+    /// For a fetch whose reads start later on another thread ([`Shared::touch`]).
+    pub(super) fn shared(&self) -> Arc<Shared> {
+        self.shared.clone()
     }
 
     /// The pages read to keep the drive awake.

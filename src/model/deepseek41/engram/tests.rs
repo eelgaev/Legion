@@ -39,6 +39,7 @@ fn modes() -> Vec<TableOptions> {
         inflight: 4,
         aio_max,
         keep_awake_ms: 0,
+        keep_awake_s: 1,
         node: None,
         unified: false,
     };
@@ -237,6 +238,7 @@ fn a_prefetched_chunk_reads_its_rows_from_the_cache() {
         inflight: 4,
         aio_max: 0,
         keep_awake_ms: 0,
+        keep_awake_s: 1,
         node: None,
         unified: false,
     };

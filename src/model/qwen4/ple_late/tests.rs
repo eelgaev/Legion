@@ -27,6 +27,7 @@ fn direct_table(dir: &std::path::Path, n_rows: u64, cache: u64) -> (LookupTable,
         inflight: 4,
         aio_max: 0,
         keep_awake_ms: 0,
+        keep_awake_s: 1,
         node: None,
         unified: false,
     };

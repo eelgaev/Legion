@@ -65,6 +65,7 @@ fn every_tier_returns_the_rows_of_the_file() {
                 inflight: 8,
                 aio_max: 0,
                 keep_awake_ms: 0,
+                keep_awake_s: 1,
                 node: None,
                 unified: false,
             },
@@ -112,6 +113,7 @@ fn prefetched_rows_come_from_the_cache() {
             inflight: 4,
             aio_max: 0,
             keep_awake_ms: 0,
+            keep_awake_s: 1,
             node: None,
             unified: false,
         },
@@ -147,6 +149,7 @@ fn settled_prefetches_are_cached_and_next_ones_stay_out() {
             inflight: 4,
             aio_max: 0,
             keep_awake_ms: 0,
+            keep_awake_s: 1,
             node: None,
             unified: false,
         },
@@ -189,6 +192,7 @@ fn rows_prefetched_next_wait_for_the_issue_after() {
             inflight: 4,
             aio_max: 0,
             keep_awake_ms: 0,
+            keep_awake_s: 1,
             node: None,
             unified: false,
         },
@@ -299,6 +303,7 @@ fn auto_reads_direct_where_the_gpu_shares_the_memory() {
             inflight: 2,
             aio_max: 0,
             keep_awake_ms: 0,
+            keep_awake_s: 1,
             node: None,
             unified: true,
         },
@@ -338,6 +343,7 @@ fn small_batches_through_aio_return_the_rows_of_the_file() {
                 inflight: 4,
                 aio_max: DEFAULT_AIO_MAX,
                 keep_awake_ms: 0,
+                keep_awake_s: 1,
                 node: None,
                 unified: false,
             },
@@ -406,6 +412,7 @@ fn aio_batches_collect_on_any_thread() {
             inflight: 2,
             aio_max: DEFAULT_AIO_MAX,
             keep_awake_ms: 0,
+            keep_awake_s: 1,
             node: None,
             unified: false,
         },
@@ -482,6 +489,7 @@ fn a_table_in_parts_returns_the_rows_of_each_part() {
                 inflight: 4,
                 aio_max,
                 keep_awake_ms: 0,
+                keep_awake_s: 1,
                 node: None,
                 unified: false,
             },
@@ -581,6 +589,7 @@ fn a_table_over_several_files_returns_the_rows_of_each_part() {
         inflight: 4,
         aio_max,
         keep_awake_ms: 0,
+        keep_awake_s: 1,
         node: None,
         unified: false,
     };
@@ -639,6 +648,7 @@ fn direct_defaults_to_a_deep_read_queue() {
             ram_cache_bytes: Some(0),
             aio_max: 0,
             keep_awake_ms: 0,
+            keep_awake_s: 1,
             ..TableOptions::default()
         },
         None,
@@ -729,7 +739,8 @@ fn keep_awake_reads_only_while_fetches_come() {
     assert!(early >= 3, "{early} keep-awake reads in 200 ms at 5 ms");
     // Past the window: stopped.
     std::thread::sleep(
-        (fetched + keep_awake::WINDOW + Duration::from_millis(300)) - Instant::now(),
+        (fetched + Duration::from_secs(keep_awake::WINDOW_S) + Duration::from_millis(300))
+            - Instant::now(),
     );
     let stopped = on.stats().keep_awake_reads;
     std::thread::sleep(Duration::from_millis(200));
@@ -746,6 +757,50 @@ fn keep_awake_reads_only_while_fetches_come() {
         "no reads after a new fetch"
     );
     assert_eq!(off.stats().keep_awake_reads, 0);
+    // A longer window (`--ngram-keep-awake-for`): still reading where the default has stopped,
+    // and the thread ends with the table.
+    let long = LookupTable::open(
+        file.clone(),
+        &TableOptions {
+            io: TableIo::Direct,
+            ram_cache_bytes: Some(0),
+            keep_awake_ms: 5,
+            keep_awake_s: 3600,
+            ..TableOptions::default()
+        },
+        None,
+    )
+    .unwrap();
+    assert!(long.fetch(&picks).unwrap() == want(&rows, &picks));
+    std::thread::sleep(Duration::from_secs(keep_awake::WINDOW_S) + Duration::from_millis(300));
+    let later = long.stats().keep_awake_reads;
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(long.stats().keep_awake_reads > later, "stopped at {later}");
+    let t = Instant::now();
+    drop(long);
+    assert!(t.elapsed() < Duration::from_secs(5));
+    // A rank that another one reads for reads nothing itself, until an ask fails.
+    for fail in [false, true] {
+        let asks = LookupTable::open(
+            file.clone(),
+            &TableOptions {
+                io: TableIo::Direct,
+                ram_cache_bytes: Some(0),
+                keep_awake_ms: 5,
+                ..TableOptions::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert!(asks.set_peer(Arc::new(FakePeer {
+            rows: rows.clone(),
+            fail,
+            asks: Mutex::new(Vec::new()),
+        })));
+        assert!(asks.fetch(&picks).unwrap() == want(&rows, &picks));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(asks.stats().keep_awake_reads > 0, fail, "fail {fail}");
+    }
 }
 
 /// `--ngram-ram` sizes (#1209): binary units, no suffix GiB, decimals, a share of available
@@ -1055,6 +1110,7 @@ fn hot_set_on_a_multi_part_table_with_hashed_rows() {
             inflight: 4,
             aio_max: 0,
             keep_awake_ms: 0,
+            keep_awake_s: 1,
             node: None,
             unified: false,
         };
@@ -1145,6 +1201,7 @@ fn a_peer_reads_the_rows_this_rank_misses() {
                 inflight: 8,
                 aio_max: 0,
                 keep_awake_ms: 0,
+                keep_awake_s: 1,
                 ..TableOptions::default()
             },
             None,
@@ -1224,6 +1281,7 @@ fn a_peer_reads_small_batches_too() {
             inflight: 8,
             aio_max: 128,
             keep_awake_ms: 0,
+            keep_awake_s: 1,
             ..TableOptions::default()
         },
         None,

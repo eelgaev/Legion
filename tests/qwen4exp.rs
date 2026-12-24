@@ -735,6 +735,7 @@ fn ngram_table_tiers_change_nothing() {
             inflight: 4,
             aio_max,
             keep_awake_ms: 0,
+            keep_awake_s: 1,
             node: topo.as_ref().map(|t| t.nodes[0].id),
             unified: false,
         };

@@ -37,6 +37,8 @@ legion serve \
   --tp-rails 2 \
   --tp-head-split \
   --tp-commit-in-verify-min-seqs 8 \
+  --ngram-keep-awake-ms 20 \
+  --ngram-keep-awake-for 3600 \
   --tp-rank 0 \
   --tp-peers <rank0-ip>:7619,<rank1-ip>:7619
 # rank 1: the same without --port, with --tp-rank 1
@@ -96,6 +98,8 @@ legion serve \
   --tp-rails 2 \
   --tp-head-split \
   --tp-commit-in-verify-min-seqs 8 \
+  --ngram-keep-awake-ms 20 \
+  --ngram-keep-awake-for 3600 \
   --tp-rank 0 \
   --tp-peers <rank0-ip>:7619,<rank1-ip>:7619
 # rank 1: the same without --port, with --tp-rank 1
@@ -201,6 +205,26 @@ x1, prefill two requests after the 8K warm-up): without the flags 1 user median 
 Spark: a prompt step here waits on its sums over the link, which the FP8 GEMMs do not shorten. Rank 0's free
 memory at load: 75.2 GiB without the flags, 73.1 with `--dense-fp8`, 76.4 with both.
 
+### Keep the SSD awake between requests
+
+`--ngram-keep-awake-ms 20 --ngram-keep-awake-for 3600` (in the commands above since 2026-12-24, off by default, same
+output; the numbers above are from before). The n-gram table is read from
+rank 0's SSD, and that SSD reads at about half its speed after a few seconds without a read. A new prompt then waits
+longer for its rows. With the two flags Legion reads one 4 KiB page whenever nothing was read for 20 ms, for an hour
+after the last request. Only rank 0 needs them: rank 1 gets its rows from rank 0 and reads nothing, with or without.
+
+Six new prompts of 6.6K to 8.2K tokens (docs, Rust and Python; 2026-12-24, the fast DFlash 2 command with
+`--max-batch-tokens 8704 --warmup-prompt 26112 --hc-bf16 --nvfp4-expert-rows-bf16`), two starts each way in turn, mean tok/s:
+
+| Pause before the prompt | Without | With |
+|---|--:|--:|
+| 5 s | 4,043 / 4,137 / 4,139 | 4,167 / 4,389 / 4,338 (+3 to +6%) |
+| 30 s | 4,322 / 4,321 / 4,323 | 4,537 / 4,528 / 4,495 (+4 to +5%) |
+
+The cost is about 50 reads (200 KB) a second while the server waits. The SSD can't go to sleep in that time, which
+takes some power; how much is not known, the Spark has no sensor for it. Other SSDs were not measured. With the table
+in RAM (`--ngram-ram all`) the flags do nothing.
+
 ### Images
 
 The checkpoint's vision tower (`model.visual.*`) loads on rank 0 only, and rank 0 encodes on its GPU; rank 1
@@ -255,5 +279,6 @@ the CPU tower).
   Decode 41-53 / 116.4 / 242.8 -> 44-58 / 121.8 / 248.6 tok/s at 1 / 4 / 16 users in the same sessions; prefill
   unchanged. Requests with sampling or log probabilities keep the whole head on rank 0.
 - `--tp-commit-in-verify-min-seqs` (`8`): After a verify step of 8 or more sequences, each rank advances its gated DeltaNet states inside the next verify step instead of in a separate commit pass. Same output; steps of fewer sequences run as without it.
+- `--ngram-keep-awake-ms` (`20`), `--ngram-keep-awake-for` (`3600`): New prompts after a pause read 3-6% faster, because the SSD with the n-gram table stays awake; for that Legion does about 50 small reads a second while idle, for an hour at most ([details](#keep-the-ssd-awake-between-requests)).
 - `--tp-rank` (`0`): This process's rank in tensor parallelism across machines (one process per DGX Spark). Rank 0 serves HTTP.
 - `--tp-peers`: Every rank's `ip:port` on the QSFP link, in rank order, identical on all ranks.
