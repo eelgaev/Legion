@@ -1,0 +1,92 @@
+# Sample file for the page builder's tests. The speeds are invented.
+format = 1
+date = 2026-12-25
+model = "unsloth/Qwen3.8-Flash-Next-GGUF"
+model_file = "Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf"
+weights_link = "https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/blob/main/Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf"
+command = "legion serve --model Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf --device cuda --spec mtp --max-seqs 4"
+title = "Qwen3.8-Flash-Next-UD-Q4_K_XL on RTX 4090"
+description = "Sample data, invented speeds.\n\nThe board is set to PCIe 3.0: with 4.0 the riser cable drops out now and then.\nDesktop session on the same card, about 1.5 GB of it."
+experts_on_gpu = 0.35
+changes_output = []
+
+[machine]
+name = "RTX 4090"
+vendor = "ASUS"
+product = "ProArt X670E-CREATOR WIFI"
+machines = 1
+gpu = "NVIDIA GeForce RTX 4090"
+gpus = 1
+gpus_used = 1
+vram_gb = 24
+memory = "separate"
+power_w = 450
+cpu = "AMD Ryzen 9 7950X3D"
+sockets = 1
+cores = 16
+smt = 2
+smt_max = 2
+ram_gb = 128
+ram_type = "DDR5"
+ram_mts = 4800
+ram_channels = 2
+
+[machine.gpu_link]
+gpu_to_cpu = "pcie"
+pcie_gen = 3
+pcie_lanes = 16
+pcie_gen_max = 4
+pcie_lanes_max = 16
+addressing = "hmm"
+
+[[machine.disk]]
+used_for = "experts"
+model = "WD_BLACK SN850X 2000GB"
+size_gb = 2000
+link = "PCIe 4.0 x4"
+
+[software]
+legion = "a49f607b"
+distro = "Arch Linux"
+kernel = "6.18.2"
+arch = "x86_64"
+container = false
+driver = "590.44.01"
+cuda_driver = "13.1"
+cuda_build = "13.0"
+
+[[result]]
+prompts = "v1-code"
+users = 1
+prompt = 512
+reply = 256
+read_tok_s = 700
+write_tok_s = 44.4
+first_token_s = 0.73
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-code"
+users = 1
+prompt = 8192
+reply = 256
+read_tok_s = 1200
+write_tok_s = 44.4
+first_token_s = 6.8
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-code"
+users = 1
+prompt = 125952
+reply = 256
+read_tok_s = 1250
+write_tok_s = 40
+first_token_s = 101
+cached_tokens = 0
+failed = 0
+runs = 3

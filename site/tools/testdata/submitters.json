@@ -1,0 +1,12 @@
+{
+ "2x-gb10/2026-12-24-qwen3.8-flash-next-nvfp4-eelgaev.toml": "eelgaev",
+ "2x-gb10/2026-12-26-qwen3.8-flash-next-nvfp4-octocat.toml": "octocat",
+ "2x-l40s/2026-12-24-qwen3-8-flash-next-nvfp4-0000000a.toml": "eelgaev",
+ "2x-l40s/2026-12-27-gemma-4-31b-it-qat-ud-q4_k_xl-no-such-sample-account.toml": null,
+ "ac922-4x-v100-16gb/2026-12-24-qwen3.8-flash-next-ud-q4_k_xl-eelgaev.toml": "eelgaev",
+ "ac922-4x-v100-16gb/2026-12-25-gemma-4-31b-it-qat-ud-q4_k_xl-eelgaev.toml": "eelgaev",
+ "gb10/2026-12-24-qwen3.8-flash-next-nvfp4-eelgaev.toml": "eelgaev",
+ "gb10/2026-12-27-gemma-4-31b-it-qat-ud-q4_k_xl-no-such-sample-account.toml": "no-such-sample-account",
+ "rtx-4090/2026-12-25-qwen3.8-flash-next-ud-q4_k_xl-octocat.toml": "octocat",
+ "rtx-4090/2026-12-26-gemma-4-31b-it-qat-ud-q4_k_xl-octocat.toml": "octocat"
+}

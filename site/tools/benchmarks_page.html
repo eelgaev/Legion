@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{title}} · Legion</title>
+  <meta name="description" content="{{description}}">{{robots}}
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="{{title}} · Legion">
+  <meta property="og:description" content="{{description}}">
+  <meta property="og:image" content="https://eelgaev.github.io/Legion/assets/og-mark.png">
+  <meta property="og:image:width" content="512">
+  <meta property="og:image:height" content="512">
+  <meta property="og:image:alt" content="Legion logo">
+  <meta name="twitter:card" content="summary">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="../blog/">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <h1>{{title}}</h1>
+    <p class="lede">What people measured with Legion on their own machines.{{compare}}</p>
+{{content}}
+    <section class="howread">
+      <h2>What the numbers mean</h2>
+      <ul>
+        <li><strong>Writes:</strong> tokens a second of all users together, while all of them are writing.</li>
+        <li><strong>Reads:</strong> how fast the prompts are read, all users together.</li>
+        <li><strong>First word:</strong> how long the user who waited longest had to wait for it.</li>
+        <li><strong>An option in amber</strong> may change replies slightly.</li>
+      </ul>
+    </section>
+    <section class="addyours" id="add-yours">
+      <h2>Add yours</h2>
+      <p>Anyone can add a result, from any machine. With your Legion server running:</p>
+      <pre><code>legion bench --submit</code></pre>
+      <p><a href="{{two-machines}}">Two Sparks? Run it once, on the first one</a></p>
+      <p>This measures, writes one small text file and prints it. <strong>It sends nothing.</strong> Read the file, then
+      open a pull request that adds it to the <code>benchmarks/</code> folder. You don't need git for that:
+      <a href="{{new-file}}">GitHub's web page</a> takes the pasted file, makes your own copy of the repository and
+      offers the pull request, all in the browser. Once it is merged, your result is listed here with the name and
+      picture of the GitHub account that opened the pull request.</p>
+      <p><a href="{{howto}}">How to measure and submit, step by step</a></p>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+  <script src="../assets/benchmarks.js" defer></script>
+</body>
+</html>

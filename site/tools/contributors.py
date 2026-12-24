@@ -20,18 +20,23 @@ REPO = "eelgaev/Legion"
 MARKER = "<!-- contributors -->"
 
 
-def fetch():
+def api(path):
+    """The GitHub API's answer for repos/<REPO>/<path>: from gh when it is there, else the public REST API."""
     if shutil.which("gh"):
         try:
-            out = subprocess.run(["gh", "api", f"repos/{REPO}/contributors?per_page=100"],
+            out = subprocess.run(["gh", "api", f"repos/{REPO}/{path}"],
                                  capture_output=True, text=True, timeout=30, check=True).stdout
             return json.loads(out)
         except (subprocess.SubprocessError, OSError, ValueError):
             pass
-    req = urllib.request.Request(f"https://api.github.com/repos/{REPO}/contributors?per_page=100",
+    req = urllib.request.Request(f"https://api.github.com/repos/{REPO}/{path}",
                                  headers={"Accept": "application/vnd.github+json", "User-Agent": "legion-site"})
     with urllib.request.urlopen(req, timeout=30) as r:
         return json.load(r)
+
+
+def fetch():
+    return api("contributors?per_page=100")
 
 
 def items(people):

@@ -13,17 +13,21 @@ the web UI (`web/`): the same palette, mark and type, light and dark from the sy
 | `features.html` | What Legion does |
 | `models.html` | Supported models per machine: hand-written intros and run-command links, and a `<!-- readme-tables: <README ### heading> -->` marker where `publish.sh` puts that model's README tables |
 | `dashboard.html` | Screenshots of the live dashboard (`legion top`), one section per kind of machine |
+| `benchmarks/` | Speeds people submitted, per model (`index.html`) and per machine (`machines.html`). Generated: there is nothing in this folder here, see "The Benchmarks page" |
 | `blog/index.html` | The list of posts and the tag bar, both filled at publish time |
 | `blog/YYYY-MM-DD-slug.md` | One post: a header and Markdown; `publish.sh` turns it into `blog/YYYY-MM-DD-slug.html` |
 | `blog/tags.txt` | The allowed tags (slug and display name); each gets a `blog/tag/<slug>.html` page |
 | `blog/_template.md` | A sample post (a draft, never published; the build checks it stays valid) |
 | `screens/*.html` | Dashboard captures as coloured text, shown in frames on `dashboard.html` |
 | `assets/style.css` | The one stylesheet |
+| `assets/benchmarks.js` | The Benchmarks page's filters and copy buttons; without JavaScript every result is shown |
 | `assets/local-time.js` | Shows each post's `<time>` in the reader's time zone (the only script, our own) |
 | `tools/ansi2html.py` | Turns a terminal capture into a `screens/` page (Python standard library only) |
 | `tools/contributors.py` | Fills the home page's contributors strip from the GitHub API at publish time (`gh api`, else the public REST API; bots skipped; on failure only the Contribute link stays) |
 | `tools/readme_tables.py` | Fills the Models page's markers from the README's per-machine tables (standard library only) |
 | `tools/blog.py` | Builds the blog from `blog/*.md` with its own Markdown renderer: the posts (in `tools/post_page.html`), both post lists, the tag pages, `blog/feed.xml` (Atom), and every check (standard library only) |
+| `tools/benchmarks.py` | Builds the Benchmarks page (in `tools/benchmarks_page.html`) from main's `benchmarks/` folder and adds it to every page's menu (standard library only) |
+| `tools/testdata/benchmarks/` | Sample result files with invented speeds, for the builder's self-test and `publish.sh --out DIR --sample` |
 | `tools/sitemap.py` | Generates `sitemap.xml` for search engines and gives each page its official address (`rel=canonical`), on every publish |
 | `tools/compare.py` | Compares generated pages with older HTML: element tree, text, chart bars, and screenshots pixel by pixel in a headless Chrome |
 
@@ -64,6 +68,33 @@ site/publish.sh
 It copies the site into one new commit on top of `gh-pages` (the branch's first commit the first time) and pushes it;
 `--no-push` only makes the commit. Once, in the repository's settings: **Pages > Build and deployment > Deploy from a
 branch > `gh-pages`, `/ (root)`**. The site is then at `https://eelgaev.github.io/Legion/`.
+
+## The Benchmarks page
+
+One card per result file: whose machine, the setup, a table of four columns for each kind of text, and everything else
+folded away. Fastest first; the filters for users, prompt length and text leave the same test in every card.
+
+`publish.sh` builds it from the TOML files in main's `benchmarks/` folder, which people write with
+`legion bench --submit` and send as pull requests. As long as there is no file, there is no page and no menu entry.
+To see it with sample data (invented speeds, and a line on the page that says so; it can't be published):
+
+```sh
+site/publish.sh --out /tmp/legion-site --sample && python3 -m http.server -d /tmp/legion-site 8000
+```
+
+Then open `http://localhost:8000/benchmarks/`. The files are text from strangers: `tools/benchmarks.py` checks every
+field, escapes it, and makes links only from a checked GitHub name or a
+checked link to a model on Hugging Face or to a Markdown file of the repo (`comparison`, shown as "Comparison with
+other engines", never with numbers: the page is for Legion's results only). The command, which has a copy button, must be one
+plain `legion serve`. A file with an unknown `format`, a missing or unknown
+field, or something private in it is left out of the page, and `publish.sh` ends with a warning that names it and says
+why; the rest of the site is published as always. Only `publish.sh --check` fails on such a file. The submitter is
+not in the file: the builder finds the commit that first added it and asks GitHub's API who opened its pull request (else
+the commit author's account), and keeps the answers in `~/.cache/legion-site/`. When GitHub names nobody, a publish
+leaves that result out with a warning and the next one tries again; a preview shows "(no GitHub name yet)". The
+submitters' pictures are fetched when the site is built and stored with the page; without
+one, their initials are shown. Fields are listed at the top of `tools/benchmarks.py`; add a new optional one there and
+in `details()`.
 
 ## A new blog post
 

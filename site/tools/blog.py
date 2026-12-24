@@ -44,6 +44,8 @@ PRIVACY = [
     (re.compile(r"(?<![\w.])/(home|root|mnt)/"), "local path"),
     (re.compile(r"\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b"), "IP address"),
 ]
+# On the Benchmarks pages, whose texts other people write, these are ordinary words ("two of my spark boxes").
+ORDINARY = {"spark", "nas"}
 # Private host names (and the issue tracker's host), kept as hashes so that this public file does not name
 # them: sha256 of the lower-case word, first 16 hex digits. Add one with
 #   python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:16])' NAME
@@ -1231,7 +1233,8 @@ def feed(posts, tags):
 
 # ---------------------------------------------------------------- checks
 
-def privacy(text, where):
+def privacy(text, where, ordinary=False):
+    """Stop on anything private in `text`. ordinary: allow the words in ORDINARY, for submitted results only."""
     scan = OWN_URL.sub("", text)
     for m in re.finditer(r"[a-z0-9]+", scan.lower()):
         if hashlib.sha256(m.group(0).encode()).hexdigest()[:16] in PRIVATE_WORDS:
@@ -1240,6 +1243,8 @@ def privacy(text, where):
     scan = re.sub(r'\b(id|href)="#?[\w.-]*"', "", scan)  # in-page anchors such as #spark
     for pat, what in PRIVACY:
         for m in pat.finditer(scan):
+            if ordinary and m.group(0) in ORDINARY:
+                continue
             if what == "IP address" and (IP_OK.match(m.group(0)) or any(int(g) > 255 for g in m.groups())):
                 continue
             line = scan[:m.start()].count("\n") + 1
@@ -1250,7 +1255,8 @@ def check_tree(site):
     """Privacy scan of every published text file of a staged site."""
     for f in sorted(site.rglob("*")):
         if f.suffix in (".html", ".xml", ".css", ".js", ".txt") and f.is_file():
-            privacy(f.read_text(errors="replace"), str(f.relative_to(site)))
+            name = f.relative_to(site)
+            privacy(f.read_text(errors="replace"), str(name), ordinary=name.parts[0] == "benchmarks")
 
 
 # ---------------------------------------------------------------- self-test

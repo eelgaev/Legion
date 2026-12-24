@@ -1,0 +1,105 @@
+# Sample file for the page builder's tests. The speeds are invented.
+format = 1
+date = 2026-12-24
+model = "unsloth/Qwen3.8-Flash-Next-GGUF"
+model_file = "Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf"
+weights_link = "https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/blob/main/Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf"
+command = "legion serve --model Qwen3.8-Flash-Next-UD-Q4_K_XL.gguf --device cuda --gpus 4 --spec mtp --max-seqs 16"
+title = "Qwen3.8-Flash-Next-UD-Q4_K_XL on AC922, 4x V100 16GB"
+description = "Sample data, invented speeds."
+experts_on_gpu = 0.85
+changes_output = []
+
+[machine]
+name = "AC922, 4x V100 16GB"
+vendor = "IBM"
+product = "8335-GTH"
+machines = 1
+gpu = "Tesla V100-SXM2-16GB"
+gpus = 4
+gpus_used = 4
+vram_gb = 16
+memory = "separate"
+power_w = 300
+cpu = "POWER9"
+sockets = 2
+cores = 40
+smt = 4
+smt_max = 4
+ram_gb = 512
+numa = "auto"
+cooling = "air"
+
+[machine.gpu_link]
+gpu_to_gpu = "nvlink"
+gpu_to_gpu_links = 3
+gpu_to_gpu_gb_s = 77
+gpu_to_cpu = "nvlink"
+gpu_to_cpu_links = 3
+gpu_to_cpu_gb_s = 77
+gpu_pairs = [[0, 1], [2, 3]]
+addressing = "ats"
+
+[[machine.disk]]
+used_for = "ngram-table"
+model = "Samsung SSD 990 PRO 4TB"
+size_gb = 4000
+link = "PCIe 4.0 x4"
+
+[software]
+legion = "a49f607b"
+distro = "AlmaLinux 8.10"
+kernel = "6.12.112"
+arch = "ppc64le"
+container = false
+driver = "550.54.15"
+cuda_driver = "12.4"
+cuda_build = "12.4"
+
+[[result]]
+prompts = "v1-code"
+users = 1
+prompt = 512
+reply = 256
+read_tok_s = 1500
+write_tok_s = 66.6
+first_token_s = 0.34
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-code"
+users = 1
+prompt = 8192
+reply = 256
+read_tok_s = 3000
+write_tok_s = 66.6
+first_token_s = 2.7
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-code"
+users = 1
+prompt = 125952
+reply = 256
+read_tok_s = 3300
+write_tok_s = 60
+first_token_s = 38
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-code"
+users = 16
+prompt = 512
+reply = 256
+read_tok_s = 2800
+write_tok_s = 300
+first_token_s = 2.9
+cached_tokens = 0
+failed = 0
+runs = 3

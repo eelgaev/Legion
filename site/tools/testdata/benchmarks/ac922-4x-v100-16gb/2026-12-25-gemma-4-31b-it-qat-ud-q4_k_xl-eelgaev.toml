@@ -1,0 +1,86 @@
+# Sample file for the page builder's tests. The speeds are invented.
+format = 1
+date = 2026-12-25
+model = "unsloth/gemma-4-31B-it-qat-GGUF"
+model_file = "gemma-4-31B-it-qat-UD-Q4_K_XL.gguf"
+weights_link = "https://huggingface.co/unsloth/gemma-4-31B-it-qat-GGUF/blob/main/gemma-4-31B-it-qat-UD-Q4_K_XL.gguf"
+command = "legion serve --model gemma-4-31B-it-qat-UD-Q4_K_XL.gguf --device cuda --gpus 2 --max-seqs 4"
+title = "gemma-4-31B-it-qat-UD-Q4_K_XL on AC922, 4x V100 16GB"
+description = "Sample data, invented speeds."
+changes_output = []
+
+[machine]
+name = "AC922, 4x V100 16GB"
+vendor = "IBM"
+product = "8335-GTH"
+machines = 1
+gpu = "Tesla V100-SXM2-16GB"
+gpus = 4
+gpus_used = 2
+vram_gb = 16
+memory = "separate"
+power_w = 300
+cpu = "POWER9"
+sockets = 2
+cores = 40
+smt = 4
+smt_max = 4
+ram_gb = 512
+numa = "auto"
+cooling = "air"
+
+[machine.gpu_link]
+gpu_to_gpu = "nvlink"
+gpu_to_gpu_links = 3
+gpu_to_gpu_gb_s = 77
+gpu_to_cpu = "nvlink"
+gpu_to_cpu_links = 3
+gpu_to_cpu_gb_s = 77
+gpu_pairs = [[0, 1], [2, 3]]
+addressing = "ats"
+
+[software]
+legion = "a49f607b"
+distro = "AlmaLinux 8.10"
+kernel = "6.12.112"
+arch = "ppc64le"
+container = false
+driver = "550.54.15"
+cuda_driver = "12.4"
+cuda_build = "12.4"
+
+[[result]]
+prompts = "v1-code"
+users = 1
+prompt = 512
+reply = 256
+read_tok_s = 800
+write_tok_s = 22.2
+first_token_s = 0.65
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-code"
+users = 1
+prompt = 8192
+reply = 256
+read_tok_s = 1111
+write_tok_s = 22.2
+first_token_s = 7.4
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-code"
+users = 4
+prompt = 512
+reply = 256
+read_tok_s = 900
+write_tok_s = 66.6
+first_token_s = 2.3
+cached_tokens = 0
+failed = 0
+runs = 3

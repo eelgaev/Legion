@@ -1,0 +1,89 @@
+# Sample file for the page builder's tests. The speeds are invented.
+format = 1
+date = 2026-12-26
+model = "nvidia/Qwen3.8-Flash-Next-NVFP4"
+model_file = ""
+weights_link = "https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4"
+command = "legion serve --model Qwen3.8-Flash-Next-NVFP4 --device cuda --tp-rank 0 --tp-peers \"<rank0>,<rank1>\" --spec mtp --max-seqs 16"
+title = "Qwen3.8-Flash-Next-NVFP4 on 2x GB10"
+description = "Sample data, invented speeds."
+experts_on_gpu = 1.0
+changes_output = []
+
+[machine]
+name = "2x GB10"
+vendor = "GIGABYTE"
+product = "AI TOP ATOM"
+family = "DGX Spark"
+machines = 2
+gpu = "NVIDIA GB10"
+gpus = 1
+gpus_used = 1
+vram_gb = 128
+memory = "shared"
+cpu = "Cortex-X925 / Cortex-A725"
+sockets = 1
+cores = 20
+smt = 1
+smt_max = 1
+ram_gb = 128
+ram_type = "LPDDR5"
+ram_mts = 8533
+
+[machine.network]
+used = "rdma"
+type = "roce"
+card = "ConnectX-7"
+gbit = 200
+links = 1
+
+[[machine.other]]
+machine = 2
+ram_mts = 8000
+driver = "580.173.02"
+
+[software]
+legion = "a49f607b"
+distro = "Ubuntu 24.04"
+kernel = "6.17.0"
+arch = "aarch64"
+container = false
+driver = "580.178.04"
+cuda_driver = "13.0"
+cuda_build = "13.0"
+
+[[result]]
+prompts = "v1-code"
+users = 1
+prompt = 512
+reply = 256
+read_tok_s = 1900
+write_tok_s = 77.7
+first_token_s = 0.27
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-code"
+users = 1
+prompt = 8192
+reply = 256
+read_tok_s = 4100
+write_tok_s = 77.7
+first_token_s = 2.0
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-code"
+users = 16
+prompt = 512
+reply = 256
+read_tok_s = 3800
+write_tok_s = 333
+first_token_s = 2.2
+cached_tokens = 0
+failed = 0
+runs = 3

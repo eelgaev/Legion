@@ -1,0 +1,76 @@
+# Sample file for the page builder's tests. The speeds are invented.
+format = 1
+date = 2026-12-27
+model = "unsloth/gemma-4-31B-it-qat-GGUF"
+model_file = "gemma-4-31B-it-qat-UD-Q4_K_XL.gguf"
+weights_link = ""
+command = "legion serve --model gemma-4-31B-it-qat-UD-Q4_K_XL.gguf --device cuda --max-seqs 4"
+title = "gemma-4-31B-it-qat-UD-Q4_K_XL on GB10"
+description = "Sample data, invented speeds."
+changes_output = []
+
+[machine]
+name = "GB10"
+vendor = "GIGABYTE"
+product = "AI TOP ATOM"
+family = "DGX Spark"
+machines = 1
+gpu = "NVIDIA GB10"
+gpus = 1
+gpus_used = 1
+vram_gb = 128
+memory = "shared"
+cpu = "Cortex-X925 / Cortex-A725"
+sockets = 1
+cores = 20
+smt = 1
+smt_max = 1
+ram_gb = 128
+ram_type = "LPDDR5"
+ram_mts = 8533
+
+[software]
+legion = "a49f607b"
+distro = "Ubuntu 24.04"
+kernel = "6.17.0"
+arch = "aarch64"
+container = false
+driver = "580.178.04"
+cuda_driver = "13.0"
+cuda_build = "13.0"
+
+[[result]]
+prompts = "v1-code"
+users = 1
+prompt = 512
+reply = 256
+read_tok_s = 900
+write_tok_s = 11.1
+first_token_s = 0.6
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-code"
+users = 1
+prompt = 8192
+reply = 256
+read_tok_s = 1000
+write_tok_s = 11.1
+first_token_s = 8.2
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-code"
+users = 4
+prompt = 512
+reply = 256
+read_tok_s = 950
+write_tok_s = 33.3
+first_token_s = 2.2
+cached_tokens = 0
+failed = 0
+runs = 3

@@ -8,6 +8,7 @@
 #   site/publish.sh                 commit the site on top of gh-pages (or as its first commit) and push it
 #   site/publish.sh --no-push       make the commit only, and print it
 #   site/publish.sh --out DIR       only write the site to DIR, to preview it (python3 -m http.server -d DIR)
+#   site/publish.sh --out DIR --sample   the same with a Benchmarks page made of sample files (never published)
 #   site/publish.sh --check         build the whole site into a temporary directory and run every check
 #                                   (posts, tags, charts, privacy of every page), then delete it; no publish;
 #                                   first blog.py --self-test (the chart kinds, on blog/_template.md)
@@ -17,7 +18,7 @@
 # Each publish is one new commit on gh-pages whose tree is exactly the site, so it never needs a force push.
 set -euo pipefail
 
-remote=origin branch=gh-pages out="" push=1 main="" check=0
+remote=origin branch=gh-pages out="" push=1 main="" check=0 sample=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --out) out=$2; shift 2 ;;
@@ -26,10 +27,15 @@ while [ $# -gt 0 ]; do
         --main) main=$2; shift 2 ;;
         --no-push) push=0; shift ;;
         --check) check=1; shift ;;
-        -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+        --sample) sample=1; shift ;;
+        -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
         *) echo "publish.sh: unknown option $1" >&2; exit 2 ;;
     esac
 done
+
+if [ "$sample" = 1 ] && { [ -z "$out" ] || [ "$check" = 1 ]; }; then
+    echo "publish.sh: --sample is only for a preview, with --out DIR" >&2; exit 2
+fi
 
 repo=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 site=$repo/site
@@ -40,11 +46,29 @@ if [ -z "$main" ]; then
     main=$(git -C "$repo" rev-parse FETCH_HEAD)
 fi
 from_main=$(mktemp -d)
-trap 'rm -rf "$from_main"' EXIT
+tmp=""
+finish() { # the Benchmarks page's warnings once more as the last thing on the screen, then tidy up
+    if [ -s "$from_main/warnings" ]; then
+        printf '\n' >&2
+        cat "$from_main/warnings" >&2
+    fi
+    rm -rf "$from_main" ${tmp:+"$tmp"}
+}
+trap finish EXIT
 for f in README.md docs/legion.png web/legion.svg; do
     mkdir -p "$from_main/$(dirname "$f")"
     git -C "$repo" show "$main:$f" > "$from_main/$f"
 done
+
+# The results people submitted, for the Benchmarks page (none yet: no page and no menu entry).
+mkdir "$from_main/benchmarks"
+if git -C "$repo" cat-file -e "$main:benchmarks" 2>/dev/null; then
+    if ! git -C "$repo" archive "$main" benchmarks | tar -x -C "$from_main"; then
+        [ "$check" = 0 ] || exit 1
+        echo "publish.sh: WARNING: benchmarks/ on main cannot be read, so the site has NO Benchmarks page now" >> "$from_main/warnings"
+        rm -rf "$from_main/benchmarks"
+    fi
+fi
 
 stage() { # stage <dir>: the published tree
     local dir=$1
@@ -57,6 +81,17 @@ stage() { # stage <dir>: the published tree
     python3 "$site/tools/blog.py" "$dir"
     # The home page's contributors strip, from the GitHub API (keeps only its Contribute link if that fails).
     [ "$check" = 1 ] || python3 "$site/tools/contributors.py" "$dir/index.html" || true
+    # The Benchmarks pages, and their menu entry on every page. What people sent in never stops the rest of the
+    # site: a bad file is left out, and if nothing works the site goes out without the page. --check does fail.
+    if [ "$sample" = 1 ]; then
+        python3 "$site/tools/benchmarks.py" --sample "$dir"
+    elif [ "$check" = 1 ]; then
+        python3 "$site/tools/benchmarks.py" --strict "$from_main/benchmarks" "$dir" "$repo" "$main"
+    elif ! python3 "$site/tools/benchmarks.py" ${out:+--preview} "$from_main/benchmarks" "$dir" "$repo" "$main" \
+        2>> "$from_main/warnings"; then
+        rm -rf "$dir/benchmarks"
+        echo "publish.sh: WARNING: the Benchmarks page failed, so the site has NO Benchmarks page now" >> "$from_main/warnings"
+    fi
     cp "$from_main/docs/legion.png" "$dir/assets/legion.png"
     cp "$from_main/web/legion.svg" "$dir/assets/legion.svg"
     # Every page's official address, and sitemap.xml for search engines.
@@ -68,8 +103,8 @@ stage() { # stage <dir>: the published tree
 
 if [ "$check" = 1 ]; then
     python3 "$site/tools/blog.py" --self-test "$site"
+    python3 "$site/tools/benchmarks.py" --self-test
     tmp=$(mktemp -d)
-    trap 'rm -rf "$tmp" "$from_main"' EXIT
     stage "$tmp/site"
     echo "check passed: the site builds and every check holds (nothing published)"
     exit 0
@@ -96,7 +131,6 @@ if [ -n "$out" ]; then
 fi
 
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp" "$from_main"' EXIT
 stage "$tmp/site"
 
 cd "$repo"
