@@ -316,6 +316,17 @@ pub(crate) fn join_best(best: &[u32], rows: usize) -> (Vec<u32>, Vec<f32>) {
     (cols, vals)
 }
 
+/// The slices (first column, count) [`join_best_without`] reads for the same `best`, `n` and
+/// `stop`, in its order.
+pub(crate) fn stop_slices(best: &[u32], n: usize, stop: &[usize]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    join_best_without(best, n, stop, |first, count| {
+        out.push((first, count));
+        Vec::new()
+    });
+    out
+}
+
 /// One row's pick from its [`argmax_best`] candidates `best` (`(value bits, rank)` pairs of a
 /// row of `n` columns) with the columns `stop` left out: `(column, value)` as [`join_best`]
 /// gives them for the row with those columns at minus infinity. Only a slice whose own

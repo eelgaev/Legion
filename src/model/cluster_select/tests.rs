@@ -785,6 +785,13 @@ fn the_pick_without_stop_tokens_reads_only_their_slices() {
         });
         assert_eq!(got, (want as u32, masked[want]));
         assert_eq!(reads, slices, "slices read again for {stop:?}");
+        // Listed beforehand: the same slices in the same order.
+        let mut read = Vec::new();
+        join_best_without(&best, n, &stop, |first, len| {
+            read.push((first, len));
+            row[first..first + len].to_vec()
+        });
+        assert_eq!(stop_slices(&best, n, &stop), read);
     }
     let none = join_best_without(&[(-f32::MAX).to_bits(), BEST_NONE], 8, &[1], |_, _| vec![]);
     assert_eq!(none, (u32::MAX, -f32::MAX));
