@@ -1810,11 +1810,11 @@ pub fn grouped_gemm_xpf(k: i64, n_expert: i64, mi: i32, nt: i32, glu: bool) -> i
 /// have none otherwise: `cp.async.bulk.prefetch` starts at sm_90 (#1467). Never set elsewhere.
 pub const XPF_ADA: i32 = 1 << 16;
 
-static ADA_PREFETCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static ADA_PREFETCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether the routed experts' prompt GEMMs prefetch each weight row into L2 a few blocks ahead of
-/// its copies on Ada ([`XPF_ADA`]). L2 hints only: the same bits either way. On by default (`legion
-/// serve --no-nvfp4-ada-prefetch` turns it off): on an L40S Qwen3.8-Flash-Next's gate/up take
+/// its copies on Ada ([`XPF_ADA`]). L2 hints only: the same bits either way. Off by default (`legion
+/// serve --nvfp4-ada-prefetch`): on an L40S Qwen3.8-Flash-Next's gate/up take
 /// 0.47-0.57x the time and down 0.78-0.81x where 2,048-4,096 tokens use all 512 experts (`legion
 /// nvfp4-gemm-bench`), and prompts of 8K and 32K tokens read 5-7% faster (#1467). Prefetching the
 /// activation rows, or whole tiles of weights some tiles ahead, was slower.
