@@ -175,6 +175,8 @@ pub struct Switches {
     /// Small steps' shared expert on a side stream beside the routed experts
     /// ([`crate::model::core::shexp_side::set_shexp_side`]).
     pub shexp_side: Option<bool>,
+    /// The most tokens of a step it takes ([`crate::model::core::shexp_side::set_max`]; 9 by default).
+    pub shexp_side_max: Option<i64>,
     /// `--hc-fp8`'s mixer op computes the inject logits too
     /// ([`crate::model::qwen4::hc_fp8::set_inject`]).
     pub hc_fp8_inject: Option<bool>,
@@ -882,6 +884,9 @@ impl Switches {
         set(self.router_mv, core::set_router_mv);
         set(self.router_side, core::router_mv::set_router_side);
         set(self.shexp_side, core::shexp_side::set_shexp_side);
+        if let Some(n) = self.shexp_side_max {
+            core::shexp_side::set_max(n);
+        }
         set(self.hc_fp8_inject, crate::model::qwen4::hc_fp8::set_inject);
         core::read_ahead::set_mode(self.read_ahead);
         set(self.mvf_ab, core::set_mvf_ab);

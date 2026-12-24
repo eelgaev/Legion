@@ -459,6 +459,7 @@ pub const PLAIN: &[&str] = &[
     "router-side",
     "no-router-side",
     "shexp-side",
+    "shexp-side-max",
     "read-ahead",
     "no-read-ahead",
     "no-mvf-ab",

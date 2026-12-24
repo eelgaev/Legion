@@ -84,12 +84,16 @@ pub fn mul_mat<'a>(
     x: Tensor<'a>,
     wscale: Option<Tensor<'a>>,
 ) -> Tensor<'a> {
-    let small = SmallBatch {
+    mul_mat_small(ctx, w, x, wscale, small_batch())
+}
+
+/// The small-batch kernels [`mul_mat`] picks now ([`set_small_batch_gemv`], [`set_sliced_k`]).
+pub(crate) fn small_batch() -> SmallBatch {
+    SmallBatch {
         gemv: SMALL_BATCH_GEMV.load(Ordering::Relaxed),
         sliced_k: SLICED_K.load(Ordering::Relaxed),
         sliced_k_tile: None,
-    };
-    mul_mat_small(ctx, w, x, wscale, small)
+    }
 }
 
 /// [`mul_mat`] with the choice [`set_small_batch_gemv`] makes given here: `small_batch_gemv`
@@ -790,6 +794,42 @@ impl Gemv {
         match unsafe { legion_fp8_mm_launch(&p, stream) } {
             0 => Ok(()),
             e => Err(format!("fp8 gemv: launch failed ({e})")),
+        }
+    }
+}
+
+/// A matmul of 10 to 32 tokens on the kernel [`mul_mat`] gives it, for an op that launches it itself:
+/// as [`Gemv`], `x` F32, or BF16 rows for the sliced-K GEMM (`sliced`, [`sliced_k_takes`]).
+#[cfg(feature = "cuda")]
+pub(crate) struct Gemm {
+    pub mm: Gemv,
+    pub sliced: bool,
+}
+
+#[cfg(feature = "cuda")]
+impl Gemm {
+    /// # Safety
+    /// As [`Gemv::launch`].
+    pub(crate) unsafe fn launch(&self, stream: *mut std::os::raw::c_void) -> Result<(), String> {
+        let m = &self.mm;
+        let p = LaunchParams {
+            w: m.w,
+            x: m.x,
+            dst: m.dst,
+            k: m.k,
+            m: m.m,
+            n: m.n,
+            x_ld: m.k,
+            x_bf16: self.sliced as i32,
+            wscale: m.scale,
+            wscale_stride: 1,
+            gemv_max_n: 0,
+            sliced_k: self.sliced as i64,
+        };
+        // SAFETY: the caller's.
+        match unsafe { legion_fp8_mm_launch(&p, stream) } {
+            0 => Ok(()),
+            e => Err(format!("fp8 gemm: launch failed ({e})")),
         }
     }
 }
