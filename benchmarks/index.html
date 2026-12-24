@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Benchmarks · Legion</title>
+  <link rel="canonical" href="https://eelgaev.github.io/Legion/benchmarks/">
+  <meta name="description" content="Speeds people measured with Legion on their own machines, per model.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Benchmarks · Legion">
+  <meta property="og:description" content="Speeds people measured with Legion on their own machines, per model.">
+  <meta property="og:image" content="https://eelgaev.github.io/Legion/assets/og-mark.png">
+  <meta property="og:image:width" content="512">
+  <meta property="og:image:height" content="512">
+  <meta property="og:image:alt" content="Legion logo">
+  <meta name="twitter:card" content="summary">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../benchmarks/" aria-current="page">Benchmarks</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="../blog/">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <h1>Benchmarks</h1>
+    <p class="lede">What people measured with Legion on their own machines.</p>
+    <section class="bench" id="nvidia-qwen3-8-flash-next-nvfp4">
+      <h2>nvidia/Qwen3.8-Flash-Next-NVFP4</h2>
+      <div class="results">
+        <article class="result" data-model="nvidia/Qwen3.8-Flash-Next-NVFP4" data-machine="2x L40S" data-vendor="">
+          <header>
+            <div><h3>2x L40S</h3><p class="muted small">virtual machine</p></div>
+            <div class="by"><a class="person" href="https://github.com/eelgaev"><img src="people/eelgaev.jpg" alt="" width="24" height="24" loading="lazy">eelgaev</a><small>measured by the project</small></div>
+          </header>
+          <p class="setup"><span class="tag on">MTP</span> <span class="tag">--tp 2</span> <span class="tag amber">--fp8-all</span></p>
+          <div class="tests">
+            <table>
+              <caption>Writing a story</caption>
+              <thead><tr><th>Test</th><th>Writes<small>tokens/s</small></th><th>Reads<small>tokens/s</small></th><th>First word<small>seconds</small></th></tr></thead>
+              <tbody>
+              <tr data-users="1" data-prompt="512" data-text="v1-prose" data-write="153">
+                <th scope="row">1 user<small>512-token prompt</small></th>
+                <td><b>153</b></td>
+                <td><b>3,015</b></td>
+                <td><b>0.17</b></td>
+              </tr>
+              <tr data-users="4" data-prompt="512" data-text="v1-prose" data-write="392">
+                <th scope="row">4 users<small>512-token prompt</small></th>
+                <td><b>392</b><small>98 each</small></td>
+                <td><b>3,146</b></td>
+                <td><b>0.65</b></td>
+              </tr>
+              <tr data-users="16" data-prompt="512" data-text="v1-prose" data-write="817">
+                <th scope="row">16 users<small>512-token prompt</small></th>
+                <td><b>817</b><small>51 each</small></td>
+                <td><b>3,068</b></td>
+                <td><b>2.7</b></td>
+              </tr>
+              <tr data-users="1" data-prompt="4096" data-text="v1-prose" data-write="152">
+                <th scope="row">1 user<small>4K-token prompt</small></th>
+                <td><b>152</b></td>
+                <td><b>3,350</b></td>
+                <td><b>1.2</b></td>
+              </tr>
+              <tr data-users="4" data-prompt="4096" data-text="v1-prose" data-write="373">
+                <th scope="row">4 users<small>4K-token prompt</small></th>
+                <td><b>373</b><small>93 each</small></td>
+                <td><b>3,420</b></td>
+                <td><b>4.8</b></td>
+              </tr>
+              <tr data-users="16" data-prompt="4096" data-text="v1-prose" data-write="621">
+                <th scope="row">16 users<small>4K-token prompt</small></th>
+                <td><b>621</b><small>39 each</small></td>
+                <td><b>3,189</b></td>
+                <td><b>20.5</b></td>
+              </tr>
+              </tbody>
+            </table>
+            <table>
+              <caption>Writing code</caption>
+              <thead><tr><th>Test</th><th>Writes<small>tokens/s</small></th><th>Reads<small>tokens/s</small></th><th>First word<small>seconds</small></th></tr></thead>
+              <tbody>
+              <tr data-users="1" data-prompt="512" data-text="v1-code" data-write="192">
+                <th scope="row">1 user<small>512-token prompt</small></th>
+                <td><b>192</b></td>
+                <td><b>3,132</b></td>
+                <td><b>0.16</b></td>
+              </tr>
+              <tr data-users="4" data-prompt="512" data-text="v1-code" data-write="437">
+                <th scope="row">4 users<small>512-token prompt</small></th>
+                <td><b>437</b><small>109 each</small></td>
+                <td><b>2,903</b></td>
+                <td><b>0.70</b></td>
+              </tr>
+              <tr data-users="16" data-prompt="512" data-text="v1-code" data-write="964">
+                <th scope="row">16 users<small>512-token prompt</small></th>
+                <td><b>964</b><small>60 each</small></td>
+                <td><b>3,066</b></td>
+                <td><b>2.7</b></td>
+              </tr>
+              <tr data-users="1" data-prompt="4096" data-text="v1-code" data-write="172">
+                <th scope="row">1 user<small>4K-token prompt</small></th>
+                <td><b>172</b></td>
+                <td><b>3,082</b></td>
+                <td><b>1.3</b></td>
+              </tr>
+              <tr data-users="4" data-prompt="4096" data-text="v1-code" data-write="361">
+                <th scope="row">4 users<small>4K-token prompt</small></th>
+                <td><b>361</b><small>90 each</small></td>
+                <td><b>3,335</b></td>
+                <td><b>4.9</b></td>
+              </tr>
+              <tr data-users="16" data-prompt="4096" data-text="v1-code" data-write="628">
+                <th scope="row">16 users<small>4K-token prompt</small></th>
+                <td><b>628</b><small>39 each</small></td>
+                <td><b>3,167</b></td>
+                <td><b>20.7</b></td>
+              </tr>
+              </tbody>
+            </table>
+          </div>
+          <details><summary>Machine, versions and command</summary>
+            <p><strong>Qwen3.8-Flash-Next NVFP4 on 2x L40S</strong></p>
+            <dl><dt>Model</dt><dd>nvidia/Qwen3.8-Flash-Next-NVFP4</dd><dt>Machine</dt><dd>2x L40S, Red Hat KVM, Red Hat Enterprise Linux</dd><dt>GPU</dt><dd>2x NVIDIA L40S, 45 GB, 350 W limit</dd><dt>CPU</dt><dd>Intel Xeon Gold 6448Y, 1 socket, 56 cores</dd><dt>RAM</dt><dd>128 GB, RAM</dd><dt>GPU to GPU</dt><dd>The cards can&#x27;t read each other&#x27;s memory. What they share goes through the computer&#x27;s own memory.</dd><dt>GPU to CPU</dt><dd>PCIe 4.0 x16, HMM</dd><dt>Experts</dt><dd>100% in GPU memory</dd><dt>Software</dt><dd>Legion 5f34c374, Arch Linux, kernel 7.3.9, x86_64, driver 620.85.02, CUDA 13.5, driver supports CUDA 13.5, in a virtual machine</dd><dt>Replies</dt><dd>256 tokens</dd><dt>Texts</dt><dd>v1-code, v1-prose</dd><dt>Runs</dt><dd>each number is the middle of 3</dd><dt>May change replies slightly</dt><dd><code>--fp8-all</code></dd></dl>
+            <div class="command"><pre><code>legion serve --model Qwen3.8-Flash-Next-NVFP4 --device cuda --tp 2 --spec mtp --fp8-all --spec-draft-vocab 65536 --spec-gate-cost-model off --max-seqs 16 --ctx-size 16384 --no-mmproj</code></pre><button type="button" class="copy" hidden>Copy</button></div>
+          </details>
+          <p class="when muted small">2026-12-24 · Legion 5f34c374</p>
+        </article>
+      </div>
+    </section>
+
+    <section class="howread">
+      <h2>What the numbers mean</h2>
+      <ul>
+        <li><strong>Writes:</strong> tokens a second of all users together, while all of them are writing.</li>
+        <li><strong>Reads:</strong> how fast the prompts are read, all users together.</li>
+        <li><strong>First word:</strong> how long the user who waited longest had to wait for it.</li>
+        <li><strong>An option in amber</strong> may change replies slightly.</li>
+      </ul>
+    </section>
+    <section class="addyours" id="add-yours">
+      <h2>Add yours</h2>
+      <p>Anyone can add a result, from any machine. With your Legion server running:</p>
+      <pre><code>legion bench --submit</code></pre>
+      <p><a href="https://github.com/eelgaev/Legion/blob/main/docs/bench.md#two-machines">Two Sparks? Run it once, on the first one</a></p>
+      <p>This measures, writes one small text file and prints it. <strong>It sends nothing.</strong> Read the file, then
+      open a pull request that adds it to the <code>benchmarks/</code> folder. You don't need git for that:
+      <a href="https://github.com/eelgaev/Legion/new/main?filename=benchmarks/">GitHub's web page</a> takes the pasted file, makes your own copy of the repository and
+      offers the pull request, all in the browser. Once it is merged, your result is listed here with the name and
+      picture of the GitHub account that opened the pull request.</p>
+      <p><a href="https://github.com/eelgaev/Legion/blob/main/benchmarks/README.md">How to measure and submit, step by step</a></p>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+  <script src="../assets/benchmarks.js" defer></script>
+</body>
+</html>
