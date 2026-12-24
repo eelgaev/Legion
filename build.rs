@@ -39,7 +39,8 @@ fn git_hash(dir: &str) -> String {
         return "unknown".into();
     }
     std::process::Command::new("git")
-        .args(["rev-parse", "--short", "HEAD"])
+        // A length of our own: core.abbrev may ask for four digits, too few for a benchmark file.
+        .args(["rev-parse", "--short=8", "HEAD"])
         .current_dir(dir)
         .output()
         .ok()
