@@ -116,7 +116,7 @@ pub async fn run(run: Run, args: SubmitArgs) -> anyhow::Result<()> {
 
     // Everything is asked before the long part, so nobody has to wait for a question.
     let mut file = draft(&setup, args.hf_name, args.title, args.description)?;
-    ask::missing(&mut file, &setup)?;
+    ask::missing(&mut file, &setup, &run.url)?;
     submission::check(&file).map_err(anyhow::Error::msg)?;
 
     let seed = run.seed.unwrap_or_else(|| {
@@ -376,8 +376,12 @@ struct Measure {
 /// One request as the row needs it: seconds since the row's common start.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Reply {
+    /// The first text the user sees.
     first: f64,
-    last: f64,
+    /// All the counted tokens lie between these two, also those without text: before the first
+    /// text (marks around thinking) and after the last (past an ignored end of sequence).
+    writes_from: f64,
+    writes_to: f64,
     prompt_tokens: u64,
     cached_tokens: u64,
     output_tokens: u64,
@@ -563,8 +567,9 @@ fn under_load(m: &mut Machine, seen: &Setup, pcie: &[Pcie]) {
     }
 }
 
-/// The run's speeds (the card defines them): reading until the last user's first token, writing
-/// from the first token of all to the last.
+/// The run's speeds: reading until the last user's first token, writing from the first token of all
+/// to the last. Every token that counts is inside the time it is divided by, so a speed can come
+/// out a little low but never high.
 fn speeds(outcomes: &[(f64, RequestOutcome)]) -> anyhow::Result<Speeds> {
     let failed = outcomes.iter().filter(|(_, o)| !o.ok).count();
     if failed > 0 {
@@ -579,9 +584,15 @@ fn speeds(outcomes: &[(f64, RequestOutcome)]) -> anyhow::Result<Speeds> {
         .iter()
         .map(|(sent, o)| {
             let first = sent + o.ttft.context("a reply without text")?.as_secs_f64();
+            let last = first + o.itl.iter().sum::<Duration>().as_secs_f64();
+            let done = o.done.map_or(last, |d| sent + d.as_secs_f64()).max(last);
+            let writing = (o.writing)
+                .context("the server did not say how long it wrote")?
+                .as_secs_f64();
             Ok(Reply {
                 first,
-                last: first + o.itl.iter().sum::<Duration>().as_secs_f64(),
+                writes_from: first.min((done - writing).max(*sent)),
+                writes_to: done,
                 prompt_tokens: o
                     .prompt_tokens
                     .context("the server did not say how long the prompts were")?,
@@ -594,17 +605,17 @@ fn speeds(outcomes: &[(f64, RequestOutcome)]) -> anyhow::Result<Speeds> {
     if cached > 0 {
         bail!("{cached} prompt tokens came from the server's cache");
     }
-    let first = replies.iter().map(|r| r.first).fold(f64::MAX, f64::min);
+    let from = (replies.iter().map(|r| r.writes_from)).fold(f64::MAX, f64::min);
     let slowest = replies.iter().map(|r| r.first).fold(0.0, f64::max);
-    let last = replies.iter().map(|r| r.last).fold(0.0, f64::max);
+    let to = replies.iter().map(|r| r.writes_to).fold(0.0, f64::max);
     let read: u64 = replies.iter().map(|r| r.prompt_tokens).sum();
     let written: u64 = replies.iter().map(|r| r.output_tokens).sum();
-    if slowest <= 0.0 || last <= first {
+    if slowest <= 0.0 || to <= from {
         bail!("the replies came in one piece, so their speed cannot be measured");
     }
     Ok(Speeds {
         read: read as f64 / slowest,
-        write: written.saturating_sub(1) as f64 / (last - first),
+        write: written.saturating_sub(1) as f64 / (to - from),
         first_token: slowest,
     })
 }

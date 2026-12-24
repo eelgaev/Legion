@@ -41,6 +41,36 @@ fn where_the_experts_are() {
 }
 
 #[test]
+fn every_rank_and_replica_counts() {
+    // `--tp 2` with a rank per GPU: the report is the first rank's, one stage on one GPU.
+    let mut one = load("device");
+    one.stages.truncate(1);
+    let used = |tp, replicas, r: &LoadReport| {
+        let given = Given {
+            tp,
+            replicas,
+            max_seqs: 8,
+            ..Default::default()
+        };
+        let f = given.facts(Some(r));
+        (f.in_use.gpus, f.max_seqs)
+    };
+    assert_eq!(used(1, 1, &one), (1, 8));
+    assert_eq!(used(2, 1, &one), (2, 8));
+    assert_eq!(used(2, 2, &one), (4, 16));
+    // The layer split over two GPUs, and the meta device's `--tp 2`, whose one stage is on both.
+    assert_eq!(used(1, 1, &load("device")), (2, 8));
+    let mut meta = one.clone();
+    meta.tp = 2;
+    meta.stages[0].device = "Meta".into();
+    meta.stages[0].tp_devices = vec![("CUDA0".into(), 0, 0), ("CUDA1".into(), 0, 0)];
+    assert_eq!(used(2, 1, &meta), (2, 8));
+    // On the CPU no GPU is in use, whatever --tp says.
+    one.stages[0].device = "CPU".into();
+    assert_eq!(used(2, 1, &one), (0, 8));
+}
+
+#[test]
 fn a_disk_is_named_only_when_one_is_used() {
     let given = Given {
         model: Some("/data/model.gguf".into()),

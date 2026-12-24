@@ -98,13 +98,13 @@ legion bench --submit --concurrency 1,2 --prompt-tokens 8192,131072    # your ow
   rows with failed requests. It says so.
 - **What it asks:** the model's Hugging Face name if the server can't tell, the memory's type and
   speed if nothing on the machine says, the cooling, a title and a description. Enter skips all but the
-  name. Answers about the machine are kept in `~/.config/legion/machine.toml`. Without a terminal it
+  name. Answers about the machine are kept in `~/.config/legion/machine.toml`, per server, and shown when they are used again. Without a terminal it
   asks nothing: use `--hf-name`, `--title` and `--description`.
 
 | Field | Meaning |
 |---|---|
 | `read_tok_s` | All prompt tokens / the time until the last user has a first token |
-| `write_tok_s` | All reply tokens after the first one / the time from the first token of all to the last. With long prompts and several users, prompts are still being read in that time. |
+| `write_tok_s` | All reply tokens after the first one / the time from the first token of all to the last, tokens without text included on both sides. With long prompts and several users, prompts are still being read in that time. |
 | `first_token_s` | How long the user who waited longest waited |
 | `experts_on_gpu` | MoE models: the share of the experts in GPU memory |
 | `changes_output` | Options in the command that change the numbers (other precision, other order of sums), so replies can differ slightly |

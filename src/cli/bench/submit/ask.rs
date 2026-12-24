@@ -8,10 +8,10 @@ use std::path::PathBuf;
 
 use anyhow::{Context, bail};
 use legion::server::setup::Setup;
-use legion::submission::{self, Submission};
+use legion::submission::{self, Machine, Submission};
 use serde::{Deserialize, Serialize};
 
-/// `machine.toml`: the answers for each machine by its name (one bench can measure several).
+/// `machine.toml`: the answers for each server by [`profile`] (one bench can measure several).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct Known {
     #[serde(default)]
@@ -30,6 +30,23 @@ pub(super) struct Answers {
     pub(super) cooling: Option<String>,
 }
 
+impl Answers {
+    /// The answers that say something, for the person to see that they are used again.
+    pub(super) fn shown(&self) -> Option<String> {
+        let some = |s: &Option<String>| s.clone().filter(|s| !s.is_empty());
+        let mts = self.ram_mts.filter(|&v| v > 0);
+        let all: Vec<String> = [
+            some(&self.ram_type).map(|t| format!("memory {t}")),
+            mts.map(|v| format!("{v} MT/s")),
+            some(&self.cooling).map(|c| format!("cooling {c}")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!all.is_empty()).then(|| all.join(", "))
+    }
+}
+
 fn known_file() -> Option<PathBuf> {
     let dir = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|d| !d.is_empty())
@@ -38,8 +55,27 @@ fn known_file() -> Option<PathBuf> {
     Some(dir.join("legion/machine.toml"))
 }
 
-/// Fills in `file` what is still missing.
-pub fn missing(file: &mut Submission, setup: &Setup) -> anyhow::Result<()> {
+/// What tells the servers this bench measures apart: where it reaches them and what they are, since
+/// two of them can have the same GPU. Only for the file in the person's own folder.
+pub(super) fn profile(url: &str, m: &Machine) -> String {
+    let at = (reqwest::Url::parse(url).ok())
+        .and_then(|u| {
+            let host = u.host_str()?.to_string();
+            Some(u.port().map_or(host.clone(), |p| format!("{host}:{p}")))
+        })
+        .unwrap_or_default();
+    let parts = [
+        Some(m.name.clone()),
+        m.product.clone(),
+        m.cpu.clone(),
+        m.ram_gb.map(|gb| format!("{gb} GB")),
+        Some(format!("at {at}")),
+    ];
+    parts.into_iter().flatten().collect::<Vec<_>>().join(", ")
+}
+
+/// Fills in `file` what is still missing. `url`: the server's.
+pub fn missing(file: &mut Submission, setup: &Setup, url: &str) -> anyhow::Result<()> {
     let path = known_file();
     let mut known: Known = match path.as_ref().map(std::fs::read_to_string) {
         Some(Ok(text)) => toml::from_str(&text).context("reading ~/.config/legion/machine.toml")?,
@@ -52,7 +88,13 @@ pub fn missing(file: &mut Submission, setup: &Setup) -> anyhow::Result<()> {
         input: stdin.lock(),
         output: stderr.lock(),
     });
-    let answers = known.machine.entry(file.machine.name.clone()).or_default();
+    let answers = known
+        .machine
+        .entry(profile(url, &file.machine))
+        .or_default();
+    if let Some(kept) = answers.shown() {
+        eprintln!("from your earlier answers (~/.config/legion/machine.toml): {kept}");
+    }
     fill(file, setup, answers, asker.as_mut())?;
     if known != before && terminal {
         let path = path.context("no home folder for machine.toml")?;

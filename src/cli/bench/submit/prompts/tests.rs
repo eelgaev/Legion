@@ -40,12 +40,19 @@ fn no_blank_is_left_open() {
     }
 }
 
-/// Published results compare only with the same texts: a changed set needs a new version.
+/// Published results compare only with the same prompts: any change to the texts, the names, their
+/// order or how they are put together needs a new version. The digests were worked out by a second
+/// implementation (Python).
 #[test]
 fn version_1_stays_as_it_is() {
-    let sizes = BOTH.map(|s| s.pieces().iter().map(|p| p.len()).sum::<usize>());
-    assert_eq!(sizes, [PROSE_CHARS, CODE_CHARS], "make a v2 set instead");
+    let digest = |set: Set| {
+        let of = [(1, 2000), (2, 32_768), (0xDEAD_BEEF, 200_000)];
+        let all = of.map(|(seed, chars)| set.prompt(seed, chars)).join("\0");
+        legion::engine::lm::conv_tier::sha256_hex(all.as_bytes())
+    };
+    let want = [
+        "e09c6f79bf1518f21acd806000ee0b69c01be3b1fdbd211585b3936881aebde5",
+        "5562d8173c92f1382d2ff61843661a04b77e15df1f3af77979dde6755ce09186",
+    ];
+    assert_eq!(BOTH.map(digest), want, "make a v2 set instead");
 }
-
-const PROSE_CHARS: usize = 6370;
-const CODE_CHARS: usize = 5600;

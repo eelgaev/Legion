@@ -5,6 +5,8 @@ fn reply(ttft_ms: u64, gaps_ms: &[u64], tokens: u64) -> RequestOutcome {
         ok: true,
         ttft: Some(Duration::from_millis(ttft_ms)),
         itl: gaps_ms.iter().map(|&g| Duration::from_millis(g)).collect(),
+        done: Some(Duration::from_millis(ttft_ms + gaps_ms.iter().sum::<u64>())),
+        writing: Some(Duration::from_millis(gaps_ms.iter().sum())),
         output_tokens: tokens,
         prompt_tokens: Some(1000),
         ..Default::default()
@@ -34,6 +36,26 @@ fn several_users_count_together() {
     assert_eq!((s.first_token, s.read), (2.0, 1000.0));
     // 101 tokens from 1 s to 4 s, the first one not counted.
     assert!((s.write - 100.0 / 3.0).abs() < 1e-9);
+}
+
+/// Tokens without text count in `usage`, so their time has to count too.
+#[test]
+fn hidden_tokens_do_not_make_it_faster() {
+    // 100 tokens with text in 1 s, then 100 past the ignored end in another second.
+    let mut after = reply(500, &[1000], 201);
+    after.done = Some(Duration::from_millis(2500));
+    after.writing = Some(Duration::from_millis(2000));
+    let s = speeds(&[(0.0, after)]).unwrap();
+    assert_eq!((s.write, s.first_token), (100.0, 0.5));
+    // 100 tokens without text in the second before the first text.
+    let mut before = reply(1500, &[1000], 201);
+    before.writing = Some(Duration::from_millis(2000));
+    let s = speeds(&[(0.0, before)]).unwrap();
+    assert_eq!((s.write, s.first_token), (100.0, 1.5));
+    // Without the server's own time nobody can tell, so there is no number.
+    let mut silent = reply(500, &[1000], 101);
+    silent.writing = None;
+    assert!(speeds(&[(0.0, silent)]).is_err());
 }
 
 #[test]

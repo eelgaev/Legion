@@ -19,8 +19,12 @@ pub(super) struct Given {
     /// Machines that run the model together.
     pub machines: u32,
     pub conv_disk: Option<PathBuf>,
+    /// `--max-seqs`, of one replica.
     pub max_seqs: u32,
     pub replicas: u32,
+    /// `--tp`: GPUs of one replica. With a rank per GPU (`--tp-per-gpu`, or a dense Qwen3.5) the
+    /// load report only knows the first rank's.
+    pub tp: u32,
 }
 
 /// Names the weights at `path` as far as the path itself says who made them.
@@ -48,7 +52,7 @@ impl Given {
             command: command.line,
             left_out: command.left_out,
             changes_output: command.changes_output,
-            max_seqs: self.max_seqs,
+            max_seqs: self.max_seqs.saturating_mul(self.replicas.max(1)),
             in_use: machine::InUse {
                 machines: self.machines,
                 numa: Some(self.numa).filter(|n| !n.is_empty()),
@@ -62,8 +66,18 @@ impl Given {
         let Some(load) = load else {
             return facts;
         };
-        let on_gpu = load.stages.iter().filter(|s| s.device.starts_with("CUDA"));
-        facts.in_use.gpus = load.tp.max(on_gpu.count()) as u32 * self.replicas.max(1);
+        // A stage's own GPU, or the group's under the meta device (whose own name says nothing).
+        let cuda = |name: &str| name.starts_with("CUDA");
+        let gpus: usize = (load.stages.iter())
+            .map(|s| {
+                let group = s.tp_devices.iter().filter(|d| cuda(&d.0)).count();
+                group.max(usize::from(cuda(&s.device)))
+            })
+            .sum();
+        facts.in_use.gpus = match gpus as u32 {
+            0 => 0,
+            n => n.max(self.tp) * self.replicas.max(1),
+        };
         facts.ctx_size = load.kv.ctx_size as u32;
         let shared = facts.in_use.gpus > 0 && legion::engine::lm::integrated_gpu();
         facts.experts = experts(load, shared, self.replicas);

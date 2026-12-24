@@ -104,6 +104,43 @@ fn without_a_terminal_nothing_is_asked() {
     assert_eq!(f.title, "a Q4_0 on RTX 4090");
 }
 
+/// Two servers with the same GPU keep their own answers.
+#[test]
+fn servers_are_told_apart() {
+    let pc = |cpu: &str| Machine {
+        name: "RTX 4090".into(),
+        cpu: Some(cpu.into()),
+        ram_gb: Some(64),
+        ..Default::default()
+    };
+    let (a, b) = (pc("Intel Core i7-3770"), pc("AMD Ryzen 9 7950X3D"));
+    let here = "http://127.0.0.1:8090";
+    assert_eq!(
+        profile(here, &a),
+        "RTX 4090, Intel Core i7-3770, 64 GB, at 127.0.0.1:8090"
+    );
+    assert_eq!(profile(here, &a), profile("http://127.0.0.1:8090/v1/", &a));
+    assert_ne!(profile(here, &a), profile(here, &b));
+    assert_ne!(profile(here, &a), profile("http://other:8090", &a));
+    // A login in the address is not written down.
+    assert!(!profile("http://me:secret@box:1", &a).contains("secret"));
+}
+
+#[test]
+fn answers_used_again_are_shown() {
+    let a = Answers {
+        ram_type: Some("DDR5".into()),
+        ram_mts: Some(0),
+        cooling: Some("air".into()),
+    };
+    assert_eq!(a.shown().as_deref(), Some("memory DDR5, cooling air"));
+    let nothing = Answers {
+        ram_type: Some(String::new()),
+        ..Default::default()
+    };
+    assert_eq!(nothing.shown(), None);
+}
+
 #[test]
 fn the_kept_file_reads_back() {
     let mut k = Known::default();

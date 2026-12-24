@@ -2539,6 +2539,7 @@ pub async fn run(
         conv_disk: e.conv_disk.clone(),
         max_seqs: max_seqs_arg,
         replicas: 1,
+        tp: e.model.tp as u32,
     };
     let mut setup = None;
     let kind = e.engine.unwrap_or(if e.model.is_named() {
