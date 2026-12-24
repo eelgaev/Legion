@@ -1923,10 +1923,10 @@ impl Model {
                 None => res,
             }
         };
-        // `--tp-seq-par` (#751), `--tp-prefill tokens` (#1465): in a big step, from the first layer after the PLE to the one
-        // before the model's last, each rank keeps its share of the tokens' streams and runs
-        // the mixers and combines on those only; each block's input is gathered from every
-        // rank's share and its partial output reduce-scattered to them.
+        // `--tp-seq-par` (#751), `--tp-prefill tokens` (#1465): in a big step, from the first layer
+        // after the PLE to the one before the model's last, each rank keeps its share of the tokens'
+        // streams and runs the mixers and combines on those only; each block's input is gathered
+        // from every rank's share and its partial output reduce-scattered to them.
         let sp = if tap.on { None } else { self.shares(n) };
         // `--hc-bf16` (#1183): BF16 streams between the mixers, in prompt-only passes; under
         // [`Self::shares`] in each rank's share (#1456; not in `--tp-overlap`'s micro-batches).
