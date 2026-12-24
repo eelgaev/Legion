@@ -53,6 +53,9 @@ pub struct Switches {
     /// `--hc-fp8`'s mixers of this many to 16 tokens on the tensor cores ([`crate::model::qwen4::hc_fp8::set_mma`];
     /// off by default).
     pub hc_fp8_mma: Option<i64>,
+    /// The decode SwiGLU mv of 2560-wide routed experts stages whole rows
+    /// ([`crate::model::nvfp4_mm::set_glu_whole_row`]; off by default).
+    pub nvfp4_glu_whole_row: Option<bool>,
     /// How long the ranks of one process poll for each other's messages before they sleep, in
     /// microseconds ([`crate::node::local::set_spin_us`]; 200 by default).
     pub tp_link_spin_us: Option<u64>,
@@ -786,6 +789,10 @@ impl Switches {
             crate::model::nvfp4_mm::set_ada_prefetch,
         );
         set(self.router_wide_mv, crate::model::dense_mv::set_wide_ada);
+        set(
+            self.nvfp4_glu_whole_row,
+            crate::model::nvfp4_mm::set_glu_whole_row,
+        );
         if let Some(from) = self.hc_fp8_mma {
             qwen4::hc_fp8::set_mma(from);
         }

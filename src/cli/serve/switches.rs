@@ -122,6 +122,12 @@ pub(in crate::cli) struct SwitchArgs {
     /// output. Off by default: not measured yet (`legion dense-mv-bench`).
     #[arg(long, help_heading = HEADING)]
     router_wide_mv: bool,
+    /// CUDA, compute capability 8.0+, NVFP4 routed experts of 2560 values a row (Qwen3.8-Flash-Next),
+    /// decode and verify steps of 9-32 tokens: the gate and up matvec stages whole rows instead of 16
+    /// blocks at a time. The same output. Off by default: 4-5% off the experts' time on an L40S in
+    /// `legion nvfp4-mv-bench` ("glu s40"), not measured in the server.
+    #[arg(long, help_heading = HEADING)]
+    nvfp4_glu_whole_row: bool,
     /// With --hc-fp8, CUDA, compute capability 8.0+: the hyper-connection mixers of steps of
     /// TOKENS (5 without a value) to 16 tokens (verify steps, several users) on tensor-core kernels that hold a whole matrix in flight.
     /// Steps of 9-16 tokens then read the FP8 copies too, not the BF16 matrices. Their activations
@@ -2058,6 +2064,7 @@ impl SwitchArgs {
             nvfp4_ada_prefetch: self.no_nvfp4_ada_prefetch.then_some(false),
             router_wide_mv: self.router_wide_mv.then_some(true),
             hc_fp8_mma: self.hc_fp8_mma.map(i64::from),
+            nvfp4_glu_whole_row: self.nvfp4_glu_whole_row.then_some(true),
             tp_link_spin_us: self.tp_link_spin_us.map(u64::from),
             gdn: self.gdn_ggml.then_some(false),
             gdn_decode: self.gdn_decode_ggml.then_some(false),

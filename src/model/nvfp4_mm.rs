@@ -107,6 +107,16 @@ pub fn set_expert_tile_prefetch(on: bool) {
     EXPERT_TILE_PREFETCH.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+static GLU_WHOLE_ROW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the decode SwiGLU mv of routed experts of [`GLU_MV_ROW_K`] values a row stages whole rows
+/// ([`GLU_MV_ROW`], #1467) instead of 16 blocks at a time: the same bits. An L40S, 16 tokens over
+/// 76-93 experts of half height (`legion nvfp4-mv-bench --m 320`): 0.95-0.96x the FFN's time. Off by
+/// default (`legion serve --nvfp4-glu-whole-row`).
+pub fn set_glu_whole_row(on: bool) {
+    GLU_WHOLE_ROW.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 static DOWN_X_PREFETCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Whether the routed experts' down projection GEMM of prompt steps ([`GEMM_DOWN`]) prefetches
@@ -1459,6 +1469,17 @@ pub const GLU_MV_TILE: GroupedMv = GroupedMv {
     pft: 1,
 };
 
+/// The row length [`GLU_MV_ROW`] stages whole.
+pub const GLU_MV_ROW_K: i64 = 2560;
+
+/// [`GLU_MV`] with stages of a whole row of [`GLU_MV_ROW_K`] values ([`set_glu_whole_row`]).
+pub const GLU_MV_ROW: GroupedMv = GroupedMv {
+    rtw: 1,
+    rpt: 8,
+    sb: (GLU_MV_ROW_K / 64) as i32,
+    pft: 0,
+};
+
 /// The down mv on a [`swiglu_id`]'s plan at one token per tile under
 /// [`set_expert_tile_prefetch`]: the plain grouped mv's tiles, each whole row tile prefetched
 /// into L2 two tiles ahead.
@@ -2626,7 +2647,9 @@ mod cuda {
                 p.tiles_n = p.tiles_n.min(t);
             }
             let g = decode_grouped(FORCED_GLU.load(Ordering::Relaxed)).unwrap_or(
-                if (nt == 1 || forced_mv_nt.is_some())
+                if nt == 1 && k == GLU_MV_ROW_K && super::GLU_WHOLE_ROW.load(Ordering::Relaxed) {
+                    super::GLU_MV_ROW
+                } else if (nt == 1 || forced_mv_nt.is_some())
                     && EXPERT_TILE_PREFETCH.load(Ordering::Relaxed)
                 {
                     GLU_MV_TILE
