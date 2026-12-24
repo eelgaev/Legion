@@ -81,8 +81,8 @@ pub fn run(args: ActivationsArgs) -> anyhow::Result<()> {
     );
     let mut steer = 0.0;
     if let Some(o) = args.vector.options(true) {
-        let v =
-            ControlVector::open(&o, &model.hp, model.hp.arch.name()).map_err(anyhow::Error::msg)?;
+        let arch = gguf.architecture().unwrap_or_default();
+        let v = ControlVector::open(&o, &model.hp, &arch).map_err(anyhow::Error::msg)?;
         model.set_control_vector(Some(&v))?;
         steer = v.scale;
     }

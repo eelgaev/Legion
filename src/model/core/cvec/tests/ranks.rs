@@ -105,6 +105,15 @@ fn deepseek41_ranks_steer_the_summed_writes() {
     check_writes(&dir, &GgufFile::open(&path).unwrap(), "deepseek41");
 }
 
+/// The same for dense Qwen3.5, whose served steps steer after the residual sum instead.
+#[test]
+fn qwen35_ranks_steer_the_summed_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("q35.gguf");
+    crate::model::qwen35::tiny::write(&path, &Default::default()).unwrap();
+    check_writes(&dir, &GgufFile::open(&path).unwrap(), "qwen35");
+}
+
 fn tiny_qwen4(dir: &tempfile::TempDir) -> GgufFile {
     let path = dir.path().join("q4.gguf");
     crate::model::qwen4::tiny::write_tp(&path, None, 3).unwrap();

@@ -261,7 +261,7 @@ impl Arch for Qwen35 {
                 }
                 continue;
             }
-            let attn = pass.recorded(m, il, "attn", attn.whole());
+            let attn = attn.whole();
             // A rank's share of the heads gives a partial output (`--tp 2`; `attn` without);
             // over machines the residual is added in the sum's kernel (#1133 r2, the same
             // bits), and the post-attention norm where its FFN reads its FP8 codes (#1133).
@@ -272,6 +272,12 @@ impl Arch for Qwen35 {
                 None => None,
             };
             let (x_attn, h) = match (comm, post) {
+                // A recording lists and steers the ranks' sum, before the residual.
+                _ if pass.tap.last.is_some() => {
+                    let attn = pass.recorded(m, il, "attn", m.tp_sum(ctx, attn));
+                    let x_attn = ctx.add(attn, x);
+                    (x_attn, m.norm_mul(pass, x_attn, post_w))
+                }
                 (Some(comm), Some(bf16)) => {
                     let eps = hp.rms_eps;
                     let nm = crate::tp_net::Norm {
