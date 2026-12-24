@@ -382,6 +382,61 @@ fn take_in_sorted() -> bool {
     TAKE_IN_SORTED.load(Ordering::Relaxed)
 }
 
+/// Whether the take-in pass of several drafting sequences gives each the same rows ([`pad_to`], #1467;
+/// `legion serve --mtp-take-in-pad`).
+static TAKE_IN_PADDED: AtomicBool = AtomicBool::new(false);
+
+/// Sets [`TAKE_IN_PADDED`] for the passes run from now on.
+pub(super) fn set_take_in_padded(on: bool) {
+    TAKE_IN_PADDED.store(on, Ordering::Relaxed);
+}
+
+fn take_in_padded() -> bool {
+    TAKE_IN_PADDED.load(Ordering::Relaxed)
+}
+
+/// The most rows a sequence is padded to in a take-in pass ([`pad_to`]).
+const TAKE_IN_PAD: usize = 8;
+
+/// The rows a take-in pass gives each of several drafting sequences, `rows` being what each has to
+/// take in: the most of them, even, at most [`TAKE_IN_PAD`] (a sequence with more goes unpadded).
+///
+/// A pass's graph has the shape of its sequences' rows, one accepted count each: 16 users at up to 4
+/// drafts went through 142 graphs in a 7 s run (#1467). With the same rows for all, the shape is the
+/// number of sequences and one of 4 row counts. A sequence short of rows takes in its last positions
+/// before them again, with the same tokens and residuals: the head's K/V there is written once more,
+/// and only drafts read it, which the target verifies.
+fn pad_to(rows: impl Iterator<Item = usize>) -> usize {
+    rows.filter(|&n| n <= TAKE_IN_PAD)
+        .max()
+        .map_or(0, |n| n.next_multiple_of(2))
+}
+
+/// The target's residuals at a sequence's last positions taken in.
+struct Pending {
+    /// The position after the last of them.
+    end: usize,
+    /// Their rows, at least one (more with [`take_in_padded`]).
+    rows: Vec<f32>,
+}
+
+impl Pending {
+    /// The last `n` rows, of `w` floats each.
+    fn tail(&self, n: usize, w: usize) -> &[f32] {
+        &self.rows[self.rows.len() - n * w..]
+    }
+
+    /// The positions before `at` that can be taken in again: each needs the residual of the one
+    /// before it, and the first row to take in the last one.
+    fn room(&self, at: usize, w: usize) -> usize {
+        if self.end == at {
+            (self.rows.len() / w - 1).min(at)
+        } else {
+            0
+        }
+    }
+}
+
 /// Drafts with the target's MTP head (`crate::model::core`'s `mtp.rs`), as llama.cpp's
 /// `common_speculative_impl_draft_mtp` (MIT, `common/speculative.cpp`) drives it: the head's
 /// position `p` pairs the token at `p` with the target's residual at `p - 1`.
@@ -399,8 +454,8 @@ pub(super) struct MtpDrafter {
     /// [`Self::p_min`] for a sequence's first draft of a round drafted here, pass by pass
     /// ([`Self::set_first_p_min`]; the chained and remote rounds keep `p_min`).
     first_p_min: f32,
-    /// Per sequence: the target's residual at its last position taken in.
-    pending: HashMap<SeqId, Vec<f32>>,
+    /// Per sequence: the target's residual at its last position taken in (or its last few).
+    pending: HashMap<SeqId, Pending>,
     /// The sequences with images: the head embeds their image rows and places every position
     /// as the target does (M-RoPE, #1195).
     media: HashMap<SeqId, Arc<Media>>,
@@ -474,6 +529,25 @@ impl MtpDrafter {
         if let Some(c) = &mut self.conv {
             c.release(seq);
         }
+    }
+
+    /// Keeps the residuals the next take-in of `r`'s sequence starts from: the last position's, and
+    /// with [`take_in_padded`] those of the few before it.
+    fn keep_pending(&mut self, r: &DraftRequest<'_>, w: usize) {
+        let hidden = r.hidden[0];
+        let keep = if take_in_padded() { TAKE_IN_PAD } else { 1 };
+        let got = (hidden.len() / w).min(keep);
+        let mut rows = Vec::with_capacity(keep * w);
+        // Fewer positions than that: after the ones kept before, if they end where these start.
+        if got < keep
+            && got == r.ran
+            && let Some(p) = self.pending.get(&r.seq).filter(|p| p.end == r.start)
+        {
+            rows.extend_from_slice(p.tail((p.rows.len() / w).min(keep - got), w));
+        }
+        rows.extend_from_slice(&hidden[hidden.len() - got * w..]);
+        let end = r.start + r.ran;
+        self.pending.insert(r.seq, Pending { end, rows });
     }
 
     /// Per request of `batch`, its conversation rows (`--spec-draft-vocab-conv`) after taking in
@@ -595,7 +669,7 @@ impl MtpDrafter {
                     if at == 0 {
                         let zeros;
                         let pending: &[f32] = match self.pending.get(&r.seq) {
-                            Some(p) => p,
+                            Some(p) => p.tail(1, w),
                             None => {
                                 zeros = vec![0.0; w];
                                 &zeros
@@ -611,8 +685,9 @@ impl MtpDrafter {
                 // The last piece's last row, which the host has (`take_in_host_from`).
                 if skip[i] > 0 {
                     let at = skip[i];
-                    self.pending
-                        .insert(r.seq, rows_from(hidden, r.ran, w, at - 1)[..w].to_vec());
+                    let rows = rows_from(hidden, r.ran, w, at - 1)[..w].to_vec();
+                    let end = r.start + at;
+                    self.pending.insert(r.seq, Pending { end, rows });
                 }
                 continue;
             }
@@ -623,7 +698,7 @@ impl MtpDrafter {
                 // output into the head's input (#435: no 40 MB vector per piece).
                 let zeros;
                 let first: &[f32] = match self.pending.get(&r.seq) {
-                    Some(p) => p,
+                    Some(p) => p.tail(1, w),
                     None => {
                         zeros = vec![0.0; w];
                         &zeros
@@ -644,8 +719,9 @@ impl MtpDrafter {
                 };
                 exec.mtp_step_parts(&[group], &[first, rest])
                     .map_err(|e| e.to_string())?;
-                self.pending
-                    .insert(r.seq, hidden[(at + n - 1) * w..(at + n) * w].to_vec());
+                let rows = hidden[(at + n - 1) * w..(at + n) * w].to_vec();
+                let end = r.start + at + n;
+                self.pending.insert(r.seq, Pending { end, rows });
                 skip[i] += n;
             }
         }
@@ -690,6 +766,28 @@ impl MtpDrafter {
         if take_in_sorted() && !tp_chain {
             order.sort_by_key(|&i| rows_of(i));
         }
+        // Several drafting sequences with the same rows each ([`pad_to`]), in one group, first in the
+        // pass: `again[i]` positions of request `i` before its new ones are taken in again.
+        let mut again = vec![0usize; batch.len()];
+        let mut joint = 0;
+        if take_in_padded() && !chained {
+            let fits = |i: usize| {
+                batch[i].max > 0 && skip[i] == 0 && !self.media.contains_key(&batch[i].seq)
+            };
+            let to = pad_to((0..batch.len()).filter(|&i| fits(i)).map(rows_of));
+            let short = |i: usize| {
+                let room =
+                    (self.pending.get(&batch[i].seq)).map_or(0, |p| p.room(batch[i].start, w));
+                (fits(i) && rows_of(i) <= to && to - rows_of(i) <= room).then(|| to - rows_of(i))
+            };
+            let pads: Vec<Option<usize>> = (0..batch.len()).map(short).collect();
+            let n = pads.iter().flatten().count();
+            if n > 1 {
+                joint = n;
+                order.sort_by_key(|&i| (pads[i].is_none(), if pads[i].is_some() { i } else { 0 }));
+                again = pads.iter().map(|p| p.unwrap_or(0)).collect();
+            }
+        }
         let mut fed: Vec<&[u32]> = Vec::with_capacity(batch.len());
         let mut h = Vec::new();
         // A round sent to other machines takes the step's rows as they lie (`rests`, after
@@ -701,10 +799,10 @@ impl MtpDrafter {
             let start = r.start + skip[i];
             let rows = rows_of(i);
             let tokens = r.tokens;
-            fed.push(&tokens[start..start + rows]);
+            fed.push(&tokens[start - again[i]..start + rows]);
             let hidden = rows_from(r.hidden[0], r.ran, w, skip[i]);
             match self.pending.get(&r.seq) {
-                Some(p) => h.extend_from_slice(p),
+                Some(p) => h.extend_from_slice(p.tail(1 + again[i], w)),
                 // A new sequence (or one resumed from the prefix cache): nothing before.
                 None => h.resize(h.len() + w, 0.0),
             }
@@ -719,29 +817,40 @@ impl MtpDrafter {
             .iter()
             .map(|r| self.media.get(&r.seq).cloned())
             .collect();
-        let groups: Vec<Group<'_>> = order
+        let mut seqs: Vec<SeqInput<'_>> = order
             .iter()
             .zip(&fed)
             .map(|(&i, tokens)| {
                 let r = &batch[i];
-                Group {
-                    slot: 0,
-                    seqs: vec![SeqInput {
-                        tokens,
-                        n_past: r.start + skip[i],
-                        blocks: blocks[i],
-                        ring: rings[i],
-                        logits: if r.max > 0 {
-                            Logits::Last
-                        } else {
-                            Logits::None
-                        },
-                        media: media[i].as_deref(),
-                    }],
-                    verify: false,
+                SeqInput {
+                    tokens,
+                    n_past: r.start + skip[i] - again[i],
+                    blocks: blocks[i],
+                    ring: rings[i],
+                    logits: if r.max > 0 {
+                        Logits::Last
+                    } else {
+                        Logits::None
+                    },
+                    media: media[i].as_deref(),
                 }
             })
             .collect();
+        let alone = seqs.split_off(joint);
+        let mut groups: Vec<Group<'_>> = Vec::with_capacity(1 + alone.len());
+        if joint > 0 {
+            // As a verify step's rows: their pool counts then follow the shape, not the positions.
+            groups.push(Group {
+                slot: 0,
+                seqs,
+                verify: true,
+            });
+        }
+        groups.extend(alone.into_iter().map(|s| Group {
+            slot: 0,
+            seqs: vec![s],
+            verify: false,
+        }));
         // The same passes as below, each staging the next one where it can (#827).
         if chained {
             let parts: Vec<&[f32]> = if tp_chain {
@@ -761,10 +870,7 @@ impl MtpDrafter {
         let mut passes = 1;
         drop(groups);
         for r in batch.iter() {
-            self.pending.insert(
-                r.seq,
-                rows_from(r.hidden[0], r.ran, w, r.ran - 1)[..w].to_vec(),
-            );
+            self.keep_pending(r, w);
         }
         // Each drafting request's output row of the pass (the rows of the groups with logits, in
         // the pass's order).
@@ -953,10 +1059,7 @@ impl MtpDrafter {
             )
             .map_err(|e| e.to_string())?;
         for r in batch.iter() {
-            self.pending.insert(
-                r.seq,
-                rows_from(r.hidden[0], r.ran, w, r.ran - 1)[..w].to_vec(),
-            );
+            self.keep_pending(r, w);
         }
         for (k, &i) in drafting.iter().enumerate() {
             let r = &mut batch[i];

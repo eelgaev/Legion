@@ -296,6 +296,42 @@ async fn shared_verify_buffers_give_the_same_text() {
     }
 }
 
+/// `--mtp-take-in-pad` (#1467): a tiny `qwen4exp` whose MTP head takes in the same rows for every
+/// sequence gives the text it gives without.
+#[tokio::test(flavor = "multi_thread")]
+async fn padded_take_ins_give_the_same_text() {
+    use crate::model::qwen4::tiny;
+    use crate::spec::{SpecConfig, SpecKind};
+    let dir = tempfile::tempdir().unwrap();
+    let (m, h) = (dir.path().join("m.gguf"), dir.path().join("h.gguf"));
+    tiny::write_tp(&m, Some(&h), 3).unwrap();
+    let cfg = |pad: bool, tp: usize| {
+        let mut cfg = LmConfig {
+            model_name: Some("tiny".into()),
+            ctx_size: 512,
+            threads: 2,
+            max_seqs: 2,
+            max_batch_tokens: 40,
+            prefill_chunk: 16,
+            tp,
+            spec: SpecConfig {
+                kind: SpecKind::Mtp,
+                draft: Some(h.clone()),
+                k: 4,
+                fixed: true,
+                ..Default::default()
+            },
+            ..LmConfig::new(&m, DeviceChoice::Cpu)
+        };
+        cfg.switches.mtp_take_in_pad = Some(pad);
+        cfg
+    };
+    for tp in [1, 2] {
+        let own = replies(cfg(false, tp)).await;
+        assert_eq!(replies(cfg(true, tp)).await, own, "--tp {tp}");
+    }
+}
+
 #[test]
 fn a_panic_on_rank_1_stops_the_pair() {
     for panics in [false, true] {

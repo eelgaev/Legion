@@ -6490,6 +6490,7 @@ impl LmEngine {
         // Several sequences' listed pools padded too (`--qsa-pool-pad-steps`), or a full batch's
         // verify graphs change shape every few steps: 16 users who get 256 tokens each at 1-6 drafts
         // go through ~100 shapes at 64 pools, 10 at 64 steps (#1467). Masked: the same bits.
+        spec::set_take_in_padded(cfg.switches.mtp_take_in_pad.unwrap_or(verify_warm));
         if verify_warm && cfg.switches.qsa_pool_pad_steps.is_none() {
             crate::model::qwen4::set_step_pool_steps(verify_warmup::SEVERAL_PAD_STEPS);
         }

@@ -277,3 +277,29 @@ fn a_pass_reads_its_new_drafts_and_the_padding_of_rows_done() {
     assert_eq!((all, n), (vec![3, 4, 5, 6, 7, 8, 9, 10, 50, 10], 2));
     assert_eq!(pass_tokens(&[], &row(&[], false, true), 3, true).1, 0);
 }
+
+/// `--mtp-take-in-pad` (#1467): 16 sequences with 2-6 rows each make one of few shapes, and a sequence
+/// only takes in again what it has the residuals for.
+#[test]
+fn take_ins_are_padded_to_a_few_row_counts() {
+    assert_eq!(pad_to([2, 5, 3].into_iter()), 6);
+    assert_eq!(pad_to([2, 2].into_iter()), 2);
+    // A prompt's tail goes on its own.
+    assert_eq!(pad_to([2, 9, 3].into_iter()), 4);
+    assert_eq!(pad_to([9, 9].into_iter()), 0);
+    assert_eq!(pad_to(std::iter::empty()), 0);
+    let p = Pending {
+        end: 100,
+        rows: (0..8).map(|x| x as f32).collect(),
+    };
+    // Four rows of two floats: three positions can go again, none from elsewhere.
+    assert_eq!(p.room(100, 2), 3);
+    assert_eq!(p.room(101, 2), 0);
+    assert_eq!(p.tail(1, 2), [6.0, 7.0]);
+    assert_eq!(p.tail(2, 2), [4.0, 5.0, 6.0, 7.0]);
+    let first = Pending {
+        end: 2,
+        rows: vec![0.0; 16],
+    };
+    assert_eq!(first.room(2, 2), 2, "not before the first position");
+}

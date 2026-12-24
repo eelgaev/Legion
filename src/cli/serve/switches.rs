@@ -1939,6 +1939,13 @@ pub(in crate::cli) struct SwitchArgs {
     /// 1 and 4 requests match). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_mtp_take_in_sort: bool,
+    /// MTP drafting for several requests: give each the same number of rows in the head's take-in pass,
+    /// by taking in a request's last few positions again, so that the pass keeps its graph instead of
+    /// building one for most accepted counts. Only drafts can change, which the model verifies. For
+    /// comparisons; default: on where --verify-warmup is.
+    #[arg(long, hide = true, value_name = "on|off", action = clap::ArgAction::Set,
+          value_parser = clap::builder::BoolishValueParser::new())]
+    mtp_take_in_pad: Option<bool>,
     /// When a prompt's last chunk is at most a KV block (256 tokens), take the chunk before it
     /// into the MTP head right after its step, from the rows the step left on the GPU, instead
     /// of reading those rows back and taking them in after the prompt's first token. The default
@@ -2370,6 +2377,7 @@ impl SwitchArgs {
             verify_warmup: self.verify_warmup,
             verify_kept_mib: self.verify_kept_mib.map(|m| m as usize),
             mtp_take_in_sort: self.no_mtp_take_in_sort.then_some(false),
+            mtp_take_in_pad: self.mtp_take_in_pad,
             mtp_take_in_now: if self.mtp_take_in_now {
                 Some(true)
             } else {

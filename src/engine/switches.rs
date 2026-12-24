@@ -716,6 +716,9 @@ pub struct Switches {
     /// MTP take-in passes order their sequences by rows
     /// ([`crate::engine::lm::set_mtp_take_in_sorted`]; on by default).
     pub mtp_take_in_sort: Option<bool>,
+    /// Several sequences take in the same rows each in an MTP take-in pass (`--mtp-take-in-pad`, #1467);
+    /// `None`: where `--verify-warmup` is on.
+    pub mtp_take_in_pad: Option<bool>,
     /// A prompt's short last chunk does not defer the MTP take-in of the chunk before it
     /// ([`crate::engine::lm::set_mtp_take_in_now`]; on by default except on V100s).
     pub mtp_take_in_now: Option<bool>,
