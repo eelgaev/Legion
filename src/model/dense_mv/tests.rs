@@ -473,7 +473,7 @@ fn cuda_wide_matches_ggml_f32_bits() {
         .expect("no GPU device")
         .init()
         .unwrap();
-    if !device_supported() {
+    if !wide_supported() {
         eprintln!("dense_mv: not supported on this GPU, skipped");
         return;
     }

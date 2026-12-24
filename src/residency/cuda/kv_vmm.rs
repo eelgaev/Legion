@@ -5,8 +5,10 @@
 //! What a pool in it adds is that the memory behind a tensor's last blocks is a set of
 //! allocations of its own, which can be unmapped without touching the rest.
 
+use std::time::Instant;
+
 use super::*;
-use crate::residency::kv_vmm::{KV_VMM_CHUNK, pieces};
+use crate::residency::kv_vmm::{KV_VMM_CHUNK, UnmapTimes, pieces};
 
 struct VmmType {
     device: usize,
@@ -122,7 +124,7 @@ impl VmmBuffer {
     fn back_host(&mut self, i: usize, zero: bool) -> Result<(), String> {
         let (off, n) = (self.maps[i].off, self.maps[i].n);
         let va = self.va + off as u64;
-        let hp = host_take(self.device, n, usize::MAX)?;
+        let (hp, _) = host_take(self.device, n, usize::MAX)?;
         // SAFETY: the host piece's own range, then this buffer's piece, which has nothing
         // mapped now; on failure the piece is unmapped again and goes back to the pool.
         unsafe {
@@ -200,15 +202,16 @@ fn host_free(p: HostPiece) {
 }
 
 /// A host piece of `n` bytes for `device`: a free one of that size, else a new one, freeing
-/// other free ones while the pool would pass `budget` bytes. Fails when it still would.
-fn host_take(device: usize, n: usize, budget: usize) -> Result<HostPiece, String> {
+/// other free ones while the pool would pass `budget` bytes. Fails when it still would. Whether
+/// it is new.
+fn host_take(device: usize, n: usize, budget: usize) -> Result<(HostPiece, bool), String> {
     let mut pool = HOST_POOL.lock().unwrap();
     if let Some(i) = pool
         .free
         .iter()
         .position(|p| p.device == device && p.n == n)
     {
-        return Ok(pool.free.swap_remove(i));
+        return Ok((pool.free.swap_remove(i), false));
     }
     while pool.bytes + n > budget {
         let Some(p) = pool.free.pop() else {
@@ -258,7 +261,7 @@ fn host_take(device: usize, n: usize, budget: usize) -> Result<HostPiece, String
         }
     }
     pool.bytes += n;
-    Ok(p)
+    Ok((p, true))
 }
 
 /// Gives host piece `p` (no longer mapped in a KV pool) back to the pool.
@@ -313,7 +316,7 @@ fn vmm_of(t: Tensor<'_>) -> Option<(&'static mut VmmBuffer, usize)> {
 
 /// The KV lend (#814): unmaps and frees the VRAM of the pieces of `--kv-vmm` tensor `t` that
 /// lie wholly within bytes `from..to` of it, after the device finished everything queued.
-/// Returns those pieces (offset from `t`'s start, bytes), ascending. Nothing may read the
+/// Returns those pieces (offset from `t`'s start, bytes), ascending, and its times. Nothing may read the
 /// bytes of a piece left without memory until [`kv_vmm_remap`] backs it again.
 ///
 /// #1196: the pieces at the offsets in `host` (from `t`'s start, ascending) keep their bytes
@@ -327,16 +330,20 @@ pub fn kv_vmm_unmap(
     to: usize,
     host: &[usize],
     budget: usize,
-) -> Result<Vec<(usize, usize)>, String> {
+) -> Result<(Vec<(usize, usize)>, UnmapTimes), String> {
     let (b, at) = vmm_of(t).ok_or("not a --kv-vmm tensor")?;
     let (from, to) = (at + from, at + to);
     let lent = |p: &Piece| p.off >= from && p.off + p.n <= to;
     let wanted = |p: &Piece| host.binary_search(&(p.off - at)).is_ok();
     use_device(b.device)?;
+    let mut times = UnmapTimes::default();
+    let t0 = Instant::now();
     // SAFETY: waits for every queued kernel (one of an earlier step may still read a piece),
     // then copies, unmaps and frees pieces of this buffer only.
     unsafe {
         rt(cudaDeviceSynchronize(), "cudaDeviceSynchronize")?;
+        times.gpu = t0.elapsed();
+        let t0 = Instant::now();
         // The host copies first, all queued, then waited for: VRAM is unmapped only after.
         let mut copies: Vec<(usize, HostPiece)> = Vec::new();
         let queued = (|| {
@@ -344,7 +351,12 @@ pub fn kv_vmm_unmap(
                 if !lent(p) || !wanted(p) || !matches!(p.back, Back::Vram(_)) {
                     continue;
                 }
-                let hp = host_take(b.device, p.n, budget)?;
+                let t = Instant::now();
+                let (hp, new) = host_take(b.device, p.n, budget)?;
+                if new {
+                    times.pin += t.elapsed();
+                    times.pinned += p.n;
+                }
                 let r = rt(
                     cudaMemcpyAsync(
                         hp.va as *mut c_void,
@@ -368,6 +380,8 @@ pub fn kv_vmm_unmap(
             }
             return Err(e);
         }
+        times.copy = t0.elapsed().saturating_sub(times.pin);
+        let t0 = Instant::now();
         let mut copies = copies.into_iter().peekable();
         let mut out = Vec::new();
         // Every error exit leaves the copies not yet mapped in `copies`; they go back to the
@@ -424,7 +438,8 @@ pub fn kv_vmm_unmap(
         for (_, hp) in copies {
             host_give(hp);
         }
-        walked.map(|()| out)
+        times.map = t0.elapsed();
+        walked.map(|()| (out, times))
     }
 }
 

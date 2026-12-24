@@ -3,7 +3,7 @@
 //! streams, the latent MoE with a few experts; byte-level tokenizer. The indexer's budget is a
 //! parameter of [`write`], so a test can make the gather path select.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::engine::sampling::Rng;
 use crate::ggml::types;
@@ -194,6 +194,26 @@ pub fn mtp_tensors(seed: u64) -> Vec<(String, Vec<i64>, Vec<f32>)> {
 /// Writes the tiny model to `path`, its indexer picking `top_k` positions.
 pub fn write(path: impl AsRef<Path>, seed: u64, top_k: u32) -> Result<(), GgufError> {
     write_file(path.as_ref(), tensors(seed), top_k, false)
+}
+
+/// A control vector of its own in `dir`: a direction for every layer, `seed`'s, added at twice a
+/// sub-layer's usual size.
+pub fn control_vector(dir: &Path, seed: usize) -> PathBuf {
+    let mut w = GgufWriter::new();
+    let arch = crate::model::core::cvec::ARCH;
+    w.set("general.architecture", &Value::String(arch.into()))
+        .unwrap();
+    for il in 0..MIXERS.len() {
+        let v: Vec<u8> = (0..E as usize)
+            .map(|i| (((i + il + 1) * (seed * 37 + 11)) % 101) as f32 / 50.0 - 1.0)
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        w.add_tensor(&format!("direction.{il}"), types::F32, &[E], &v)
+            .unwrap();
+    }
+    let path = dir.join(format!("v{seed}.gguf"));
+    w.write(&path).unwrap();
+    path
 }
 
 /// Writes the tiny model to `path` as a model with an MTP layer (`nextn_predict_layers` 1) and

@@ -126,7 +126,7 @@ legion serve \
   --ctx-size 262144
 ```
 
-- **Models:** Qwen4-35B-A3B with `--tp 2`. Anything else stops at load with an error.
+- **Models:** Qwen4-35B-A3B with `--tp 2`, on two GPUs with peer access. Anything else stops at load with an error.
 - **When it switches:** in every step of 256 or more tokens, for the requests that are decoding in it too. Smaller steps
   run as without the argument.
 - **Nothing is handed over** between prompt and reply, and it takes no extra memory. Prefix caching and `--spec mtp`

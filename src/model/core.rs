@@ -113,6 +113,7 @@ pub(crate) mod shexp_side;
 mod spec;
 pub(crate) mod stable_fusions;
 pub mod stage_ops;
+pub(crate) mod step_marks;
 pub use stable_fusions::set_stable_fusions;
 pub(crate) mod legion_router;
 pub mod route_rec;
@@ -6993,11 +6994,11 @@ impl Model {
                 let (wd, sd, dn) = weight("ffn_down_exps.weight")?;
                 let (g, u, d) = ((&*gn, wg, sg), (&*un, wu, su), (&*dn, wd, sd));
                 let rows = rows.filter(|r| r.ne()[0] == selected.ne()[1]);
+                let bf16 = prompt && crate::model::nvfp4_mm::expert_rows_bf16(n);
                 if ep_skip {
                     let l = &self.linear;
-                    l.swiglu_ffn_id_skips(ctx, g, u, d, x, selected, rows)
+                    l.swiglu_ffn_id_skips(ctx, g, u, d, x, selected, rows, bf16)
                 } else {
-                    let bf16 = prompt && crate::model::nvfp4_mm::expert_rows_bf16(n);
                     self.linear
                         .swiglu_ffn_id(ctx, g, u, d, x, selected, rows, bf16)
                 }

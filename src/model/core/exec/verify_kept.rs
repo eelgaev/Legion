@@ -112,6 +112,18 @@ impl super::Executor {
         self.verify_budget = per_stage;
     }
 
+    /// Stage `s`'s kept verify graphs: how many, the bytes of their compute buffers, and the memory its
+    /// device has free.
+    pub fn verify_kept_memory(&self, s: usize) -> (usize, usize, usize) {
+        let st = &self.stages[s];
+        let graphs = st.mixed.iter().filter(|(x, _)| is_verify(x)).count();
+        (
+            graphs,
+            self.verify_buffer_bytes(s),
+            st.backend.device().memory().0,
+        )
+    }
+
     /// The bytes stage `s`'s kept verify graphs hold in their own compute buffers.
     pub fn verify_buffer_bytes(&self, s: usize) -> usize {
         self.stages[s]

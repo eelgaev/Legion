@@ -141,3 +141,30 @@ fn lo_act_is_scaled_silu() {
     let v = lo_act(8.0, 0.25);
     assert!((v - 2.0 / (1.0 + (-2.0f32).exp())).abs() < 1e-6);
 }
+
+/// The tensor-core kernels take Flash-Next's and Qwen4-35B-A3B's mixers at 1-16 tokens, and their node
+/// holds the down kernel's column pieces for whole tiles of 8 tokens.
+#[test]
+fn mma_shapes_and_tail() {
+    for (k, rank) in [(10_240i64, 320i64), (8192, 256)] {
+        for n in 1..=20 {
+            assert_eq!(
+                mma_shape(k, rank, n),
+                (1..=16).contains(&n),
+                "{k} x {rank}, {n}"
+            );
+        }
+        assert_eq!(tail_values(k, rank, 7, false), rank * 7);
+        assert_eq!(
+            tail_values(k, rank, 7, true),
+            rank * 7 + k / 1024 * 8 * rank
+        );
+        assert_eq!(
+            tail_values(k, rank, 9, true),
+            rank * 9 + k / 1024 * 16 * rank
+        );
+    }
+    assert!(!mma_shape(10_240 + 512, 320, 7), "columns");
+    assert!(!mma_shape(10_240, 328, 7), "rank");
+    assert!(!mma_shape(10_240, 576, 7), "rank too wide");
+}

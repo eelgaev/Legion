@@ -150,6 +150,10 @@ fn tokens_need_qwen4_on_a_pair() {
             ok.long_prompts.short_min_tokens
         );
     }
+    // Only where the GPUs reach each other.
+    assert!(shares_refused(&ok, false).is_none());
+    assert!(shares_refused(&ok, true).unwrap().contains("peer access"));
+    assert!(shares_refused(&ask(2, TpPrefill::Rows), true).is_none());
     let e = prefill_refused(&ask(1, TpPrefill::Tokens)).unwrap();
     assert!(e.contains("tokens needs --tp 2"), "{e}");
     let e = prefill_refused(&ask(2, TpPrefill::Experts)).unwrap();
