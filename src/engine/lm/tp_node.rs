@@ -9,13 +9,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::kv_vmm::KvLend;
 use super::tp_pair::End;
 use super::{LmConfig, LoadError};
 use crate::ggml::BufferType;
 use crate::gguf::GgufFile;
 use crate::model::core::pair::sum::PairSum;
 use crate::model::core::{Executor, MediaTable, Model, Pool, TpLead, from_wire_with};
-use crate::node::{Link, Reply, Request, RowsPart};
+use crate::node::{ExpertsOp, Link, Reply, Request, RowsPart};
 use crate::tp_net::{self, CommHandle, ControlListener, StepLaps, StepProfile, TpNetConfig};
 
 #[cfg(test)]
@@ -213,9 +214,15 @@ pub(super) fn check_config(cfg: &LmConfig) -> Result<(), LoadError> {
         return no("--node-rank");
     }
     if cfg.tp_pair.is_some() {
-        // Rank 1 is a thread here: nothing drafts on rank 0 alone.
-        if cfg.spec.enabled() && !super::drafts_with_mtp_head(&cfg.spec) {
-            return no("speculative decoding other than --spec mtp");
+        // Of the drafter models, NemoChonk's DFlash runs on rank 0 alone, as over machines
+        // ([`rank0_drafting`], #1439); it is untried with the other architectures' pairs.
+        if cfg.spec.enabled()
+            && !super::drafts_with_mtp_head(&cfg.spec)
+            && !(cfg.spec.kind == crate::spec::SpecKind::Dflash
+                && drafts_on_rank0(cfg)
+                && super::tp_pair::is_arch(cfg, &[crate::model::nemochonk::ARCH]))
+        {
+            return no("speculative decoding other than --spec mtp (NemoChonk: mtp|dflash)");
         }
     } else if cfg.spec.enabled() && !super::drafts_with_mtp_head(&cfg.spec) && !drafts_on_rank0(cfg)
     {
@@ -277,6 +284,12 @@ pub(super) fn start(
         return Ok((gguf, None));
     };
     let n = t.n_ranks();
+    // NemoChonk's graph sums over a pair of GPUs only ([`crate::model::nemochonk`], #1439).
+    if gguf.architecture().as_deref() == Some(crate::model::nemochonk::ARCH) {
+        return Err(device(
+            "NemoChonk: tensor parallelism over one machine's GPU pair only (--tp 2)",
+        ));
+    }
     // DeepSeek-V4.1-Flash always shares its experts out whole ([`tp_net::shard::deepseek41`]).
     let ds41 = gguf.architecture().as_deref() == Some(crate::model::deepseek41::ARCH);
     let share = if t.moe_ep && !ds41 {
@@ -352,6 +365,11 @@ pub(super) fn mtp_share(
         return tp_net::shard::glm5::view(&gguf, rank, n)
             .map_err(|e| device(format!("--spec-draft: {e}")));
     }
+    if gguf.architecture().as_deref() == Some(crate::model::nemochonk::ARCH) {
+        // So is NemoChonk's, an attention and MoE layer whose file has the target's shapes.
+        return tp_net::shard::nemochonk::view(&gguf, rank, n)
+            .map_err(|e| device(format!("--spec-draft: {e}")));
+    }
     if hp.n_layer < 2 {
         return Err(device(
             "an MTP assistant for a model of fewer than two layers",
@@ -410,9 +428,13 @@ fn drafts_on_rank0(cfg: &LmConfig) -> bool {
 /// unread. `None`: this rank makes its drafter as usual (with `--tp-draft-split`, its share
 /// of it, [`draft_share`]).
 pub(super) fn rank0_drafting(cfg: &LmConfig) -> Result<Option<super::spec::Drafting>, LoadError> {
-    match &cfg.tp_net {
-        Some(t) if t.rank > 0 && !t.draft_split && drafts_on_rank0(cfg) => {}
-        _ => return Ok(None),
+    let follows = match (&cfg.tp_net, &cfg.tp_pair) {
+        (Some(t), _) => t.rank > 0 && !t.draft_split,
+        (None, Some(p)) => p.rank > 0,
+        (None, None) => false,
+    };
+    if !(follows && drafts_on_rank0(cfg)) {
+        return Ok(None);
     }
     let block = match cfg.spec.kind {
         // DSpark drafts no whole block (its confidence head may cut it).
@@ -598,9 +620,12 @@ pub(super) fn follow(
     n_blocks: usize,
     ring_bufts: Vec<BufferType>,
     mut drafter: Option<Box<dyn crate::spec::ModelDrafter>>,
+    mut kv: Option<KvLend>,
     gpus: usize,
 ) -> LoadError {
     let rank = start.rank;
+    // Rank 0's steps run beside this thread's in a pair's one process.
+    crate::ggml::stage_graph::own_small_step();
     tracing::info!(
         rank,
         kv_cache_tokens = n_blocks * crate::model::core::KV_BLOCK,
@@ -624,6 +649,7 @@ pub(super) fn follow(
                     &mut rows,
                     &mut media,
                     &mut drafter,
+                    &mut kv,
                 );
                 handle(&mut exec, req, mine, state, &ring_bufts, &Sums::Pair(&sum))
                     .unwrap_or_else(Reply::Error)
@@ -650,6 +676,7 @@ pub(super) fn follow(
             &mut rows,
             &mut media,
             &mut drafter,
+            &mut kv,
         );
         handle(&mut exec, req, mine, state, &ring_bufts, &Sums::Net(&comm))
             .unwrap_or_else(Reply::Error)
@@ -664,14 +691,15 @@ pub(super) fn follow(
 }
 
 /// What a rank above 0 keeps between requests: its KV blocks, its `--tp-profile`, the rows
-/// its last steps captured ([`FollowRows`]), the images rank 0 sent (#1195), and its share of
-/// the DFlash drafter (`--tp-draft-split`).
+/// its last steps captured ([`FollowRows`]), the images rank 0 sent (#1195), its share of the
+/// DFlash drafter (`--tp-draft-split`), and its KV pool's tail lent to its expert cache.
 type FollowState<'s> = (
     &'s mut usize,
     &'s mut StepProfile,
     &'s mut FollowRows,
     &'s mut MediaTable,
     &'s mut Option<Box<dyn crate::spec::ModelDrafter>>,
+    &'s mut Option<KvLend>,
 );
 
 /// The rows a rank above 0's last steps captured, which [`Request::TpMtpRows`] reads.
@@ -813,6 +841,9 @@ fn groups_of<'a>(
     from_wire_with(wire, |id| media.get(id))
 }
 
+const KV_TAIL_BLOCKS: &str = "the ranks' KV pools have different sizes, which the pool's tail \
+     lent to the expert cache does not allow: --no-kv-vmm, or a smaller --kv-cache-tokens";
+const NO_KV_TAIL: &str = "rank 0 lends its KV pool's tail to the expert cache, this rank does not";
 const NO_DRAFT_SPLIT: &str = "a draft round of --tp-draft-split: pass it on every rank";
 
 /// Rank 0's draft round `reqs` (`--tp-draft-split`) on this rank's share of the drafter: the
@@ -889,11 +920,48 @@ fn first_unread(
         .map(|r| r.seq)
 }
 
+/// Rank 0's change to its expert cache made to this rank's ([`Request::TpExperts`]). A change
+/// that fails here leaves the cache unlent, its steps reading the same experts from host memory:
+/// slower, the same sums in the same order, so the step goes on.
+fn follow_experts(exec: &mut Executor, kv: Option<&KvLend>, op: ExpertsOp) {
+    let done = match op {
+        ExpertsOp::Lend {
+            tokens,
+            longest,
+            lean,
+        } => {
+            // Rank 0 lends once its own last refill has landed; this rank's may still run.
+            exec.set_lend_finishes_refill();
+            exec.set_lean_lend(lean);
+            let lent = exec.lend_experts(tokens as usize, longest as usize);
+            exec.set_lean_lend(false);
+            if lent.is_err()
+                && let Err(e) = exec.restore_experts()
+            {
+                tracing::warn!(error = %e, "tensor parallel: could not restore the expert cache");
+            }
+            lent.map(|_| ())
+        }
+        ExpertsOp::LendRest => exec.lend_rest().map(|_| ()),
+        ExpertsOp::ShortLend(on) => exec.set_short_lend(on),
+        ExpertsOp::Restore => {
+            // As rank 0's: the mapped KV tail keeps its VRAM.
+            let leave = kv.filter(|l| l.grown).map_or(&[][..], |l| &l.leave[..]);
+            exec.restore_experts_leaving(leave)
+        }
+        ExpertsOp::Refill => exec.refill_experts(),
+        ExpertsOp::StepUnlent => exec.experts_step_unlent(),
+    };
+    if let Err(e) = done {
+        tracing::warn!(?op, error = %e, "tensor parallel: this rank's expert cache did not follow rank 0's");
+    }
+}
+
 fn handle(
     exec: &mut Executor,
     req: Request,
     mine: (usize, usize, usize),
-    (blocks, profile, rows, media, drafter): FollowState<'_>,
+    (blocks, profile, rows, media, drafter, kv): FollowState<'_>,
     ring_bufts: &[BufferType],
     comm: &Sums<'_>,
 ) -> Result<Reply, String> {
@@ -918,6 +986,9 @@ fn handle(
             crate::node::check_tp_image_step(exec.kv_ring(), window, image_step as usize)?;
             exec.set_image_step(image_step as usize);
             let n = (*blocks).min(n_blocks as usize);
+            if kv.is_some() && n_blocks as usize != *blocks {
+                return Err(KV_TAIL_BLOCKS.into());
+            }
             if n < *blocks {
                 exec.resize_kv(n).map_err(|e| e.to_string())?;
                 *blocks = n;
@@ -948,6 +1019,9 @@ fn handle(
             exec.set_micro_taper(taper as usize);
             exec.set_gather_budget(gather_budget as usize);
             let mut groups = groups_of(&groups, media)?;
+            // Rank 0 does this between its own steps; which refills have landed is each
+            // rank's own (`--expert-grouped`, the same bits either way).
+            exec.experts_home_graphs().map_err(|e| e.to_string())?;
             // A greedy step's head split with rank 0 (`--tp-head-split`): this rank's share
             // of the vocabulary, its candidates the answer.
             let split = head != 0;
@@ -1225,6 +1299,21 @@ fn handle(
             let ran = run_draft(d.as_mut(), &reqs, &rows.host[0], &rows.dev, w);
             left?;
             ran?;
+            Reply::Done
+        }
+        Request::TpExperts(op) => {
+            follow_experts(exec, kv.as_ref(), op);
+            Reply::Done
+        }
+        Request::TpKvGrow { reserve } => {
+            let lend = kv.as_mut().ok_or(NO_KV_TAIL)?;
+            lend.grow(exec, reserve as usize, usize::MAX)?;
+            Reply::Done
+        }
+        Request::TpKvShrink { held } => {
+            let lend = kv.as_mut().ok_or(NO_KV_TAIL)?;
+            let host = Some(lend.host_plan(&held)).filter(|h| h.bytes > 0);
+            lend.shrink(exec, host.as_ref())?;
             Reply::Done
         }
         Request::TpDraftRelease { seq } => {

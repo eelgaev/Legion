@@ -243,6 +243,71 @@ pub enum Request {
     TpDraftRelease {
         seq: u64,
     },
+    /// What rank 0 did with its expert cache's VRAM before its next step: this rank does the
+    /// same with its own cache, which holds its share of the experts (#1439).
+    TpExperts(ExpertsOp),
+    /// Maps the KV pool's tail lent to the expert cache (`--kv-vmm-keep`), leaving `reserve`
+    /// bytes of VRAM free, as rank 0 is about to: every rank's pool has the same blocks.
+    TpKvGrow {
+        reserve: u64,
+    },
+    /// Gives that tail back to the expert cache: the pieces holding blocks `held` stay in host
+    /// memory.
+    TpKvShrink {
+        held: Vec<u32>,
+    },
+}
+
+/// A change of an expert cache's state that every rank makes ([`Request::TpExperts`]; the
+/// [`crate::model::core::Executor`] methods of these names).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpertsOp {
+    /// `lend_experts`: the prompts' tokens still to read, the longest one's, and whether the
+    /// lend is lean.
+    Lend {
+        tokens: u64,
+        longest: u64,
+        lean: bool,
+    },
+    LendRest,
+    ShortLend(bool),
+    Restore,
+    StepUnlent,
+    /// `refill_experts`.
+    Refill,
+}
+
+impl ExpertsOp {
+    fn wire(self) -> [u64; 4] {
+        match self {
+            Self::Lend {
+                tokens,
+                longest,
+                lean,
+            } => [0, tokens, longest, lean.into()],
+            Self::LendRest => [1, 0, 0, 0],
+            Self::ShortLend(on) => [2, on.into(), 0, 0],
+            Self::Restore => [3, 0, 0, 0],
+            Self::StepUnlent => [4, 0, 0, 0],
+            Self::Refill => [5, 0, 0, 0],
+        }
+    }
+
+    fn from_wire(w: [u64; 4]) -> Result<Self, String> {
+        Ok(match w {
+            [0, tokens, longest, lean] => Self::Lend {
+                tokens,
+                longest,
+                lean: lean != 0,
+            },
+            [1, ..] => Self::LendRest,
+            [2, on, ..] => Self::ShortLend(on != 0),
+            [3, ..] => Self::Restore,
+            [4, ..] => Self::StepUnlent,
+            [5, ..] => Self::Refill,
+            _ => return Err(format!("unknown expert cache request {}", w[0])),
+        })
+    }
 }
 
 /// One sequence of a [`Request::Draft`] or [`Request::TpDraft`] (see
@@ -349,6 +414,9 @@ const K_TP_MEDIA: u32 = 17;
 const K_TP_MEDIA_DROP: u32 = 18;
 const K_TP_DRAFT: u32 = 19;
 const K_TP_DRAFT_RELEASE: u32 = 20;
+const K_TP_EXPERTS: u32 = 21;
+const K_TP_KV_GROW: u32 = 22;
+const K_TP_KV_SHRINK: u32 = 23;
 const R_HELLO: u32 = 101;
 const R_DONE: u32 = 102;
 const R_STEP: u32 = 103;
@@ -651,6 +719,20 @@ impl Request {
                 }
                 K_TP_COMMIT
             }
+            Request::TpExperts(op) => {
+                for v in op.wire() {
+                    head.extend_from_slice(&v.to_le_bytes());
+                }
+                K_TP_EXPERTS
+            }
+            Request::TpKvGrow { reserve } => {
+                head.extend_from_slice(&reserve.to_le_bytes());
+                K_TP_KV_GROW
+            }
+            Request::TpKvShrink { held } => {
+                put_u32s(&mut head, &held);
+                K_TP_KV_SHRINK
+            }
             Request::TpPrefetch { before, tokens } => {
                 put_u32s(&mut head, &before);
                 put_u32s(&mut head, &tokens);
@@ -788,6 +870,14 @@ impl Request {
                 }
                 Request::TpCommit { commits }
             }
+            K_TP_EXPERTS => Request::TpExperts(ExpertsOp::from_wire([
+                r.u64()?,
+                r.u64()?,
+                r.u64()?,
+                r.u64()?,
+            ])?),
+            K_TP_KV_GROW => Request::TpKvGrow { reserve: r.u64()? },
+            K_TP_KV_SHRINK => Request::TpKvShrink { held: r.u32s()? },
             K_TP_PREFETCH => Request::TpPrefetch {
                 before: r.u32s()?,
                 tokens: r.u32s()?,

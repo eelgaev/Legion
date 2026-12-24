@@ -127,15 +127,34 @@ pub(super) fn check(cfg: &LmConfig) -> Result<(), LoadError> {
     Ok(())
 }
 
-/// Whether `cfg` runs as two ranks without `--tp-per-gpu` asked for: `--tp 2` on a dense
-/// `qwen35` GGUF (Qwen3.8-27B, #1163), which the meta device does not split.
+/// Whether `cfg` runs as two ranks without `--tp-per-gpu` asked for: `--tp 2` on a GGUF of an
+/// architecture the meta device does not split, dense `qwen35` (Qwen3.8-27B, #1163) and
+/// `nemochonk` (#1439).
 pub(super) fn implied(cfg: &LmConfig) -> bool {
     cfg.tp == 2
         && cfg.tp_pair.is_none()
         && cfg.tp_net.is_none()
-        && cfg.model_path.is_file()
-        && crate::gguf::GgufFile::open(&cfg.model_path)
-            .is_ok_and(|g| g.architecture().as_deref() == Some("qwen35"))
+        && is_arch(cfg, &["qwen35", crate::model::nemochonk::ARCH])
+}
+
+/// Why `cfg`'s `--tp` cannot run NemoChonk, whose graph sums over a pair of GPUs (`None`: it
+/// can, or the model is another).
+pub(super) fn nemochonk_refused(cfg: &LmConfig) -> Option<String> {
+    (cfg.tp > 2 && is_arch(cfg, &[crate::model::nemochonk::ARCH])).then(|| {
+        format!(
+            "--tp {}: NemoChonk runs tensor parallel over two GPUs only (--tp 2)",
+            cfg.tp
+        )
+    })
+}
+
+/// Whether `cfg`'s model is a GGUF file of one of `archs`.
+pub(super) fn is_arch(cfg: &LmConfig, archs: &[&str]) -> bool {
+    cfg.model_path.is_file()
+        && crate::gguf::GgufFile::open(&cfg.model_path).is_ok_and(|g| {
+            g.architecture()
+                .is_some_and(|a| archs.contains(&a.as_str()))
+        })
 }
 
 /// Each rank's config: its share of `cfg`, one GPU, the pair's all-reduce. The sliding layers

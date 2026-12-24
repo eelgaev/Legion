@@ -58,8 +58,8 @@ The server's `/health` has a `conv_tier` object (`null` with the tier off). See 
   Qwen3.8-Flash-Next and Qwen4-35B-A3B (blocks plus a recurrent state at the revive point).
   Prompts with images get no state on the tier, so a hybrid model does not revive them.
 - **Not supported, tier off with a log line:** sliding-window rings or per-sequence KV slots (Gemma
-  4 in its usual setups), a tensor-parallel host KV tier, and a model split across machines (the
-  tier would only hold the leader's stages).
+  4 in its usual setups), `--tp` with one rank per GPU or machine, a tensor-parallel host KV tier,
+  and a model split across machines (the tier would only hold the leader's part).
 - **Hardware.** CUDA builds. Measured on a DGX Spark (GB10) and on IBM AC922s (POWER9, V100-SXM2
   16 GB, NVLink 2) with two and four GPUs.
 

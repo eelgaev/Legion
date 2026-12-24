@@ -384,6 +384,7 @@ fn build_cuda_kernels(ggml: &Path) {
         .file("src/cuda/glm_exchange.cu")
         .file("src/cuda/glm_prefetch.cu")
         .file("src/cuda/pair_link.cu")
+        .file("src/cuda/pair_sum.cu")
         .file("src/cuda/mtp_cond.cu")
         .file("src/cuda/stage_pull.cu")
         .file("src/cuda/input_pack.cu")
