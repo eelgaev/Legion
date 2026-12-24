@@ -1459,6 +1459,19 @@ pub const GLU_MV_TILE: GroupedMv = GroupedMv {
     pft: 1,
 };
 
+/// The row length [`GLU_MV_ROW`] stages whole.
+pub const GLU_MV_ROW_K: i64 = 2560;
+
+/// [`GLU_MV`] with stages of a whole row of [`GLU_MV_ROW_K`] values, at one token per tile on compute
+/// capability 8.9 (#1467): an L40S, 16 tokens over 76-93 experts of half height (`legion nvfp4-mv-bench
+/// --m 320`): 0.95-0.96x the FFN's time, the same bits.
+pub const GLU_MV_ROW: GroupedMv = GroupedMv {
+    rtw: 1,
+    rpt: 8,
+    sb: (GLU_MV_ROW_K / 64) as i32,
+    pft: 0,
+};
+
 /// The down mv on a [`swiglu_id`]'s plan at one token per tile under
 /// [`set_expert_tile_prefetch`]: the plain grouped mv's tiles, each whole row tile prefetched
 /// into L2 two tiles ahead.
@@ -2626,7 +2639,12 @@ mod cuda {
                 p.tiles_n = p.tiles_n.min(t);
             }
             let g = decode_grouped(FORCED_GLU.load(Ordering::Relaxed)).unwrap_or(
-                if (nt == 1 || forced_mv_nt.is_some())
+                if nt == 1
+                    && k == GLU_MV_ROW_K
+                    && crate::model::dense_mv::compute_capability() == Some(89)
+                {
+                    super::GLU_MV_ROW
+                } else if (nt == 1 || forced_mv_nt.is_some())
                     && EXPERT_TILE_PREFETCH.load(Ordering::Relaxed)
                 {
                     GLU_MV_TILE

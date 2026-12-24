@@ -30,6 +30,10 @@ const STEPS_AHEAD: usize = 2;
 /// Answers left unread before a mirrored state change reads the oldest ones.
 const MIRRORS_AHEAD: usize = 16;
 
+/// How long rank 0 waits for a pair's rank 1 to change its KV pools ([`TpLead::call_kv`]): most
+/// of a second at most, unless its GPU no longer answers.
+const KV_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// The prompt tokens before a read-ahead chunk sent with it ([`Executor::tp_prefetch_rows`]).
 const PREFETCH_BEFORE: usize = 32;
 
@@ -137,6 +141,10 @@ enum LeadComm {
 }
 
 impl LeadComm {
+    fn is_pair(&self) -> bool {
+        matches!(self, Self::Pair(_))
+    }
+
     fn error(&self) -> Option<String> {
         match self {
             Self::Net(c) => c.comm().error(),
@@ -419,6 +427,26 @@ impl TpLead {
             .enumerate()
             .map(|(i, l)| l.wait().map_err(|e| err(format!("rank {}: {e}", i + 1))))
             .collect()
+    }
+
+    /// [`Self::call`] for a change of the KV pools' blocks or a lend for whole experts, which this
+    /// rank makes (or uses) only once the others have. A pair's rank 1 that does not answer within [`KV_WAIT`] stops the pair, and
+    /// nothing asks it again.
+    fn call_kv(&mut self, req: &Request) -> Result<(), ModelError> {
+        self.failed()?;
+        let (LeadComm::Pair(sum), [RankLink::Local(l)]) = (&self.comm, &mut self.links[..]) else {
+            return self.call(req).map(|_| ());
+        };
+        self.since_run += 1;
+        l.call_within(req.clone(), KV_WAIT).map_err(|e| {
+            if l.owed() > 0 {
+                sum.abort(format!(
+                    "rank 1, at a change of its KV pool or expert cache: {e}"
+                ));
+            }
+            err(format!("rank 1: {e}"))
+        })?;
+        Ok(())
     }
 
     /// Queues a state change the others mirror; its answers are read with a later step's.
@@ -735,12 +763,13 @@ impl Executor {
     /// Whether the next step leaves its captured rows on the device for the DFlash drafter as
     /// asked ([`Executor::set_hidden_on_device`] without [`Executor::set_hidden_on_device_from`],
     /// a decode or verify step's), every rank alike: with `--tp-draft-split`, where every
-    /// rank's share of the drafter takes them in ([`draft_device_rows`], #1133). Without the
-    /// split they are read back, as before.
+    /// rank's share of the drafter takes them in ([`draft_device_rows`], #1133), and on a pair
+    /// of GPUs, where the drafter sits on rank 0's and reads them there (#1467). Over machines
+    /// without the split they are read back, as before.
     pub(super) fn tp_keeps_draft_rows(&self) -> bool {
         self.hidden_on_device.is_some()
             && self.hidden_dev_from.is_none()
-            && self.tp.as_ref().is_some_and(|l| l.draft_split)
+            && (self.tp.as_ref()).is_some_and(|l| l.draft_split || l.comm.is_pair())
             && draft_device_rows()
     }
 
@@ -817,9 +846,27 @@ impl Executor {
         self.tp_call_all(&Request::TpKvShrink { held })
     }
 
+    /// Before this rank copies KV blocks ([`Self::copy_kv_blocks`]): the other ranks copy the same
+    /// pairs, waited for, so that the caller uses the copies only once every rank has them.
+    pub(super) fn tp_kv_copy(&mut self, pairs: &[(u32, u32)]) -> Result<(), ModelError> {
+        let Some(lead) = self.tp.as_mut() else {
+            return Ok(());
+        };
+        lead.call_kv(&Request::TpKvCopy {
+            pairs: pairs.to_vec(),
+        })?;
+        #[cfg(test)]
+        if let LeadComm::Pair(s) = &lead.comm
+            && s.fails_copy(0)
+        {
+            return Err(err("a block copy failed by the test".into()));
+        }
+        Ok(())
+    }
+
     fn tp_call_all(&mut self, req: &Request) -> Result<(), String> {
         match self.tp.as_mut() {
-            Some(lead) => lead.call(req).map(|_| ()).map_err(|e| e.to_string()),
+            Some(lead) => lead.call_kv(req).map_err(|e| e.to_string()),
             None => Ok(()),
         }
     }

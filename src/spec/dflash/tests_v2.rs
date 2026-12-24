@@ -959,3 +959,50 @@ fn q8_0_draft_weights_copy_a_ggufs_float_matrices() {
         assert_eq!(store.get(conv).unwrap().ty(), ty, "{w:?}");
     }
 }
+
+/// `--spec-draft-weights q8_0` under `--tp`: a rank's columns of a float down projection, which
+/// are cut at load, become Q8_0 too. A layer past the drafter's count is an error.
+#[test]
+fn q8_0_draft_weights_copy_a_ranks_share() {
+    use crate::gguf::{GgufFile, GgufWriter, Recipe, Value};
+    let dir = tempfile::tempdir().unwrap();
+    let x: Vec<f32> = (0..64 * 4).map(|i| (i as f32 - 128.0) / 64.0).collect();
+    let bf16: Vec<u8> = (x.iter())
+        .flat_map(|v| ((v.to_bits() >> 16) as u16).to_ne_bytes())
+        .collect();
+    let view = |down: &[&str]| {
+        let path = dir.path().join(format!("{}.gguf", down.len()));
+        let mut w = GgufWriter::new();
+        let arch = Value::String("dflash".into());
+        w.set("general.architecture", &arch).unwrap();
+        w.set("dflash.block_count", &Value::U32(1)).unwrap();
+        for name in down {
+            w.add_tensor(name, types::BF16, &[64, 4], &bf16).unwrap();
+        }
+        w.write(&path).unwrap();
+        let g = GgufFile::open(&path).unwrap();
+        crate::tp_net::shard::drafter_view(&g, "dflash", 64, (32, 32))
+    };
+    let down = "blk.0.ffn_down.weight";
+    let rank = view(&[down]).unwrap();
+    let q = super::weights::floats_as_q8(&rank)
+        .unwrap()
+        .expect("a BF16 matrix");
+    let t = q.tensor(down).unwrap();
+    assert_eq!((t.ggml_type, &t.shape[..]), (types::Q8_0, &[32, 4][..]));
+    let Some(Recipe::Computed(make)) = q.recipe(down) else {
+        panic!("made at load");
+    };
+    let bytes = make().unwrap();
+    assert_eq!(bytes.len() as u64, t.size);
+    let back = crate::ggml::dequantize(types::Q8_0, &bytes, 128);
+    let want = x.chunks(64).flat_map(|row| &row[32..]);
+    for (a, b) in back.iter().zip(want) {
+        assert!((a - b).abs() < 0.02, "{a} vs {b}");
+    }
+    for past in ["ffn_down", "ffn_gate", "ffn_up"] {
+        let past = format!("blk.1.{past}.weight");
+        let e = view(&[down, &past]).err().expect("too many layers");
+        assert!(e.contains(&past) && e.contains("block_count"), "{e}");
+    }
+}

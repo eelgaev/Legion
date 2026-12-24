@@ -109,6 +109,48 @@ fn ranks_steer_the_summed_writes() {
     }
 }
 
+/// Muse Glimmer (#1437: its post norms come between the sum and the write): the writes, a batch of
+/// two factors and "off", as above.
+#[test]
+fn muse_ranks_steer_after_the_post_norm() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("muse.gguf");
+    crate::model::muse::tiny::write(&path, 5).unwrap();
+    let g = GgufFile::open(&path).unwrap();
+    let hp = Hparams::from_gguf(&g).unwrap();
+    assert_eq!(hp.n_embd as usize, E);
+    let toks: Vec<u32> = (0..20).map(|i| (i * 11 + 5) % 60).collect();
+    let writes = |m: Model, c: f32| -> Vec<(String, Vec<f32>)> {
+        let mut b = cpu();
+        let mut st = m.new_state(b.buffer_type(), 64).unwrap();
+        st.set_steer(c);
+        let w = m.prompt_writes(&mut b, &mut None, &mut st, &toks, 4);
+        w.unwrap().into_iter().map(|t| (t.name, t.data)).collect()
+    };
+    for mode in [Mode::Add, Mode::Project] {
+        let dirs: Vec<_> = (0..hp.n_layer).map(|il| (il, 1, unit(il))).collect();
+        let mut o = options(file(&dir, &dirs, &[]));
+        o.mode = Some(mode);
+        let v = ControlVector::open(&o, &hp, crate::model::muse::ARCH).unwrap();
+        let stock = both(&g, None, |m| writes(m, 0.0));
+        assert!(both(&g, Some(&v), |m| writes(m, 0.0)) == stock, "off");
+        let want = writes(whole(&g, &v), 1.0);
+        let got = both(&g, Some(&v), |m| writes(m, 1.0));
+        assert_eq!((want.len(), got.len()), (3 * hp.n_layer, 3 * hp.n_layer));
+        for ((name, w), (_, r)) in want.iter().zip(&got) {
+            close(w, r, 2e-3, &format!("{mode:?}, {name}"));
+            if mode == Mode::Project && !name.starts_with("resid") {
+                let u = unit(name.rsplit('-').next().unwrap().parse().unwrap());
+                for h in r.as_chunks::<E>().0 {
+                    let along: f32 = h.iter().zip(&u).map(|(a, b)| a * b).sum();
+                    assert!(along.abs() < 1e-5, "{name}: {along}");
+                }
+            }
+        }
+        each_factor(&g, &v, usize::MAX);
+    }
+}
+
 /// Two sequences of a batch with factors of their own.
 #[test]
 fn ranks_keep_each_sequences_factor() {

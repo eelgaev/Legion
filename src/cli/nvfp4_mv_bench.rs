@@ -27,6 +27,9 @@ pub struct Nvfp4MvBenchArgs {
     /// Also time a pure read of the same experts' bytes (no math): the ceiling of the stream.
     #[arg(long)]
     probe: bool,
+    /// The experts' width: gate and up `[k, m]`, down `[m, k]` (a rank of two holds 320).
+    #[arg(long, default_value_t = Config::default().m)]
+    m: usize,
     /// Only these variants, comma separated (the reference chain always runs).
     #[arg(long, value_delimiter = ',')]
     variants: Vec<String>,
@@ -153,6 +156,7 @@ pub fn run(args: Nvfp4MvBenchArgs) -> anyhow::Result<()> {
         layers: args.layers,
         copies: args.copies,
         probe: args.probe,
+        m: args.m,
         only: args.variants,
         routing,
         ..defaults

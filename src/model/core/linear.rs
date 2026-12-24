@@ -1076,7 +1076,8 @@ impl Linear {
     /// [`Self::swiglu_ffn_id`]'s W4A16 ops (or its W4A4 ops, [`Self::skips_a4`]) with `ids` that
     /// may be -1 ([`crate::model::nvfp4_mm::skips`]): those pairs go to no expert and their rows
     /// of the out are zeros. `--tp-moe-ep` (#1176): a rank's slot table, so it computes only its
-    /// own experts' pairs. `None` unless [`Self::takes_skips`].
+    /// own experts' pairs. `None` unless [`Self::takes_skips`]. `bf16_rows` as
+    /// [`Self::swiglu_ffn_id`]'s (#1456).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn swiglu_ffn_id_skips<'a>(
         &self,
@@ -1087,19 +1088,36 @@ impl Linear {
         x: Tensor<'a>,
         ids: Tensor<'a>,
         rows: Option<Tensor<'a>>,
+        bf16_rows: bool,
     ) -> Option<Tensor<'a>> {
-        use crate::model::nvfp4_mm::{mul_mat_id, skips, swiglu_id_rows};
+        use crate::model::nvfp4_mm::{Act, mul_mat_id, mul_mat_id_act, skips, swiglu_id_rows};
         let n = x.ne()[2];
         if self.skips_a4(gate, up, down, n) {
             // As the 4-bit path of `swiglu_ffn_id`, which routes by `ids` alone (no row map).
             use crate::model::nvfp4_a4;
-            let act = skips(nvfp4_a4::swiglu_id(ctx, gate.1, up.1, x, ids, gate.2, up.2));
-            return Some(skips(nvfp4_a4::mul_mat_id(ctx, down.1, act, ids, down.2)));
+            let (g, u, d) = (gate.1, up.1, down.1);
+            if bf16_rows && nvfp4_a4::gateup_stationary() && g.ne()[1] % 64 == 0 {
+                let act = nvfp4_a4::swiglu_id_quantized(ctx, g, u, x, ids, gate.2, up.2);
+                let act = skips(act);
+                let rows = nvfp4_a4::mul_mat_id_quantized(ctx, d, act, ids, down.2, Act::Bf16);
+                return Some(ctx.cast(skips(rows), types::F32));
+            }
+            let act = nvfp4_a4::swiglu_id_out(ctx, g, u, x, ids, gate.2, up.2, bf16_rows);
+            let act = skips(act);
+            if bf16_rows {
+                let rows = nvfp4_a4::mul_mat_id_act(ctx, d, act, ids, down.2, Act::Bf16);
+                return Some(ctx.cast(skips(rows), types::F32));
+            }
+            return Some(skips(nvfp4_a4::mul_mat_id(ctx, d, act, ids, down.2)));
         }
         self.takes_skips(gate, up, down, n).then(|| {
             let act = skips(swiglu_id_rows(
                 ctx, gate.1, up.1, x, ids, gate.2, up.2, rows,
             ));
+            if bf16_rows {
+                let rows = mul_mat_id_act(ctx, down.1, act, ids, down.2, Act::Bf16);
+                return ctx.cast(skips(rows), types::F32);
+            }
             skips(mul_mat_id(ctx, down.1, act, ids, down.2))
         })
     }

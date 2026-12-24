@@ -186,6 +186,9 @@ impl Start {
     }
 }
 
+/// How [`follow`]'s answer ends on a pair's rank 1 when the server stops.
+pub(super) const LEAD_STOPPED: &str = "rank 0 stopped";
+
 fn device(e: impl std::fmt::Display) -> LoadError {
     LoadError::Device(format!("tensor parallelism over machines: {e}"))
 }
@@ -219,15 +222,21 @@ pub(super) fn check_config(cfg: &LmConfig) -> Result<(), LoadError> {
         return no("--node-rank");
     }
     if cfg.tp_pair.is_some() {
-        // Of the drafter models, NemoChonk's DFlash runs on rank 0 alone, as over machines
-        // ([`rank0_drafting`], #1439); it is untried with the other architectures' pairs.
+        // Of the drafter models, NemoChonk's and Flash-Next's DFlash run on rank 0 alone, as over
+        // machines ([`rank0_drafting`], #1439), and Muse Glimmer's is split over the pair ([`draft_share`],
+        // #1437); it is untried with the other architectures' pairs.
+        let dflash = [crate::model::nemochonk::ARCH, crate::model::muse::ARCH];
         if cfg.spec.enabled()
             && !super::drafts_with_mtp_head(&cfg.spec)
             && !(cfg.spec.kind == crate::spec::SpecKind::Dflash
                 && drafts_on_rank0(cfg)
-                && super::tp_pair::is_arch(cfg, &[crate::model::nemochonk::ARCH]))
+                && (super::tp_pair::is_arch(cfg, &dflash)
+                    || super::tp_pair::flash_next_checkpoint(&cfg.model_path)))
         {
-            return no("speculative decoding other than --spec mtp (NemoChonk: mtp|dflash)");
+            return no(
+                "speculative decoding other than --spec mtp (NemoChonk, Flash-Next: \
+                 mtp|dflash, Muse Glimmer: dflash)",
+            );
         }
     } else if cfg.spec.enabled() && !super::drafts_with_mtp_head(&cfg.spec) && !drafts_on_rank0(cfg)
     {
@@ -290,11 +299,17 @@ pub(super) fn start(
         return Ok((gguf, None));
     };
     let n = t.n_ranks();
-    // NemoChonk's graph sums over a pair of GPUs only ([`crate::model::nemochonk`], #1439).
-    if gguf.architecture().as_deref() == Some(crate::model::nemochonk::ARCH) {
-        return Err(device(
-            "NemoChonk: tensor parallelism over one machine's GPU pair only (--tp 2)",
-        ));
+    // NemoChonk's graph sums over a pair of GPUs only ([`crate::model::nemochonk`], #1439), and
+    // Muse Glimmer is untried over machines (#1437).
+    let pair_only = match gguf.architecture().as_deref() {
+        Some(crate::model::nemochonk::ARCH) => Some("NemoChonk"),
+        Some(crate::model::muse::ARCH) => Some("Muse Glimmer"),
+        _ => None,
+    };
+    if let Some(name) = pair_only {
+        return Err(device(format!(
+            "{name}: tensor parallelism over one machine's GPU pair only (--tp 2)"
+        )));
     }
     // DeepSeek-V4.1-Flash always shares its experts out whole ([`tp_net::shard::deepseek41`]).
     let ds41 = gguf.architecture().as_deref() == Some(crate::model::deepseek41::ARCH);
@@ -431,16 +446,25 @@ fn drafts_on_rank0(cfg: &LmConfig) -> bool {
         && cfg.spec.token_drafter.is_none()
 }
 
+/// Whether every rank holds a share of `cfg`'s DFlash drafter and runs each draft round: over
+/// machines with `--tp-draft-split`, over the GPUs of a pair for Muse Glimmer (#1437).
+pub(super) fn splits_drafter(cfg: &LmConfig) -> bool {
+    cfg.spec.kind == crate::spec::SpecKind::Dflash
+        && drafts_on_rank0(cfg)
+        && match (&cfg.tp_net, &cfg.tp_pair) {
+            (Some(t), _) => t.draft_split,
+            (None, pair) => {
+                pair.is_some() && super::tp_pair::is_arch(cfg, &[crate::model::muse::ARCH])
+            }
+        }
+}
+
 /// A rank above 0's drafting when rank 0 alone drafts ([`drafts_on_rank0`]): the drafter's
 /// whole block read from its config (rank 0 sizes its verify rows by it), its weights left
 /// unread. `None`: this rank makes its drafter as usual (with `--tp-draft-split`, its share
 /// of it, [`draft_share`]).
 pub(super) fn rank0_drafting(cfg: &LmConfig) -> Result<Option<super::spec::Drafting>, LoadError> {
-    let follows = match (&cfg.tp_net, &cfg.tp_pair) {
-        (Some(t), _) => t.rank > 0 && !t.draft_split,
-        (None, Some(p)) => p.rank > 0,
-        (None, None) => false,
-    };
+    let follows = ranks(cfg).is_some_and(|(_, rank)| rank > 0) && !splits_drafter(cfg);
     if !(follows && drafts_on_rank0(cfg)) {
         return Ok(None);
     }
@@ -458,22 +482,26 @@ pub(super) fn rank0_drafting(cfg: &LmConfig) -> Result<Option<super::spec::Draft
     Ok(Some(super::spec::Drafting::Rank0(block)))
 }
 
-/// This rank's share of the DFlash drafter's FFN under `--tp-draft-split` (#619): every rank
-/// loads one and runs rank 0's draft rounds ([`Request::TpDraft`]), the pass's FFN sums
-/// through the model's communicator. `None`: without it (or with `--tp-per-gpu`).
+/// This rank's share of the DFlash drafter's FFN where the ranks split it
+/// ([`splits_drafter`], #619): every rank loads one and runs rank 0's draft rounds
+/// ([`Request::TpDraft`]), the pass's FFN sums through the model's own all-reduce.
 pub(super) fn draft_share(
     cfg: &LmConfig,
     start: Option<&Start>,
 ) -> Option<crate::spec::dflash::TpShare> {
-    let t = cfg.tp_net.as_ref().filter(|t| t.draft_split)?;
-    match &start?.via {
-        Via::Net { comm, .. } => Some(crate::spec::dflash::TpShare {
-            comm: comm.id(),
-            rank: t.rank,
-            n_ranks: t.n_ranks(),
-        }),
-        Via::Pair { .. } => None,
-    }
+    use crate::spec::dflash::{DraftSums, TpShare};
+    let (n_ranks, rank) = ranks(cfg).filter(|_| splits_drafter(cfg))?;
+    let sums = match &start?.via {
+        Via::Net { comm, .. } => DraftSums::Net(comm.id()),
+        Via::Pair { sum, .. } => DraftSums::Pair(sum.clone()),
+    };
+    Some(TpShare {
+        sums,
+        // Over machines each rank has its first GPU.
+        gpu: cfg.tp_pair.as_ref().map_or(0, |p| p.cuda),
+        rank,
+        n_ranks,
+    })
 }
 
 /// What every rank's executor must be (checked after the load).
@@ -490,6 +518,15 @@ pub(super) fn check_exec(exec: &Executor, host_tier: bool) -> Result<(), LoadErr
     Ok(())
 }
 
+/// What rank 0 shares out besides the layers ([`lead`]).
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PairSplits {
+    /// Every rank runs rank 0's DFlash draft rounds ([`splits_drafter`]).
+    pub drafter: bool,
+    /// `--tp-head-split` for the ranks of one process.
+    pub head: bool,
+}
+
 /// Rank 0: connects to the other ranks once they have loaded and makes `exec` lead them.
 /// Returns the KV blocks every rank keeps (the fewest of any) and the pinned exchange buffers
 /// made at load ([`tp_net::presize_buffers`]), and each other rank's router miss as its hello
@@ -499,6 +536,7 @@ pub(super) fn lead(
     start: Start,
     n_blocks: usize,
     kv: Option<&KvLend>,
+    splits: PairSplits,
 ) -> Result<RankHellos, LoadError> {
     let n_layer = exec.model().hp.n_layer;
     // Every rank's rings must hold rank 0's whole-image steps (#1217).
@@ -553,7 +591,7 @@ pub(super) fn lead(
             let mut lead = TpLead::new(links, comm, cfg.profile);
             lead.set_mtp_chains(cfg.mtp_chain);
             lead.set_mtp_local_rows(cfg.mtp_local_rows);
-            lead.set_draft_split(cfg.draft_split);
+            lead.set_draft_split(splits.drafter);
             exec.set_tp_lead(lead);
             if cfg.head_split {
                 let on = n == 2 && exec.set_tp_head_split(true);
@@ -578,7 +616,13 @@ pub(super) fn lead(
             if let Some(h) = &halves {
                 h.join(exec, 0).map_err(device)?;
             }
-            exec.set_tp_lead(TpLead::pair(link, sum, rank1));
+            let mut lead = TpLead::pair(link, sum, rank1);
+            lead.set_draft_split(splits.drafter);
+            exec.set_tp_lead(lead);
+            if splits.head {
+                let on = exec.set_tp_head_split(true);
+                tracing::info!(on, "--tp-head-split: half the vocabulary on each GPU");
+            }
             2
         }
     };
@@ -675,6 +719,7 @@ pub(super) fn follow(
                     &req,
                     Request::TpKvGrow { .. }
                         | Request::TpKvShrink { .. }
+                        | Request::TpKvCopy { .. }
                         | Request::EnableRingSaves { .. }
                         | Request::TpExperts(ExpertsOp::Whole)
                 );
@@ -687,7 +732,7 @@ pub(super) fn follow(
                 }
                 answer.unwrap_or_else(Reply::Error)
             });
-            return device(format!("--tp-per-gpu: rank {rank}: rank 0 stopped"));
+            return device(format!("--tp-per-gpu: rank {rank}: {LEAD_STOPPED}"));
         }
     };
     let Some(mut control) = control else {
@@ -1113,7 +1158,11 @@ fn handle(
             // A DFlash prompt step: the rows from rank 0's first one read back on, the ones
             // this rank's share of the drafter takes in (#1133); a 16K step of a 32K prompt
             // read 1.7 GB back here (five captured layers), its last 4,096 rows or none now.
-            let rows_from = rows_from as usize;
+            let mut rows_from = rows_from as usize;
+            // Rank 0's drafter alone reads its own rows: nobody asks for this rank's (#1467).
+            if draft_dev && drafter.is_none() {
+                rows_from = usize::MAX;
+            }
             exec.set_hidden_from(rows_from);
             rows.from = rows_from;
             let out = exec.step(&groups).map_err(|e| e.to_string())?;
@@ -1377,6 +1426,18 @@ fn handle(
             let lend = kv.as_mut().ok_or(NO_KV_TAIL)?;
             let host = Some(lend.host_plan(&held)).filter(|h| h.bytes > 0);
             lend.shrink(exec, host.as_ref())?;
+            Reply::Done
+        }
+        Request::TpKvCopy { pairs } => {
+            if !exec.copy_kv_blocks(&pairs).map_err(|e| e.to_string())? {
+                return Err("this rank cannot copy KV blocks".into());
+            }
+            #[cfg(test)]
+            if let Sums::Pair(s) = comm
+                && s.fails_copy(mine.1)
+            {
+                return Err("a block copy failed by the test".into());
+            }
             Reply::Done
         }
         Request::TpDraftRelease { seq } => {

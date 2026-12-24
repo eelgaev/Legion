@@ -7,12 +7,40 @@
 //! This is the layout only: every piece is mapped when the pool is made, so a pool reads and
 //! writes exactly like one in ggml's own CUDA buffer.
 
+use std::time::Duration;
+
 #[cfg(test)]
 mod tests;
 
 /// The most bytes one physical allocation of a KV tensor covers: a lend gives memory back in
 /// pieces of this size (4 MiB is ~1,600-3,300 tokens of one Qwen3.8-Flash-Next cache tensor).
 pub const KV_VMM_CHUNK: usize = 4 << 20;
+
+/// Where the time of giving the pools' tail back went, over all tensors of a GPU
+/// ([`Self::add`]): one took 6.3 s once instead of 0.2 to 0.8 s (#1472).
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct UnmapTimes {
+    /// Waiting for what was queued on the GPU (steps, the expert cache's refill copies).
+    pub gpu: Duration,
+    /// Making host pieces (allocated, zeroed and pinned by the driver), and their bytes: 0 where
+    /// the process had enough free ones.
+    pub pin: Duration,
+    pub pinned: usize,
+    /// Copying the kept pieces to host memory.
+    pub copy: Duration,
+    /// Unmapping the tail's VRAM and mapping the host pieces there.
+    pub map: Duration,
+}
+
+impl UnmapTimes {
+    pub fn add(&mut self, o: &Self) {
+        self.gpu += o.gpu;
+        self.pin += o.pin;
+        self.pinned += o.pinned;
+        self.copy += o.copy;
+        self.map += o.map;
+    }
+}
 
 /// The bytes `from..to` of a cache tensor whose rows are `row` bytes each, block by block
 /// ([`crate::model::core::KV_BLOCK`] rows a block), that a lend past block `keep` of a pool

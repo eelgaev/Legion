@@ -43,6 +43,7 @@ mod host_time;
 mod kv_fit;
 mod kv_vmm;
 mod layout;
+mod load_cache;
 mod mtp_ngram;
 mod node;
 mod pair_tp;
@@ -65,6 +66,7 @@ mod take_in_later;
 mod think_budget;
 mod tp_node;
 pub mod tp_pair;
+mod verify_warmup;
 mod vision;
 mod vram;
 mod vram_trace;
@@ -539,17 +541,30 @@ pub(crate) fn mtp_window_check(
 /// qwen35 / qwen35moe drafting with their MTP head on an integrated GPU draft up to 8 too: the
 /// verify step of the dense Qwen3.8-27B reads its 21 GB whatever its rows, so deep drafts are
 /// cheap there (GB10, k=4 -> 8: code 37.2 -> 44.6, recall 45.1 -> 73.2 tok/s, prose flat).
+///
+/// qwen4exp's MTP head on two GPUs without peer access (`far_pair`, `--tp 2`) drafts up to 4: on two
+/// L40S 166.3 tok/s for one user, against 162.0 at 2 and 161.2 at 6 (medians of three starts, #1467).
 pub(crate) fn default_spec_k(
     arch: &str,
     arch_default: Option<usize>,
     integrated: bool,
     mtp: bool,
+    far_pair: bool,
 ) -> usize {
     if integrated && (arch == "qwen4exp" || (mtp && matches!(arch, "qwen35" | "qwen35moe"))) {
         8
+    } else if far_pair && mtp && arch == "qwen4exp" {
+        4
     } else {
         arch_default.unwrap_or(4)
     }
+}
+
+/// Whether `auto` gives an MTP head smaller copies of its 16-bit matrices to draft with
+/// ([`draft_head_copy`], [`mtp_lm_head`]): on an integrated GPU, and for qwen4exp heads where the two
+/// ranks of `--tp 2` have no peer access (`far_pair`, #1467: how Flash-Next NVFP4 is measured on two L40S).
+pub(crate) fn drafts_on_copies(arch: &str, integrated: bool, far_pair: bool) -> bool {
+    integrated || (far_pair && arch == "qwen4exp")
 }
 
 /// Whether the MTP head drafts with Q8_0 copies of its wide matrices: `--spec-draft-head-type`,
@@ -1073,12 +1088,11 @@ fn hf_options(cfg: &LmConfig) -> crate::hf::OpenOptions {
 
 /// `--dense-fp8` runs on one device per layer, or under tensor parallelism over machines
 /// (`--tp-rank`, #1183), where each rank copies its share of the weights with the whole rows'
-/// scales ([`crate::tp_net::shard::qwen4::copy_piece`]). Not over one machine's GPUs: `--tp`'s
-/// meta device splits weights by its own rules, which would cut the copies' rows from their
-/// per-row scales, and `--tp-per-gpu` (the same shares in one process) is untried with them.
+/// scales ([`crate::tp_net::shard::qwen4::copy_piece`]), or `--tp-per-gpu` (the same shares in
+/// one process, #1467), whose check says for which models. Not on `--tp`'s meta device: it
+/// splits weights by its own rules, which would cut the copies' rows from their per-row scales.
 fn check_dense_fp8(cfg: &LmConfig) -> Result<(), String> {
-    // (A `--tp-per-gpu` rank loads with --tp 1 and its pair: `tp_pair::check` refuses first.)
-    if cfg.dense_fp8 && (cfg.tp > 1 || cfg.tp_pair.is_some()) {
+    if cfg.dense_fp8 && cfg.tp > 1 {
         return Err(
             "--dense-fp8 does not run under tensor parallelism over one machine's GPUs yet \
              (--tp; over machines, --tp-rank, it does)"
@@ -2199,6 +2213,9 @@ pub struct LmConfig {
     pub tp_prefill: TpPrefill,
     /// Set by `--tp-per-gpu` for each of its ranks' loads (not a setting).
     pub tp_pair: Option<tp_pair::TpPairRank>,
+    /// `--tp-head-split` for the two ranks of one process (over machines:
+    /// [`crate::tp_net::TpNetConfig::head_split`]).
+    pub tp_pair_head_split: bool,
     /// GLM-5.3-Flash over several GPUs: every GPU works on every token (attention by heads,
     /// dense and shared FFNs by rows, routed experts expert-parallel, the LM head by rows; one
     /// all-reduce per sublayer; [`crate::model::glm5next::par`]) instead of one pipeline stage
@@ -2679,6 +2696,7 @@ impl LmConfig {
             tp_per_gpu: false,
             tp_prefill: TpPrefill::Rows,
             tp_pair: None,
+            tp_pair_head_split: false,
             glm_parallel_decode: false,
             pair_tp: false,
             glm_exchange_peer: Default::default(),
@@ -2787,6 +2805,10 @@ pub struct LmEngine {
     _tier_plan: Option<host_tier::Reservation>,
     /// [`Engine::set_warming`], shared with the worker.
     warming: Arc<AtomicBool>,
+    /// [`Engine::set_verify_warmup`], shared with the worker, and what [`Engine::verify_warmup`]
+    /// asks for.
+    verify_warming: Arc<AtomicBool>,
+    verify_warmup: Option<super::VerifyWarmup>,
     /// [`Engine::refits_cache`]; [`Engine::refit_after_warmup`], shared with the worker.
     refits_cache: bool,
     refit_go: Arc<AtomicBool>,
@@ -6180,6 +6202,11 @@ impl LmEngine {
         if drop_cache {
             gguf.release_page_cache();
         }
+        // And while the load reads, wherever little memory is left (#1456).
+        let mut cache_watch = drop_cache.then(|| {
+            let files = gguf.file_cache();
+            load_cache::Watch::start(load_cache::mem_free, move || files.release())
+        });
         let mut model = Model::load_converted(&gguf, place, &opts, cfg.fp16)?;
         if let Some(s) = &tp_start {
             s.set_sums(&mut model);
@@ -6261,6 +6288,7 @@ impl LmEngine {
                 model.hp.arch.default_spec_k(),
                 integrated,
                 cfg.spec.kind == crate::spec::SpecKind::Mtp,
+                cfg.tp_pair.as_ref().is_some_and(|p| p.sum.over_host()),
             );
         }
         // A DSpark drafter of DeepSeek-V4.1-Flash drafts a fixed depth below its gate (#1408):
@@ -6305,7 +6333,10 @@ impl LmEngine {
             )?;
         }
         let ngram = if device.is_some() || ngram_gathered {
-            open_ngram_table(&mut model, &gguf, &layout, topo.as_ref(), &cfg.ngram)?
+            let pair = cfg.tp_pair.as_ref().map(|p| &*p.table);
+            tp_pair::one_table(pair, &mut model, |model| {
+                open_ngram_table(model, &gguf, &layout, topo.as_ref(), &cfg.ngram)
+            })?
         } else {
             None
         };
@@ -6441,13 +6472,35 @@ impl LmEngine {
             .mtp_window
             .unwrap_or_else(|| default_mtp_window(model.hp.arch.name(), mtp, integrated));
         // Before the executor reads them.
-        if let Some((m, v)) = default_kept_graphs(model.hp.arch.name(), mtp) {
+        // On a pair DFlash's verify steps too: its depth moves from round to round, and three
+        // shared slots rebuilt the step's graph on both GPUs each time (#1467).
+        let pair_dflash = cfg.tp_pair.is_some() && cfg.spec.kind == crate::spec::SpecKind::Dflash;
+        if let Some((m, v)) = default_kept_graphs(model.hp.arch.name(), mtp || pair_dflash) {
             if cfg.switches.mtp_kept_graphs.is_none() {
                 crate::model::core::set_mtp_kept_graphs(m);
             }
             if cfg.switches.verify_kept_graphs.is_none() {
                 crate::model::core::set_verify_kept_graphs(v);
             }
+        }
+        // `--verify-warmup` (#1467): one sequence's verify graphs before the first request, and its
+        // listed pools padded so that they last. Every rank alike: the shapes must agree.
+        let verify_warm = model.hp.arch.name() == "qwen4exp"
+            && (mtp || cfg.spec.kind == crate::spec::SpecKind::Dflash)
+            && crate::model::core::verify_kept_graphs() > 0
+            // Measured on two GPUs without peer access only.
+            && (cfg.switches.verify_warmup)
+                .unwrap_or(cfg.tp_pair.as_ref().is_some_and(|p| p.sum.over_host()));
+        crate::model::qwen4::set_one_seq_pool_pad(if verify_warm {
+            verify_warmup::POOL_PAD
+        } else {
+            0
+        });
+        // Several sequences' listed pools padded too (`--qsa-pool-pad-steps`), or a full batch's
+        // verify graphs change shape every few steps: 16 users who get 256 tokens each at 1-6 drafts
+        // go through ~100 shapes at 64 pools, 10 at 64 steps (#1467). Masked: the same bits.
+        if verify_warm && cfg.switches.qsa_pool_pad_steps.is_none() {
+            crate::model::qwen4::set_step_pool_steps(verify_warmup::SEVERAL_PAD_STEPS);
         }
         // `--spec-gate-cost-model` not given: the MTP head's cost model, not the gate, decides
         // its drafts at large batches where that is the default (#1374), before anything
@@ -6810,8 +6863,23 @@ impl LmEngine {
                     list: dflash_list.take(),
                     conv: cfg.draft_vocab_conv,
                 };
-                Drafting::new(&cfg.spec, &target, vocab, share, auto_q4, !integrated)
-                    .map_err(LoadError::Device)?
+                // The drafter sits on the first GPU of a pair, beside half of the target (#1467): its
+                // embeddings' VRAM goes to the target (NemoChonk with DFlash 2 on two V100s: 1,576
+                // cached experts there instead of 1,067, decode 5-7% faster).
+                let embd_host = cfg.tp_pair.is_some()
+                    && !integrated
+                    && target.gpu
+                    && model.w("output.weight").is_ok();
+                Drafting::new(
+                    &cfg.spec,
+                    &target,
+                    vocab,
+                    share,
+                    auto_q4,
+                    !integrated,
+                    embd_host,
+                )
+                .map_err(LoadError::Device)?
             }
         };
         // `--spec-gated-depth` and `--spec-gate-queued` are for model drafters (#1377):
@@ -6825,6 +6893,23 @@ impl LmEngine {
         // (the depth policy picks less where verify rows cost).
         if let (false, Some(n)) = (k_given, drafting.block_drafts()) {
             cfg.spec.k = n;
+        }
+        // A rank of `--tp 2` on V100s with a split DFlash drafter: its sequences' blocks stay below the
+        // rows at which each GPU needs an F16 copy of the whole head (#1437).
+        if let Some(n) = rank_max_rows(
+            cfg.tp_pair.is_some()
+                && tp_node::splits_drafter(&cfg)
+                && any_volta(&crate::ggml::devices()),
+            drafting.block_drafts(),
+            &cfg.spec,
+            max_seqs,
+        ) {
+            cfg.spec.max_rows = n;
+            tracing::info!(
+                max_rows = n,
+                "verify steps stay below the rows a V100 runs over an F16 copy of the output \
+                 head, whose room goes to the KV cache (--spec-max-rows N sets it)"
+            );
         }
         // `--spec-gate-cost-model` not given: a qwen4exp target's block drafter's cost model,
         // not the gate, decides its depth at many users on one integrated GPU (#1373).
@@ -7061,6 +7146,53 @@ impl LmEngine {
         } else {
             cfg.compute_headroom
         };
+        // `--tp-per-gpu` (#1131) and `--tp` over a meta device (the head mirrored, #1159): each
+        // GPU holds the whole LM head, which a step of 64+ rows on a V100 runs as cuBLAS over
+        // ggml's F16 copy of it (`vram::head_pool_bytes`, 2.6 GiB for Gemma 4's). A spilled
+        // decode state leaves that room beside the reserve (`--tp-per-gpu`) or beside the
+        // measured compute buffers (`fit_tp_cache`).
+        let head_pool = if cfg.tp_pair.is_some() || cfg.tp > 1 {
+            // A fixed depth (`--deterministic`) drafts at every batch size too.
+            let ungated = cfg.spec.fixed
+                || (crate::spec::adaptive::cost_model_ungated_large(max_seqs, &cfg.spec)
+                    && matches!(drafting, Drafting::Mtp(_) | Drafting::Model(_)));
+            let rows = vram::max_head_rows(
+                max_seqs,
+                spec_k,
+                ungated,
+                cfg.spec.max_batch,
+                depth_policy_max_rows(&cfg.spec, &drafting),
+            )
+            // `--spec-gated-depth`: every sequence may draft that deep past the gate (#1377).
+            .max(gated_depth_rows(&cfg.spec, &drafting, max_seqs, spec_k));
+            let head = ["output.weight", "token_embd.weight"]
+                .into_iter()
+                .find_map(|n| model.w(n).ok());
+            match head {
+                // A meta tensor's shape is each device's: the head is mirrored (`tp::split_of`),
+                // and the meta device's GPUs are what runs it.
+                Some(w) if !w.is_host() => vram::head_pool_bytes(
+                    volta || any_volta(&layout.tp_devices),
+                    // SAFETY: a type query.
+                    unsafe { crate::ggml::ffi::ggml_is_quantized(w.ty()) },
+                    w.elements(),
+                    w.ne()[0] as usize,
+                    rows,
+                ),
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        let pair_head_pool = if cfg.tp_pair.is_some() { head_pool } else { 0 };
+        // The KV pool leaves that room too on a pair that splits its DFlash drafter: at a fixed
+        // depth (`--deterministic`) 4 sequences' blocks reach 64 rows, and the first such step ran
+        // out of memory (#1437).
+        let split_head_pool = if tp_node::splits_drafter(&cfg) {
+            pair_head_pool
+        } else {
+            0
+        };
         // `buffers`: the prompt graphs' compute buffers each stage is charged for, one per kept
         // graph ([`lean_prompt_graphs`]) or the shared ones (`charged`).
         let fit_with = |ring: Option<KvRing>, log: bool, buffers: usize| {
@@ -7080,7 +7212,8 @@ impl LmEngine {
                         chunked,
                     ) + ctx_step_reserve(dev.kind(), buffers, ctx_step())
                         + tower_kv_reserve(mode, dev.kind(), si, early_scratch)
-                        + reserve_on(dev.kind(), cfg.keep_vram_free);
+                        + reserve_on(dev.kind(), cfg.keep_vram_free)
+                        + split_head_pool;
                     let free = layout.free_for_split(si, 0);
                     let room = layout
                         .free_for_split(si, reserve)
@@ -7355,45 +7488,27 @@ impl LmEngine {
                 types,
             )?;
         }
-        // `--tp-per-gpu` (#1131) and `--tp` over a meta device (the head mirrored, #1159): each
-        // GPU holds the whole LM head, which a step of 64+ rows on a V100 runs as cuBLAS over
-        // ggml's F16 copy of it (`vram::head_pool_bytes`, 2.6 GiB for Gemma 4's). A spilled
-        // decode state leaves that room beside the reserve (`--tp-per-gpu`) or beside the
-        // measured compute buffers (`fit_tp_cache`).
-        let head_pool = if cfg.tp_pair.is_some() || tp_fit {
-            // A fixed depth (`--deterministic`) drafts at every batch size too.
-            let ungated = cfg.spec.fixed
-                || (crate::spec::adaptive::cost_model_ungated_large(max_seqs, &cfg.spec)
-                    && matches!(drafting, Drafting::Mtp(_) | Drafting::Model(_)));
-            let rows = vram::max_head_rows(
-                max_seqs,
-                spec_k,
-                ungated,
-                cfg.spec.max_batch,
-                depth_policy_max_rows(&cfg.spec, &drafting),
-            )
-            // `--spec-gated-depth`: every sequence may draft that deep past the gate (#1377).
-            .max(gated_depth_rows(&cfg.spec, &drafting, max_seqs, spec_k));
-            let head = ["output.weight", "token_embd.weight"]
-                .into_iter()
-                .find_map(|n| model.w(n).ok());
-            match head {
-                // A meta tensor's shape is each device's: the head is mirrored (`tp::split_of`),
-                // and the meta device's GPUs are what runs it.
-                Some(w) if !w.is_host() => vram::head_pool_bytes(
-                    volta || any_volta(&layout.tp_devices),
-                    // SAFETY: a type query.
-                    unsafe { crate::ggml::ffi::ggml_is_quantized(w.ty()) },
-                    w.elements(),
-                    w.ne()[0] as usize,
-                    rows,
-                ),
-                _ => 0,
+        // `--tp-per-gpu`: the pools of both ranks the same size, the smaller one (#1475).
+        let mut pair_tier = false;
+        if let Some(p) = &cfg.tp_pair {
+            let host = host_tokens.div_ceil(KV_BLOCK);
+            let mine = tp_pair::pool::Size {
+                device: n_blocks,
+                host,
+            };
+            let (size, agreed) = p.pool.agree(p.rank, mine);
+            pair_tier = agreed.tier;
+            if size != mine {
+                tracing::info!(
+                    rank = p.rank,
+                    kv_tokens = agreed.total * KV_BLOCK,
+                    alone = (n_blocks + host) * KV_BLOCK,
+                    "KV pool: as large as the other GPU's"
+                );
+                n_blocks = size.device;
+                host_tokens = size.host * KV_BLOCK;
             }
-        } else {
-            0
-        };
-        let pair_head_pool = if cfg.tp_pair.is_some() { head_pool } else { 0 };
+        }
         // Per stage: where its decode state goes when it does not fit beside the weights (#1131).
         let kv_spill: Vec<Option<crate::ggml::BufferType>> = layout
             .stages
@@ -7612,10 +7727,12 @@ impl LmEngine {
             Drafting::Mtp(_) if head_on_peer => {}
             Drafting::Mtp(_) => {
                 let wide_head = mtp_head_wide(exec.model());
+                let far = cfg.tp_pair.as_ref().is_some_and(|p| p.sum.over_host());
+                let copies = drafts_on_copies(hp.arch.name(), integrated, far);
                 exec.set_mtp_head_copy(draft_head_copy(
                     cfg.draft_head_type,
                     hp.arch.name(),
-                    integrated,
+                    copies,
                     wide_head,
                 ));
                 let wide_output = exec
@@ -7627,7 +7744,7 @@ impl LmEngine {
                     None => exec.set_mtp_lm_head(mtp_lm_head(
                         cfg.spec.draft_lm_head,
                         hp.arch.name(),
-                        integrated,
+                        copies,
                         wide_output,
                     )),
                 }
@@ -8187,6 +8304,8 @@ impl LmEngine {
             let mut long = long;
             if let Some(tokens) = kv_keep {
                 let plain = hbm_blocks == n_blocks
+                    // Both ranks of a pair lend their tails or neither.
+                    && !pair_tier
                     && exec.kv_slot_blocks() == 0
                     && layout.node.is_none()
                     && (tp_start.is_none() || cfg.tp_pair.is_some())
@@ -8351,15 +8470,19 @@ impl LmEngine {
                 tokens = tokens.min(cfg.pipeline_micro);
             }
             let n_past = cfg.ctx_size.saturating_sub(tokens);
-            let reserved = exec.reserve_prompt_buffers(tokens, n_past).map_err(|e| {
-                LoadError::Device(format!("cannot build a {tokens}-token prompt step: {e}"))
-            })?;
+            // What the KV fit charged each kept graph on a GPU sharing the host's memory
+            // ([`uma_step_graph_bytes`], at 64K depth). Plus the context-long part an
+            // architecture's steps hold (#1410). The buffers take all of it: a smaller step
+            // early in the context can need more than the full one at its end.
+            let charged =
+                shared.then(|| uma_step_graph_bytes(cfg.max_batch_tokens, chunked) + ctx_step());
+            let room = charged.unwrap_or(0);
+            let reserved = exec
+                .reserve_prompt_buffers(tokens, n_past, room)
+                .map_err(|e| {
+                    LoadError::Device(format!("cannot build a {tokens}-token prompt step: {e}"))
+                })?;
             if reserved.iter().any(|&(n, _)| n > 0) {
-                // What the KV fit charged each kept graph on a GPU sharing the host's memory
-                // ([`uma_step_graph_bytes`], at 64K depth), beside what the step took here.
-                // Plus the context-long part an architecture's steps hold (#1410).
-                let charged = shared
-                    .then(|| uma_step_graph_bytes(cfg.max_batch_tokens, chunked) + ctx_step());
                 tracing::info!(
                     tokens,
                     n_past,
@@ -8429,6 +8552,9 @@ impl LmEngine {
                 "kept verify graphs' budget per stage (--verify-kept-mib)"
             );
             exec.set_verify_budget(budget);
+            // One buffer for all of them where two GPUs without peer access run the ranks (#1467).
+            let far = cfg.tp_pair.as_ref().is_some_and(|p| p.sum.over_host());
+            exec.set_verify_shared(cfg.switches.verify_shared_buffer.unwrap_or(far));
         }
         tracing::info!(
             model = %id,
@@ -8548,6 +8674,12 @@ impl LmEngine {
             );
             exec.set_remote(remote);
         }
+        if let Some(tokens) = cfg.kv_lend_dry
+            && kv_lend.is_none()
+        {
+            let keep = crate::residency::kv_vmm::keep_blocks(tokens, KV_BLOCK, n_blocks);
+            kv_lend = kv_vmm::KvLend::dry(&exec, keep, n_blocks);
+        }
         // Tensor parallelism over machines (#619): the ranks above 0 run rank 0's steps from
         // here on; rank 0 connects to them, and every rank keeps the fewest KV blocks.
         let mut tp_buffer_bytes = 0u64;
@@ -8569,6 +8701,9 @@ impl LmEngine {
                     Drafting::Model(d) => Some(d),
                     _ => None,
                 };
+                if cache_watch.take().is_some_and(|w| w.finish() > 0) {
+                    load_cache::gather_free();
+                }
                 return Err(tp_node::follow(
                     exec,
                     start,
@@ -8579,12 +8714,27 @@ impl LmEngine {
                     cfg.gpus,
                 ));
             }
+            let splits = tp_node::PairSplits {
+                drafter: tp_node::splits_drafter(&cfg),
+                head: cfg.tp_pair_head_split,
+            };
             let (blocks, presized, misses) =
-                tp_node::lead(&mut exec, start, n_blocks, kv_lend.as_ref())?;
+                tp_node::lead(&mut exec, start, n_blocks, kv_lend.as_ref(), splits)?;
+            // Every rank has loaded. One that reads the checkpoint over the network from this
+            // machine has filled the page cache here again since the release above (21 GiB with
+            // two DGX Sparks), and with little free memory left the kernel compacts it while
+            // requests run (#1456).
+            if drop_cache {
+                gguf.release_page_cache();
+            }
             peer_router_miss.extend(misses);
             tp_buffer_bytes = presized.map_or(0, |p| p.bytes as u64);
             n_blocks = n_blocks.min(blocks);
             hbm_blocks = hbm_blocks.min(blocks);
+        }
+
+        if cache_watch.take().is_some_and(|w| w.finish() > 0) {
+            load_cache::gather_free();
         }
 
         // #1159: VRAM the fit could not see free (it measured the steps' buffers next to
@@ -8657,6 +8807,26 @@ impl LmEngine {
             },
         );
 
+        // Every rank has its weights (a pair's second one too): nothing pushes the table out now.
+        if let Some(table) = exec.model().ngram_table()
+            && let Some(r) = table.refill(|t| {
+                if let Some(c) = gguf.checkpoint() {
+                    c.release_pages();
+                }
+                gguf.shard_paths().for_each(|p| t.release_others(p));
+            })
+        {
+            let gib = |b: Option<u64>| b.map(|b| b as f64 / (1u64 << 30) as f64);
+            tracing::info!(
+                missing_gib = ?gib(r.missing_before),
+                missing_after_gib = ?gib(r.missing_after),
+                checkpoint_cache_dropped = r.released,
+                too_little_memory = r.skipped,
+                seconds = r.seconds,
+                "n-gram table not locked: its reclaimed pages read again after the load"
+            );
+        }
+
         let (submit, rx) = std::sync::mpsc::channel();
         let arrived = Arc::new(arrivals::Arrivals::default());
         let warming = Arc::new(AtomicBool::new(false));
@@ -8678,20 +8848,51 @@ impl LmEngine {
         // A head with its own cache takes in every step's positions even when nothing is drafted;
         // a block drafter drafts any depth in one pass.
         let block = drafting.block_drafts().is_some();
-        let depth =
-            ((matches!(drafting, Drafting::Mtp(_)) || block) && !cfg.spec.fixed).then(|| {
-                let holds = matches!(&drafting, Drafting::Model(d) if d.holds_take_ins());
-                if block && holds {
-                    crate::spec::depth::DepthModel::block_holding()
-                } else if block {
-                    crate::spec::depth::DepthModel::block()
-                } else {
-                    crate::spec::depth::DepthModel::new(!exec.mtp_shares_kv())
-                        .pad_longest(cfg.spec.pad_longest && cfg.spec.row_cost)
-                        .steady_prices(exec.meta_co_init())
-                        .fast_climb(cfg.spec.fast_climb)
-                }
-            });
+        let make_depth = {
+            let policy = (matches!(drafting, Drafting::Mtp(_)) || block) && !cfg.spec.fixed;
+            let holds = matches!(&drafting, Drafting::Model(d) if d.holds_take_ins());
+            let (take_in, steady) = (!exec.mtp_shares_kv(), exec.meta_co_init());
+            let pad_longest = cfg.spec.pad_longest && cfg.spec.row_cost;
+            let fast_climb = cfg.spec.fast_climb;
+            move || {
+                policy.then(|| {
+                    if block && holds {
+                        crate::spec::depth::DepthModel::block_holding()
+                    } else if block {
+                        crate::spec::depth::DepthModel::block()
+                    } else {
+                        crate::spec::depth::DepthModel::new(take_in)
+                            .pad_longest(pad_longest)
+                            .steady_prices(steady)
+                            .fast_climb(fast_climb)
+                    }
+                })
+            }
+        };
+        let depth = make_depth();
+        let (warm_depths, verify_warmup) = verify_warm
+            .then(|| {
+                let qsa = crate::model::qwen4::params(&hp).and_then(|p| p.qsa.as_ref());
+                verify_warmup::plan(
+                    spec_k.min(cfg.spec.k),
+                    block,
+                    crate::model::core::verify_kept_graphs(),
+                    qsa.map_or((0, 0), |q| (q.top_k, q.kpool)),
+                    cfg.ctx_size,
+                )
+            })
+            .flatten()
+            .map(|(combos, requests)| {
+                let worker = verify_warmup::WarmDepths {
+                    combos,
+                    now: None,
+                    on: false,
+                    fresh: Box::new(make_depth),
+                };
+                (worker, requests)
+            })
+            .unzip();
+        let verify_warming = Arc::new(AtomicBool::new(false));
         // Sequence slots (`--kv-slots`): one per admitted sequence, its blocks in order.
         let slot_blocks = exec.kv_slot_blocks();
         // Prefix caching where the radix tree cannot serve (rings, slots): warm sequences,
@@ -9024,12 +9225,6 @@ impl LmEngine {
             );
             cfg.prompt_first_cell = first_cell;
         }
-        if let Some(tokens) = cfg.kv_lend_dry
-            && kv_lend.is_none()
-        {
-            let keep = crate::residency::kv_vmm::keep_blocks(tokens, KV_BLOCK, n_blocks);
-            kv_lend = kv_vmm::KvLend::dry(&exec, keep, n_blocks);
-        }
         let worker = Worker {
             exec,
             tokenizer: tokenizer.clone(),
@@ -9179,6 +9374,8 @@ impl LmEngine {
             tier_fresh: false,
             warming: warming.clone(),
             warming_seen: false,
+            warm_depths,
+            verify_warming: verify_warming.clone(),
             clock: Default::default(),
             outbox: stream::Outbox::new(tokenizer.clone(), cfg.stream_thread_seqs),
             step_scores: None,
@@ -9242,6 +9439,8 @@ impl LmEngine {
             conv_tier: conv_handle,
             _tier_plan: tier_plan,
             warming,
+            verify_warming,
+            verify_warmup,
             refits_cache,
             refit_go,
         })
@@ -9256,6 +9455,17 @@ impl LmEngine {
             .and_then(|p| p.upgrade())
             .expect("a pair");
         sum.fail_step.store(true, Ordering::Release);
+    }
+
+    /// Rank `rank` of a pair fails its next KV block copy.
+    #[cfg(test)]
+    pub(crate) fn fail_next_copy(&self, rank: usize) {
+        let sum = self
+            .pair
+            .as_ref()
+            .and_then(|p| p.upgrade())
+            .expect("a pair");
+        sum.fail_copy[rank].store(true, Ordering::Release);
     }
 
     /// `--pipeline-mtp-split` (#765): what the decoding groups' rounds measured so far and the
@@ -9655,6 +9865,14 @@ impl Engine for LmEngine {
         self.warming.store(on, Ordering::Release);
     }
 
+    fn verify_warmup(&self) -> Option<super::VerifyWarmup> {
+        self.verify_warmup.clone()
+    }
+
+    fn set_verify_warmup(&self, on: bool) {
+        self.verify_warming.store(on, Ordering::Release);
+    }
+
     fn refits_cache(&self) -> bool {
         self.refits_cache
     }
@@ -9882,6 +10100,10 @@ struct Worker {
     /// ([`Self::warming_changed`]).
     warming: Arc<AtomicBool>,
     warming_seen: bool,
+    /// `--verify-warmup` ([`verify_warmup`]): the depths its requests draft at, and whether they run
+    /// ([`Engine::set_verify_warmup`]).
+    warm_depths: Option<verify_warmup::WarmDepths>,
+    verify_warming: Arc<AtomicBool>,
     /// `--kv-vmm-keep` (#814): the KV pools' tail, lent to the expert cache while no sequence
     /// needs it ([`kv_vmm::KvLend`]).
     kv_lend: Option<kv_vmm::KvLend>,
@@ -10249,6 +10471,7 @@ impl Worker {
                 }
             }
             self.warming_changed();
+            self.verify_warming_changed();
             // `on-demand`: room for the decoding sequences' next step, victims preempted.
             if self.on_demand()
                 && let Err(e) = self.make_room(&mut decoding, &mut prefilling, &mut waiting)
@@ -12013,6 +12236,46 @@ impl Worker {
         }
     }
 
+    /// Drafts at every depth in turn while `--verify-warmup`'s requests run; over, the depth policy
+    /// starts as it was built (its steps were first runs, slower than any later one).
+    fn verify_warming_changed(&mut self) {
+        let on = self.verify_warming.load(Ordering::Acquire);
+        let Some(w) = self.warm_depths.as_mut().filter(|w| w.on != on) else {
+            return;
+        };
+        w.on = on;
+        w.now = None;
+        if !on {
+            self.depth = (w.fresh)();
+            if let Some(p) = &mut self.seq_prior {
+                *p = Default::default();
+            }
+        }
+    }
+
+    /// The (depth, drafts) the next step of `batch` drafting sequences takes for `--verify-warmup`:
+    /// one sequence's, while its requests run and the depth policy would choose.
+    fn warm_pair(&mut self, batch: usize) -> Option<(usize, usize)> {
+        let policy = self.depth.is_some();
+        let w = self.warm_depths.as_mut()?;
+        w.now = None;
+        if !w.on || batch != 1 || !policy {
+            return None;
+        }
+        let (pair, again) = w.combos.next();
+        w.now = Some(pair);
+        if again {
+            let (graphs, bytes, free) = self.exec.verify_kept_memory(0);
+            tracing::info!(
+                kept_verify_graphs = graphs,
+                buffers_mib = bytes >> 20,
+                free_vram_mib = free >> 20,
+                "--verify-warmup: every depth ran at this context length"
+            );
+        }
+        Some(pair)
+    }
+
     /// Tells the expert cache when the startup warmup begins or is over
     /// ([`Engine::set_warming`]): it does not learn from the warmup's prompts where a saved
     /// routing heat file filled its slots (the bounded host tier). Over: the last warmup
@@ -12102,7 +12365,9 @@ impl Worker {
     /// those chats there too, off the kept blocks, as far as the tail's free blocks and the
     /// host `budget` go. A long chat fills the kept blocks before it reaches the tail; left
     /// there, the next short request evicted all of it for a few blocks, and the chat's next turn
-    /// read everything again (#1451). Resuming it maps the tail either way. Not under the
+    /// read everything again (#1451). Under `--tp 2` every rank copies the blocks (#1472); when one
+    /// cannot, the chat stays where it is on all of them, and the copies made are on free blocks
+    /// that the shrink after this takes back. Resuming it maps the tail either way. Not under the
     /// bounded host tier, which maps the tail rather than evict.
     fn kv_move_to_tail(&mut self, keep: u32, budget: usize) {
         let (Some(radix), Some(lend)) = (&mut self.radix, &self.kv_lend) else {
@@ -12826,6 +13091,10 @@ impl Worker {
                     d.propose(&seq.history, cap, &mut seq.draft.tokens);
                 }
                 seq.draft.tokens.truncate(cap);
+                // `--verify-warmup`: a head's early stop, as its graph differs.
+                if let Some((_, drafts)) = self.warm_depths.as_ref().and_then(|w| w.now) {
+                    seq.draft.tokens.truncate(drafts);
+                }
                 seq.active.cut_at_trigger(&mut seq.draft.tokens);
                 seq.active.cut_at_budget(&mut seq.draft.tokens);
                 let mut n = seq.draft.tokens.len();
@@ -13809,7 +14078,12 @@ impl Worker {
             // The depth policy's choice for every sequence that drafts now (one verify shape).
             // Decoding groups in flight over two machines (#560): no drafts ([`groups_drafts`]).
             let piped_remote = self.exec.has_remote() && self.exec.pipe_in_flight() > 0;
+            let warm = self.warm_pair(draft_batch);
             let chosen = self.depth.as_mut().map(|d| {
+                // `--verify-warmup`'s depth, every draft made whatever its chance.
+                if let Some((depth, _)) = warm {
+                    return (depth, 0.0, 0.0, None);
+                }
                 // One sequence's whole cycle at the depth chosen last ([`DepthModel::tick`]).
                 d.tick(Instant::now());
                 if crate::spec::adaptive::cost_model_gated(draft_batch, &self.spec_config)
@@ -14390,6 +14664,23 @@ struct StepPlan {
 /// depth or the longest draft if deeper. With `pad_longest` (`--spec-pad-longest`) the step
 /// pads only to its longest draft: fewer rows of attention, DeltaNet, dense and LM-head work
 /// when every draft stopped early, at the price of a verify graph per row count.
+/// The `--spec-max-rows` of a `--tp` rank on V100s (`volta_rank`) that was given none, with a
+/// block drafter of `block` drafts under the depth policy: one below the rows from which ggml
+/// runs the head as cuBLAS over an F16 copy ([`vram::head_pool_bytes`]), where `max_seqs`
+/// sequences' blocks reach them. The room for that copy (2.5 GiB for Muse Glimmer's head) was
+/// kept free on both GPUs, and put its sliding-window rings in host memory: an 8K-class prompt
+/// ran at 726 tok/s against 1,435 on the layer split, over 4 sequences.
+fn rank_max_rows(
+    volta_rank: bool,
+    block: Option<usize>,
+    spec: &crate::spec::SpecConfig,
+    max_seqs: usize,
+) -> Option<usize> {
+    let rows = max_seqs * (1 + spec.k.min(block?));
+    (volta_rank && !spec.fixed && !spec.max_rows_given && rows >= vram::CUBLAS_MIN_ROWS)
+        .then_some(vram::CUBLAS_MIN_ROWS - 1)
+}
+
 /// `--spec-max-rows` where it holds: the depth policy's (an MTP head or block drafter without a
 /// fixed depth, as `depth` in the loader), 0 (no cap) otherwise.
 fn depth_policy_max_rows(spec: &crate::spec::SpecConfig, drafting: &Drafting) -> usize {
