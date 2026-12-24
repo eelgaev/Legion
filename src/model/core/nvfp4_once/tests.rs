@@ -40,10 +40,11 @@ fn fits_shape_takes_the_mmvq_verify_steps() {
 
 #[test]
 fn compute_capability_12_takes_the_ops() {
-    // The GB10 and the RTX 50 (#1200); nothing else, and no GPU.
+    // The GB10 and the RTX 50 (#1200), Ada on request (#1467); nothing else, and no GPU.
     assert!(gpu_takes(Some((12, 1))));
     assert!(gpu_takes(Some((12, 0))));
-    for cc in [(7, 0), (8, 9), (9, 0), (10, 0), (11, 0)] {
+    assert!(gpu_takes(Some((8, 9))) && !by_default(Some((8, 9))));
+    for cc in [(7, 0), (8, 0), (8, 6), (9, 0), (10, 0), (11, 0)] {
         assert!(!gpu_takes(Some(cc)), "{cc:?}");
     }
     assert!(!gpu_takes(None));

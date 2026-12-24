@@ -150,8 +150,15 @@ pub fn set_gpu(cc: Option<(i32, i32)>) {
     GPU.store(gpu_takes(cc), Ordering::Relaxed);
 }
 
-/// Whether compute capability `cc` (major, minor) takes the ops ([`set_gpu`]).
+/// Whether compute capability `cc` (major, minor) takes the ops ([`set_gpu`]): 12.x, and Ada
+/// (8.9: RTX 40, L40S), where only the flags turn them on ([`by_default`]) and the steps of 2-8
+/// tokens run the warp kernels: no TMA unit for a [`Ring`], no early launches (#1467).
 pub fn gpu_takes(cc: Option<(i32, i32)>) -> bool {
+    by_default(cc) || cc == Some((8, 9))
+}
+
+/// Whether one-token steps take the ops there without `--nvfp4-mv1` ([`one_by_default`]).
+fn by_default(cc: Option<(i32, i32)>) -> bool {
     cc.is_some_and(|(major, _)| major == 12)
 }
 
@@ -186,7 +193,11 @@ fn gpu_ok(w: Tensor<'_>) -> bool {
 fn takes(w: Tensor<'_>, x: Tensor<'_>, ids: Tensor<'_>) -> bool {
     let many = ON.load(Ordering::Relaxed) && fits_shape(w, x, ids);
     let one = match ONE.load(Ordering::Relaxed) {
-        0 => one_by_default(w.ne()[0]),
+        0 => {
+            one_by_default(w.ne()[0])
+                && w.cuda_device()
+                    .is_none_or(|d| by_default(crate::hw::per_device::cc(d)))
+        }
         mode => mode == 1,
     } && fits_one(w, x, ids);
     (many || one) && gpu_ok(w)
@@ -1120,7 +1131,7 @@ unsafe fn cuda_nvfp4_once(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result
     let mut family = family(o.glu, o.n_tok);
     // A ring kernel where its shape and the weights' layout fit, else the warp kernels.
     let ring = match family {
-        Family::Ring(r) => ring_fit(r, &o),
+        Family::Ring(r) if launch::tma() => ring_fit(r, &o),
         _ => None,
     };
     if matches!(family, Family::Ring(_)) && ring.is_none() {
@@ -1333,6 +1344,11 @@ mod launch {
             slot.store(cc, Ordering::Relaxed);
         }
         (cc > 0).then_some(cc)
+    }
+
+    /// Whether the current device runs the [`super::Ring`] kernels.
+    pub(super) fn tma() -> bool {
+        compute_capability().is_some_and(|cc| cc >= 90)
     }
 
     /// CTAs of `threads` threads of kernel `kernel` the current device holds at once (one wave),

@@ -915,7 +915,8 @@ pub(super) struct ModelArgs {
     /// With --tp-mtp-chain, a decode draft round's rows from the verify step too (#1176).
     #[arg(long)]
     pub tp_mtp_local_rows: bool,
-    /// With --tp-rank on two machines, on rank 0, Qwen3.8-Flash-Next (qwen4exp), Gemma 4 or
+    /// With --tp-rank on two machines, on rank 0, or with --tp 2 on two GPUs that run as ranks,
+    /// Qwen3.8-Flash-Next (qwen4exp), Gemma 4 or
     /// GLM-5.3-Flash with a plain output head (the NVFP4 checkpoints' BF16 heads; Gemma's is
     /// tied to the embeddings, 2.8 GB on the 31B): a decode or verify step whose rows are
     /// all greedy picks computes its output head as two shares of the vocabulary, one on each
@@ -2793,6 +2794,7 @@ pub async fn run(
                 glm_parallel_decode: e.model.glm_parallel_decode,
                 tp_per_gpu: e.model.tp_per_gpu,
                 tp_pair: None,
+                tp_pair_head_split: e.model.tp_head_split,
                 pair_tp: e.model.pair_tp,
                 glm_exchange_peer: e.model.glm_exchange_peer,
                 glm_prompt_step: e.model.glm_prompt_step,

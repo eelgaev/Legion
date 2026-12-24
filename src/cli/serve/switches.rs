@@ -1216,7 +1216,8 @@ pub(in crate::cli) struct SwitchArgs {
     #[arg(long, help_heading = HEADING)]
     no_expert_grouped: bool,
     /// NVFP4 expert FFNs of 2-8 tokens (MTP verify steps) on compute capability 12.x (GB10;
-    /// RTX 50, whose bits want a `legion nvfp4-once-bench` run first; no effect elsewhere):
+    /// RTX 50, whose bits want a `legion nvfp4-once-bench` run first) and 8.9 (RTX 40, L40S:
+    /// kernels without the TMA unit, not measured yet); no effect elsewhere:
     /// run Legion's ops that read each routed expert's weights once per step for all its tokens
     /// instead of ggml's MMVQ (once per token): gate and up with their per-expert scales and
     /// the SwiGLU in one op, then the down matmul. MMVQ's bits, with the scales too. The
@@ -1237,7 +1238,8 @@ pub(in crate::cli) struct SwitchArgs {
     #[arg(long, help_heading = HEADING)]
     nvfp4_once_down: bool,
     /// NVFP4 expert FFNs of one token (decode steps) on compute capability 12.x (GB10; RTX 50,
-    /// whose bits want a `legion nvfp4-once-bench --toks 1` run first; no effect elsewhere):
+    /// whose bits want a `legion nvfp4-once-bench --toks 1` run first) and, only with this flag,
+    /// 8.9 (RTX 40, L40S: not measured yet); no effect elsewhere:
     /// Legion's one-token kernels instead of ggml's MMVQ, for every expert row of up to 4032
     /// values: gate and up with their per-expert scales and the SwiGLU in one op, then the down
     /// matmul, a warp (half a warp on rows of at most 512 values) per expert's rows with all of

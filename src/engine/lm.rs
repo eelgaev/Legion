@@ -2190,6 +2190,9 @@ pub struct LmConfig {
     pub tp_per_gpu: bool,
     /// Set by `--tp-per-gpu` for each of its ranks' loads (not a setting).
     pub tp_pair: Option<tp_pair::TpPairRank>,
+    /// `--tp-head-split` for the two ranks of one process (over machines:
+    /// [`crate::tp_net::TpNetConfig::head_split`]).
+    pub tp_pair_head_split: bool,
     /// GLM-5.3-Flash over several GPUs: every GPU works on every token (attention by heads,
     /// dense and shared FFNs by rows, routed experts expert-parallel, the LM head by rows; one
     /// all-reduce per sublayer; [`crate::model::glm5next::par`]) instead of one pipeline stage
@@ -2668,6 +2671,7 @@ impl LmConfig {
             tp_net: None,
             tp_per_gpu: false,
             tp_pair: None,
+            tp_pair_head_split: false,
             glm_parallel_decode: false,
             pair_tp: false,
             glm_exchange_peer: Default::default(),
@@ -8536,7 +8540,8 @@ impl LmEngine {
                     cfg.gpus,
                 ));
             }
-            let (blocks, presized, misses) = tp_node::lead(&mut exec, start, n_blocks)?;
+            let (blocks, presized, misses) =
+                tp_node::lead(&mut exec, start, n_blocks, cfg.tp_pair_head_split)?;
             peer_router_miss.extend(misses);
             tp_buffer_bytes = presized.map_or(0, |p| p.bytes as u64);
             n_blocks = n_blocks.min(blocks);

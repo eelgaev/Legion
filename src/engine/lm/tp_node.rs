@@ -488,11 +488,13 @@ pub(super) fn check_exec(exec: &Executor, host_tier: bool) -> Result<(), LoadErr
 /// Rank 0: connects to the other ranks once they have loaded and makes `exec` lead them.
 /// Returns the KV blocks every rank keeps (the fewest of any) and the pinned exchange buffers
 /// made at load ([`tp_net::presize_buffers`]), and each other rank's router miss as its hello
-/// said ([`Reply::Hello`], by rank; #1183).
+/// said ([`Reply::Hello`], by rank; #1183). `pair_head_split`: `--tp-head-split` for the ranks of
+/// one process.
 pub(super) fn lead(
     exec: &mut Executor,
     start: Start,
     n_blocks: usize,
+    pair_head_split: bool,
 ) -> Result<RankHellos, LoadError> {
     let n_layer = exec.model().hp.n_layer;
     // Every rank's rings must hold rank 0's whole-image steps (#1217).
@@ -570,6 +572,10 @@ pub(super) fn lead(
                 &mut blocks,
             )?;
             exec.set_tp_lead(TpLead::pair(link, sum, rank1));
+            if pair_head_split {
+                let on = exec.set_tp_head_split(true);
+                tracing::info!(on, "--tp-head-split: half the vocabulary on each GPU");
+            }
             2
         }
     };
