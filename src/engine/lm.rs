@@ -7353,6 +7353,27 @@ impl LmEngine {
                 types,
             )?;
         }
+        // `--tp-per-gpu`: the pools of both ranks the same size, the smaller one (#1475).
+        let mut pair_tier = false;
+        if let Some(p) = &cfg.tp_pair {
+            let host = host_tokens.div_ceil(KV_BLOCK);
+            let mine = tp_pair::pool::Size {
+                device: n_blocks,
+                host,
+            };
+            let (size, agreed) = p.pool.agree(p.rank, mine);
+            pair_tier = agreed.tier;
+            if size != mine {
+                tracing::info!(
+                    rank = p.rank,
+                    kv_tokens = agreed.total * KV_BLOCK,
+                    alone = (n_blocks + host) * KV_BLOCK,
+                    "KV pool: as large as the other GPU's"
+                );
+                n_blocks = size.device;
+                host_tokens = size.host * KV_BLOCK;
+            }
+        }
         // `--tp-per-gpu` (#1131) and `--tp` over a meta device (the head mirrored, #1159): each
         // GPU holds the whole LM head, which a step of 64+ rows on a V100 runs as cuBLAS over
         // ggml's F16 copy of it (`vram::head_pool_bytes`, 2.6 GiB for Gemma 4's). A spilled
@@ -8185,6 +8206,8 @@ impl LmEngine {
             let mut long = long;
             if let Some(tokens) = kv_keep {
                 let plain = hbm_blocks == n_blocks
+                    // Both ranks of a pair lend their tails or neither.
+                    && !pair_tier
                     && exec.kv_slot_blocks() == 0
                     && layout.node.is_none()
                     && (tp_start.is_none() || cfg.tp_pair.is_some())
