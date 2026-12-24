@@ -99,7 +99,7 @@ pub(super) fn mtp_bf16_experts(tensors: &[TensorInfo], n_layer: usize) -> Vec<St
 }
 
 /// The layer index of a tensor name (`blk.<il>.`), if it belongs to a layer.
-fn layer_of(name: &str) -> Option<usize> {
+pub(super) fn layer_of(name: &str) -> Option<usize> {
     name.strip_prefix("blk.")?.split('.').next()?.parse().ok()
 }
 
@@ -220,9 +220,9 @@ impl Layout {
                         .filter(|d| d.kind() == DeviceKind::IntegratedGpu)
                         .collect();
                 }
-                // A rank of `--tp-per-gpu`: its own GPU of the pair.
+                // A rank of `--tp-per-gpu`: its own GPU of the pair, or of each pair.
                 if let Some(p) = &cfg.tp_pair {
-                    gpus.drain(..p.cuda.min(gpus.len()));
+                    gpus = p.gpus().filter_map(|i| gpus.get(i).copied()).collect();
                 }
                 let want = cfg.gpus.max(n_stages);
                 if gpus.len() < want {
@@ -407,6 +407,10 @@ impl Layout {
                 .into_iter()
                 .map(|c| c + span.start)
                 .collect()
+        };
+        let cuts = match &cfg.tp_pair {
+            Some(p) => p.same_cuts(cuts),
+            None => cuts,
         };
         let ranges = ranges_in(span, &cuts).map_err(LoadError::Device)?;
         if ranges.len() != n_stages {
@@ -605,6 +609,23 @@ impl Layout {
             .iter()
             .position(|(_, r)| r.contains(&il))
             .unwrap_or(self.stages.len() - 1)
+    }
+
+    /// Of `weights` (name and CUDA device, `None` in host memory), the first of a layer that is not on
+    /// the GPU of the layer's stage, `cuda` by stage: a rank over two GPU pairs (`--tp 2 --gpus 4`)
+    /// would read it from a GPU the other rank or the other half of the layers is on.
+    pub fn misplaced(
+        &self,
+        weights: impl Iterator<Item = (String, Option<usize>)>,
+        cuda: &[usize],
+    ) -> Option<String> {
+        weights
+            .filter_map(|(name, on)| {
+                let want = cuda[self.stage_of(layer_of(&name)?)];
+                Some((name, on?, want))
+            })
+            .find(|(_, on, want)| on != want)
+            .map(|(name, on, want)| format!("{name} is on CUDA{on}, its layer runs on CUDA{want}"))
     }
 
     fn device_buft(&self, stage: usize) -> BufferType {

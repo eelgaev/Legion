@@ -121,13 +121,13 @@ impl Model {
         self.pair_shares = min_tokens;
     }
 
-    /// The ranks' shares when a step of `n` tokens is shared out by tokens; the same answer on
-    /// every rank, as it depends on `n` alone.
-    pub(crate) fn shares(&self, n: i64) -> Option<Shares<'_>> {
-        if let Some((sum, rank)) = &self.tp_pair {
+    /// The ranks' shares in layer `il` when a step of `n` tokens is shared out by tokens; the same
+    /// answer on every rank, as it depends on `il` and `n` alone.
+    pub(crate) fn shares(&self, il: usize, n: i64) -> Option<Shares<'_>> {
+        if let Some((sum, rank)) = self.pair_sum_at(il) {
             let min = self.pair_shares.max(2) as i64;
             return (self.pair_shares > 0 && n >= min).then_some(Shares {
-                rank: *rank,
+                rank,
                 ranks: 2,
                 via: Via::Pair(sum),
             });
@@ -140,16 +140,18 @@ impl Model {
         })
     }
 
-    /// [`Self::tp_sum_layer`], or with `s` the sum of this rank's share of `x`'s columns only.
+    /// [`Self::tp_sum_layer`] of layer `il`, or with `s` the sum of this rank's share of `x`'s
+    /// columns only.
     pub(crate) fn tp_sum_shares<'a>(
         &self,
         ctx: &'a Context,
+        il: usize,
         x: Tensor<'a>,
         s: Option<Shares<'_>>,
     ) -> Tensor<'a> {
         match s {
             Some(s) => s.reduce_scatter(ctx, x),
-            None => self.tp_sum_layer(ctx, x),
+            None => self.tp_sum_layer(ctx, il, x),
         }
     }
 }

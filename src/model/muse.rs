@@ -336,7 +336,7 @@ impl Model {
                 }
                 continue;
             }
-            let o = self.tp_sum_layer(ctx, o);
+            let o = self.tp_sum_layer(ctx, il, o);
             let ffn_norm = self.lw(il, "ffn_norm.weight")?;
             let (ffn_inp, h) = {
                 let next = Some((ffn_norm, format!("blk.{il}.ffn_gate.weight")));
@@ -347,7 +347,7 @@ impl Model {
             let h = h.unwrap_or_else(|| self.norm_mul(pass, ffn_inp, ffn_norm));
             tap.tap("ffn_norm", il, h);
             let ffn = self.muse_ffn(ctx, il, h, (ffn_inp, ffn_norm))?;
-            let ffn = self.tp_sum_layer(ctx, ffn);
+            let ffn = self.tp_sum_layer(ctx, il, ffn);
             tap.tap("ffn_out", il, ffn);
             // What reads this layer's output: the next layer's norm, or the final one.
             let next = if il + 1 < end {

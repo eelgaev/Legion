@@ -556,6 +556,8 @@ pub struct Model {
     /// Tensor parallelism over the two GPUs of an NVLink pair in one process (`--tp-per-gpu`):
     /// the pair's all-reduce and this model's rank in it (see [`Self::set_tp_pair`]).
     tp_pair: Option<(std::sync::Arc<pair::sum::PairSum>, usize)>,
+    /// The first layer of each GPU pair's part of the layers ([`Self::set_tp_pair_layers`]).
+    tp_pair_layers: Vec<usize>,
     /// The fewest tokens of a step the pair shares out by tokens ([`Self::set_pair_shares`]).
     pair_shares: usize,
     /// Expert parallelism of the routed experts under tensor parallelism (`--tp-moe-ep`,
@@ -1959,6 +1961,7 @@ impl Model {
             slot_stage: (0, 0, 0),
             tp_comm: None,
             tp_pair: None,
+            tp_pair_layers: Vec::new(),
             pair_shares: 0,
             tp_ep: None,
             whole: None,
@@ -2021,6 +2024,7 @@ impl Model {
             slot_stage: (0, 0, 0),
             tp_comm: None,
             tp_pair: None,
+            tp_pair_layers: Vec::new(),
             pair_shares: 0,
             tp_ep: None,
             whole: None,
@@ -2095,6 +2099,28 @@ impl Model {
     /// ([`crate::tp_net::shard::view`]). `None` (the default): no sums.
     pub fn set_tp_pair(&mut self, pair: Option<(std::sync::Arc<pair::sum::PairSum>, usize)>) {
         self.tp_pair = pair;
+    }
+
+    /// With several GPU pairs, half of every layer on each GPU of its pair (`--tp 2 --gpus 4`): the
+    /// first layer of each pair's part, ascending. The MTP head's layer is the last pair's.
+    pub fn set_tp_pair_layers(&mut self, first: Vec<usize>) {
+        self.tp_pair_layers = first;
+    }
+
+    /// Says to tests that this model's rank of a GPU pair runs a `what` until the answer is dropped.
+    #[cfg(test)]
+    pub(crate) fn pair_at(&self, what: &'static str) -> Option<pair::sum::watch::At> {
+        let (sum, rank) = self.tp_pair.as_ref()?;
+        Some(pair::sum::watch::At::new(sum.clone(), *rank, what))
+    }
+
+    /// The sum of the GPU pair that has layer `il`, and this model's rank in it.
+    pub(crate) fn pair_sum_at(&self, il: usize) -> Option<(&pair::sum::PairSum, usize)> {
+        let (sum, rank) = self.tp_pair.as_ref()?;
+        let i = (self.tp_pair_layers.iter())
+            .rposition(|&first| first <= il)
+            .unwrap_or(0);
+        Some((sum.pair(i), *rank))
     }
 
     /// Runs the routed experts as rank `rank` of `ranks` holding whole experts, its share of
@@ -2195,20 +2221,35 @@ impl Model {
         self.tp_pair.is_some() || self.tp_comm.is_some()
     }
 
-    /// [`Self::tp_sum`] of a layer's activations, which a pair may send as BF16
+    /// [`Self::tp_sum_at`] of layer `il`'s activations, which a pair may send as BF16
     /// ([`pair::sum::all_reduce_layer`]).
-    pub(crate) fn tp_sum_layer<'a>(&self, ctx: &'a Context, x: Tensor<'a>) -> Tensor<'a> {
-        match &self.tp_pair {
-            Some((sum, rank)) => pair::sum::all_reduce_layer(ctx, sum, *rank, x),
-            None => self.tp_sum(ctx, x),
+    pub(crate) fn tp_sum_layer<'a>(
+        &self,
+        ctx: &'a Context,
+        il: usize,
+        x: Tensor<'a>,
+    ) -> Tensor<'a> {
+        match self.pair_sum_at(il) {
+            Some((sum, rank)) => pair::sum::all_reduce_layer(ctx, sum, rank, x),
+            None => self.tp_sum_at(ctx, il, x),
         }
     }
 
     /// `x` summed over the tensor-parallel ranks ([`Self::set_tp_comm`],
-    /// [`Self::set_tp_pair`]); `x` itself without.
+    /// [`Self::set_tp_pair`]); `x` itself without. Not over several GPU pairs, where the layer
+    /// says which one sums ([`Self::tp_sum_at`]).
     pub(crate) fn tp_sum<'a>(&self, ctx: &'a Context, x: Tensor<'a>) -> Tensor<'a> {
-        if let Some((sum, rank)) = &self.tp_pair {
-            return pair::sum::all_reduce(ctx, sum, *rank, x);
+        assert!(
+            self.tp_pair.as_ref().is_none_or(|(s, _)| s.pairs() == 1),
+            "a sum over several GPU pairs without its layer"
+        );
+        self.tp_sum_at(ctx, 0, x)
+    }
+
+    /// [`Self::tp_sum`] of layer `il`'s output.
+    pub(crate) fn tp_sum_at<'a>(&self, ctx: &'a Context, il: usize, x: Tensor<'a>) -> Tensor<'a> {
+        if let Some((sum, rank)) = self.pair_sum_at(il) {
+            return pair::sum::all_reduce(ctx, sum, rank, x);
         }
         match self.tp_comm {
             Some(c) => crate::tp_net::all_reduce(ctx, c, x),

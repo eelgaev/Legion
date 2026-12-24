@@ -141,11 +141,15 @@ pub enum Request {
     /// the drafter (`--tp-draft-split`) takes in. `draft_dev`: rank 0 leaves a decode or verify
     /// step's captured rows on the device for its share of the DFlash drafter
     /// (`--tp-draft-split`, #1133): this rank does the same where its share reads them there,
-    /// and the draft round after the step takes them in from there.
+    /// and the draft round after the step takes them in from there. `riders`: with several GPUs a
+    /// rank (`--tp 2 --gpus 4`), the sequences beside a long prompt run as a micro-chunk of their own
+    /// ([`crate::model::core::Executor::set_pipeline_riders`]); not sent over the network, where a rank
+    /// has one GPU.
     TpStep {
         groups: Vec<WireGroup>,
         micro: u32,
         taper: u32,
+        riders: bool,
         gather_budget: u64,
         head: u32,
         rows_dev: u64,
@@ -682,6 +686,7 @@ impl Request {
                 groups,
                 micro,
                 taper,
+                riders: _,
                 gather_budget,
                 head: share,
                 rows_dev,
@@ -883,6 +888,7 @@ impl Request {
                 groups: get_groups(&mut r)?,
                 micro: r.u32()?,
                 taper: r.u32()?,
+                riders: false,
                 gather_budget: r.u64()?,
                 head: r.u32()?,
                 rows_dev: r.u64()?,

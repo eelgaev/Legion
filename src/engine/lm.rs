@@ -4012,8 +4012,7 @@ fn tier_owner(cfg: &LmConfig) -> host_tier::Owner {
 /// node's memory as the first of them read it ([`host_tier::serve_node`]).
 fn pair_ranks_on(pair: Option<&tp_pair::TpPairRank>, node: u32) -> u64 {
     let Some(p) = pair else { return 1 };
-    let other = (p.cuda - p.rank) + (1 - p.rank);
-    1 + u64::from(tier_node(other) == Some(node))
+    1 + u64::from(p.other_gpus().any(|gpu| tier_node(gpu) == Some(node)))
 }
 
 /// The NUMA node a KV host tier of CUDA device `device` would use, if the driver can map one.
@@ -4969,11 +4968,13 @@ fn build_expert_cache(
     #[cfg(feature = "cuda")]
     if gpu {
         use crate::model::core::expert_mv::{self, peer};
-        let nodes = stage_numa_nodes(layout.stages.len());
+        let nodes = stage_numa_nodes(&stage_cuda);
         let paired = hp.arch.peer_decode_pairs();
         // Expert parallelism: each GPU reads its own experts' misses from its own node, no
         // peer fetch.
-        let on = if ep_cuda.is_some() {
+        // Nor for a rank over two GPU pairs, whose neighbours run the other rank.
+        let two_pairs = (exec.model().pair_sum_at(0)).is_some_and(|(s, _)| s.pairs() > 1);
+        let on = if ep_cuda.is_some() || two_pairs {
             peer::set_auto(false);
             false
         } else {
@@ -5177,11 +5178,18 @@ impl Refit {
     }
 }
 
-/// Each stage GPU's host NUMA node (`None` when unknown).
+/// By CUDA device, the host NUMA node of the stages' GPUs `stage_cuda` (`None` when unknown, and for
+/// a GPU that is no stage's: another rank of a pair may run there).
 #[cfg(feature = "cuda")]
-fn stage_numa_nodes(n_stages: usize) -> Vec<Option<u32>> {
-    (0..n_stages)
-        .map(|d| crate::residency::cuda::caps(d).and_then(|c| u32::try_from(c.host_numa_id).ok()))
+fn stage_numa_nodes(stage_cuda: &[usize]) -> Vec<Option<u32>> {
+    let n = stage_cuda.iter().max().map_or(0, |&d| d + 1);
+    (0..n)
+        .map(|d| {
+            let caps = stage_cuda
+                .contains(&d)
+                .then(|| crate::residency::cuda::caps(d))??;
+            u32::try_from(caps.host_numa_id).ok()
+        })
         .collect()
 }
 
@@ -6119,9 +6127,12 @@ impl LmEngine {
             if cfg.tp_pair.is_some() {
                 cfg.long_prompts.pair_min_tokens();
             }
-        } else if cfg.tp_pair.is_some() && layout.mode == ExpertMode::Cache {
-            // A rank has one stage, so no pipeline micro-chunk bounds its steps (#1443): a 32K
-            // prompt's one step of Qwen4-35B-A3B took 9 GiB and spilled out of a 16 GB V100.
+        } else if cfg.tp_pair.is_some()
+            && layout.mode == ExpertMode::Cache
+            && layout.stages.len() == 1
+        {
+            // A rank with one stage has no pipeline micro-chunk to bound its steps (over two GPU
+            // pairs it has, #1438), so they are capped (#1443): a 32K prompt's one step of Qwen4-35B-A3B took 9 GiB and spilled out of a 16 GB V100.
             cfg.long_prompts.cap_lent_steps(PAIR_LENT_STEP);
         }
         // Routed experts on ggml-cuda's `mul_mat_id` (types the fused op does not take, such as
@@ -6391,7 +6402,8 @@ impl LmEngine {
         });
         let mut model = Model::load_converted(&gguf, place, &opts, cfg.fp16)?;
         if let Some(s) = &tp_start {
-            s.set_sums(&mut model);
+            let first = layout.stages.iter().map(|(_, r)| r.start).collect();
+            s.set_sums(&mut model, first);
         }
         if cfg.tp_pair.is_some() && cfg.tp_prefill == TpPrefill::Tokens {
             model.set_pair_shares(crate::model::core::shares::PAIR_MIN_TOKENS);
@@ -8654,6 +8666,15 @@ impl LmEngine {
             }
             exec.set_pair_tp(true);
         }
+        if cfg.tp_pair.as_ref().is_some_and(|p| p.sum.pairs() > 1) {
+            let m = exec.model();
+            let on = (m.weights().tensors())
+                .chain(m.mtp_weights().into_iter().flat_map(|w| w.tensors()))
+                .map(|t| (t.name(), t.cuda_device()));
+            if let Some(e) = layout.misplaced(on, &stage_cuda(&layout)) {
+                return Err(LoadError::Device(format!("--tp 2 --gpus 4: {e}")));
+            }
+        }
         // Before the buffers below: one per kept prompt graph (#1183).
         exec.set_prompt_graphs(prompt_graphs);
         // An integrated GPU's kept prompt graphs' compute buffers, allocated now at the size
@@ -8901,7 +8922,12 @@ impl LmEngine {
             }
             // `--tp-per-gpu`'s ranks keep host tiers of their own (#1131): each reads its own
             // blocks past the device's in its steps, as one GPU alone does.
-            tp_node::check_exec(&exec, cfg.tp_pair.is_none() && n_blocks > hbm_blocks)?;
+            let stages = cfg.tp_pair.as_ref().map_or(1, |p| p.sum.pairs());
+            tp_node::check_exec(
+                &exec,
+                stages,
+                cfg.tp_pair.is_none() && n_blocks > hbm_blocks,
+            )?;
             if start.rank() > 0 {
                 // `--tp-draft-split`: its share of the drafter runs rank 0's draft rounds.
                 let drafter = match std::mem::replace(&mut drafting, Drafting::Off) {
