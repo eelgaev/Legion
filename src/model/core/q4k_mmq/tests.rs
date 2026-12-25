@@ -164,7 +164,7 @@ fn an_input_is_quantized_once_in_a_row() {
 #[test]
 fn cuda_bits_are_ggmls() {
     let Some(sms) = crate::residency::cuda::caps(0)
-        .filter(|c| c.cc.0 == 12)
+        .filter(|c| c.cc_major == 12)
         .map(|c| c.sms as i64)
     else {
         return;
