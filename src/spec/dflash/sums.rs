@@ -40,6 +40,20 @@ impl DraftSums {
         }
     }
 
+    /// [`Self::all_reduce`] of a layer's activations, which may cross as BF16
+    /// ([`sum::set_half`]).
+    pub(crate) fn all_reduce_layer<'a>(
+        &self,
+        ctx: &'a Context,
+        rank: usize,
+        x: Tensor<'a>,
+    ) -> Tensor<'a> {
+        match self {
+            Self::Net(_) => self.all_reduce(ctx, rank, x),
+            Self::Pair(s) => sum::all_reduce_layer(ctx, s, rank, x),
+        }
+    }
+
     /// The all-reduces rank `rank` has run so far.
     pub(crate) fn all_reduces(&self, rank: usize) -> Option<u32> {
         match self {

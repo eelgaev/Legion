@@ -23,7 +23,8 @@
 //! protocol with a flag per 16 KB chunk instead of one per message: block `c` writes chunk `c`,
 //! raises its flag, waits for the other's chunk `c` and adds it. No block waits for another of
 //! its own GPU, a small sum is one block, and in a big one both directions of the link are busy
-//! at once. The counters stay in each GPU's own memory, so these sums are captured too.
+//! at once. The counters stay in each GPU's own memory, so these sums are captured too. With
+//! [`set_half`] the values cross as BF16.
 //!
 //! **Host order.** Each GPU's graph launches on its own thread. Before either thread enqueues
 //! a sum's kernels, both have queued everything before it (`arrived`), and neither goes past
@@ -52,7 +53,7 @@ use std::ops::Range;
 #[cfg(feature = "cuda")]
 use std::os::raw::c_void;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::ggml::{
@@ -107,6 +108,16 @@ struct Inbox {
 pub const HOST_CHUNK: usize = 16 << 10;
 /// Host inboxes: the chunk flags of one slot are this far apart (a cache line each).
 const HOST_FLAG_STRIDE: usize = 64;
+
+/// See [`set_half`].
+static HALF: AtomicBool = AtomicBool::new(false);
+
+/// Whether the sums of a layer's activations ([`all_reduce_layer`]) that go through host memory
+/// send BF16 (`legion serve --tp-sum-bf16`): half the bytes. Each GPU rounds its own part the same way
+/// before it adds, in F32, so both still hold the same sum. Set before the first graph is built.
+pub fn set_half(on: bool) {
+    HALF.store(on, Ordering::Relaxed);
+}
 
 /// The inboxes and counts of the two GPUs (ranks 0 and 1).
 pub struct PairSum {
@@ -165,8 +176,8 @@ fn host_hdr(slot_bytes: usize) -> usize {
 
 /// The blocks of a sum of `bytes` through host memory: one per chunk, up to the kernel's most.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-fn host_blocks(bytes: usize) -> u32 {
-    bytes.div_ceil(HOST_CHUNK).clamp(1, MAX_BLOCKS) as u32
+fn host_blocks(bytes: usize, most: usize) -> u32 {
+    bytes.div_ceil(HOST_CHUNK).clamp(1, most) as u32
 }
 
 impl PairSum {
@@ -367,7 +378,9 @@ const P_SUM: usize = 1;
 const P_KIND: usize = 3;
 /// The columns of rank 0's share ([`Kind::Scatter`], [`Kind::Gather`]).
 const P_CUT: usize = 4;
-const _: () = assert!(P_CUT < EXTERNAL_PARAMS);
+/// Whether the values cross as BF16.
+const P_HALF: usize = 5;
+const _: () = assert!(P_HALF < EXTERNAL_PARAMS);
 
 /// What a node exchanges with the other rank's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -432,7 +445,7 @@ fn node<'a>(
 ) -> Tensor<'a> {
     let x = if x.is_contiguous() { x } else { ctx.cont(x) };
     let p = sum as *const PairSum as u64;
-    let mut params = [0i32; P_CUT + 1];
+    let mut params = [0i32; P_HALF + 1];
     params[P_ME] = me as i32;
     params[P_SUM] = p as u32 as i32;
     params[P_SUM + 1] = (p >> 32) as u32 as i32;
@@ -446,6 +459,25 @@ fn node<'a>(
 pub fn all_reduce<'a>(ctx: &'a Context, sum: &PairSum, me: usize, x: Tensor<'a>) -> Tensor<'a> {
     assert!(me < 2 && x.ty() == types::F32, "pair_sum: rank {me}, F32");
     node(ctx, sum, me, x, Kind::Sum, x.ne(), 0)
+}
+
+/// [`all_reduce`] of a layer's activations, which may cross as BF16 ([`set_half`]). Not for a sum
+/// that carries anything exact: a split DFlash drafter's lost its drafts that way.
+pub(crate) fn all_reduce_layer<'a>(
+    ctx: &'a Context,
+    sum: &PairSum,
+    me: usize,
+    x: Tensor<'a>,
+) -> Tensor<'a> {
+    let t = all_reduce(ctx, sum, me, x);
+    // SAFETY: a fresh node of ours; its params lie behind ggml's custom-op header.
+    unsafe { crate::ggml::set_external_param(t.raw(), P_HALF, half() as i32) };
+    t
+}
+
+/// [`set_half`]'s setting.
+fn half() -> bool {
+    HALF.load(Ordering::Relaxed)
 }
 
 /// Rank `me`'s share of the sum of both ranks' `x` (F32 `[row, cols]`, each rank's part of every
@@ -605,6 +637,7 @@ struct Kernel {
     done: *mut u32,
     err: *mut u32,
     timeout_ns: i64,
+    half: i64,
 }
 
 /// `dim3`.
@@ -636,6 +669,21 @@ unsafe extern "C" {
 /// As for [`cuda_sum`].
 #[cfg(feature = "cuda")]
 unsafe fn launch(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
+    // SAFETY: the caller's.
+    unsafe { launch_parts(dst, stream, parts_of(dst), MAX_BLOCKS) }
+}
+
+/// [`launch`] of the exchange `p` of the node `dst`, through host memory on up to `blocks` blocks.
+///
+/// # Safety
+/// As for [`cuda_sum`]; `p`'s ranges lie in the node's source and output.
+#[cfg(feature = "cuda")]
+unsafe fn launch_parts(
+    dst: &ffi::ggml_tensor,
+    stream: *mut c_void,
+    p: Parts,
+    blocks: usize,
+) -> Result<(), String> {
     // SAFETY: a node of ours on the stream's device; its source and data are device memory,
     // the inboxes VRAM of this GPU and of its peer (peer access on).
     unsafe {
@@ -643,7 +691,6 @@ unsafe fn launch(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), Stri
         let (mine, peer) = (&s.inbox[me], &s.inbox[1 - me]);
         let x = (*dst.src[0]).data as *const u8;
         let out = dst.data as *mut u8;
-        let p = parts_of(dst);
         if s.host && (p.send != p.recv || p.keep.is_some()) {
             return Err("pair_sum: shares of the tokens need peer access between the GPUs".into());
         }
@@ -672,9 +719,10 @@ unsafe fn launch(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), Stri
                 done: (mine.own + DONE_AT) as *mut u32,
                 err: s.err as *mut u32,
                 timeout_ns: TIMEOUT.as_nanos() as i64,
+                half: external_params(dst)[P_HALF] as i64,
             };
             let (kernel, grid) = if s.host {
-                (legion_pair_sum_host_kernel, host_blocks(bytes))
+                (legion_pair_sum_host_kernel, host_blocks(bytes, blocks))
             } else {
                 let grid = bytes.max(got).div_ceil(BLOCK_BYTES).clamp(1, MAX_BLOCKS) as u32;
                 (legion_pair_sum_kernel, grid)
@@ -758,6 +806,7 @@ unsafe fn after(dst: &ffi::ggml_tensor, sums: u64, launched: bool) -> Result<(),
     s.meet(&s.queued, me, k)
 }
 
+pub mod ahead;
 #[cfg(feature = "cuda")]
 pub mod bench;
 #[cfg(test)]

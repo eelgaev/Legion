@@ -71,6 +71,8 @@ pub const SILENT: &[&str] = &[
 pub const CHANGES_OUTPUT: &[(&str, &[&str])] = &[
     ("weights-fp16", &["off"]),
     ("weights-fp16-gates", &[]),
+    ("tp-overlap-sums", &[]),
+    ("tp-sum-bf16", &[]),
     ("hc-inject-f32", &[]),
     ("hf-fp8", &["raw"]),
     ("nvfp4-act", &["a8"]),
@@ -284,6 +286,8 @@ pub const PLAIN: &[&str] = &[
     "tp-draft-split",
     "tp-moe-ep",
     "tp-overlap",
+    "tp-overlap-sums",
+    "tp-sum-bf16",
     "glm-parallel-decode",
     "pair-tp",
     "glm-exchange-peer",

@@ -2181,10 +2181,26 @@ impl Model {
         self.tp_pair.as_ref().map(|(_, rank)| *rank)
     }
 
+    /// The sums of a pair of GPUs that meet in host memory, and this model's rank; `None`
+    /// without such a pair.
+    pub(crate) fn tp_pair_sum(&self) -> Option<(&pair::sum::PairSum, usize)> {
+        let (sum, rank) = self.tp_pair.as_ref()?;
+        sum.over_host().then_some((&**sum, *rank))
+    }
+
     /// Whether this model is one rank's share and sums its partial outputs
     /// ([`Self::set_tp_comm`], [`Self::set_tp_pair`]).
     pub(crate) fn tp_active(&self) -> bool {
         self.tp_pair.is_some() || self.tp_comm.is_some()
+    }
+
+    /// [`Self::tp_sum`] of a layer's activations, which a pair may send as BF16
+    /// ([`pair::sum::all_reduce_layer`]).
+    pub(crate) fn tp_sum_layer<'a>(&self, ctx: &'a Context, x: Tensor<'a>) -> Tensor<'a> {
+        match &self.tp_pair {
+            Some((sum, rank)) => pair::sum::all_reduce_layer(ctx, sum, *rank, x),
+            None => self.tp_sum(ctx, x),
+        }
     }
 
     /// `x` summed over the tensor-parallel ranks ([`Self::set_tp_comm`],

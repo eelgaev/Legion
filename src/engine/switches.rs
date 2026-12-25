@@ -47,6 +47,11 @@ pub struct Switches {
     /// The NVFP4 prompt GEMMs' weight prefetch into L2 on Ada
     /// ([`crate::model::nvfp4_mm::set_ada_prefetch`]).
     pub nvfp4_ada_prefetch: Option<bool>,
+    /// A pair's sums beside the matmuls, in pieces of this many tokens
+    /// ([`crate::model::core::pair::sum::ahead::set_piece`]).
+    pub tp_overlap_sums: Option<i64>,
+    /// A pair's sums over host memory in BF16 ([`crate::model::core::pair::sum::set_half`]).
+    pub tp_sum_bf16: Option<bool>,
     /// `--hc-fp8`'s mixers of this many to 16 tokens on the tensor cores ([`crate::model::qwen4::hc_fp8::set_mma`];
     /// off by default).
     pub hc_fp8_mma: Option<i64>,
@@ -789,6 +794,10 @@ impl Switches {
             self.nvfp4_ada_prefetch,
             crate::model::nvfp4_mm::set_ada_prefetch,
         );
+        if let Some(tokens) = self.tp_overlap_sums {
+            crate::model::core::pair::sum::ahead::set_piece(tokens);
+        }
+        set(self.tp_sum_bf16, crate::model::core::pair::sum::set_half);
         if let Some(from) = self.hc_fp8_mma {
             qwen4::hc_fp8::set_mma(from);
         }

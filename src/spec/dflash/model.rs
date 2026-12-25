@@ -1423,7 +1423,7 @@ impl Model {
             // `--tp-draft-split`: this rank's share of the intermediate rows, summed over the
             // ranks (the same bits on every rank).
             let down = match &self.tp {
-                Some(t) => t.sums.all_reduce(&ctx, t.rank, down),
+                Some(t) => t.sums.all_reduce_layer(&ctx, t.rank, down),
                 None => down,
             };
             let down = self.conv_out(&ctx, il, "ffn", down, ffn_dynamic, nb);

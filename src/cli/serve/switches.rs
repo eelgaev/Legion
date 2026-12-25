@@ -116,6 +116,26 @@ pub(in crate::cli) struct SwitchArgs {
     /// 512 experts, and prompts read 5-7% faster. Off by default.
     #[arg(long, help_heading = HEADING)]
     nvfp4_ada_prefetch: bool,
+    /// Muse Glimmer with --tp 2 on two GPUs without peer access, steps of more than TOKENS (640)
+    /// tokens: the GPUs' sums over host memory run on a side stream, in at most 8 pieces of about
+    /// TOKENS (whole tiles of 128, bigger in longer steps), while the FFN of the tokens already
+    /// summed is computed. The same values are added; greedy text can differ where the matmuls'
+    /// batches do. With prompt steps of 4,096 tokens (--max-batch-tokens
+    /// 4096 --prefill-chunk 4096) two L40S read 8K prompts 10% faster. Off by default.
+    #[arg(
+        long,
+        help_heading = HEADING,
+        value_name = "TOKENS",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "640",
+        value_parser = clap::value_parser!(u16).range(128..)
+    )]
+    tp_overlap_sums: Option<u16>,
+    /// Muse Glimmer with --tp 2 on two GPUs without peer access: the layers' partial sums cross
+    /// host memory as BF16 instead of F32, half the bytes. Changes the output slightly. Off by default.
+    #[arg(long, help_heading = HEADING)]
+    tp_sum_bf16: bool,
     /// With --hc-fp8, CUDA, compute capability 8.0+: the hyper-connection mixers of steps of
     /// TOKENS (5 without a value) to 16 tokens (verify steps, several users) on tensor-core
     /// kernels that hold a whole matrix in flight. Part of --fp8-all.
@@ -2073,6 +2093,8 @@ impl SwitchArgs {
             gdn_pipe: self.no_gdn_pipe.then_some(false),
             ada_prompt: self.ada_prompt_kernels.then_some(true),
             nvfp4_ada_prefetch: self.nvfp4_ada_prefetch.then_some(true),
+            tp_overlap_sums: self.tp_overlap_sums.map(i64::from),
+            tp_sum_bf16: self.tp_sum_bf16.then_some(true),
             hc_fp8_mma: self.hc_fp8_mma.map(i64::from),
             hc_fp8_mma_max: self.hc_fp8_mma_max.map(i64::from),
             gdn: self.gdn_ggml.then_some(false),

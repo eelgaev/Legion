@@ -27,6 +27,7 @@ use std::ops::Range;
 use crate::ggml::{Context, Tensor, types};
 use crate::gguf::GgufFile;
 use crate::model::core::arch::same_as;
+use crate::model::core::pair::sum::ahead;
 use crate::model::core::{Arch, ArchRef, Hparams, Model, ModelError, Pass};
 use crate::model::gemma4::meta_ops;
 
@@ -309,6 +310,11 @@ impl Model {
                 let sub = if ffn { "ffn" } else { "attn" };
                 Ok((pass.add_write(self, il, sub, t, res), None))
             };
+        // `--tp-overlap-sums`: the pieces of a big prompt step ([`Self::muse_overlapped`]).
+        let overlap = match self.tp_pair_sum() {
+            Some(_) if !tap.on && !pass.needs_write() => ahead::pieces(pass.n),
+            _ => Vec::new(),
+        };
         let mut hidden = Vec::new();
         let end = layers.end;
         // This layer's input norm, where the last layer's last op made it.
@@ -321,7 +327,15 @@ impl Model {
             tap.tap("attn_norm", il, h);
             // Each rank of tensor parallelism has its heads' and FFN rows' part
             // (`tp_net::shard::muse`): summed before the post norm.
-            let o = self.tp_sum(ctx, self.muse_attention(pass, il, h)?);
+            let o = self.muse_attention(pass, il, h)?;
+            if overlap.len() > 1 {
+                x = self.muse_overlapped(pass, il, (x, o), &overlap)?;
+                if capture.contains(&il) {
+                    hidden.push((il, x));
+                }
+                continue;
+            }
+            let o = self.tp_sum_layer(ctx, o);
             let ffn_norm = self.lw(il, "ffn_norm.weight")?;
             let (ffn_inp, h) = {
                 let next = Some((ffn_norm, format!("blk.{il}.ffn_gate.weight")));
@@ -331,7 +345,7 @@ impl Model {
 
             let h = h.unwrap_or_else(|| self.norm_mul(pass, ffn_inp, ffn_norm));
             tap.tap("ffn_norm", il, h);
-            let ffn = self.tp_sum(ctx, self.ffn(ctx, il, h)?);
+            let ffn = self.tp_sum_layer(ctx, self.ffn(ctx, il, h)?);
             tap.tap("ffn_out", il, ffn);
             // What reads this layer's output: the next layer's norm, or the final one.
             let next = if il + 1 < end {
@@ -353,6 +367,56 @@ impl Model {
             pass.final_norm.set(Some(h));
         }
         Ok((x, hidden))
+    }
+
+    /// The rest of layer `il` behind its attention's output `o` (this rank's part) over the
+    /// residual `x`, with the sums of both sublayers beside the matmuls (`--tp-overlap-sums`): the
+    /// attention's sum goes out in `pieces` of tokens, the FFN of a piece starts when its sum is
+    /// in, and its own sum runs beside the next piece's FFN. Every token takes the ops it takes in
+    /// [`Self::muse_layers`]; only the matmuls' batches differ.
+    fn muse_overlapped<'a>(
+        &'a self,
+        pass: &Pass<'a>,
+        il: usize,
+        (x, o): (Tensor<'a>, Tensor<'a>),
+        pieces: &[Range<i64>],
+    ) -> Result<Tensor<'a>, ModelError> {
+        let ctx = pass.ctx;
+        let (sum, me) = self.tp_pair_sum().expect("a GPU pair");
+        let part = |t: Tensor<'a>, p: &Range<i64>| {
+            let (row, stride) = (t.ne()[0], t.nb()[1]);
+            ctx.view_2d(t, [row, p.end - p.start], stride, p.start as usize * stride)
+        };
+        let expand = |t: Tensor<'a>| pass.graph.borrow_mut().expand(t);
+        let post = |t: Tensor<'a>, name: &str| -> Result<Tensor<'a>, ModelError> {
+            Ok(ctx.mul(ctx.rms_norm(t, POST_NORM_EPS), self.lw(il, name)?))
+        };
+        let per = pieces[0].end - pieces[0].start;
+        let summed = ahead::all_reduce(ctx, sum, me, o, per, 0);
+        expand(summed);
+        let mut out = Vec::with_capacity(pieces.len());
+        for (i, p) in pieces.iter().enumerate() {
+            expand(ahead::ready(ctx, summed, o, i));
+            let inp = ctx.add(
+                post(part(summed, p), "post_attention_norm.weight")?,
+                part(x, p),
+            );
+            let h = self.norm_mul(pass, inp, self.lw(il, "ffn_norm.weight")?);
+            let ffn = self.ffn(ctx, il, h)?;
+            let event = pieces.len() + i;
+            let s = ahead::all_reduce(ctx, sum, me, ffn, p.end - p.start, event);
+            expand(s);
+            out.push((s, ffn, inp, event));
+        }
+        let mut whole = Vec::with_capacity(pieces.len());
+        for (s, ffn, inp, event) in out {
+            expand(ahead::ready(ctx, s, ffn, event));
+            let y = ctx.add(post(s, "post_ffw_norm.weight")?, inp);
+            // In order: what follows must come behind the piece's sum.
+            expand(y);
+            whole.push(y);
+        }
+        Ok(ahead::gather(ctx, &whole))
     }
 
     /// RoPE of `t` (`[head_dim, heads, n]`) for a sliding-window layer.

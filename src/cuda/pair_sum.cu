@@ -12,6 +12,7 @@
 // once: every block is resident while others wait, so no block still has to send for the wait to
 // end.
 
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -37,6 +38,7 @@ struct legion_pair_sum {
     uint32_t * done;    // blocks that have added (0 between launches)
     uint32_t * err;     // host memory both GPUs reach: set when a wait timed out
     int64_t timeout_ns;
+    int64_t half;  // host inboxes: the values cross as BF16
 };
 }
 
@@ -171,7 +173,47 @@ __global__ void __launch_bounds__(THREADS) pair_sum_kernel(const legion_pair_sum
 // write, raise the flag, wait for the other GPU's chunk c, add. Its own values stay in registers.
 constexpr int64_t HOST_CHUNK = 16384;  // must match pair/sum.rs
 
-template <typename T>
+// What of a value crosses the link: all of it, or (HALF) its BF16 rounding, half the bytes. A GPU
+// then adds its own values rounded the same way, so both still hold the same sum.
+template <typename T, bool HALF> struct Wire {
+    using type = T;
+    static __device__ __forceinline__ T pack(T v) { return v; }
+    static __device__ __forceinline__ T unpack(T v) { return v; }
+};
+
+template <> struct Wire<float, true> {
+    using type = __nv_bfloat16;
+    static __device__ __forceinline__ type pack(float v) { return __float2bfloat16_rn(v); }
+    static __device__ __forceinline__ float unpack(type v) { return __bfloat162float(v); }
+};
+
+template <> struct Wire<float4, true> {
+    using type = uint2;
+    static __device__ __forceinline__ uint32_t two(float a, float b) {
+        const __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
+        return reinterpret_cast<const uint32_t &>(h);
+    }
+    static __device__ __forceinline__ float2 floats(uint32_t v) {
+        return __bfloat1622float2(reinterpret_cast<const __nv_bfloat162 &>(v));
+    }
+    static __device__ __forceinline__ type pack(float4 v) { return make_uint2(two(v.x, v.y), two(v.z, v.w)); }
+    static __device__ __forceinline__ float4 unpack(type v) {
+        const float2 a = floats(v.x), b = floats(v.y);
+        return make_float4(a.x, a.y, b.x, b.y);
+    }
+};
+
+// A value the other GPU wrote, never from a cache.
+template <typename U> __device__ __forceinline__ U wire_load(const U * p) {
+    return __ldcv(p);
+}
+
+__device__ __forceinline__ __nv_bfloat16 wire_load(const __nv_bfloat16 * p) {
+    const unsigned short v = __ldcv((const unsigned short *) p);
+    return reinterpret_cast<const __nv_bfloat16 &>(v);
+}
+
+template <typename T, bool HALF>
 __device__ bool host_chunk(const legion_pair_sum & p, uint64_t v, int64_t c, char * to, const char * from,
                            char * raise, const char * wait) {
     constexpr int PER = HOST_CHUNK / (sizeof(T) * THREADS);
@@ -179,19 +221,20 @@ __device__ bool host_chunk(const legion_pair_sum & p, uint64_t v, int64_t c, cha
     const int64_t at  = c * (HOST_CHUNK / (int64_t) sizeof(T)) + threadIdx.x;
     const T * x       = (const T *) p.send;
     T * d             = (T *) p.dst;
-    T own[PER];
+    using W           = Wire<T, HALF>;
+    typename W::type own[PER];
 #pragma unroll
     for (int k = 0; k < PER; k++) {
         const int64_t i = at + (int64_t) k * THREADS;
         if (i < n) {
-            own[k] = x[i];
+            own[k] = W::pack(x[i]);
         }
     }
 #pragma unroll
     for (int k = 0; k < PER; k++) {
         const int64_t i = at + (int64_t) k * THREADS;
         if (i < n) {
-            ((T *) to)[i] = own[k];
+            ((typename W::type *) to)[i] = own[k];
         }
     }
     // As in pair_sum_kernel: every thread's writes, then thread 0's fence, then the flag.
@@ -214,19 +257,19 @@ __device__ bool host_chunk(const legion_pair_sum & p, uint64_t v, int64_t c, cha
         }
         return false;
     }
-    T part[PER];
+    typename W::type part[PER];
 #pragma unroll
     for (int k = 0; k < PER; k++) {
         const int64_t i = at + (int64_t) k * THREADS;
         if (i < n) {
-            part[k] = __ldcv((const T *) from + i);
+            part[k] = wire_load((const typename W::type *) from + i);
         }
     }
 #pragma unroll
     for (int k = 0; k < PER; k++) {
         const int64_t i = at + (int64_t) k * THREADS;
         if (i < n) {
-            d[i] = plus(own[k], part[k]);
+            d[i] = plus(W::unpack(own[k]), W::unpack(part[k]));
         }
     }
     return true;
@@ -234,21 +277,22 @@ __device__ bool host_chunk(const legion_pair_sum & p, uint64_t v, int64_t c, cha
 
 // Moves chunk c of T: this GPU's values to `to` (SEND), or the sum of them and `from` to dst,
 // zeros where the other's never came.
-template <typename T, bool SEND>
+template <typename T, bool HALF, bool SEND>
 __device__ void host_move(const legion_pair_sum & p, int64_t c, char * to, const char * from, bool ready) {
     constexpr int PER = HOST_CHUNK / (sizeof(T) * THREADS);
     const int64_t n   = p.n_send * sizeof(float) / sizeof(T);
     const int64_t at  = c * (HOST_CHUNK / (int64_t) sizeof(T)) + threadIdx.x;
     const T * x       = (const T *) p.send;
-    T own[PER];
-    T part[PER];
+    using W           = Wire<T, HALF>;
+    typename W::type own[PER];
+    typename W::type part[PER];
 #pragma unroll
     for (int k = 0; k < PER; k++) {
         const int64_t i = at + (int64_t) k * THREADS;
         if (i < n) {
-            own[k] = x[i];
+            own[k] = W::pack(x[i]);
             if (!SEND && ready) {
-                part[k] = __ldcv((const T *) from + i);
+                part[k] = wire_load((const typename W::type *) from + i);
             }
         }
     }
@@ -257,9 +301,9 @@ __device__ void host_move(const legion_pair_sum & p, int64_t c, char * to, const
         const int64_t i = at + (int64_t) k * THREADS;
         if (i < n) {
             if (SEND) {
-                ((T *) to)[i] = own[k];
+                ((typename W::type *) to)[i] = own[k];
             } else {
-                ((T *) p.dst)[i] = ready ? plus(own[k], part[k]) : T{};
+                ((T *) p.dst)[i] = ready ? plus(W::unpack(own[k]), W::unpack(part[k])) : T{};
             }
         }
     }
@@ -268,7 +312,7 @@ __device__ void host_move(const legion_pair_sum & p, int64_t c, char * to, const
 // A sum of more chunks than blocks. All blocks write at the same time and then all read, which
 // leaves one direction of the link idle; so a block's next chunk goes out while it reads this one.
 // The next chunk's flag follows once its writes have landed.
-template <typename T>
+template <typename T, bool HALF>
 __device__ void host_chunks(const legion_pair_sum & p, uint64_t v, int64_t chunks, char * to, const char * from,
                             char * raise, const char * wait) {
     const auto sent = [&](int64_t c) {
@@ -280,19 +324,37 @@ __device__ void host_chunks(const legion_pair_sum & p, uint64_t v, int64_t chunk
         }
     };
     int64_t c = blockIdx.x;
-    host_move<T, true>(p, c, to, from, true);
+    host_move<T, HALF, true>(p, c, to, from, true);
     sent(c);
     for (; c < chunks; c += gridDim.x) {
         const int64_t next = c + gridDim.x;
         if (next < chunks) {
-            host_move<T, true>(p, next, to, from, true);
+            host_move<T, HALF, true>(p, next, to, from, true);
         }
         const bool ready =
             threadIdx.x != 0 || await_flag(p, (volatile uint64_t *) (wait + c * p.flag_stride), v);
-        host_move<T, false>(p, c, to, from, __syncthreads_and(ready));
+        host_move<T, HALF, false>(p, c, to, from, __syncthreads_and(ready));
         if (next < chunks) {
             sent(next);
         }
+    }
+}
+
+// This block's chunks. After a timeout the error word is set, so the chunks left give up at their
+// next look.
+template <typename T>
+__device__ void host_sum(const legion_pair_sum & p, uint64_t v, int64_t chunks, char * to, const char * from,
+                         char * raise, const char * wait) {
+    if (chunks > gridDim.x) {
+        if (p.half) {
+            host_chunks<T, true>(p, v, chunks, to, from, raise, wait);
+        } else {
+            host_chunks<T, false>(p, v, chunks, to, from, raise, wait);
+        }
+    } else if (p.half) {
+        host_chunk<T, true>(p, v, blockIdx.x, to, from, raise, wait);
+    } else {
+        host_chunk<T, false>(p, v, blockIdx.x, to, from, raise, wait);
     }
 }
 
@@ -307,17 +369,10 @@ __global__ void __launch_bounds__(THREADS) pair_sum_host_kernel(const legion_pai
         (((uintptr_t) p.send | (uintptr_t) p.dst | (uintptr_t) to | (uintptr_t) from | (uintptr_t) (p.n_send * 4)) % 16) == 0;
     char * raise         = p.peer_flags + flags;
     const char * wait    = p.flags + flags;
-    // After a timeout the error word is set, so the chunks left give up at their next look.
-    if (chunks > gridDim.x) {
-        if (wide) {
-            host_chunks<float4>(p, v, chunks, to, from, raise, wait);
-        } else {
-            host_chunks<float>(p, v, chunks, to, from, raise, wait);
-        }
-    } else if (wide) {
-        host_chunk<float4>(p, v, blockIdx.x, to, from, raise, wait);
+    if (wide) {
+        host_sum<float4>(p, v, chunks, to, from, raise, wait);
     } else {
-        host_chunk<float>(p, v, blockIdx.x, to, from, raise, wait);
+        host_sum<float>(p, v, chunks, to, from, raise, wait);
     }
     __threadfence();
     __syncthreads();

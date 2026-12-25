@@ -8,7 +8,7 @@ const E: i64 = 12;
 const LAYERS: usize = 4;
 
 /// Deterministic values in [-1, 1).
-fn noise(n: usize, seed: u64) -> Vec<f32> {
+pub(super) fn noise(n: usize, seed: u64) -> Vec<f32> {
     let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     (0..n)
         .map(|_| {
@@ -63,7 +63,7 @@ fn expected(x0: &[f32]) -> Vec<f32> {
     x
 }
 
-fn bits(v: &[f32]) -> Vec<u32> {
+pub(super) fn bits(v: &[f32]) -> Vec<u32> {
     v.iter().map(|x| x.to_bits()).collect()
 }
 
@@ -201,10 +201,10 @@ fn chunks_of_a_host_sum() {
     assert_eq!(host_hdr(SLOT_BYTES), 2 * 1024 * HOST_FLAG_STRIDE);
     assert_eq!(host_hdr(HOST_CHUNK + 16), 2 * 2 * HOST_FLAG_STRIDE);
     // One Flash-Next token is one block, 16 are ten, a prompt step takes the most.
-    assert_eq!(host_blocks(16), 1);
-    assert_eq!(host_blocks(2560 * 4), 1);
-    assert_eq!(host_blocks(16 * 2560 * 4), 10);
-    assert_eq!(host_blocks(SLOT_BYTES), MAX_BLOCKS as u32);
+    assert_eq!(host_blocks(16, MAX_BLOCKS), 1);
+    assert_eq!(host_blocks(2560 * 4, MAX_BLOCKS), 1);
+    assert_eq!(host_blocks(16 * 2560 * 4, MAX_BLOCKS), 10);
+    assert_eq!(host_blocks(SLOT_BYTES, MAX_BLOCKS), MAX_BLOCKS as u32);
 }
 
 #[test]
