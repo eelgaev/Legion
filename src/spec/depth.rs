@@ -14,7 +14,8 @@
 //! follows the model and the device: a dense target whose verify step costs the same for 1 or
 //! 7 rows drafts deep, a MoE whose verify step grows with every row (more experts) drafts
 //! shallow, and a jump in `V` (another matmul kernel past some row count) stops the depth below
-//! it. A block drafter ([`DepthModel::block`]) drafts any depth in one pass: its term is `D(b)`.
+//! it. A block drafter ([`DepthModel::block`]) drafts any depth in one pass: its term is `D(b)`, or
+//! `D(b, k)` where the pass runs only the positions asked for ([`DepthModel::pass_by_depth`]).
 //!
 //! Rows never measured are interpolated between measured neighbours, or held at the nearest
 //! measured value (optimistic above the largest: the policy goes there and measures it). Every
@@ -485,6 +486,9 @@ struct Costs {
     /// its steady price ([`DepthModel::switch_ms`]).
     switch: Vec<Mean>,
     pass: Vec<Mean>,
+    /// [`DepthModel::pass_by_depth`]: the same passes by sequences and by the deepest draft asked
+    /// for.
+    pass_at: Vec<Vec<Mean>>,
     /// Block drafters that take in every step's rows: a round that only takes in, by sequences
     /// ([`DepthModel::record_take_in`]).
     take: Vec<Mean>,
@@ -599,6 +603,8 @@ pub struct DepthModel {
     take_in: bool,
     /// Whether one pass drafts any depth (a block drafter, [`Self::block`]).
     block: bool,
+    /// Whether that pass is priced by the depth it drafts ([`Self::pass_by_depth`]).
+    by_depth: bool,
     /// Whether shapes are priced from their steady steps, with what a switch step takes more
     /// charged once per depth change ([`Self::record_step`]): a block drafter, and a MTP head
     /// whose switch steps cost far more than its steady ones ([`Self::steady_prices`]).
@@ -705,6 +711,7 @@ impl DepthModel {
         Self {
             take_in,
             block: false,
+            by_depth: false,
             steady: false,
             buckets: vec![Costs::default()],
             active: 0,
@@ -990,6 +997,14 @@ impl DepthModel {
             steady: true,
             ..Self::new(false)
         }
+    }
+
+    /// A block drafter whose pass runs only the positions the round's deepest sequence drafts
+    /// (`--spec-draft-short-block`): its passes are priced by that depth too, not one price for
+    /// all. Off, every depth pays the same pass.
+    pub fn pass_by_depth(mut self, on: bool) -> Self {
+        self.by_depth = on && self.block;
+        self
     }
 
     /// A block drafter's batches of `n` sequences or more (at least two) price a plain step (no
@@ -1288,6 +1303,24 @@ impl DepthModel {
         pass[seqs].add(ms / passes as f64);
     }
 
+    /// A block drafter's pass over `seqs` sequences, the deepest of which asked for `depth` drafts,
+    /// took `ms`.
+    pub fn record_block_pass(&mut self, seqs: usize, depth: usize, ms: f64) {
+        self.record_passes(seqs, 1, ms);
+        if !self.by_depth || seqs == 0 || depth == 0 || !ms.is_finite() {
+            return;
+        }
+        let at = &mut self.buckets[self.active].pass_at;
+        if at.len() <= seqs {
+            at.resize(seqs + 1, Vec::new());
+        }
+        let at = &mut at[seqs];
+        if at.len() <= depth {
+            at.resize(depth + 1, Mean::default());
+        }
+        at[depth].add(ms);
+    }
+
     /// A block drafter's round over `seqs` sequences that drafted nothing (depth 0) and only took
     /// in the step's rows took `ms`: what depth 0 pays instead of a pass ([`Self::block`]).
     /// Charged a whole pass, not drafting looked dearer than it is, and hard prompts kept
@@ -1402,7 +1435,7 @@ impl DepthModel {
             self.active,
             held.map_or("-".into(), |k| k.to_string()),
             self.choices,
-            ms(self.pass_ms(b)),
+            ms(self.pass_ms_at(b, k)),
         );
         let full = if b > 1 { &self.full_batch } else { &self.full };
         let depths = gains.iter().map(Vec::len).min().unwrap_or(0);
@@ -1436,6 +1469,16 @@ impl DepthModel {
         self.nearest(|c| predict(&c.pass, seqs))
     }
 
+    /// Predicted time of a draft pass of a step at depth `k`: [`Self::pass_ms`], or with
+    /// [`Self::pass_by_depth`] that of the passes of that depth (depths never run: between
+    /// their neighbours, or held, as [`Self::step_ms`]).
+    fn pass_ms_at(&self, seqs: usize, k: usize) -> Option<f64> {
+        if !self.by_depth || k == 0 {
+            return self.pass_ms(seqs);
+        }
+        self.nearest(|c| predict_by(c.pass_at.len(), |s| predict(&c.pass_at[s], k), seqs))
+    }
+
     /// `f` of the active bucket, else of the nearest bucket where it has a value (the shorter
     /// one first).
     fn nearest<T>(&self, f: impl Fn(&Costs) -> Option<T>) -> Option<T> {
@@ -1461,7 +1504,7 @@ impl DepthModel {
     fn step_cost(&self, b: usize, k: usize) -> Option<f64> {
         let step = self.verify_ms(b, k)?;
         // Before the first draft pass, a tenth of the step (the heads are a layer or a few).
-        let pass = self.pass_ms(b).unwrap_or(step / 10.0);
+        let pass = self.pass_ms_at(b, k).unwrap_or(step / 10.0);
         if self.block && self.take_in && k == 0 {
             let take = self.nearest(|c| predict(&c.take, b));
             return Some(step + take.unwrap_or(pass));
@@ -1512,7 +1555,7 @@ impl DepthModel {
     /// share of the pass and its own verify row. `None` until a pass and a step are measured.
     fn draft_cost(&self, gains: &[Vec<f32>], k: usize) -> Option<f32> {
         let b = gains.len().max(1);
-        let pass = self.pass_ms(b)?;
+        let pass = self.pass_ms_at(b, k)?;
         let tokens_per_ms = self.throughput(gains, k)?;
         let row = if self.pad_longest && b == 1 {
             self.added_row_ms(b, k)

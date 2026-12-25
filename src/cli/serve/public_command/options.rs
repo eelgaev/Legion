@@ -665,6 +665,7 @@ pub const PLAIN: &[&str] = &[
     "spec-draft-batched-attn",
     "spec-draft-hold-take-ins",
     "spec-draft-one-pass",
+    "spec-draft-short-block",
     "spec-draft-shared-prior",
     "spec-fixed",
     "spec-max-batch",

@@ -271,6 +271,7 @@ impl Default for SpecConfig {
             draft_batched_attn: false,
             draft_hold_take_ins: None,
             draft_one_pass: None,
+            draft_short_block: false,
             draft_shared_prior: None,
             mtp_ngram: 0,
             mtp_ngram_k: 0,

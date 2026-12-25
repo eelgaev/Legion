@@ -96,6 +96,14 @@ pub(super) struct DraftSettings {
     #[arg(long, value_name = "on|off", action = clap::ArgAction::Set,
         value_parser = clap::builder::BoolishValueParser::new())]
     pub spec_draft_one_pass: Option<bool>,
+    /// DFlash 2: a draft pass runs only as many positions of the drafter's block as the round's
+    /// deepest sequence drafts, instead of the whole block it was trained on (16 for Muse
+    /// Glimmer 1.5's). Cheaper with many users and few drafts each. The depth policy then prices
+    /// a pass by how deep it drafts. Changes what is drafted, so acceptance and with it greedy
+    /// text can move. Default: `off`.
+    #[arg(long, value_name = "on|off", action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new())]
+    pub spec_draft_short_block: Option<bool>,
     /// A block drafter (DFlash 2) without --spec-fixed: a new sequence starts its depth
     /// estimates from the drafter's recent chains over all sequences, instead of the fixed prior
     /// (0.7 acceptance per position, which had 16 new users of Qwen4-35B-A3B draft 7 deep for

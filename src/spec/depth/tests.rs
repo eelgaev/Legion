@@ -143,6 +143,57 @@ fn a_block_drafter_pays_one_pass_at_every_depth() {
     assert!(settle(&mut per_pass).unwrap() < 7);
 }
 
+/// `--spec-draft-short-block`: a pass costs what its depth's passes took, so a deeper one is not
+/// as cheap as the first. Without it one price holds for every depth, whatever depths ran.
+#[test]
+fn a_short_blocks_pass_is_priced_by_its_depth() {
+    let model = |on: bool| {
+        let mut m = past_first(DepthModel::block().pass_by_depth(on));
+        for r in 1..=8 {
+            steady(&mut m, r, 20.0);
+        }
+        m
+    };
+    let mut short = model(true);
+    // Before a pass was timed: a tenth of the step, as ever.
+    let t = short.throughput(&geo(0.5, 7), 3).unwrap();
+    assert!((t - geometric_gain(0.5, 3) as f64 / 22.0).abs() < 1e-9);
+    for k in [1, 5] {
+        short.record_block_pass(1, k, 4.0 * k as f64);
+    }
+    let cost = |m: &DepthModel, k: usize| {
+        geometric_gain(0.5, k) as f64 / m.throughput(&geo(0.5, 7), k).unwrap()
+    };
+    // Timed, between two timed ones, and held past the deepest.
+    for (k, pass) in [(1, 4.0), (5, 20.0), (3, 12.0), (7, 20.0)] {
+        assert!((cost(&short, k) - 20.0 - pass).abs() < 1e-9, "depth {k}");
+    }
+    // Two sequences before their first pass: one's.
+    assert_eq!(short.pass_ms_at(2, 5), Some(20.0));
+
+    // The same timings without the flag: the prices and depths of plain passes.
+    let (mut off, mut plain) = (model(false), model(false));
+    for k in [1, 5, 2, 7] {
+        off.record_block_pass(1, k, 4.0 * k as f64);
+        plain.record_passes(1, 1, 4.0 * k as f64);
+    }
+    for k in 0..=7 {
+        assert_eq!(cost(&off, k), cost(&plain, k));
+    }
+    // Drafts that hold half the time, passes of 4 ms a draft: the short block stops where the
+    // next draft no longer pays, one price goes on.
+    let mut short = model(true);
+    let mut flat = model(false);
+    for k in 1..=7 {
+        for _ in 0..2 {
+            short.record_block_pass(1, k, 4.0 * k as f64);
+            flat.record_block_pass(1, k, 4.0);
+        }
+    }
+    let settle = |m: &mut DepthModel| (0..12).map(|_| m.choose(&geo(0.5, 7), 7)).last().unwrap();
+    assert!(settle(&mut short) < settle(&mut flat));
+}
+
 #[test]
 fn a_holding_block_drafter_pays_no_pass_at_depth_zero() {
     let mut m = past_first(DepthModel::block_holding());
