@@ -194,6 +194,8 @@ mod cuda {
     unsafe extern "C" {
         fn cudaDeviceGetAttribute(value: *mut c_int, attr: c_int, device: c_int) -> c_int;
         fn cudaGetDevice(device: *mut c_int) -> c_int;
+        fn cudaPeekAtLastError() -> c_int;
+        fn cudaGetLastError() -> c_int;
         fn cuDeviceGet(device: *mut c_int, ordinal: c_int) -> c_int;
         fn cuDeviceGetName(name: *mut c_char, len: c_int, device: c_int) -> c_int;
     }
@@ -231,11 +233,24 @@ mod cuda {
     const DEV_ATTR_CC_MAJOR: c_int = 75;
     const DEV_ATTR_CC_MINOR: c_int = 76;
 
-    fn attribute(dev: usize, attr: c_int) -> Option<i32> {
+    /// `cudaErrorInvalidDevice`: no device with that number.
+    const INVALID_DEVICE: c_int = 101;
+
+    pub(super) fn attribute(dev: usize, attr: c_int) -> Option<i32> {
         let dev = c_int::try_from(dev).ok()?;
         let mut v = 0;
         // SAFETY: a plain query of device `dev` (an error for a device that does not exist).
-        (unsafe { cudaDeviceGetAttribute(&mut v, attr, dev) } == 0).then_some(v)
+        // The runtime keeps a failed query's error for the thread, and ggml-cuda would find it
+        // after its next op and abort: a missing device's is dropped, unless an error was
+        // pending before. Any other error stays for ggml-cuda to report.
+        unsafe {
+            let before = cudaPeekAtLastError();
+            let code = cudaDeviceGetAttribute(&mut v, attr, dev);
+            if code == INVALID_DEVICE && before == 0 {
+                cudaGetLastError();
+            }
+            (code == 0).then_some(v)
+        }
     }
 
     pub(super) fn compute_capability(dev: usize) -> i32 {

@@ -114,3 +114,24 @@ fn ada_takes_the_prompt_kernels_only_when_told() {
     let on: Vec<bool> = all.iter().map(|&cc| ada_prompt_by(cc, true)).collect();
     assert_eq!(on, [false, false, false, true, false]);
 }
+
+/// The scored tails count GPUs by asking for one more than there is, and ggml-cuda aborts on an
+/// error it finds pending after its next op.
+#[test]
+#[ignore = "needs a GPU"]
+#[cfg(feature = "cuda")]
+fn a_missing_device_leaves_no_error_behind() {
+    unsafe extern "C" {
+        fn cudaPeekAtLastError() -> i32;
+        fn cudaGetLastError() -> i32;
+    }
+    assert!(cc(0).is_some());
+    let missing = (0..).find(|&d| cc(d).is_none()).unwrap();
+    assert_eq!((sm_count(missing), smem_optin(missing)), (0, 0));
+    // SAFETY: a plain query of the calling thread's error.
+    assert_eq!(unsafe { cudaPeekAtLastError() }, 0);
+    // An attribute that does not exist: another error, which stays.
+    assert_eq!(cuda::attribute(0, -1), None);
+    // SAFETY: as above; the error is taken back so that no later test finds it.
+    assert_ne!(unsafe { cudaGetLastError() }, 0);
+}
