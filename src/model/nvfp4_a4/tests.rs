@@ -380,6 +380,11 @@ fn cuda_skipped_ids_with_bf16_rows_give_zero_rows_and_keep_the_others() {
         .expect("no GPU device")
         .init()
         .unwrap();
+    if !device_supported() {
+        // The FP4 kernels are traps in older GPUs' code: a launch is an Xid 43 there.
+        eprintln!("skipped: this GPU does not run the W4A4 kernels");
+        return;
+    }
     for on in [false, true] {
         set_expert_stationary(on);
         set_gateup_stationary(on);
