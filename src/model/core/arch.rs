@@ -550,6 +550,12 @@ pub trait Arch: Debug + Send + Sync + Any {
         false
     }
 
+    /// Whether the MTP head runs its MoE on every token of a pass, not on the output rows only
+    /// ([`super::mtp_moe::moe_rows`]).
+    fn mtp_moe_every_row(&self) -> bool {
+        false
+    }
+
     /// Whether the MTP passes run on a backend of their own next to a meta (`--tp`) one, so
     /// the target's step graph and the passes' graphs both stay built there instead of being
     /// rebuilt every time the other ran ([`crate::ggml::Backend::sibling`]).

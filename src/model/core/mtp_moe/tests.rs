@@ -39,3 +39,40 @@ fn rows_round_trip() {
     assert_eq!(rows(), 9);
     set_rows(before as usize);
 }
+
+#[test]
+fn a_pass_counts_the_rows_its_experts_run_on() {
+    let group = |n_seqs, n_tok, logits: &[usize]| crate::model::core::GroupShape {
+        slot: 0,
+        n_seqs,
+        n_tok,
+        n_kv: 0,
+        table: 4,
+        ring: 0,
+        logits: logits.to_vec(),
+        last_only: false,
+        verify: false,
+        n_pool: 0,
+        n_new: 0,
+        pick_all: false,
+        depth: 0,
+        kv_slots: Vec::new(),
+        par: false,
+        pair: false,
+        head_half: 0,
+        img: 0,
+        spans: false,
+        captures: Vec::new(),
+        fold_at: 0,
+        steer: false,
+        tail_apart: false,
+    };
+    // A take-in piece without outputs reads no expert, however many tokens it has.
+    let piece = [group(1, 1024, &[0])];
+    assert_eq!(moe_rows(&piece, false), 0);
+    assert_eq!(moe_rows(&piece, true), 1024);
+    // Its last piece beside two drafting sequences.
+    let last = [group(1, 90, &[1]), group(2, 1, &[1, 1])];
+    assert_eq!(moe_rows(&last, false), 3);
+    assert_eq!(moe_rows(&last, true), 92);
+}

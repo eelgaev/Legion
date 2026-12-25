@@ -16,7 +16,7 @@ use super::par_step::wait_sums;
 use super::{BOUNCE_MIN_BYTES, Executor, Kind, mtp_window, write_rows};
 use crate::ggml::{Context, GgmlError, KeptGraph, KeptParts};
 use crate::model::core::mtp::MtpOutput;
-use crate::model::core::{GRAPH_SIZE, Group, GroupShape, Inputs, ModelError};
+use crate::model::core::{GRAPH_SIZE, Group, GroupShape, Inputs, ModelError, mtp_moe};
 
 #[cfg(test)]
 mod tests;
@@ -367,10 +367,11 @@ impl Executor {
                 .draft
                 .add(kept.model_bytes(), t0.elapsed().as_secs_f64());
         }
+        let rows = mtp_moe::moe_rows(&shape, self.model.hp.arch.mtp_moe_every_row());
         if self.after_overlap {
-            self.deferred_mtp = Some(n);
+            self.deferred_mtp = Some(rows);
         } else {
-            self.after_pass(n, draft, Kind::Draft)?;
+            self.after_pass(rows, draft, Kind::Draft)?;
         }
         Ok(out)
     }

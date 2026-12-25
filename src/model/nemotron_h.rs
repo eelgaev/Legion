@@ -268,6 +268,10 @@ impl Arch for NemotronParams {
         true
     }
 
+    fn mtp_moe_every_row(&self) -> bool {
+        true
+    }
+
     fn build_mtp<'a>(
         &self,
         m: &'a Model,

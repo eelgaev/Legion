@@ -47,7 +47,7 @@ pub(super) struct InFlight {
     pub reads: [Read<'static>; 3],
     /// The target step's cache work it took, as its kind of step.
     pub credit: Option<Kind>,
-    /// Its tokens.
+    /// The rows its MoE ran on ([`crate::model::core::mtp_moe::moe_rows`]).
     pub n: usize,
     pub shape: Vec<GroupShape>,
 }

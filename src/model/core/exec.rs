@@ -25,8 +25,8 @@ use super::spec::SpecPool;
 use super::state::{ConvBlockBase, KvPool, KvRing, KvTier, StatePool};
 use super::{
     GRAPH_SIZE, Group, GroupShape, Hparams, InputParts, Inputs, KV_BLOCK, Logits, Model,
-    ModelError, SeqInput, StepOpts, StepOutput, Traced, batch_shape, graph_size, shape_diff,
-    with_kv, with_steer,
+    ModelError, SeqInput, StepOpts, StepOutput, Traced, batch_shape, graph_size, mtp_moe,
+    shape_diff, with_kv, with_steer,
 };
 use crate::ggml::model_bytes::{Kind, MAX_STAGES};
 use crate::ggml::pinned_io::PinnedIo;
@@ -1038,7 +1038,8 @@ pub struct Executor {
     ring_save_slots: usize,
     /// Expert-cache work deferred to run beside a pass that reads other layers (see
     /// [`Self::set_after_overlap`]): the last target step's (its token count), run while the
-    /// next MTP pass computes; the last MTP pass's, run while the next target step computes.
+    /// next MTP pass computes; the last MTP pass's (the rows its MoE ran on), run while the
+    /// next target step computes.
     deferred_target: Option<(usize, crate::ggml::model_bytes::Kind)>,
     /// The share of a target step's deferred cache work left for the last stage's layers
     /// (these layers), after the first MTP pass ran the rest ([`mtp_window::tail_split`]).
@@ -3441,7 +3442,7 @@ impl Executor {
             }
         }
         let t_cache = t_pass.elapsed();
-        let n = shape.iter().map(|g| g.tokens()).sum();
+        let n = mtp_moe::moe_rows(&shape, self.model.hp.arch.mtp_moe_every_row());
         // Left running (`mtp_pipe`): the next pass's inputs are staged behind its reads, so
         // the next pass can be queued before this one's picks reach the host.
         if ahead.pipe
@@ -3536,8 +3537,8 @@ impl Executor {
         Ok(Pass::Done(out))
     }
 
-    /// The end of an MTP pass of `n` tokens, after its reads: the cache work it took (as
-    /// `credit`'s kind of step) and its own.
+    /// The end of an MTP pass whose MoE ran on `n` rows ([`mtp_moe::moe_rows`]), after its
+    /// reads: the cache work it took (as `credit`'s kind of step) and its own.
     fn mtp_pass_after(&mut self, credit: Option<Kind>, n: usize) -> Result<(), ModelError> {
         // The target step's cache work above, as its kind of step.
         if let Some(kind) = credit {
