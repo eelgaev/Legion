@@ -746,6 +746,9 @@ fn verify_roll_back_two(top_k: u32) {
 
     let mut exec = tiny_exec(&g);
     exec.enable_spec(4).unwrap();
+    // The buffer all commit graphs share, reserved for the largest one (#1481).
+    let commit_buffer = exec.commit_buffer_bytes();
+    assert!(commit_buffer.iter().all(|&b| b > 0));
     for (slot, p) in prompts.iter().enumerate() {
         let o = slots_step(&mut exec, &[(slot, p, 0)], false);
         assert_eq!(o.argmax[p.len() - 1], toks[slot][p.len()]);
@@ -808,6 +811,11 @@ fn verify_roll_back_two(top_k: u32) {
             at[s] += k;
         }
     }
+    assert_eq!(
+        exec.commit_buffer_bytes(),
+        commit_buffer,
+        "a commit outgrew it"
+    );
     assert!(at[0] + 4 < prompts[0].len() + n_new && at[1] + 4 < prompts[1].len() + n_new);
 }
 
