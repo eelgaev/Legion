@@ -83,7 +83,7 @@ use crate::model::core::{
     Arch, ArchRef, AttnInputs, Group, GroupShape, Hparams, InputSink, Inputs, KV_BLOCK, Model,
     ModelError, Pass, Recurrent, Replay, SpecPool, StatePool, cols, concat_cols,
 };
-use crate::model::core::{fused, gdn};
+use crate::model::core::{fused, gdn, stable_fusions};
 use crate::model::qwen4::qsa_attn;
 
 /// The GGUF architecture (llama.cpp's).
@@ -1004,6 +1004,9 @@ impl Model {
             for v in &views[1..] {
                 sum = ctx.add(sum, *v);
                 pass.graph.borrow_mut().expand(sum);
+            }
+            if used > 1 {
+                stable_fusions::pin_weighted_sum(&pass.graph, weighted, sum);
             }
             if used == 1 {
                 sum = ctx.cont(sum);
