@@ -15,7 +15,7 @@ use crate::residency::step_copy::{Mapped, forced_host};
 
 /// VRAM a spill buffer leaves free: what the backend allocates while graphs compute (cuBLAS
 /// workspaces, ggml-cuda's pool), as the lent expert cache's steps keep free (`LENT_SCRATCH`).
-const SPILL_KEEPS_FREE: usize = 512 << 20;
+pub(super) const SPILL_KEEPS_FREE: usize = 512 << 20;
 
 struct SpillType {
     device: usize,

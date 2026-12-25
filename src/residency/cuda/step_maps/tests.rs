@@ -17,7 +17,9 @@ fn buffer(buft: BufferType) -> (Context, usize) {
 
 /// A step buffer on `gpu`, about half in VRAM and half in host memory.
 fn half_spilled(gpu: usize) -> Option<(Context, usize)> {
-    let keep = free_vram(gpu).unwrap().checked_sub(SIZE / 2)?;
+    // At least `SPILL_KEEPS_FREE` stays free: with less than that beside it no part is in VRAM.
+    let keep = (free_vram(gpu).unwrap().checked_sub(SIZE / 2))
+        .filter(|&keep| keep >= spill::SPILL_KEEPS_FREE)?;
     let (ctx, at) = buffer(spill::spill_type_keeping(gpu, keep)?);
     let m = ends(at, at).expect("a mapped step buffer")[0].unwrap();
     println!(

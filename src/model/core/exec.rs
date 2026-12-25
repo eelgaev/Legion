@@ -5351,7 +5351,9 @@ impl Executor {
                                 let (_, g) = oldest.remove(i);
                                 if let Some(a) = g.into_allocator() {
                                     // Its memory is freed for this step's kind of buffer.
-                                    let a = if same_memory(a.base_type(), buft) {
+                                    let a = if same_memory(a.base_type(), buft)
+                                        && forced.is_none_or(|f| a.base_type() == f)
+                                    {
                                         a
                                     } else {
                                         drop(a);

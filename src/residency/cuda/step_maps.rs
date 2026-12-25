@@ -193,10 +193,16 @@ pub(super) unsafe fn copy_async(
                 (dst + piece.off) as *mut c_void,
                 (src + piece.off) as *const c_void,
             );
-            rt(
+            let queued = rt(
                 cudaMemcpyAsync(d, s, piece.bytes, CUDA_MEMCPY_DEFAULT, stream),
                 "cudaMemcpyAsync",
-            )?;
+            );
+            if queued.is_err() {
+                // The caller takes an error for nothing queued: the pieces before this one end
+                // first.
+                cudaStreamSynchronize(stream);
+                queued?;
+            }
         }
     }
     Ok(true)
