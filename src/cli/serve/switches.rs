@@ -1363,6 +1363,13 @@ pub(in crate::cli) struct SwitchArgs {
     /// comparisons.
     #[arg(long, help_heading = HEADING)]
     q8_mmq_wide_ggml: bool,
+    /// Q4_K matmuls of 9-32 tokens (verify steps, decode of 9+ users, a DFlash draft block) on
+    /// compute capability 12.x GPUs (GB10; no effect elsewhere): all on ggml's MMQ instead of
+    /// Legion's op (the default: ggml's quantization and per-output sums in ggml's order, the
+    /// weights streamed while the kernel computes, no fixup launch). The same output either way;
+    /// for comparisons (`legion q4k-mmq-check`).
+    #[arg(long, help_heading = HEADING)]
+    q4k_mmq_ggml: bool,
     /// Q4_K, Q5_K, Q6_K and Q8_0 prompt matmuls on Turing GPUs without tensor cores (GTX 16xx,
     /// MX450, MX550; no effect elsewhere): all on ggml's MMQ, whose int8 MMA these GPUs run
     /// without tensor cores, instead of Legion's dp4a op (the default: ggml's quantization,
@@ -2302,6 +2309,7 @@ impl SwitchArgs {
             q8_mmq_wide: self.q8_mmq_wide_ggml.then_some(false),
             tu_mmq: self.tu_mmq_ggml.then_some(false),
             q40_mm: self.q40_mm_ggml.then_some(false),
+            q4k_mmq: self.q4k_mmq_ggml.then_some(false),
             hc_up_mix: self.hc_up_mix_ggml.then_some(false),
             hc_up_mix_bf16: self.no_hc_up_mix_bf16.then_some(false),
             hc_up_mix_ldmatrix: self.no_hc_up_mix_ldmatrix.then_some(false),

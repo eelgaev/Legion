@@ -396,7 +396,12 @@ fn mul_mat<'a>(ctx: &'a Context, w: Tensor<'a>, x: Tensor<'a>) -> Tensor<'a> {
 /// runs it as cuBLAS over an F16 copy of the weight it makes on every call: for Muse Glimmer's
 /// head that copy is 2.5 GiB, which the drafter's GPU did not have when 16 users arrived, and
 /// the server ran out of memory (#1436). Longer take-ins of a prompt keep ggml's path.
+/// Q4_K weights at 9-32 columns on a GB10 (a 16-token draft block, short take-ins) run Legion's
+/// kernel with ggml's bits ([`crate::model::core::q4k_mmq`], #1460).
 fn in_pieces<'a>(ctx: &'a Context, w: Tensor<'a>, x: Tensor<'a>) -> Tensor<'a> {
+    if crate::model::core::q4k_mmq::takes(w, x) {
+        return crate::model::core::q4k_mmq::mul_mat(ctx, w, x);
+    }
     let [k, n, x2, x3] = x.ne();
     // SAFETY: a pure lookup in ggml's type table.
     let quantized = unsafe { ffi::ggml_is_quantized(w.ty()) };
@@ -1404,7 +1409,7 @@ impl Model {
             let gu = match self.fused(il, "ffn_gate_up", f.ne()[1]) {
                 // Gate and up from one matmul: the first and second half of its rows.
                 Some(w) => {
-                    let out = q4k_mv(&ctx, w, f, false).unwrap_or_else(|| ctx.mul_mat(w, f));
+                    let out = q4k_mv(&ctx, w, f, false).unwrap_or_else(|| in_pieces(&ctx, w, f));
                     let ff = self.lw(il, "ffn_gate.weight").ne()[1];
                     assert_eq!(out.ne()[0], 2 * ff, "gate and up of one width");
                     let (nb1, es) = (out.nb()[1], out.element_size());

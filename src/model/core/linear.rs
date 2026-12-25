@@ -536,6 +536,10 @@ impl Linear {
             // Q8_0 weights in verify steps of 9-255 tokens: ggml's MMQ bits without its
             // stream-k fixup launch (#836).
             crate::model::q8_mmq::mul_mat(ctx, w, x)
+        } else if super::q4k_mmq::takes(w, x) {
+            // Q4_K weights in steps of 9-32 tokens on a GB10: ggml's MMQ bits from a streaming
+            // loop without its fixup launch (#1460).
+            super::q4k_mmq::mul_mat(ctx, w, x)
         } else if crate::model::core::q_small_m::takes(w, x) {
             // GGUF-quantized weights in steps of 2-8 tokens on a V100: ggml's quantize + MMVQ
             // bits, opt-in (--q-small-m, #1210).

@@ -65,7 +65,9 @@ ggml's tile loaders from `mmq.cuh`, launched from the `legion_tu_mmq_kernels` ta
 `src/model/tu_mmq.rs`. `q40_mm.cu` (Q4_0 prompt matmuls on a GB10, `src/model/q40_mm.rs`) is
 kernels only, launched from the `legion_q40_mm_kernels` table, without any ggml-cuda header: its
 quantization is plain SIMT code, its matmul body (cp.async and int8 `mma.sync`) is compiled for
-sm_80+ and traps elsewhere.
+sm_80+ and traps elsewhere. `q4k_mmq.cu` (Q4_K matmuls of
+9-32 columns on a GB10, `src/model/core/q4k_mmq.rs`) is launched the same way from
+`legion_q4k_mmq_kernels`; it uses ggml-cuda's block type and `get_int_b4`.
 
 `cvec.cu` (control vectors, `src/model/core/cvec.rs`, #1435) is plain SIMT code for every target,
 kernels only, launched from Rust.

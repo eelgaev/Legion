@@ -223,7 +223,7 @@ pub fn gpu_sms() -> i32 {
 /// is planned for, and whether it is a V100; `(0, false)` elsewhere. Asked once per device (a
 /// box may hold GPUs of different architectures, #1201); the engine's GPU's ([`gpu_sms`],
 /// [`VOLTA_SMS`]) where the weight names no device.
-fn gpu_for(w: Tensor<'_>) -> (i32, bool) {
+pub(crate) fn gpu_for(w: Tensor<'_>) -> (i32, bool) {
     use crate::hw::per_device;
     match w.cuda_device() {
         Some(dev) => match per_device::cc(dev) {

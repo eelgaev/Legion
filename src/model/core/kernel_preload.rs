@@ -54,7 +54,7 @@ const OTHER_MODELS: &[&str] = &[
 ];
 
 /// Kernel files only a GB10 runs (`q4k_head::device_supported`).
-const GB10_ONLY: &[&str] = &["q4k_head", "q4k_mv"];
+const GB10_ONLY: &[&str] = &["q4k_head", "q4k_mv", "q4k_mmq"];
 
 /// Kernel files for NVFP4 weights.
 const NVFP4: &[&str] = &["nvfp4_once", "nvfp4_a4", "nvfp4_mvq"];

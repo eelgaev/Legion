@@ -43,6 +43,7 @@ mod paged_qm_bench;
 mod paged_split_bench;
 mod pair_sum_bench;
 mod q4k_head_bench;
+mod q4k_mmq_check;
 mod q4k_mv_bench;
 mod q8_group_check;
 mod q8_head_bench;
@@ -246,6 +247,10 @@ enum Command {
     /// Compare the two-launch Q8_0 MMQ op's bits and time with ggml's `mul_mat` (development).
     #[command(hide = true)]
     Q8MmqCheck(q8_mmq_check::Q8MmqCheckArgs),
+    /// Compare the streaming Q4_K op's bits and time (9-32 columns) with ggml's `mul_mat`
+    /// (development).
+    #[command(hide = true)]
+    Q4kMmqCheck(q4k_mmq_check::Q4kMmqCheckArgs),
     /// Check and time GLM's F16 prompt GEMM kernels against each other (development).
     #[command(hide = true)]
     LinBench(lin_bench::LinBenchArgs),
@@ -308,7 +313,7 @@ pub fn main() -> anyhow::Result<()> {
             comm_bench::prepare_env();
             None
         }
-        Command::Q8MmqCheck(_) => {
+        Command::Q8MmqCheck(_) | Command::Q4kMmqCheck(_) => {
             q8_mmq_check::prepare_env();
             None
         }
@@ -385,6 +390,7 @@ async fn run(cli: Cli, numa: Option<legion::hw::numa_bind::Placement>) -> anyhow
         Command::RouterTf32Bench(args) => router_tf32_bench::run(args),
         Command::Q8GroupCheck(args) => q8_group_check::run(args),
         Command::HcMv1Check(args) => hc_mv1_check::run(args),
+        Command::Q4kMmqCheck(args) => q4k_mmq_check::run(args),
         Command::Q8MmqCheck(args) => q8_mmq_check::run(args),
         Command::LinBench(args) => lin_bench::run(args),
         Command::QsaBench(args) => qsa_bench::run(args),

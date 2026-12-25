@@ -147,6 +147,9 @@ pub(crate) const PURE: &[&str] = &[
     // Left out, each one cut a draft pass's capture: 21 cuts a pass, ~1 ms of a C=1 cycle on a
     // DGX Spark (GB10).
     "q4k_mv",
+    // Q4_K matmuls of 9-32 columns with ggml's MMQ bits (#1460): one or two kernels on the
+    // compute stream, scratch kept per stream from its first launch.
+    "q4k_mmq",
     // Q8_0 matmuls of 9-255 tokens with ggml's MMQ bits and no fixup launch (#836): two
     // kernels on the compute stream, scratch kept per stream from its first launch.
     "q8_mmq",
