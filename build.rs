@@ -323,6 +323,7 @@ fn build_cuda_kernels(ggml: &Path) {
         .file("src/cuda/nvfp4_mm/gemm_glu.cu")
         .file("src/cuda/nvfp4_mm/mv_nt1.cu")
         .file("src/cuda/nvfp4_mm/mv_nt8.cu")
+        .file("src/cuda/nvfp4_mm/mv_parts.cu")
         .file("src/cuda/nvfp4_mm/swiglu_mv.cu")
         .file("src/cuda/nvfp4_mm/mvg_nt4.cu")
         .file("src/cuda/nvfp4_mm/mvg_nt2.cu")

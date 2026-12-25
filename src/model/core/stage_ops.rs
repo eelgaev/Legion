@@ -151,6 +151,7 @@ pub(crate) const PURE: &[&str] = &[
     // kernels on the compute stream, scratch kept per stream from its first launch.
     "q8_mmq",
     "nvfp4_mm",
+    "nvfp4_mm_parts",
     "nvfp4_mm_id",
     "nvfp4_swiglu",
     "nvfp4_swiglu_id",

@@ -648,7 +648,9 @@ pub(in crate::cli) struct SwitchArgs {
     /// chunks) on the decode mv kernel, 64 tokens per CTA, instead of the GEMM, whose tiles read
     /// the weights at about half the bandwidth there. Each token then gets the bits the mv
     /// kernel gives it at 1-32 tokens, so greedy text can differ from the default's where such
-    /// steps occur. Off by default.
+    /// steps occur. On compute capability 8.9 only matrices of fewer than 4,096 rows take the mv
+    /// kernel (prompt steps too where it fills the GPU better), the others run at 33-64 tokens on
+    /// the GEMM in two halves of each row. Off by default.
     #[arg(long, help_heading = HEADING)]
     nvfp4_wide_mv: bool,
     /// CUDA, GB10 (sm_90+ code), NVFP4 routed experts at decode batches: launch the down mv as

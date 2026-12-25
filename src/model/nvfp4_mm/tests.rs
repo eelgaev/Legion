@@ -2199,3 +2199,201 @@ fn ada_prefetch_is_adas_only() {
     assert_eq!(with_ada(DOWN_XPF, true, Some(89)), DOWN_XPF | XPF_ADA);
     assert_eq!(DOWN_XPF & XPF_ADA, 0);
 }
+
+/// On an L40S 4 users' verify steps (17 to 32 tokens) keep one row tile a CTA.
+#[test]
+fn ada_keeps_the_plain_mv_tile() {
+    for n in [6, 18, 24, 25, 32] {
+        for m in [2048, 6656, 9984] {
+            let Kernel::Mv { nt, rtw, kw, rpt } = plain_mv(pick_dense(6656, m, n, 142, 32)) else {
+                panic!("{m} x {n}: not the mv kernel");
+            };
+            assert!(8 * nt as i64 >= n);
+            assert_eq!((rtw, kw, rpt), (1, 8, 1), "{m} x {n}");
+        }
+    }
+    let gemm = Kernel::Gemm { mi: 1, nt: 8 };
+    assert_eq!(plain_mv(gemm), gemm);
+}
+
+/// The tiles an L40S ran fastest (`pick_dense_ada`).
+#[test]
+fn ada_tiles_fill_the_sms() {
+    let tile = |m, n| match pick_dense_ada(m, n, 142, false) {
+        Kernel::Gemm { mi, nt } => (mi, nt),
+        k => panic!("{k:?}"),
+    };
+    let mv = |m, n| matches!(pick_dense_ada(m, n, 142, true), Kernel::Mv { .. });
+    assert!(mv(128, 64) && mv(2048, 64) && mv(128, 512) && mv(2048, 96));
+    assert!(!mv(2048, 1024) && !mv(6656, 128));
+    let want = [
+        ((6656, 512), (2, 16)),
+        ((6656, 640), (2, 16)),
+        ((6656, 1024), (1, 16)),
+        ((6656, 2048), (2, 16)),
+        ((2048, 512), (1, 8)),
+        ((2048, 1024), (1, 16)),
+        ((2048, 2048), (2, 16)),
+        ((128, 2048), (1, 8)),
+    ];
+    for ((m, n), t) in want {
+        assert_eq!(tile(m, n), t, "{m} rows, {n} tokens");
+    }
+}
+
+/// A dense `[k, m]` NVFP4 weight of moderate scales, for the tests below.
+#[cfg(feature = "cuda")]
+fn dense_blocks(k: usize, m: usize, seed: u64) -> Vec<u8> {
+    let mut s = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut next = || {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        s
+    };
+    let mut out = Vec::with_capacity(m * k / 64 * 36);
+    for _ in 0..m * k / 64 {
+        for _ in 0..4 {
+            out.push(((3 + (next() >> 8) % 6) << 3 | (next() >> 16) & 7) as u8);
+        }
+        for _ in 0..4 {
+            out.extend(next().to_le_bytes());
+        }
+    }
+    out
+}
+
+/// Runs `build` over `[k, m]` weights and `n` tokens on `gpu`: every output's values. The first
+/// weight's scale is `scale`, each further one's 1 more.
+#[cfg(feature = "cuda")]
+fn dense_run(
+    gpu: &mut crate::ggml::Backend,
+    k: i64,
+    ms: &[i64],
+    n: i64,
+    scale: f32,
+    build: impl for<'a> Fn(&'a Context, &[(Tensor<'a>, Tensor<'a>)], Tensor<'a>) -> Vec<Tensor<'a>>,
+) -> Vec<Vec<u32>> {
+    let c = Context::new(2 * ms.len() + 1, 0);
+    let ws: Vec<_> = ms
+        .iter()
+        .map(|&m| {
+            let w = c.new_tensor(types::NVFP4, &[k, m]);
+            (w, c.new_tensor(types::F32, &[1]))
+        })
+        .collect();
+    let x = c.new_tensor(types::F32, &[k, n]);
+    c.alloc_tensors(gpu.buffer_type()).unwrap();
+    for (i, (w, s)) in ws.iter().enumerate() {
+        w.set_bytes(&dense_blocks(k as usize, ms[i] as usize, 7 + i as u64));
+        s.set_f32(&[scale + i as f32]);
+    }
+    let xs: Vec<f32> = (0..k * n)
+        .map(|i| (i.wrapping_mul(2_654_435_761) % 65_521) as f32 / 65_521.0 - 0.5)
+        .collect();
+    x.set_f32(&xs);
+    let ctx = Context::new(64, 64);
+    let mut graph = ctx.new_graph(64);
+    let outs: Vec<_> = build(&ctx, &ws, x)
+        .into_iter()
+        .map(|o| ctx.cont(o).as_output())
+        .collect();
+    for &o in &outs {
+        graph.expand(o);
+    }
+    ctx.alloc_graph(
+        &graph,
+        crate::ggml::ComputeAllocator::new(gpu.buffer_type()),
+    )
+    .unwrap();
+    gpu.compute(&graph).unwrap();
+    outs.iter()
+        .map(|o| o.to_f32().into_iter().map(f32::to_bits).collect())
+        .collect()
+}
+
+/// Several weights in one launch ([`mul_mat_parts`]) give each the bits of its own mv launch.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU (compute capability 8.0+)"]
+fn cuda_parts_are_each_weights_mv() {
+    let _lock = XPF_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut gpu = xpf_gpu();
+    for (k, ms) in [
+        (6656, &[2048i64, 128, 128, 2048][..]),
+        (1024, &[33, 200][..]),
+    ] {
+        for n in [2i64, 6, 8, 9, 24, 33, 64] {
+            let parts = dense_run(&mut gpu, k, ms, n, 0.5, |ctx, ws, x| {
+                mul_mat_parts(ctx, ws, x)
+            });
+            force_kernel(Some(Kernel::Mv {
+                nt: tokens_tile(n, 8),
+                rtw: 1,
+                kw: 8,
+                rpt: 1,
+            }));
+            let alone = dense_run(&mut gpu, k, ms, n, 0.5, |ctx, ws, x| {
+                ws.iter()
+                    .map(|&(w, s)| mul_mat(ctx, w, x, Some(s)))
+                    .collect()
+            });
+            force_kernel(None);
+            for (i, (p, a)) in parts.iter().zip(&alone).enumerate() {
+                assert!(p == a, "k {k}, {n} tokens, weight {i}");
+            }
+        }
+    }
+}
+
+/// The streaming GEMM in two halves of k ([`GEMM_STREAM_HALVES`]): the same bits on every run and
+/// for every CTA size, and the unsplit kernel's values but for rounding.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU (compute capability 8.0+)"]
+fn cuda_stream_halves_are_the_stream() {
+    let _lock = XPF_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut gpu = xpf_gpu();
+    // An odd number of blocks, rows that fill no tile, more row tiles than SMs.
+    for (k, m) in [(9984i64, 6656i64), (576, 4100), (640, 16_390)] {
+        // 0.004: a product that is rounded, which an FMA with the other half would not be.
+        for (n, scale) in [
+            (33i64, 0.5f32),
+            (47, 0.5),
+            (64, 0.5),
+            (33, 0.004),
+            (64, 0.004),
+        ] {
+            let mut run = |tune: GemmTune| {
+                force_kernel(Some(Kernel::Gemm { mi: 1, nt: 8 }));
+                force_gemm_tune(Some(tune), None);
+                let out = dense_run(&mut gpu, k, &[m], n, scale, |ctx, ws, x| {
+                    vec![mul_mat(ctx, ws[0].0, x, Some(ws[0].1))]
+                });
+                force_kernel(None);
+                force_gemm_tune(None, None);
+                out.into_iter().next().unwrap()
+            };
+            let whole = run(GEMM_STREAM);
+            let halves = run(GEMM_STREAM_HALVES);
+            for code in [GEMM_STREAM_HALVES.code(), 5_411_099, 45_411_099, 85_321_099] {
+                let again = run(GemmTune::from_code(code));
+                assert!(
+                    again == halves,
+                    "{k}:{m}, {n} tokens x {scale}, tune {code}"
+                );
+            }
+            let most = whole
+                .iter()
+                .map(|&b| f32::from_bits(b).abs())
+                .fold(0.0, f32::max);
+            for (i, (&a, &b)) in whole.iter().zip(&halves).enumerate() {
+                let (a, b) = (f32::from_bits(a), f32::from_bits(b));
+                assert!(
+                    (a - b).abs() <= 1e-5 * most,
+                    "{k}:{m}, {n} tokens x {scale}, {i}: {a} {b}"
+                );
+            }
+        }
+    }
+}

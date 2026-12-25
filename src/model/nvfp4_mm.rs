@@ -31,6 +31,15 @@ static NVFP4_MM: ExternalOp = ExternalOp {
     cuda: None,
 };
 
+static NVFP4_MM_PARTS: ExternalOp = ExternalOp {
+    name: "nvfp4_mm_parts",
+    cpu: cpu_nvfp4_mm_parts,
+    #[cfg(feature = "cuda")]
+    cuda: Some(cuda::mul_mat_parts),
+    #[cfg(not(feature = "cuda"))]
+    cuda: None,
+};
+
 static NVFP4_MM_ID: ExternalOp = ExternalOp {
     name: "nvfp4_mm_id",
     cpu: cpu_nvfp4_mm_id,
@@ -294,14 +303,14 @@ pub fn grouped_tiles(pairs: i64, cols: i64, n_expert: i64, spare: bool) -> i32 {
     (pairs / cols + pairs.min(n_expert) + spare as i64) as i32
 }
 
+fn wide_mv() -> bool {
+    WIDE_MV.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The largest dense batch on the mv kernel: [`MV_MAX_N`], or [`WIDE_MV_MAX_N`] under
 /// [`set_wide_mv`].
 pub fn dense_mv_max_n() -> i64 {
-    if WIDE_MV.load(std::sync::atomic::Ordering::Relaxed) {
-        WIDE_MV_MAX_N
-    } else {
-        MV_MAX_N
-    }
+    if wide_mv() { WIDE_MV_MAX_N } else { MV_MAX_N }
 }
 
 /// Whether `w · x` can take these ops on `w`'s device: an NVFP4 weight (one matrix, or stacked
@@ -436,6 +445,88 @@ pub fn mul_mat<'a>(
     scale: Option<Tensor<'a>>,
 ) -> Tensor<'a> {
     mul_mat_act(ctx, w, x, scale, Act::None)
+}
+
+/// The most weights of a [`mul_mat_parts`].
+pub const MAX_PARTS: usize = 4;
+/// The most tokens of one under [`set_wide_mv`]; more: each weight's own GEMM is level or faster.
+const PARTS_MAX_N: i64 = 512;
+
+/// Whether [`mul_mat_parts`] is the faster way for `ws` (their scales given) times `n` tokens: small
+/// matrices of one row length on compute capability 8.9 (the only one it was measured on), at the
+/// tokens [`mul_mat`] gives to the mv kernel, whose bits it has.
+pub fn takes_parts(ws: &[Tensor<'_>], n: i64) -> bool {
+    let max = if wide_mv() { PARTS_MAX_N } else { MV_MAX_N };
+    let like = |w: &Tensor<'_>| {
+        takes(*w)
+            && !w.is_host()
+            && w.ne()[2] == 1
+            && w.ne()[1] < STREAM_MIN_M
+            && w.ne()[0] == ws[0].ne()[0]
+            && w.nb()[1] == ws[0].nb()[1]
+            && w.nb()[1].is_multiple_of(16)
+    };
+    (2..=MAX_PARTS).contains(&ws.len())
+        && (2..=max).contains(&n)
+        && ws.iter().all(like)
+        && crate::model::dense_mv::compute_capability() == Some(89)
+}
+
+/// [`mul_mat`] of `x` (`[k, n]`) with each of `ws` (weight, scale), in one launch: F32 `[m, n]` each,
+/// contiguous, one behind the other in one tensor. Alone, a matrix of 128 or 2,048 rows leaves most
+/// SMs without a CTA; q, k, v and the gate of a Muse Glimmer 1.5 30B's half fill 136 of an L40S's 142.
+pub fn mul_mat_parts<'a>(
+    ctx: &'a Context,
+    ws: &[(Tensor<'a>, Tensor<'a>)],
+    x: Tensor<'a>,
+) -> Vec<Tensor<'a>> {
+    let [k, n, a, b] = x.ne();
+    assert!((2..=MAX_PARTS).contains(&ws.len()) && (a, b) == (1, 1));
+    assert!(ws.iter().all(|(w, s)| {
+        takes(*w)
+            && w.ne()[2] == 1
+            && w.ne()[0] == k
+            && (s.ty(), s.ne()) == (types::F32, [1, 1, 1, 1])
+    }));
+    let mut args = vec![bf16_input(ctx, x)];
+    args.extend(ws.iter().flat_map(|&(w, s)| [w, s]));
+    let rows: i64 = ws.iter().map(|(w, _)| w.ne()[1]).sum();
+    let node = ctx.external(&NVFP4_MM_PARTS, types::F32, [rows * n, 1, 1, 1], &args);
+    let mut at = 0;
+    ws.iter()
+        .map(|(w, _)| {
+            let m = w.ne()[1];
+            let part = ctx.view_2d(node, [m, n], m as usize * 4, at);
+            at += (m * n) as usize * 4;
+            part
+        })
+        .collect()
+}
+
+/// The parts of a [`mul_mat_parts`] node: weight, scale and output.
+///
+/// # Safety
+/// `dst` is such a node, allocated.
+unsafe fn parts_of(
+    dst: &ffi::ggml_tensor,
+) -> Vec<(&ffi::ggml_tensor, &ffi::ggml_tensor, *mut f32)> {
+    // SAFETY: the caller's: x, then a weight and a scale per part.
+    unsafe {
+        let n = (*dst.src[0]).ne[1];
+        let mut out = dst.data as *mut f32;
+        dst.src[1..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .take_while(|[w, _]| !w.is_null())
+            .map(|&[w, s]| {
+                let (w, s) = (&*w, &*s);
+                let part = (w, s, out);
+                out = out.add((w.ne[1] * n) as usize);
+                part
+            })
+            .collect()
+    }
 }
 
 /// [`mul_mat`] with the epilogue `act`: `[m, n, ..]` of `act`'s type (F32 or BF16).
@@ -1329,6 +1420,25 @@ unsafe fn cpu_nvfp4_mm(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
     }
 }
 
+/// The CPU implementation of [`mul_mat_parts`], as [`cpu_nvfp4_mm`] per part.
+unsafe fn cpu_nvfp4_mm_parts(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
+    // SAFETY: a node made by `mul_mat_parts`, host tensors, x contiguous.
+    unsafe {
+        let x = &*dst.src[0];
+        let (k, n) = (x.ne[0] as usize, x.ne[1] as usize);
+        let xs = bf16_values(x, k * n);
+        for (w, s, out) in parts_of(dst) {
+            let (m, scale) = (w.ne[1] as usize, *(s.data as *const f32));
+            for j in (ith..m).step_by(nth) {
+                let row = weight_row(w, 0, j);
+                for t in 0..n {
+                    *out.add(t * m + j) = dot(&row, &xs[t * k..(t + 1) * k]) * scale;
+                }
+            }
+        }
+    }
+}
+
 /// The CPU implementation of [`mul_mat_id`]: rows split over threads, as [`cpu_nvfp4_mm`] per
 /// (token, slot).
 unsafe fn cpu_nvfp4_mm_id(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
@@ -1425,6 +1535,58 @@ pub fn pick_dense(_k: i64, m: i64, n: i64, sms: i64, mv_max_n: i64) -> Kernel {
         1
     };
     Kernel::Gemm { mi, nt }
+}
+
+/// `kernel` with one row tile of 16 rows a CTA where it is the mv kernel: compute capability 8.9's
+/// tile. The bigger ones ([`MV_RPT4_MIN_N`], [`MV_RTW2_MIN_N`]) suit the 48 SMs of a GB10; an
+/// L40S's 142 are faster with more CTAs (us, plain / [`pick_dense`]'s: k 9984 m 6656 at 24 tokens
+/// 65 / 78, at 32 71 / 101; k 6656 m 9984 68 / 81, 73 / 84). The same bits.
+pub fn plain_mv(kernel: Kernel) -> Kernel {
+    match kernel {
+        Kernel::Mv { nt, kw, .. } => Kernel::Mv {
+            nt,
+            rtw: 1,
+            kw,
+            rpt: 1,
+        },
+        gemm => gemm,
+    }
+}
+
+/// The dense GEMM's tile on compute capability 8.9 for `m` rows and `n` tokens (more than 64) on
+/// `sms` SMs: the one whose CTAs, a wave of one per SM at a time, finish first. A wave of 256-row
+/// by 128-token tiles takes 1.7x as long as one of 128 by 128, one of 128 by 64 0.66x (L40S, 142
+/// SMs, k 2048 to 9984, m 128 to 6656 at 512 to 2,048 tokens: the best of the three in every
+/// case, 0.6-0.95 of the time [`pick_dense`]'s takes where they differ). The same bits.
+///
+/// `mv` ([`set_wide_mv`]): matrices of fewer than [`STREAM_MIN_M`] rows may take the mv kernel too,
+/// from 33 tokens on. Its CTAs of 32 rows by 64 tokens walk a row with eight warps, 0.22x a wave
+/// of the 128 by 128 tile, where a GEMM of so few rows is a handful of CTAs that each walk it alone
+/// (q, k, v and the gate of Muse Glimmer 1.5 30B's halves, 64 tokens: 28-34 us against 87).
+pub fn pick_dense_ada(m: i64, n: i64, sms: i64, mv: bool) -> Kernel {
+    const MV: Kernel = Kernel::Mv {
+        nt: 8,
+        rtw: 2,
+        kw: 8,
+        rpt: 1,
+    };
+    let gemm = |mi, nt| Kernel::Gemm { mi, nt };
+    let time = |kernel: Kernel, wave: i64| {
+        let up = |a: i64, b: i64| (a + b - 1) / b;
+        let (rows, cols) = kernel.tile();
+        up(up(m, rows) * up(n, cols), sms.max(1)) * wave
+    };
+    [
+        (gemm(1, 16), 100),
+        (gemm(2, 16), 170),
+        (gemm(1, 8), 66),
+        (MV, 22),
+    ]
+    .into_iter()
+    .filter(|&(kernel, _)| kernel != MV || (mv && m < STREAM_MIN_M))
+    .min_by_key(|&(kernel, wave)| time(kernel, wave))
+    .expect("three tiles")
+    .0
 }
 
 /// Row tiles per CTA of the grouped mv kernel.
@@ -1728,6 +1890,23 @@ pub fn dense_gemm_tune(k: i64, m: i64, n: i64, nt: i32, glu: bool) -> GemmTune {
 /// 16-row weight tile per warp, activation stages of one block, four in flight.
 pub const GEMM_STREAM: GemmTune = GemmTune::stream(1, 1, 4);
 
+/// [`GEMM_STREAM`] and [`GEMM_STREAM_GLU`] on compute capability 8.9: activation stages of two
+/// blocks. L40S, 40-64 tokens: at most the time of one-block stages; the same bits.
+pub const GEMM_STREAM_ADA: GemmTune = GemmTune::stream(1, 2, 3);
+pub const GEMM_STREAM_GLU_ADA: GemmTune = GemmTune::stream(2, 2, 3);
+
+/// [`GEMM_STREAM`] with two CTAs per row tile, each over half of k, whose sums are then added
+/// (`VS_K2` in `src/cuda/nvfp4_mm/common.cuh`): on compute capability 8.9 under [`set_wide_mv`],
+/// as it adds along k in another order. With more SMs than a matrix has 64-row tiles, a CTA's
+/// activations (all of them, for its rows alone) are most of what the SMs read; here they serve
+/// twice the rows. L40S, 48 / 64 tokens: 9984:6656 116 -> 79 / 104 -> 83 us, 6656:4096
+/// 79 -> 46 / 70 -> 44, 2048:6656 27 -> 23 / 24 -> 24. More than 512 row tiles: as unsplit.
+pub const GEMM_STREAM_HALVES: GemmTune = GemmTune {
+    stages: 9,
+    ctas: 9,
+    warps: 5321,
+};
+
 /// The streaming GEMM of the fused GLU at 33-64 tokens (gate and up tiles per warp).
 pub const GEMM_STREAM_GLU: GemmTune = GemmTune::stream(2, 1, 4);
 
@@ -2023,6 +2202,12 @@ mod cuda {
             pft: i32,
             stream: *mut c_void,
         ) -> i32;
+        fn legion_nvfp4_mv_parts_launch(
+            p: *const Params,
+            n_parts: i32,
+            nt: i32,
+            stream: *mut c_void,
+        ) -> i32;
         fn legion_cuda_sm_count() -> i32;
     }
 
@@ -2058,6 +2243,10 @@ mod cuda {
             }),
             _ => None,
         }
+    }
+
+    fn ada() -> bool {
+        crate::model::dense_mv::compute_capability() == Some(89)
     }
 
     fn sms() -> i64 {
@@ -2175,7 +2364,12 @@ mod cuda {
     /// are the default tune's).
     fn dense_tune(k: i64, m: i64, n: i64, nt: i32, glu: bool) -> GemmTune {
         if forced_pf() | l1() == 0 {
-            dense_gemm_tune(k, m, n, nt, glu)
+            match dense_gemm_tune(k, m, n, nt, glu) {
+                GEMM_STREAM if super::wide_mv() && ada() => GEMM_STREAM_HALVES,
+                GEMM_STREAM if ada() => GEMM_STREAM_ADA,
+                GEMM_STREAM_GLU if ada() => GEMM_STREAM_GLU_ADA,
+                tune => tune,
+            }
         } else {
             GEMM_DEFAULT
         }
@@ -2202,7 +2396,22 @@ mod cuda {
         let (k, m, n) = (w.ne[0], w.ne[1], x.ne[1] * x.ne[2] * x.ne[3]);
         let x_ld = (x.nb[1] / x.nb[0]) as i64;
         check(k, x_ld, x.data as *const u16)?;
-        let kernel = forced().unwrap_or_else(|| pick_dense(k, m, n, sms(), dense_mv_max_n()));
+        let kernel = forced().unwrap_or_else(|| {
+            let (on_ada, wide) = (ada(), wide_mv());
+            let ada = n > MV_MAX_N && on_ada;
+            if ada && (n > 64 || (wide && m < STREAM_MIN_M)) {
+                pick_dense_ada(m, n, sms(), wide)
+            } else {
+                // Ada: the streaming GEMM is the faster one on the big matrices.
+                let max = if ada { MV_MAX_N } else { dense_mv_max_n() };
+                match pick_dense(k, m, n, sms(), max) {
+                    // The streaming tiles have 128 rows, also for an output head's many.
+                    Kernel::Gemm { nt: 8, .. } if ada => Kernel::Gemm { mi: 1, nt: 8 },
+                    kernel if on_ada => plain_mv(kernel),
+                    kernel => kernel,
+                }
+            }
+        });
         let (_, cols) = kernel.tile();
         let mut p = Params {
             w: w.data as *const u8,
@@ -2238,6 +2447,57 @@ mod cuda {
         launch(&mut p, kernel, stream)
     }
 
+    pub(super) unsafe fn mul_mat_parts(
+        dst: &ffi::ggml_tensor,
+        stream: *mut c_void,
+    ) -> Result<(), String> {
+        // SAFETY: a node made by `mul_mat_parts`, all tensors in device memory of the stream's
+        // device.
+        unsafe {
+            let x = &*dst.src[0];
+            let (k, n) = (x.ne[0], x.ne[1]);
+            let x_ld = (x.nb[1] / x.nb[0]) as i64;
+            check(k, x_ld, x.data as *const u16)?;
+            let p: Vec<Params> = parts_of(dst)
+                .into_iter()
+                .map(|(w, s, out)| Params {
+                    w: w.data as *const u8,
+                    x: x.data as *const u16,
+                    scale: s.data as *const f32,
+                    dst: out,
+                    k,
+                    m: w.ne[1],
+                    n,
+                    x_ld,
+                    w_ld: w.nb[1] as i64,
+                    w_e: 0,
+                    tiles_m: 0,
+                    tiles_n: 0,
+                    group_m: GROUP_M,
+                    plan: std::ptr::null(),
+                    n_expert: 0,
+                    n_used: 0,
+                    n_x: 0,
+                    w2: std::ptr::null(),
+                    scale2: std::ptr::null(),
+                    act: Act::None.code(),
+                    limit: 0.0,
+                    pdl: 0,
+                    sel_lo: ALL.0,
+                    sel_hi: ALL.1,
+                    unread_skips: 0,
+                    xpf: 0,
+                    wst: 0,
+                })
+                .collect();
+            let nt = tokens_tile(n, 8);
+            match legion_nvfp4_mv_parts_launch(p.as_ptr(), p.len() as i32, nt, stream) {
+                0 => Ok(()),
+                e => Err(format!("nvfp4 parts: CUDA error {e}")),
+            }
+        }
+    }
+
     pub(super) unsafe fn swiglu(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
         // SAFETY: a node made by `swiglu`, all tensors in device memory of the stream's device.
         let (wg, wu, x) = unsafe { (&*dst.src[0], &*dst.src[1], &*dst.src[2]) };
@@ -2249,7 +2509,8 @@ mod cuda {
         let ptr =
             |s: Option<&ffi::ggml_tensor>| s.map_or(std::ptr::null(), |s| s.data as *const f32);
         // Decode batches: the mv kernel; more: the GEMM, 128 output rows per CTA.
-        let (mv, nt) = if n <= dense_mv_max_n() {
+        let max = if ada() { MV_MAX_N } else { dense_mv_max_n() };
+        let (mv, nt) = if n <= max {
             (true, tokens_tile(n, 8))
         } else {
             (false, tokens_tile(n, 16).max(4))

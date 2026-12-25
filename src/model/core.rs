@@ -3644,6 +3644,32 @@ impl Model {
         self.mm(ctx, &format!("blk.{il}.{name}"), x)
     }
 
+    /// [`Self::lmm`] of `x` with each of `names`, in one launch where that is the faster way to the
+    /// same bits ([`linear::Linear::mul_mat_parts`]).
+    pub(crate) fn lmm_parts<'a, const N: usize>(
+        &'a self,
+        ctx: &'a Context,
+        il: usize,
+        names: [&str; N],
+        x: Tensor<'a>,
+    ) -> Result<[Tensor<'a>; N], ModelError> {
+        let mut ws = Vec::with_capacity(N);
+        for name in names {
+            let full = format!("blk.{il}.{name}");
+            let w = self.w(&full)?;
+            let scale = linear::scale_name(&full).and_then(|s| self.w(&s).ok());
+            ws.push((full, w, scale));
+        }
+        let parts = match self.linear.mul_mat_parts(ctx, &ws, x) {
+            Some(parts) => parts,
+            None => names
+                .iter()
+                .map(|name| self.lmm(ctx, il, name, x))
+                .collect::<Result<_, _>>()?,
+        };
+        Ok(parts.try_into().expect("a tensor per name"))
+    }
+
     /// [`Self::lmm`] of the attention output `o` (F32 `[d × n_head, n]`): where the weight runs
     /// the Q4_0 prompt op ([`crate::model::q40_mm`]) and `o` is one paged attention node's
     /// output ([`paged::attention_quant`]), the matmul over the quantization the attention

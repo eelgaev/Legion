@@ -358,10 +358,13 @@ impl Model {
         let (d, n_kv) = hp.kv_dims(il);
         let eps = hp.rms_eps;
         let swa = self.muse().swa[il];
-        let q = self.lmm(ctx, il, "attn_q.weight", h)?;
-        let k = self.lmm(ctx, il, "attn_k.weight", h)?;
-        let v = self.lmm(ctx, il, "attn_v.weight", h)?;
-        let gate = self.lmm(ctx, il, "attn_gate.weight", h)?;
+        let names = [
+            "attn_q.weight",
+            "attn_k.weight",
+            "attn_v.weight",
+            "attn_gate.weight",
+        ];
+        let [q, k, v, gate] = self.lmm_parts(ctx, il, names, h)?;
         let q = ctx.reshape_3d(q, d, hp.n_head, n);
         let k = ctx.reshape_3d(k, d, n_kv, n);
         let v = ctx.reshape_3d(v, d, n_kv, n);
