@@ -290,14 +290,16 @@ __global__ void __launch_bounds__(WARP_SIZE) mm(const legion_q4k_mmq p) {
             }
             load(st + NST - 1);
             // The activations of the unit, on their way while the weights arrive.
+            // Plain loads, not __ldg: ptxas may move read-only ones past the __syncwarp below, and in
+            // a whole-program compile it sinks them into the math, where each is waited for.
             const int4 * y = p.y + (int64_t) (at.u - t0) * (NG * Y_INT4);
             int4 bq[NG][4], bd[NG][4];
 #pragma unroll
             for (int c = 0; c < NG; ++c) {
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    bq[c][j] = __ldg(y + c * Y_INT4 + j * WARP_SIZE + lane);
-                    bd[c][j] = __ldg(y + c * Y_INT4 + 4 * WARP_SIZE + 4 * t + j);
+                    bq[c][j] = y[c * Y_INT4 + j * WARP_SIZE + lane];
+                    bd[c][j] = y[c * Y_INT4 + 4 * WARP_SIZE + 4 * t + j];
                 }
             }
             asm volatile("cp.async.wait_group %0;\n" ::"n"(NST - 1));
