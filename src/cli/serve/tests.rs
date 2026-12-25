@@ -671,6 +671,22 @@ fn tp_replicas_flag() {
     assert!(crate::cli::try_parse(["legion", "serve", "--tp-replicas", "many"]).is_err());
 }
 
+/// `--tp-replicas` refuses Qwen3.8-Flash-Next, not the smaller models of its architecture.
+#[test]
+fn flash_next_is_told_from_the_smaller_qwen4exp_models() {
+    use legion::model::{core::Hparams, qwen4};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tiny.gguf");
+    qwen4::tiny::write_tp(&path, None, 3).unwrap();
+    let args = serve_args(&["--model", path.to_str().unwrap()]);
+    assert!(args.engine.model.is_arch(&["qwen4exp"]));
+    assert!(!args.engine.model.is_flash_next());
+    let gguf = legion::gguf::GgufFile::open(&path).unwrap();
+    let mut hp = Hparams::from_gguf(&gguf).unwrap();
+    (hp.n_expert, hp.n_embd) = (512, 2560);
+    assert!(qwen4::is_flash_next(&hp));
+}
+
 #[test]
 fn replica_node_needs_one_node() {
     assert_eq!(replica_node(&[Some(8), Some(8)]), Some(8));

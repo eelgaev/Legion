@@ -3,6 +3,7 @@
 //! The same blocks, the same reads and writes: a layout for a later lend of a pool's unused
 //! tail to the expert cache.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use super::{LoadError, cuda_index, layout};
@@ -83,10 +84,10 @@ pub(super) struct KvLend {
     /// The most host bytes the pieces holding blocks in use may take while the tail is lent
     /// ([`default_host_budget`]; 0 where the GPUs cannot map host memory: they are evicted).
     pub(super) host_budget: usize,
-    /// Lends of this process that keep pieces in host memory, each up to its own
-    /// [`Self::host_budget`]: 2 for the ranks of a GPU pair (`--tp 2`), whose pieces the process
-    /// counts together, else 1.
-    lends: usize,
+    /// [`Self::host_budget`] counted in what the process's lends may keep together: its host
+    /// pieces are one pool, for both ranks of a GPU pair (`--tp 2`) and every replica
+    /// (`--tp-replicas`).
+    share: HostShare,
     /// Host bytes the pieces of the last shrink kept (0 while grown).
     pub(super) host_held: usize,
     /// Whether the GPUs can map host memory into the pools: then a grow with no VRAM left
@@ -213,10 +214,31 @@ pub(super) fn default_host_budget(lent: usize, available: u64) -> usize {
     lent.min(usize::try_from(available / 8).unwrap_or(usize::MAX))
 }
 
-/// The most bytes of host pieces the process may hold while each of its `lends` lends keeps up
-/// to `budget`.
-pub(super) fn host_cap(budget: usize, lends: usize) -> usize {
-    budget.saturating_mul(lends.max(1))
+/// The host budgets of the process's lends, summed: the most bytes of host pieces it may hold.
+static HOST_SHARES: AtomicUsize = AtomicUsize::new(0);
+
+/// One lend's host budget in `total` ([`HOST_SHARES`]) for as long as the lend lives.
+pub(super) struct HostShare {
+    bytes: usize,
+    total: &'static AtomicUsize,
+}
+
+impl HostShare {
+    pub(super) fn new(bytes: usize, total: &'static AtomicUsize) -> Self {
+        total.fetch_add(bytes, Ordering::Relaxed);
+        Self { bytes, total }
+    }
+
+    /// The most bytes of host pieces the process may hold now.
+    pub(super) fn cap(&self) -> usize {
+        self.total.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for HostShare {
+    fn drop(&mut self) {
+        self.total.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
 }
 
 /// Tokens of the KV pool that keep VRAM under the bounded host expert tier (#37): the rest
@@ -456,7 +478,8 @@ impl KvLend {
             mapped: n_blocks,
             stages: Vec::new(),
             vram_reserve: Vec::new(),
-            lends: 1,
+            // Its pools keep their memory: no host pieces.
+            share: HostShare::new(0, &HOST_SHARES),
             dry: Some(Vec::new()),
         };
         lend.dry_unmap(exec, None);
@@ -482,7 +505,7 @@ impl KvLend {
     /// into the pools).
     ///
     /// `partial` (the bounded host tier, #37): a sequence past `keep` maps only the pieces
-    /// the blocks it needs are in ([`Self::grow`]). `lends`: see [`Self::lends`].
+    /// the blocks it needs are in ([`Self::grow`]).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn at_load(
         exec: &Executor,
@@ -491,7 +514,6 @@ impl KvLend {
         n_blocks: usize,
         partial: bool,
         keep_vram_free: usize,
-        lends: usize,
     ) -> Result<Option<(Self, Vec<usize>)>, LoadError> {
         if keep >= n_blocks {
             return Ok(None);
@@ -503,7 +525,7 @@ impl KvLend {
             leave: Vec::new(),
             tails: Vec::new(),
             host_budget: 0,
-            lends,
+            share: HostShare::new(0, &HOST_SHARES),
             host_held: 0,
             host_ok: false,
             partial,
@@ -525,6 +547,7 @@ impl KvLend {
         let available = crate::residency::lookup_table::MemInfo::read().available;
         let host_budget = default_host_budget(bytes.iter().sum(), available);
         lend.host_budget = if host_ok { host_budget } else { 0 };
+        lend.share = HostShare::new(lend.host_budget, &HOST_SHARES);
         lend.host_ok = host_ok;
         if host_budget > 0 && !host_ok {
             tracing::warn!(
@@ -631,8 +654,7 @@ impl KvLend {
                 let keep = host
                     .and_then(|h| h.offsets.get(k))
                     .map_or(&[][..], |o| &o[..]);
-                let (pieces, took) =
-                    unmap(t, from, to, keep, host_cap(self.host_budget, self.lends))?;
+                let (pieces, took) = unmap(t, from, to, keep, self.share.cap())?;
                 times.add(&took);
                 sum += pieces.iter().map(|p| p.1).sum::<usize>();
                 tails.push(Tail { row, pieces });

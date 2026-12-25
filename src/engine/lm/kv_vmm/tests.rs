@@ -377,7 +377,7 @@ fn a_failed_shrink_leaves_no_tail_to_hand_out() {
         leave: vec![(0, 64)],
         tails: Vec::new(),
         host_budget: 0,
-        lends: 2,
+        share: HostShare::new(0, &HOST_SHARES),
         host_held: 0,
         host_ok: false,
         partial: true,
@@ -395,15 +395,23 @@ fn a_failed_shrink_leaves_no_tail_to_hand_out() {
     assert_eq!(pool.allocatable(), 4);
 }
 
-/// The two ranks of a pair keep the same blocks each, out of one count of the process's: a
-/// chat's tail that fits one rank's budget fits both (it was evicted when they shared one).
+/// The host pieces of every lend are one pool of the process, so its cap is their budgets'
+/// sum: a chat's tail that fits one lend's budget fits beside the other rank's of its pair and
+/// another replica's, also while those budgets differ (free memory shrinks from load to load).
 #[test]
-fn both_ranks_host_pieces_fit_the_process() {
+fn every_lends_host_pieces_fit_the_process() {
+    static TOTAL: AtomicUsize = AtomicUsize::new(0);
     let mib = 1 << 20;
-    assert_eq!(host_cap(384 * mib, 1), 384 * mib);
-    assert_eq!(host_cap(384 * mib, 2), 768 * mib);
-    assert_eq!(host_cap(384 * mib, 0), 384 * mib);
-    assert_eq!(host_cap(usize::MAX, 2), usize::MAX);
+    let one = HostShare::new(384 * mib, &TOTAL);
+    assert_eq!(one.cap(), 384 * mib);
+    let rank1 = HostShare::new(384 * mib, &TOTAL);
+    assert_eq!((one.cap(), rank1.cap()), (768 * mib, 768 * mib));
+    let replica1 = [200, 200].map(|n| HostShare::new(n * mib, &TOTAL));
+    assert_eq!(replica1[0].cap(), 1168 * mib);
+    // A lend that ends takes its budget with it.
+    drop(replica1);
+    drop(rank1);
+    assert_eq!(one.cap(), 384 * mib);
 }
 
 #[test]

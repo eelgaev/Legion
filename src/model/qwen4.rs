@@ -283,6 +283,12 @@ impl QsaParams {
     }
 }
 
+/// Whether a `qwen4exp` model is Qwen3.8-Flash-Next (512 routed experts of a 2,560-wide trunk)
+/// rather than a smaller one of the architecture (Qwen4-35B-A3B).
+pub fn is_flash_next(hp: &Hparams) -> bool {
+    hp.n_expert == 512 && hp.n_embd == 2560
+}
+
 /// qwen4exp's own hyperparameters, on top of the Qwen3-Next stack's in [`Hparams`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Qwen4Params {

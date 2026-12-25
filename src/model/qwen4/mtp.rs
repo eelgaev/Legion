@@ -27,10 +27,10 @@ use super::Qwen4Params;
 /// SGLang's Qwen4-Exp MTP (Apache-2.0) run it over the flattened streams. Qwen4-35B-A3B's head
 /// drafts better that way (#1375: accepted length 2.45 -> 2.54, code +13%), but Flash-Next's
 /// drafts worse (acceptance 0.828 -> 0.790 on two Sparks, the same drop on one), so Flash-Next
-/// (512 routed experts of a 2,560-wide trunk) keeps the per-stream norm. Only the drafts
+/// ([`super::is_flash_next`]) keeps the per-stream norm. Only the drafts
 /// change: every token is verified by the full model.
 pub(super) fn hnorm_per_stream(hp: &Hparams) -> bool {
-    hp.n_expert == 512 && hp.n_embd == 2560
+    super::is_flash_next(hp)
 }
 
 impl Qwen4Params {

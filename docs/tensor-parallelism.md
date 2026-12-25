@@ -19,7 +19,7 @@ attention heads and FFN rows, and they add their results after the attention and
 | Qwen3.8-Flash-Next | not tested | yes | - |
 | GLM-5.3-Flash | no | yes | - |
 | DeepSeek-V4.1-Flash | no | yes | - |
-| Qwen4-35B-A3B | yes, 2 GPUs, no `--tp-replicas` yet | not tested | MTP |
+| Qwen4-35B-A3B | yes, 2 GPUs | not tested | MTP |
 | NemoChonk-Nano-95B-A7B | yes, 2 GPUs | no | MTP, DFlash |
 | Muse Glimmer 1.5 30B | yes, 2 GPUs | no | DFlash |
 | Small Gemma 4 (E2B, E4B) and the 26B MoE | no | no | - |
@@ -146,6 +146,9 @@ Qwen4-35B-A3B Q4_K_M on one pair of V100 SXM2 16 GB, no drafting, tok/s:
 | Decode, 4 users | 204 | 261 | 261 |
 
 Gemma 4 31B on two pairs, 16 users, no drafting: 111 tok/s with one copy, 228 with `--tp-replicas 2`.
+
+Qwen4-35B-A3B on two pairs with `--tp-replicas 2 --tp-prefill tokens`, 16 users: 757 tok/s without drafting, 730 with
+`--spec mtp`. Two 32K prompts at once: 11,800 and 11,500 tok/s. That is what two separate servers, one per pair, do.
 
 ## Several machines
 
