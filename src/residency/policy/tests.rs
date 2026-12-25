@@ -621,6 +621,96 @@ fn auto_keep_carved_keeps_an_even_split() {
     }
 }
 
+/// The last stage of Qwen3.8-Flash-Next: `n` staged layers of `slots` slots (two with Q8_0 down)
+/// and the MTP head.
+fn stage_with_head(n: usize, slots: usize) -> Vec<LendLayer> {
+    let layer = |bytes, staged| LendLayer {
+        slots,
+        bytes,
+        over: [0; 3],
+        staged,
+        stub_gate: false,
+    };
+    let mut layers = vec![layer([GATE, GATE, DOWN], true); n - 2];
+    layers.extend([layer([GATE, GATE, DOWN8], true); 2]);
+    layers.push(layer([DOWN8; 3], false));
+    layers
+}
+
+/// #682: with room, the MTP head's layer holds its slots, and what the staged layers lend alone
+/// makes the staging buffers and leaves the prompt its need.
+#[test]
+fn the_head_is_held_where_the_staged_layers_leave_the_need() {
+    const MIB: u64 = 1 << 20;
+    for (n, slots, need) in [
+        (5, 512, 1118 * MIB),
+        (6, 486, 1470 * MIB),
+        (12, 250, 1323 * MIB),
+    ] {
+        let layers = stage_with_head(n, slots);
+        let (hold, keep, _) = auto_keep_holding(&layers, 512, 2, need, true, false);
+        assert!(hold, "{n} layers");
+        assert_eq!(keep.len(), n);
+        let staged = &layers[..n];
+        assert!(keep[0] * 2 >= slots, "{keep:?}");
+        let (left, new) = carve(staged, &keep, 512, true);
+        assert!(
+            left.saturating_sub(new) + 3 * GRANULE * n as u64 >= need,
+            "{n} layers: {left} {new}"
+        );
+    }
+}
+
+/// #682: a cache too small for both keeps today's plan, as does a device without a head.
+#[test]
+fn the_head_lends_where_the_staged_layers_would_keep_little() {
+    const MIB: u64 = 1 << 20;
+    let today = |layers: &[LendLayer], need| {
+        let (keep, plain) = auto_keep_carved(layers, 512, 2, need, true, false);
+        (false, keep, plain)
+    };
+    // Less than half kept without the head's bytes, or nothing: a big need, a small cache.
+    for (n, slots, need) in [
+        (12, 180, 1323 * MIB),
+        (5, 512, 6000 * MIB),
+        (5, 100, 1118 * MIB),
+    ] {
+        let layers = stage_with_head(n, slots);
+        assert_eq!(
+            auto_keep_holding(&layers, 512, 2, need, true, false),
+            today(&layers, need),
+            "{n} layers, {slots} slots"
+        );
+    }
+    // Every layer staged, or a head without a slot: nothing to hold.
+    let mut layers = stage_with_head(12, 250);
+    layers[12].slots = 0;
+    for l in [&layers[..12], &layers[..]] {
+        let need = 1323 * MIB;
+        let (hold, keep, plain) = auto_keep_holding(l, 512, 2, need, true, false);
+        assert_eq!((hold, keep, plain), today(l, need));
+    }
+}
+
+/// #682: a lend that must free more takes the held head's slots first, then the staged layers'
+/// from the last one down.
+#[test]
+fn a_bigger_lend_takes_the_held_slots_first() {
+    let mib = |n: u64| n << 20;
+    let kept = [Some(mib(200)); 4];
+    // 500 more and a layer of margin: the head's 1,000 are enough, or its 300 and two layers.
+    assert_eq!(
+        layers_lent_whole(&kept, mib(1000), mib(500)),
+        Some(vec![false; 4])
+    );
+    assert_eq!(
+        layers_lent_whole(&kept, mib(300), mib(500)),
+        Some(vec![false, false, true, true])
+    );
+    // Not enough with both: the lend keeps nothing.
+    assert_eq!(layers_lent_whole(&kept, mib(300), mib(900)), None);
+}
+
 #[test]
 fn auto_keep_stages_only_a_layers_own_share() {
     const MIB: u64 = 1 << 20;
@@ -829,10 +919,10 @@ fn layers_lent_whole_leaves_the_first_layers_their_slots() {
     let kept = [Some(mib(100)), None, Some(mib(100)), Some(mib(50))];
     // 128 MiB of margin, more than the biggest layer.
     let last = Some(vec![false, false, true, true]);
-    assert_eq!(layers_lent_whole(&kept, 0), last);
-    assert_eq!(layers_lent_whole(&kept, mib(22)), last);
-    assert_eq!(layers_lent_whole(&kept, mib(122)), None);
-    assert_eq!(layers_lent_whole(&[None, None], 1), None);
+    assert_eq!(layers_lent_whole(&kept, 0, 0), last);
+    assert_eq!(layers_lent_whole(&kept, 0, mib(22)), last);
+    assert_eq!(layers_lent_whole(&kept, 0, mib(122)), None);
+    assert_eq!(layers_lent_whole(&[None, None], 0, 1), None);
 }
 
 /// #1430: whatever the bytes asked for, at least one layer more goes than they take, so a step a
@@ -849,7 +939,7 @@ fn layers_lent_whole_frees_a_layer_more_than_asked() {
     };
     for more in (0..8_000).step_by(37).map(|n: u64| n << 20) {
         let bare = freed(&layers_left_for(&kept, more));
-        let lent = freed(&layers_lent_whole(&kept, more).unwrap());
+        let lent = freed(&layers_lent_whole(&kept, 0, more).unwrap());
         assert!(lent >= bare + (305 << 20), "{more}: {lent} against {bare}");
         assert!(lent >= more + LEND_MORE_MARGIN);
     }

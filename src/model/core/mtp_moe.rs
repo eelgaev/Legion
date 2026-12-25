@@ -37,6 +37,17 @@ pub fn is_head(il: usize, n_layer: usize) -> bool {
     il >= n_layer
 }
 
+/// The rows an MTP pass of `shape` runs its MoE on, which its expert cache logs and reads
+/// experts for: the output rows (none in a prompt's take-in before its last piece: it writes the
+/// head's K/V only), or every token where the head does not gather them first (`every`,
+/// [`super::Arch::mtp_moe_every_row`]).
+pub fn moe_rows(shape: &[super::GroupShape], every: bool) -> usize {
+    shape
+        .iter()
+        .map(|g| if every { g.tokens() } else { g.out_rows() })
+        .sum()
+}
+
 /// The kernel choice for an MTP head's MoE of `n` tokens: `target` (the rule for the target's
 /// steps) unless `kernel` is auto, `floor` is set and `n` reaches it, with CUDA built in.
 pub fn choose(

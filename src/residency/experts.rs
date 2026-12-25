@@ -25,8 +25,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::policy::{
     LayerSlots, LendLayer, MAX_FIT_TRIES, Swap, SwapRule, allocate_slots_in, auto_keep_carved,
-    hottest_experts, layers_left_coldest, layers_left_for, lowest_experts, plan_swaps,
-    shrunk_budget,
+    auto_keep_holding, hottest_experts, layers_left_coldest, layers_left_for, lowest_experts,
+    plan_swaps, shrunk_budget,
 };
 use super::profile::Profile;
 use super::{Fetch, ResidencyConfig};
@@ -251,6 +251,10 @@ struct Layer {
     /// (the slots' VRAM is two allocations, the rest of it is lent: [`super::cuda::unback_tail`]).
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))] // read by the CUDA lend paths only
     keep: Option<usize>,
+    /// An unstaged layer (an MTP head's) that holds all of its slots through a lend with kept
+    /// slots ([`super::policy::auto_keep_holding`], #682).
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))] // read by the CUDA lend paths only
+    hold: bool,
     /// Its gate kind is a gateless layer's stand-in ([`super::policy::holds_kind`]): no copy
     /// reads or writes its slots, which a lend that keeps the others' leaves unmapped.
     stub_gate: bool,
@@ -2211,9 +2215,10 @@ impl ExpertResidency {
         // leaves the device's `lend_need` free ([`auto_keep_carved`]).
         let auto = cfg.lend_keep.is_empty() && !cfg.lend_need.is_empty();
         let spread = (cfg.lend_spread || auto) && cfg.staging && cfg!(feature = "cuda");
-        // Device d's (layer, slots kept) for the slots of `first`.
-        let plan_keep = |d: usize, first: &[Vec<u32>]| -> Vec<(usize, usize)> {
-            let mut out = Vec::new();
+        // Device d's (layer, slots kept) for the slots of `first`, and its unstaged layers that
+        // hold all of theirs.
+        let plan_keep = |d: usize, first: &[Vec<u32>]| -> (Vec<(usize, usize)>, Vec<usize>) {
+            let mut out = (Vec::new(), Vec::new());
             let dev = &devices[d];
             {
                 let Some(c) = dev.place.cuda else {
@@ -2268,8 +2273,16 @@ impl ExpertResidency {
                     // Whole experts' buffers hold both halves of a rank's experts in any lend.
                     let whole = cfg.whole_prompts
                         || whole_takes_staging(cfg.stage_reuse, cfg.lend_spread_upto);
-                    let (keep, by_bytes) =
-                        auto_keep_carved(&layers, n_staged, cfg.ring, need, cfg.stage_reuse, whole);
+                    // Not under expert parallelism (its unstaged entries are copies of staged
+                    // layers too) nor for a scaled cache (its lends keep no slots).
+                    let (ring, cover) = (cfg.ring, cfg.stage_reuse);
+                    let (hold, keep, by_bytes) = if ep.is_none() && !scaled {
+                        auto_keep_holding(&layers, n_staged, ring, need, cover, whole)
+                    } else {
+                        let (keep, by_bytes) =
+                            auto_keep_carved(&layers, n_staged, ring, need, cover, whole);
+                        (false, keep, by_bytes)
+                    };
                     let bytes_of = |keep: &[usize]| -> u64 {
                         staged
                             .iter()
@@ -2293,8 +2306,20 @@ impl ExpertResidency {
                         need_mib = need >> 20,
                         "expert cache: long prompts keep the hottest cached experts"
                     );
+                    if hold {
+                        out.1 = mine.iter().copied().filter(|&il| !stages(il)).collect();
+                        tracing::info!(
+                            device = c,
+                            layers = ?out.1,
+                            held_mib = (out.1.iter())
+                                .map(|&il| first[il].len() as u64 * slot_bytes(il))
+                                .sum::<u64>()
+                                >> 20,
+                            "expert cache: the MTP head's cached experts stay during long prompts"
+                        );
+                    }
                     if keep.iter().any(|&k| k > 0) {
-                        out.extend(staged.iter().copied().zip(keep));
+                        out.0.extend(staged.iter().copied().zip(keep));
                     }
                     return out;
                 }
@@ -2308,16 +2333,22 @@ impl ExpertResidency {
                 let total: u128 = mine.iter().map(|&il| bytes(il)).sum();
                 for &il in &mine {
                     let n = first[il].len() as u128;
-                    out.push((il, (n * want as u128 / total.max(1)).min(n) as usize));
+                    out.0
+                        .push((il, (n * want as u128 / total.max(1)).min(n) as usize));
                 }
             }
             out
         };
         let mut keep_of: Vec<Option<usize>> = vec![None; n_layers];
+        let mut hold_of = vec![false; n_layers];
         if spread {
             for d in 0..devices.len() {
-                for (il, k) in plan_keep(d, &first) {
+                let (keep, hold) = plan_keep(d, &first);
+                for (il, k) in keep {
                     keep_of[il] = Some(k);
+                }
+                for il in hold {
+                    hold_of[il] = true;
                 }
             }
         }
@@ -2456,6 +2487,7 @@ impl ExpertResidency {
                 for j in (0..n_layers).filter(|&j| dev_of[j] == d) {
                     first[j].clear();
                     keep_of[j] = None;
+                    hold_of[j] = false;
                 }
                 for (j, experts) in plan_first(d, b).into_iter().enumerate() {
                     if !experts.is_empty() {
@@ -2463,8 +2495,12 @@ impl ExpertResidency {
                     }
                 }
                 if spread {
-                    for (j, k) in plan_keep(d, &first) {
+                    let (keep, hold) = plan_keep(d, &first);
+                    for (j, k) in keep {
                         keep_of[j] = Some(k);
+                    }
+                    for j in hold {
+                        hold_of[j] = true;
                     }
                 }
                 il = (0..n_layers).find(|&j| dev_of[j] == d).unwrap_or(il);
@@ -2554,6 +2590,7 @@ impl ExpertResidency {
                 backed: true,
                 dirty: true,
                 keep,
+                hold: hold_of[il],
                 stub_gate: stub_gate[il],
                 tier: in_tier,
                 tail_lent: false,
@@ -4926,6 +4963,16 @@ impl ExpertResidency {
                     mode[il] = Lend::Tail;
                 }
             }
+            // #682: an MTP head's layer that the plan holds, while the plan's own lend is enough.
+            // A lend that must free more takes it first (whole, `lent_whole`): the prompt
+            // reads nothing of it, but copies whatever the staged layers lose in every pass.
+            for (l, m) in self.layers.iter().zip(&mut mode) {
+                if l.as_ref()
+                    .is_some_and(|l| fits && l.hold && l.backed && staging[l.dev])
+                {
+                    *m = Lend::Keep;
+                }
+            }
             // The bounded host tier's RAM fill of the refilled layers, now that each layer's
             // mode is known: the bytes only for the slots it keeps.
             let t_fill = std::time::Instant::now();
@@ -4952,7 +4999,11 @@ impl ExpertResidency {
                 );
             }
             let fill_ms = t_fill.elapsed().as_secs_f64() * 1e3;
-            let kept = mode.iter().filter(|m| **m == Lend::Keep).count();
+            // Held unstaged layers aside: no staging buffer is ever made of their slots in a lend
+            // that keeps its staging.
+            let kept = (self.layers.iter().zip(&mode))
+                .filter(|(l, m)| **m == Lend::Keep && l.as_ref().is_some_and(|l| !l.hold))
+                .count();
             // Staging kept across lends: not with whole kept layers (`lend_keep`).
             // Nor made by such a whole lend: its buffers would hold the kept slots' heads,
             // which a lend that keeps them cannot stage into (it takes the kept staging of
@@ -5198,7 +5249,8 @@ impl ExpertResidency {
 
     /// The layers that lend their kept slots too ([`super::policy::layers_lent_whole`]) so that
     /// each staging device's lend frees `more` bytes beyond its tails; `None`: a device's kept
-    /// slots are not enough.
+    /// slots are not enough. Layers that hold their slots ([`Layer::hold`]) lend them in such a
+    /// lend: their bytes count first.
     #[cfg(feature = "cuda")]
     fn lent_whole(&self, staging: &[bool], staged: &[bool], more: u64) -> Option<Vec<bool>> {
         let mut whole = vec![false; self.layers.len()];
@@ -5210,7 +5262,11 @@ impl ExpertResidency {
                     Some((0..3).map(|k| (keep * l.expert_bytes[k]) as u64).sum())
                 })
                 .collect();
-            let mine = super::policy::layers_lent_whole(&kept, more)?;
+            let held: u64 = (self.layers.iter().flatten())
+                .filter(|l| l.dev == d && l.hold && l.backed)
+                .map(|l| (l.slots.n_slots() * l.expert_bytes.iter().sum::<usize>()) as u64)
+                .sum();
+            let mine = super::policy::layers_lent_whole(&kept, held, more)?;
             for (w, m) in whole.iter_mut().zip(mine) {
                 *w |= m;
             }

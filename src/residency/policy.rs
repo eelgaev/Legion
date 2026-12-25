@@ -937,17 +937,18 @@ pub const LEND_MORE_MARGIN: u64 = 128 << 20;
 
 /// Which layers lend their kept slots too so that a lend frees `more` bytes beyond its tails:
 /// `kept[i]`, the bytes of layer `i`'s kept slots (`None`: it keeps none), from the last layer
-/// down. `None` when all of them are not enough: then the lend keeps nothing.
+/// down, after the `held` bytes of unstaged layers that lend theirs in such a lend
+/// ([`auto_keep_holding`]). `None` when all of them are not enough: then the lend keeps nothing.
 ///
 /// Frees [`LEND_MORE_MARGIN`] or the biggest layer's kept slots on top, whichever is more:
 /// `more` is an estimate (a step measured before the cache is lent), and without a margin the
 /// 24,576-token step of a 61K prompt fell 2 to 32 MiB short in 3 of 3 starts and spilled into
 /// host memory (Qwen4-35B-A3B, 24 GB of an L40S). Layers are lent whole, so only a margin of at
 /// least one layer always frees more than the estimate alone would.
-pub fn layers_lent_whole(kept: &[Option<u64>], more: u64) -> Option<Vec<bool>> {
+pub fn layers_lent_whole(kept: &[Option<u64>], held: u64, more: u64) -> Option<Vec<bool>> {
     let sum = kept.iter().flatten().sum::<u64>();
     let biggest = kept.iter().flatten().copied().max().unwrap_or(0);
-    let need = more + biggest.max(LEND_MORE_MARGIN);
+    let need = (more + biggest.max(LEND_MORE_MARGIN)).saturating_sub(held);
     (sum > need).then(|| layers_left_for(kept, need))
 }
 
@@ -1088,6 +1089,41 @@ pub fn auto_keep_carved(
     let keep = auto_keep_where(&staged, unstaged, n_expert, ring, need, fits);
     (keep, plain)
 }
+
+/// [`auto_keep_carved`], then once more with the device's unstaged layers (an MTP head's)
+/// holding their slots through the lend (#682: the head's prompt pieces only write its K/V, but
+/// the drafts of the users who write meanwhile read its experts). Held, they are neither lent
+/// VRAM nor staging memory, so what the staged layers lend alone holds the ring and `need`.
+///
+/// Returns whether they are held, and [`auto_keep_carved`]'s pair for the plan taken. Held only
+/// if the staged layers still keep [`HOLD_SHARE`] of their slots' bytes.
+pub fn auto_keep_holding(
+    layers: &[LendLayer],
+    n_expert: usize,
+    ring: usize,
+    need: u64,
+    cover: bool,
+    whole: bool,
+) -> (bool, Vec<usize>, Vec<usize>) {
+    let bytes = |l: &LendLayer, n: usize| n as u64 * l.bytes.iter().sum::<usize>() as u64;
+    let staged: Vec<LendLayer> = layers.iter().filter(|l| l.staged).copied().collect();
+    if layers.iter().any(|l| !l.staged && l.slots > 0) {
+        let (keep, plain) = auto_keep_carved(&staged, n_expert, ring, need, cover, whole);
+        let kept: u64 = staged.iter().zip(&keep).map(|(l, &k)| bytes(l, k)).sum();
+        let all: u64 = staged.iter().map(|l| bytes(l, l.slots)).sum();
+        if kept > 0 && kept * HOLD_SHARE.1 >= all * HOLD_SHARE.0 {
+            return (true, keep, plain);
+        }
+    }
+    let (keep, plain) = auto_keep_carved(layers, n_expert, ring, need, cover, whole);
+    (false, keep, plain)
+}
+
+/// The share (numerator, denominator) of their cached bytes that a device's staged layers must
+/// still keep for its unstaged ones to hold theirs ([`auto_keep_holding`]). A long prompt copies
+/// what the staged layers lack in every micro-chunk and reads nothing of an MTP head's, whose
+/// slots serve only the drafts made meanwhile: a cache too small for both stays the prompt's.
+const HOLD_SHARE: (u64, u64) = (1, 2);
 
 /// What a lend with `keep` slots kept per staged layer (in order) unmaps, in the order it
 /// unmaps them (per layer, per kind; the sizes a tiered range of `gran` granules gives its
