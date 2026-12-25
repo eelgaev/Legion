@@ -114,8 +114,9 @@ fn noise(n: usize, seed: u64) -> Vec<f32> {
 /// output comes in strided columns for the op (ggml's reshape takes it contiguous, as the layer
 /// makes it). On a V100, where the op is taken and the kernel follows cuBLAS's sum order, the
 /// values are ggml's bit for bit (on both sides of `GEMV_READ`) and so are the blocks of
-/// ggml's read; on other GPUs (where the op is not taken) the values are checked to rounding
-/// and any bitwise difference is printed.
+/// ggml's read; so they are on compute capability 8.9 (an L40S, CUDA 13.5) at NemoChonk's width; on
+/// other GPUs (where the op is not taken) the values are checked to rounding and any bitwise
+/// difference is printed.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs a GPU"]
@@ -127,7 +128,8 @@ fn cuda_update_is_the_ggml_nodes_with_q8_1() {
         .expect("no GPU device")
         .init()
         .unwrap();
-    let v100 = crate::model::dense_mv::compute_capability() == Some(70);
+    let cc = crate::model::dense_mv::compute_capability();
+    let v100 = cc == Some(70);
     let eps = 1e-5f32;
     let mut mismatches = Vec::new();
     for (e, n, pad) in [
@@ -146,6 +148,11 @@ fn cuda_update_is_the_ggml_nodes_with_q8_1() {
         (1024, 9, 0),
         (64, 5, 32),
         (64, 16, 0),
+        (3072, 1, 0),
+        (3072, 4, 0),
+        (3072, 16, 32),
+        (3072, 48, 0),
+        (3072, 64, 0),
     ] {
         let ctx = Context::new(64, 128);
         let streams = ctx.new_tensor(types::F32, &[3, e * n]).as_input();
@@ -253,6 +260,62 @@ fn cuda_update_is_the_ggml_nodes_with_q8_1() {
         eprintln!("nc_hc vs ggml-cuda: {m}");
     }
     if v100 {
+        // 17 and more tokens are not taken there.
+        mismatches.retain(|m| !m.starts_with("3072 x 48") && !m.starts_with("3072 x 64"));
         assert!(mismatches.is_empty(), "on a V100 the op is ggml's bits");
+    }
+    if cc == Some(89) {
+        mismatches.retain(|m| m.starts_with("3072"));
+        assert!(
+            mismatches.is_empty(),
+            "on 8.9 the op is ggml's bits at NemoChonk's width"
+        );
+    }
+}
+
+/// [`check_cublas`]'s comparison finds no differing value where the op is taken.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_check_finds_cublas_bits() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let cc = crate::model::dense_mv::compute_capability();
+    if !matches!(cc, Some(70 | 89)) {
+        println!("skipped: the op is not taken on {cc:?}");
+        return;
+    }
+    let mut gpu = device_by_kind(DeviceKind::Gpu)
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    for n in [1, 2, 3, 4, 8, 16] {
+        assert_eq!(differing(&mut gpu, 3072, n, 1e-5).unwrap(), 0, "{n} tokens");
+    }
+}
+
+#[test]
+fn each_gpu_has_its_own_order() {
+    let o = |read, mix_tf32| Order { read, mix_tf32 };
+    assert_eq!(Order::of(Some(70), 8192), o(0, false));
+    assert_eq!(Order::of(Some(70), 9216), o(1, false));
+    // One token of NemoChonk's 3072 values, then two.
+    assert_eq!(Order::of(Some(89), 3072), o(2, true));
+    assert_eq!(Order::of(Some(89), 6144), o(3, true));
+    assert_eq!(Order::of(Some(89), 2048), o(2, false));
+}
+
+/// Ranks and replicas check their GPUs beside each other: one failure keeps the op off, before
+/// or after another GPU's success.
+#[test]
+fn one_failed_check_keeps_the_op_off() {
+    let none = Checks::new();
+    assert!(!none.all_passed());
+    none.add(true);
+    none.add(true);
+    assert!(none.all_passed());
+    for order in [[true, false], [false, true]] {
+        let checks = Checks::new();
+        order.iter().for_each(|&passed| checks.add(passed));
+        assert!(!checks.all_passed());
     }
 }

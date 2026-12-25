@@ -13,13 +13,16 @@
 //! 3-4 token reads at NemoChonk's width differed, see the CUDA tests); the earlier text
 //! differences came from elsewhere
 //! (ggml-cuda fuses the MoE experts' weighted sum into an FMA chain only where the buffers
-//! allow, so a graph change can move greedy text; see `ops::set_router`). The normed reads
+//! allow, so a graph change can move greedy text; see `ops::set_router`). On compute capability
+//! 8.9 (an L40S; CUDA 13.5's cuBLAS) the mix is a TF32 GEMM and the reads add in another order;
+//! the kernel does the same arithmetic ([`Order`]), and a load checks it against the linked
+//! cuBLAS before any graph takes the op there ([`check_cublas`]). The normed reads
 //! also write their Q8_1 blocks for the matvecs after them ([`update`]'s `quant`). The CPU
 //! implementation is a plain reference.
 
 #[cfg(feature = "cuda")]
 use std::os::raw::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use crate::ggml::{Context, ExternalOp, Tensor, ffi, types};
 
@@ -35,8 +38,12 @@ static HC: ExternalOp = ExternalOp {
     cuda: None,
 };
 
-/// Most tokens of a step the op takes (the token counts whose cuBLAS order was measured).
+/// Most tokens of a step the op takes on a V100 (the token counts whose cuBLAS order was
+/// measured).
 pub const MAX_TOKENS: i64 = 16;
+
+/// [`MAX_TOKENS`] on compute capability 8.9 (1 to 64 were measured).
+pub const MAX_TOKENS_89: i64 = 64;
 
 /// Most values (`e · n`) of a read that cuBLAS forms with its GEMV kernel on a V100 (two
 /// products added unfused, then the third); longer reads are an FMA chain. Measured with
@@ -47,7 +54,76 @@ const GEMV_READ: i64 = 8192;
 /// Widest hidden state the kernel takes (4 columns per thread of 1024).
 const MAX_WIDTH: i64 = 4096;
 
+/// Fewest values of a mix that an L40S's cuBLAS runs as a TF32 GEMM; shorter ones (up to 2976
+/// were seen) are an FMA chain.
+const TF32_MIX: i64 = 3008;
+
+/// Fewest values of a read that an L40S's cuBLAS adds as `fma(1, 0) + 2`; shorter ones (up to
+/// 3744 were seen) are `(0 + 2) + 1`.
+const FMA_ADD_READ: i64 = 3776;
+
+/// The rounding cuBLAS gives an update of `e · n` values: how a read adds its three products
+/// (`READ_*` in `nc_hc.cu`) and whether the mix is a TF32 GEMM (else an FMA chain).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+struct Order {
+    read: i32,
+    mix_tf32: bool,
+}
+
+#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
+impl Order {
+    /// The order on compute capability `cc` for `values` values.
+    fn of(cc: Option<i32>, values: i64) -> Self {
+        const ADD_012: i32 = 0;
+        const CHAIN: i32 = 1;
+        const ADD_021: i32 = 2;
+        const FMA_ADD: i32 = 3;
+        if cc == Some(89) {
+            Order {
+                read: if values < FMA_ADD_READ {
+                    ADD_021
+                } else {
+                    FMA_ADD
+                },
+                mix_tf32: values >= TF32_MIX,
+            }
+        } else {
+            Order {
+                read: if values > GEMV_READ { CHAIN } else { ADD_012 },
+                mix_tf32: false,
+            }
+        }
+    }
+}
+
 static ON: AtomicBool = AtomicBool::new(true);
+
+/// What [`check_cublas`] found so far in this process ([`Checks`]).
+static CHECKED: Checks = Checks::new();
+
+/// The checks of every GPU of the process: ranks and replicas load beside each other. One GPU
+/// that failed keeps the op off for good, in whichever order the checks end, so no GPU runs
+/// arithmetic its own check rejected.
+struct Checks(AtomicU8);
+
+impl Checks {
+    const PASSED: u8 = 1;
+    const FAILED: u8 = 2;
+
+    const fn new() -> Self {
+        Self(AtomicU8::new(0))
+    }
+
+    fn add(&self, passed: bool) {
+        let found = if passed { Self::PASSED } else { Self::FAILED };
+        self.0.fetch_max(found, Ordering::Relaxed);
+    }
+
+    fn all_passed(&self) -> bool {
+        self.0.load(Ordering::Relaxed) == Self::PASSED
+    }
+}
 
 /// Whether graphs built from now on take the op (`legion serve --no-nc-hc`: `false`).
 pub fn set_on(on: bool) {
@@ -56,13 +132,133 @@ pub fn set_on(on: bool) {
 
 /// Whether a step of `n` tokens with hidden states of `e` takes the op: graphs that run on
 /// CUDA ([`crate::model::cluster_select::set_cuda`]) on a V100, where cuBLAS's sum orders the
-/// kernel follows were measured (another GPU's cuBLAS may add the three products otherwise).
+/// kernel follows were measured, or on compute capability 8.9 once this run's cuBLAS was found to
+/// add as the kernel does ([`check_cublas`]); another GPU's may add the products otherwise.
 pub fn takes(e: i64, n: i64) -> bool {
+    let most = match crate::model::dense_mv::compute_capability() {
+        Some(70) => MAX_TOKENS,
+        Some(89) if CHECKED.all_passed() => MAX_TOKENS_89,
+        _ => return false,
+    };
     crate::model::cluster_select::on_cuda()
-        && crate::model::dense_mv::compute_capability() == Some(70)
         && ON.load(Ordering::Relaxed)
-        && (1..=MAX_TOKENS).contains(&n)
+        && (1..=most).contains(&n)
         && e <= MAX_WIDTH
+}
+
+/// The one-time check of the linked cuBLAS on compute capability 8.9 (another version, or another
+/// GPU's SM count, can pick another kernel): updates of 1 to [`MAX_TOKENS_89`] tokens of `e` values
+/// on each GPU of `gpus`, the streams and both reads against ggml's nodes, bit for bit. Graphs take
+/// the op only if none differs on any GPU of the process ([`Checks`]). Does nothing on other GPUs or with the op switched off.
+pub fn check_cublas(gpus: &mut [crate::ggml::Backend], e: i64, eps: f32) {
+    if crate::model::dense_mv::compute_capability() != Some(89)
+        || !ON.load(Ordering::Relaxed)
+        || !(1..=MAX_WIDTH).contains(&e)
+    {
+        return;
+    }
+    let start = std::time::Instant::now();
+    let mut ran = 0;
+    for gpu in gpus.iter_mut().filter(|b| b.name().starts_with("CUDA")) {
+        for n in [1, 2, 3, 4, 8, 16, 33, MAX_TOKENS_89] {
+            match differing(gpu, e, n, eps) {
+                Ok(0) => ran += 1,
+                Ok(d) => {
+                    CHECKED.add(false);
+                    tracing::warn!(
+                        "nc_hc: {d} values of a {n}-token update differ from this cuBLAS's: the \
+                         hyper-connections keep ggml's nodes"
+                    );
+                    return;
+                }
+                Err(err) => {
+                    CHECKED.add(false);
+                    tracing::warn!(
+                        "nc_hc: the check against cuBLAS failed ({err}): the hyper-connections \
+                         keep ggml's nodes"
+                    );
+                    return;
+                }
+            }
+        }
+    }
+    if ran > 0 {
+        CHECKED.add(true);
+        let ms = start.elapsed().as_secs_f64() * 1e3;
+        tracing::info!("nc_hc: cuBLAS's bits in {ran} updates ({ms:.0} ms): on");
+    }
+}
+
+/// How many values of an update of `n` tokens of `e` values and its two reads (one normed) differ
+/// in their bits between the op and ggml's nodes on `gpu`.
+fn differing(
+    gpu: &mut crate::ggml::Backend,
+    e: i64,
+    n: i64,
+    eps: f32,
+) -> Result<usize, crate::ggml::GgmlError> {
+    let ctx = Context::new(64, 128);
+    let t = |ne: &[i64]| ctx.new_tensor(types::F32, ne).as_input();
+    let (streams, mix, w) = (t(&[3, e * n]), t(&[3, 3]), t(&[3]));
+    let (out, norm, rw) = (t(&[e, n]), t(&[e]), [t(&[3]), t(&[3])]);
+    let reads = [
+        Read {
+            w: rw[0],
+            norm: Some(norm),
+        },
+        Read {
+            w: rw[1],
+            norm: None,
+        },
+    ];
+    let (ours, our_reads) = update(&ctx, streams, mix, w, out, &reads, eps, false);
+    let theirs = ctx.add(
+        ctx.mul_mat(mix, streams),
+        ctx.mul_mat(ctx.reshape_2d(w, 1, 3), ctx.reshape_2d(out, 1, e * n)),
+    );
+    let read = |rw| ctx.reshape_2d(ctx.mul_mat(rw, theirs), e, n);
+    let normed = ctx.mul(ctx.rms_norm(read(rw[0]), eps), norm);
+    let pairs = [
+        (ctx.cont(ours), theirs),
+        (ctx.cont(our_reads[0]), normed),
+        (ctx.cont(our_reads[1]), read(rw[1])),
+    ]
+    .map(|(a, b)| (a.as_output(), b.as_output()));
+    let mut g = ctx.new_graph(128);
+    for (a, b) in pairs {
+        g.expand(a);
+        g.expand(b);
+    }
+    ctx.alloc_graph(&g, crate::ggml::ComputeAllocator::new(gpu.buffer_type()))?;
+    // Values in [-1, 1) without short periods.
+    let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+    let mut fill = |t: Tensor<'_>, scale: f32, add: f32| {
+        let v: Vec<f32> = (0..t.elements())
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                ((x >> 40) as f32 / (1u64 << 23) as f32 - 1.0) * scale + add
+            })
+            .collect();
+        t.set_f32(&v);
+    };
+    fill(streams, 2.0, 0.0);
+    fill(mix, 1.0, 0.3);
+    fill(w, 1.0, 0.0);
+    fill(out, 3.0, 0.0);
+    fill(rw[0], 1.0, 0.0);
+    fill(rw[1], 1.0, 0.0);
+    fill(norm, 0.25, 1.0);
+    gpu.compute(&g)?;
+    Ok(pairs
+        .iter()
+        .map(|(a, b)| {
+            (a.to_f32().iter().zip(&b.to_f32()))
+                .filter(|(x, y)| x.to_bits() != y.to_bits())
+                .count()
+        })
+        .sum())
 }
 
 /// One read after the update: its weight `[3]` and its norm weight `[e]` (with `eps`), if it is
@@ -229,7 +425,8 @@ struct Hc {
     e: i32,
     n: i32,
     reads: i32,
-    fused_read: i32,
+    read: i32,
+    mix_tf32: i32,
     eps: f32,
 }
 
@@ -261,6 +458,7 @@ unsafe fn cuda_hc(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), Str
     unsafe {
         let ([s, mix, w, out], reads, eps) = operands(dst);
         let (e, n) = (out.ne[0], out.ne[1]);
+        let order = Order::of(crate::model::dense_mv::compute_capability(), e * n);
         let mut p = Hc {
             streams: s.data as *const f32,
             mix: mix.data as *const f32,
@@ -274,9 +472,8 @@ unsafe fn cuda_hc(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), Str
             e: e as i32,
             n: n as i32,
             reads: reads.len() as i32,
-            // cuBLAS's GEMV (reads of up to GEMV_READ values) adds unfused, its other kernels
-            // in an FMA chain.
-            fused_read: i32::from(e * n > GEMV_READ),
+            read: order.read,
+            mix_tf32: i32::from(order.mix_tf32),
             eps,
         };
         let quant = crate::ggml::external_params(dst)[4] != 0;
