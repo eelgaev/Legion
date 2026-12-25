@@ -25,7 +25,7 @@
 //!   prompt was read from far before it: an edit anywhere in a long message reads only that
 //!   message again (#1434). In a chat the server answered itself, the turn before was saved
 //!   already; this is for a history or a system prompt it reads in the same prompt as the
-//!   message. At a step's or micro-chunk's end too, in a slot of its own ([`MESSAGE_SLOTS`]).
+//!   message. At a step's or micro-chunk's end too, in slots of their own ([`MESSAGE_SLOTS`]).
 //!
 //! Slots are few (one state is tens of MB), so they are recycled least recently used first; but
 //! a request saves two (its prompt's end and its reply's), and a reply's goes before any
@@ -98,8 +98,9 @@ pub enum Kind {
 pub const STEP_SLOTS: usize = 2;
 
 /// Slots for [`Kind::Message`] beside those, where the model asks for it
-/// ([`crate::model::core::Arch::saves_messages`]).
-pub const MESSAGE_SLOTS: usize = 1;
+/// ([`crate::model::core::Arch::saves_messages`]): that many chats whose users edit in turn.
+/// With one, each user's prompt pushed out the state the user before would have resumed from.
+pub const MESSAGE_SLOTS: usize = 8;
 
 /// Positions less than this past where the prompt resumed (0: read from its start) are not worth
 /// a [`Kind::Step`] save: reading so little again is quick, and the small steps of an edited

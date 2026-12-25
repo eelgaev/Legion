@@ -211,8 +211,9 @@ pub trait Arch: Debug + Send + Sync + Any {
         false
     }
 
-    /// Whether the server keeps one more saved state for where the latest user message starts
-    /// ([`crate::engine::saved_states::Kind::Message`], #1434): one state more in memory.
+    /// Whether the server keeps more saved states
+    /// ([`crate::engine::saved_states::MESSAGE_SLOTS`]) for where the latest user message starts
+    /// ([`crate::engine::saved_states::Kind::Message`], #1434).
     fn saves_messages(&self) -> bool {
         false
     }

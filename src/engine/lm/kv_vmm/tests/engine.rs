@@ -41,7 +41,11 @@ fn start(e: &LmEngine, prompt: &str, max_tokens: u32) -> TokenStream {
 }
 
 fn submit(e: &LmEngine, prompt: Prompt, max_tokens: u32) -> TokenStream {
-    e.generate(GenerateRequest {
+    e.generate(request(prompt, max_tokens)).unwrap()
+}
+
+fn request(prompt: Prompt, max_tokens: u32) -> GenerateRequest {
+    GenerateRequest {
         model: "tiny".into(),
         prompt,
         sampling: SamplingParams {
@@ -58,8 +62,7 @@ fn submit(e: &LmEngine, prompt: Prompt, max_tokens: u32) -> TokenStream {
         response_format: None,
         cancel: CancellationToken::new(),
         scheduling: Default::default(),
-    })
-    .unwrap()
+    }
 }
 
 /// The reply's log probabilities and how many prompt tokens came from the cache.
@@ -454,23 +457,24 @@ async fn an_edited_end_of_one_big_step_reads_its_last_micro_chunk_again() {
 /// one prompt: the message edited anywhere, at its start too, reads only from the last step end
 /// (or micro-chunk start) before it, with a full read's bits. `layer_split`: one step of
 /// micro-chunks over these stages; `tp` ranks; steps of `step` tokens, micro-chunks of `micro`; a
-/// message of `len` after `before` tokens.
+/// message of `len` after `before` tokens; `full`: with a control vector and `--spec mtp`.
 async fn edit_a_long_message(
     layer_split: Vec<usize>,
     tp: usize,
     (step, micro): (usize, usize),
     (before, len): (usize, usize),
+    full: bool,
 ) {
     let dir = tempfile::tempdir().unwrap();
     let (model, template) = (dir.path().join("m.gguf"), dir.path().join("t.jinja"));
-    tiny::write(&model, 5, 4096).unwrap();
+    tiny::write_with_mtp(&model, &dir.path().join("mtp.gguf"), 5, 4096).unwrap();
     std::fs::write(
         &template,
         "{% for m in messages %}[{{ m.role }}]{{ m.content }}{% endfor %}[assistant]",
     )
     .unwrap();
     let load = |states: usize| {
-        LmEngine::load(LmConfig {
+        let mut cfg = LmConfig {
             prefix_cache_states: states,
             chat_template_file: Some(template.clone()),
             layer_split: layer_split.clone(),
@@ -481,8 +485,11 @@ async fn edit_a_long_message(
             pipeline_micro: micro,
             kv_cache_tokens: Some(16384),
             ..config(&model, 4096, None)
-        })
-        .unwrap()
+        };
+        if full {
+            cfg = with_mtp_and_vector(cfg, dir.path());
+        }
+        LmEngine::load(cfg).unwrap()
     };
     let say = |role, content: String| Message {
         role: Some(role),
@@ -528,22 +535,90 @@ async fn edit_a_long_message(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_long_message_edited_is_read_alone_in_steps() {
-    edit_a_long_message(vec![], 1, (512, 512), (2314, 900)).await;
+    edit_a_long_message(vec![], 1, (512, 512), (2314, 900), false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_long_message_edited_is_read_alone_over_two_stages() {
-    edit_a_long_message(vec![2], 1, (4096, 512), (2314, 900)).await;
+    edit_a_long_message(vec![2], 1, (4096, 512), (2314, 900), false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_long_message_edited_is_read_alone_by_two_ranks() {
-    edit_a_long_message(vec![], 2, (512, 512), (2314, 900)).await;
+    edit_a_long_message(vec![], 2, (512, 512), (2314, 900), false).await;
 }
 
 /// The message starts soon after a step's end, one of the prompt's last: a tail save's place too,
 /// and more tail saves follow than have slots.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_long_message_edited_is_read_alone_past_a_step_end() {
-    edit_a_long_message(vec![2], 1, (1024, 256), (2100, 1600)).await;
+    edit_a_long_message(vec![2], 1, (1024, 256), (2100, 1600), false).await;
+}
+
+/// The drafting head's own state is saved and resumed at the same place, over stages and ranks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_message_edited_is_read_alone_with_a_drafting_head() {
+    for (split, tp, step) in [(vec![], 1, 512), (vec![2], 1, 4096), (vec![], 2, 512)] {
+        edit_a_long_message(split, tp, (step, 512), (2314, 900), true).await;
+    }
+}
+
+/// Two chats with the same text, one with the control vector: neither resumes from the state the
+/// other left before its long message, and each gives a full read's bits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_save_is_not_shared_across_control_vector_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let (model, template) = (dir.path().join("m.gguf"), dir.path().join("t.jinja"));
+    tiny::write_with_mtp(&model, &dir.path().join("mtp.gguf"), 5, 4096).unwrap();
+    std::fs::write(
+        &template,
+        "{% for m in messages %}[{{ m.role }}]{{ m.content }}{% endfor %}[assistant]",
+    )
+    .unwrap();
+    let load = |states: usize| {
+        let cfg = LmConfig {
+            prefix_cache_states: states,
+            chat_template_file: Some(template.clone()),
+            max_batch_tokens: 512,
+            prefill_chunk: 512,
+            kv_cache_tokens: Some(16384),
+            ..config(&model, 4096, None)
+        };
+        LmEngine::load(with_mtp_and_vector(cfg, dir.path())).unwrap()
+    };
+    let (e, plain) = (load(8), load(0));
+    let (system, message) = (text('s', 2300), text('b', 900));
+    let ask = |e: &LmEngine, m: &str, on: bool| {
+        let mut req = request(
+            Prompt::Chat {
+                system: Some(system.clone()),
+                messages: vec![Message {
+                    role: Some(Role::User),
+                    content: m.into(),
+                    ..Default::default()
+                }],
+                tools: vec![],
+            },
+            8,
+        );
+        req.template_kwargs
+            .insert(crate::engine::CONTROL_VECTOR_KWARG.into(), on.into());
+        finish(e.generate(req).unwrap())
+    };
+    let mut replies = Vec::new();
+    // A prompt reads everything where only the other setting's state is there; the next one
+    // resumes from its own: before the message, or where the last edit branched off.
+    for (on, m, resumed) in [
+        (true, message.clone(), 0),
+        (false, format!("EDIT{}", &message[4..]), 0),
+        (false, format!("NEXT{}", &message[4..]), 2048),
+        (true, format!("NEXT{}", &message[4..]), 2048),
+        (true, format!("LAST{}", &message[4..]), 2304),
+    ] {
+        let (got, cached) = ask(&e, &m, on).await;
+        assert_eq!(cached, resumed, "vector {on}: {}", &m[..4]);
+        assert_eq!(got, ask(&plain, &m, on).await.0, "vector {on}: {}", &m[..4]);
+        replies.push(got);
+    }
+    assert_ne!(replies[2], replies[3], "the vector changes the reply");
 }
