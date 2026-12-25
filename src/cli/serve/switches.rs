@@ -1683,9 +1683,9 @@ pub(in crate::cli) struct SwitchArgs {
     /// tiles). Off by default.
     #[arg(long, help_heading = HEADING)]
     ds41_expert_mv: bool,
-    /// NemoChonk, CUDA on a V100: keep ggml's matmuls and norms for the hyper-connection stream
-    /// updates and reads of steps of up to 16 tokens instead of one Legion op per update (the
-    /// same bits; for comparisons).
+    /// NemoChonk, CUDA on a V100 or an RTX 40 / L40S: keep ggml's matmuls and norms for the
+    /// hyper-connection stream updates and reads of steps of up to 16 (V100) or 64 tokens
+    /// instead of one Legion op per update (the same bits; for comparisons).
     #[arg(long, help_heading = HEADING)]
     no_nc_hc: bool,
     /// The default since #565; accepted for older command lines (see --no-nc-hc).

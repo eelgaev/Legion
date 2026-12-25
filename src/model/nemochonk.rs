@@ -695,6 +695,14 @@ impl Arch for NemoChonkParams {
 }
 
 impl Model {
+    /// For a NemoChonk model, checks the hyper-connection op against the linked cuBLAS where its
+    /// sums follow that ([`hc::check_cublas`]), once at load.
+    pub fn prepare_nc_hc(&self, gpus: &mut [crate::ggml::Backend]) {
+        if params(&self.hp).is_some() {
+            hc::check_cublas(gpus, self.hp.n_embd, self.hp.rms_eps);
+        }
+    }
+
     fn nemochonk(&self) -> &NemoChonkParams {
         params(&self.hp).expect("a NemoChonk model")
     }
