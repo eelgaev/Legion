@@ -205,16 +205,21 @@ pub fn fits(w: Tensor<'_>, x: Tensor<'_>) -> bool {
     w.ty() == types::Q4_K
         && x.ty() == types::F32
         && (w2, w3, x2, x3) == (1, 1, 1, 1)
-        && k > 0
-        && k % QK as i64 == 0
         && xk == k
-        && (1..1 << 24).contains(&rows)
-        && (MIN_COLS..=MAX_COLS).contains(&n)
+        && dims_fit(k, rows, n)
         && wnb[0] == BLOCK_BYTES
         && wnb[1].is_multiple_of(16)
         && wnb[1] >= k as usize / QK * BLOCK_BYTES
         && xnb[0] == 4
         && xnb[1].is_multiple_of(16)
+}
+
+/// The sizes [`fits`] takes: a weight of `rows` rows of `k` values times `n` columns.
+pub fn dims_fit(k: i64, rows: i64, n: i64) -> bool {
+    (1..1 << 24).contains(&k)
+        && k % QK as i64 == 0
+        && (1..1 << 24).contains(&rows)
+        && (MIN_COLS..=MAX_COLS).contains(&n)
         && (rows + TILE_ROWS) / TILE_ROWS * (k / QK as i64) < 1 << 30
         && quant_bytes(k, n) <= MAX_QUANT_BYTES
 }

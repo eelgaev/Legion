@@ -1384,6 +1384,12 @@ pub(in crate::cli) struct SwitchArgs {
     /// ggml runs every tile on one CTA). The same output either way; for comparisons.
     #[arg(long, help_heading = HEADING)]
     q40_mm_ggml: bool,
+    /// Muse Glimmer's Q4_K prompt matmuls (512+ tokens) on compute capability 12.1 GPUs (GB10;
+    /// no effect elsewhere): all on ggml's MMQ instead of Legion's op (the default: the same
+    /// sums from a pipelined loop in groups of a few column tiles, the norm and the SwiGLU fused
+    /// with the quantizations). The same output either way; for comparisons.
+    #[arg(long, help_heading = HEADING)]
+    q4k_mm_ggml: bool,
     /// qwen4exp prompt steps on compute capability 12.x GPUs (GB10; no effect elsewhere): run
     /// the hyper-connection mixer's up matmul (ggml's MMQ, which writes the gate) and the gated
     /// mix (ggml's hc_pre, which reads it back; Legion's copy of it unless --hc-pre-ggml) as
@@ -2311,6 +2317,7 @@ impl SwitchArgs {
             tu_mmq: self.tu_mmq_ggml.then_some(false),
             q40_mm: self.q40_mm_ggml.then_some(false),
             q4k_mmq: self.q4k_mmq_ggml.then_some(false),
+            q4k_mm: self.q4k_mm_ggml.then_some(false),
             hc_up_mix: self.hc_up_mix_ggml.then_some(false),
             hc_up_mix_bf16: self.no_hc_up_mix_bf16.then_some(false),
             hc_up_mix_ldmatrix: self.no_hc_up_mix_ldmatrix.then_some(false),

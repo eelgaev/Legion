@@ -817,6 +817,18 @@ impl Linear {
         scale.is_none() && !self.is_fp8(name, w) && crate::model::q40_mm::takes_shape(w, x)
     }
 
+    /// Whether the weight `name` over `n` tokens runs the Q4_K prompt op ([`crate::model::q4k_mm`])
+    /// where a model asks for it: no scale, no FP8, a matmul the op takes.
+    pub(crate) fn q4k_takes(
+        &self,
+        name: &str,
+        w: Tensor<'_>,
+        scale: Option<Tensor<'_>>,
+        n: i64,
+    ) -> bool {
+        scale.is_none() && !self.is_fp8(name, w) && crate::model::q4k_mm::takes_shape(w, n)
+    }
+
     /// [`Self::geglu_ffn_fused`] where the gate, up and down matmuls all run the Q4_0 prompt
     /// op (Gemma 4 QAT on a GB10): the input quantized once, with `norm` in that quantization
     /// where it fits ([`crate::model::q40_mm::quantize_norm`]), and the GeGLU written straight

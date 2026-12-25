@@ -3701,6 +3701,15 @@ impl Model {
         Ok(parts.try_into().expect("a tensor per name"))
     }
 
+    /// The weight `name` of layer `il`, where the Q4_K prompt op ([`crate::model::q4k_mm`]) takes
+    /// its matmul over `n` tokens.
+    pub(crate) fn q4k_weight(&self, il: usize, name: &str, n: i64) -> Option<Tensor<'_>> {
+        let full = format!("blk.{il}.{name}");
+        let w = self.w(&full).ok()?;
+        let scale = linear::scale_name(&full).and_then(|s| self.w(&s).ok());
+        self.linear.q4k_takes(&full, w, scale, n).then_some(w)
+    }
+
     /// [`Self::lmm`] of the attention output `o` (F32 `[d × n_head, n]`): where the weight runs
     /// the Q4_0 prompt op ([`crate::model::q40_mm`]) and `o` is one paged attention node's
     /// output ([`paged::attention_quant`]), the matmul over the quantization the attention

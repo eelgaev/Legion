@@ -30,6 +30,7 @@ use crate::model::core::arch::same_as;
 use crate::model::core::pair::sum::ahead;
 use crate::model::core::{Arch, ArchRef, Hparams, Model, ModelError, Pass};
 use crate::model::gemma4::meta_ops;
+use crate::model::q4k_mm;
 
 /// The GGUF architecture id.
 pub const ARCH: &str = "muse-glimmer";
@@ -345,7 +346,8 @@ impl Model {
 
             let h = h.unwrap_or_else(|| self.norm_mul(pass, ffn_inp, ffn_norm));
             tap.tap("ffn_norm", il, h);
-            let ffn = self.tp_sum_layer(ctx, self.ffn(ctx, il, h)?);
+            let ffn = self.muse_ffn(ctx, il, h, (ffn_inp, ffn_norm))?;
+            let ffn = self.tp_sum_layer(ctx, ffn);
             tap.tap("ffn_out", il, ffn);
             // What reads this layer's output: the next layer's norm, or the final one.
             let next = if il + 1 < end {
@@ -455,7 +457,16 @@ impl Model {
             "attn_v.weight",
             "attn_gate.weight",
         ];
-        let [q, k, v, gate] = self.lmm_parts(ctx, il, names, h)?;
+        let [q, k, v, gate] = if self.muse_q4k(il, names[0], h).is_some() {
+            [
+                self.muse_lmm(ctx, il, names[0], h)?,
+                self.lmm(ctx, il, names[1], h)?,
+                self.lmm(ctx, il, names[2], h)?,
+                self.muse_lmm(ctx, il, names[3], h)?,
+            ]
+        } else {
+            self.lmm_parts(ctx, il, names, h)?
+        };
         let q = ctx.reshape_3d(q, d, hp.n_head, n);
         let k = ctx.reshape_3d(k, d, n_kv, n);
         let v = ctx.reshape_3d(v, d, n_kv, n);
@@ -481,7 +492,56 @@ impl Model {
         tap.tap("attn_out", il, o);
         let o = ctx.mul(o, ctx.sigmoid(gate));
         tap.tap("attn_gated", il, o);
-        self.lmm(ctx, il, "attn_output.weight", o)
+        self.muse_lmm(ctx, il, "attn_output.weight", o)
+    }
+
+    /// The weight `name` of layer `il`, where its matmul over `x` runs the Q4_K prompt op
+    /// ([`q4k_mm`]).
+    fn muse_q4k<'a>(&'a self, il: usize, name: &str, x: Tensor<'a>) -> Option<Tensor<'a>> {
+        let w = self.q4k_weight(il, name, x.ne()[1])?;
+        (q4k_mm::input_fits(x) && x.ne()[0] == w.ne()[0]).then_some(w)
+    }
+
+    /// [`Self::lmm`], on the Q4_K prompt op where it takes the weight (the same bits).
+    fn muse_lmm<'a>(
+        &'a self,
+        ctx: &'a Context,
+        il: usize,
+        name: &str,
+        x: Tensor<'a>,
+    ) -> Result<Tensor<'a>, ModelError> {
+        match self.muse_q4k(il, name, x) {
+            Some(w) => Ok(q4k_mm::mul_mat_q(ctx, w, q4k_mm::shared(ctx, x), x.ne()[1])),
+            None => self.lmm(ctx, il, name, x),
+        }
+    }
+
+    /// [`Self::ffn`] over `h`, the norm of `inp` by `norm`. Where all three matmuls run the Q4_K
+    /// prompt op, the norm and the SwiGLU go into the quantizations (the same bits).
+    fn muse_ffn<'a>(
+        &'a self,
+        ctx: &'a Context,
+        il: usize,
+        h: Tensor<'a>,
+        (inp, norm): (Tensor<'a>, Tensor<'a>),
+    ) -> Result<Tensor<'a>, ModelError> {
+        let n = h.ne()[1];
+        let weights = (
+            self.muse_q4k(il, "ffn_gate.weight", h),
+            self.muse_q4k(il, "ffn_up.weight", h),
+            self.q4k_weight(il, "ffn_down.weight", n),
+        );
+        let (Some(gate), Some(up), Some(down)) = weights else {
+            return self.ffn(ctx, il, h);
+        };
+        if !q4k_mm::pair_fits(gate, up) {
+            return self.ffn(ctx, il, h);
+        }
+        if q4k_mm::norm_fits(inp, norm) {
+            q4k_mm::share_norm(ctx, h, inp, norm, self.hp.rms_eps);
+        }
+        let act = q4k_mm::mul_mat_swiglu_q(ctx, gate, up, q4k_mm::shared(ctx, h), n);
+        Ok(q4k_mm::mul_mat_q(ctx, down, act, n))
     }
 }
 

@@ -4,7 +4,7 @@
 //! timed. Used by the hidden `legion q4k-mmq-check` subcommand (a build tree's binary on the GPU
 //! box) and the CUDA test.
 
-use super::{BLOCK_BYTES, MAX_COLS, MIN_COLS, QK, Variant, fits, mul_mat_as, variant};
+use super::{BLOCK_BYTES, MAX_COLS, MIN_COLS, QK, Variant, dims_fit, fits, mul_mat_as, variant};
 use crate::ggml::{Backend, ComputeAllocator, Context, Graph, Tensor, ffi, types};
 
 /// One weight at one step size.
@@ -97,6 +97,16 @@ pub fn check(
         .find(|&&n| !(MIN_COLS..=MAX_COLS).contains(&(n as i64)))
     {
         return Err(format!("{n} columns: {MIN_COLS} to {MAX_COLS} only"));
+    }
+    // Before a weight is allocated.
+    for &(k, rows) in weights_kr {
+        let fits = |n: usize| match (i64::try_from(k), i64::try_from(rows)) {
+            (Ok(k), Ok(rows)) => dims_fit(k, rows, n as i64),
+            _ => false,
+        };
+        if let Some(n) = cols.iter().find(|&&n| !fits(n)) {
+            return Err(format!("{k} x {rows}, {n} columns: past the op's limits"));
+        }
     }
     let mut out = Vec::new();
     for (wi, &(k, rows)) in weights_kr.iter().enumerate() {

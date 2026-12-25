@@ -68,6 +68,8 @@ quantization is plain SIMT code, its matmul body (cp.async and int8 `mma.sync`) 
 sm_80+ and traps elsewhere. `q4k_mmq.cu` (Q4_K matmuls of
 9-32 columns on a GB10, `src/model/core/q4k_mmq.rs`) is launched the same way from
 `legion_q4k_mmq_kernels`; it uses ggml-cuda's block type and `get_int_b4`.
+`q4k_mm.cu` (Muse Glimmer's Q4_K prompt matmuls on a GB10, `src/model/q4k_mm.rs`) is built as
+`q40_mm.cu` is, launched from `legion_q4k_mm_kernels`.
 
 `cvec.cu` (control vectors, `src/model/core/cvec.rs`, #1435) is plain SIMT code for every target,
 kernels only, launched from Rust.

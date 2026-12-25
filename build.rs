@@ -379,6 +379,7 @@ fn build_cuda_kernels(ggml: &Path) {
         "src/cuda/head_mm.cu",
         "src/cuda/q8_mmq.cu",
         "src/cuda/q40_mm.cu",
+        "src/cuda/q4k_mm.cu",
         "src/cuda/dflash_draft.cu",
         "src/cuda/tu_mmq.cu",
         "src/cuda/sm90/cluster_select.cu",

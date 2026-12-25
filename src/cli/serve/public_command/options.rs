@@ -576,6 +576,7 @@ pub const PLAIN: &[&str] = &[
     "tu-mmq-ggml",
     "q40-mm-ggml",
     "q4k-mmq-ggml",
+    "q4k-mm-ggml",
     "hc-up-mix-ggml",
     "no-hc-up-mix-bf16",
     "no-hc-up-mix-ldmatrix",

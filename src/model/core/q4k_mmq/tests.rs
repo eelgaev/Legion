@@ -119,6 +119,20 @@ fn shapes_it_takes() {
     ));
 }
 
+/// Sizes past the op's limits, which the check refuses before it allocates.
+#[test]
+fn sizes_it_refuses() {
+    assert!(dims_fit(6656, 202048, 32) && dims_fit(19968, 6656, 32));
+    assert!(!dims_fit(0, 4096, 9) && !dims_fit(1000, 4096, 9));
+    assert!(!dims_fit(1024, 0, 9) && !dims_fit(1024, 1 << 24, 9));
+    // Past the scratch's 2 MiB of quantized input.
+    assert!(!dims_fit(1 << 18, 4096, 9));
+    assert!(!dims_fit(i64::MAX - 255, 4096, 9));
+    let mut cpu = Backend::cpu().expect("the CPU backend");
+    let refused = check::check(&mut cpu, 48, &[], &[(1 << 18, 1 << 23)], &[9], 0, 1);
+    assert!(refused.unwrap_err().contains("past the op's limits"));
+}
+
 /// The CPU reference is close to ggml's CPU `mul_mat`. Without the input's large value: ggml's CPU
 /// quantizes 256 values with one scale, so next to it the others round to zero there.
 #[test]
@@ -166,7 +180,7 @@ fn an_input_is_quantized_once_in_a_row() {
     assert_eq!(runs, [true, false, true, true]);
 }
 
-/// ggml-cuda's bits in several variants (a GB10; elsewhere the test does nothing).
+/// ggml-cuda's bits in several variants (a GB10; elsewhere the test is skipped).
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs a GPU (compute capability 12.x)"]
@@ -175,6 +189,7 @@ fn cuda_bits_are_ggmls() {
         .filter(|c| c.cc_major == 12)
         .map(|c| c.sms as i64)
     else {
+        println!("skipped: the op runs on compute capability 12.x only");
         return;
     };
     let mut gpu = crate::ggml::backend_by_name("CUDA0").expect("CUDA0");
@@ -183,7 +198,15 @@ fn cuda_bits_are_ggmls() {
         stages,
         ahead,
     };
-    let variants = [V, v(2, 2, 0), v(5, 4, -1), v(16, 3, 3)];
+    // The last two are the ones Muse Glimmer's Q and gate/up run on a GB10 (12 and 20 warps).
+    let variants = [
+        V,
+        v(2, 2, 0),
+        v(5, 4, -1),
+        v(16, 3, 3),
+        variant(6656, 4096, 48),
+        variant(6656, 19968, 48),
+    ];
     let weights = [(6656, 4096), (4096, 6656), (2560, 260), (512, 1000)];
     let rows = check::check(&mut gpu, sms, &variants, &weights, &[9, 16, 32], 0, 1)
         .expect("the check runs");
