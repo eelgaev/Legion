@@ -158,6 +158,8 @@ pub(super) unsafe fn copy_now(dst: usize, src: usize, bytes: usize) -> Result<bo
             // SAFETY: a part of the caller's ranges, and the pinned buffer taken above.
             unsafe {
                 copy_on(owner, pin, from + at, n)?;
+                // `_back` puts nothing back when the caller already had `owner` current.
+                let _owner = OnDevice::new(into);
                 copy_on(into, to + at, pin, n)?;
             }
         }

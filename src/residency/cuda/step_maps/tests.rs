@@ -87,6 +87,14 @@ fn plain(gpu: usize) -> (Context, usize) {
     )
 }
 
+/// The GPU that is current on this thread.
+fn current_gpu() -> usize {
+    let mut gpu: c_int = -1;
+    // SAFETY: writes one int.
+    rt(unsafe { cudaGetDevice(&mut gpu) }, "get").unwrap();
+    gpu as usize
+}
+
 /// #648: a step buffer half in host memory, copied to and from every other GPU whichever GPU
 /// is current, and queued on its own GPU.
 #[test]
@@ -106,12 +114,14 @@ fn a_straddling_buffer_is_copied_between_gpus_with_and_without_peer_access() {
             rt(unsafe { cudaSetDevice(current as c_int) }, "set").unwrap();
             // SAFETY: as above.
             unsafe { super::super::copy_now(far, mapped, SIZE) }.unwrap();
+            assert_eq!(current_gpu(), current, "{what}: GPU put back");
             assert!(read(b, far) == v, "{what}: out of the step buffer");
 
             write(a, mapped, &vec![0; SIZE]);
             rt(unsafe { cudaSetDevice(current as c_int) }, "set").unwrap();
             // SAFETY: as above.
             unsafe { super::super::copy_now(mapped, far, SIZE) }.unwrap();
+            assert_eq!(current_gpu(), current, "{what}: GPU put back");
             assert!(read(a, mapped) == v, "{what}: into the step buffer");
         }
 
