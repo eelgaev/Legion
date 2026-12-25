@@ -1775,3 +1775,130 @@ fn stranded_sweep_spares_children_of_an_in_flight_dump() {
     tier.close();
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// A stop (#1473): what is on disk when [`ConvTier::stop_by`]'s time comes is in the index of the
+/// next start, the rest of the queue is dropped with its block references given back, and nothing
+/// half-written is left. With time to spare, or without a limit, the whole queue is written.
+#[test]
+fn a_stop_drops_the_queue_when_its_time_is_up() {
+    let live = Signature {
+        model: "m".into(),
+        pack: "p".into(),
+        digest: "d".into(),
+        quant: "q".into(),
+        block_bytes: 8,
+        block_tokens: 64,
+    };
+    let bytes = [[1u8; 8], [2u8; 8], [3u8; 8]];
+    let job = |i: usize| BlockJob {
+        id: i as u32,
+        slices: vec![Slice {
+            ptr: bytes[i].as_ptr() as usize,
+            len: 8,
+            mem: Mem::Host,
+        }],
+        tokens: vec![1; 64],
+        chain: format!("ab000{i}"),
+        prev: (i > 0).then(|| format!("ab000{}", i - 1)),
+    };
+    let state = |i: usize| StateJob {
+        bytes: vec![9; 16],
+        tokens: 64,
+        chain: format!("ab000{i}"),
+    };
+    let hour = Duration::from_secs(3600);
+    for (limit, blocks, states) in [
+        (Some(Duration::ZERO), 1, 0),
+        (Some(hour), 3, 1),
+        (None, 3, 1),
+    ] {
+        let dir = tier_dir(&Manifest {
+            format: FORMAT,
+            blocks: vec![],
+            states: vec![],
+        });
+        // No ceiling on the queue: its byte count still has to be right.
+        let cfg = ConvDiskCfg {
+            pending_gib: 0.0,
+            ..tier_cfg(&dir)
+        };
+        let tier = ConvTier::start(cfg, HashMap::new(), Foreign::default(), live.clone()).unwrap();
+        tier.queue_blocks(vec![job(0)]);
+        let mut acks = Vec::new();
+        while acks.is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+            acks = tier.drain_acks();
+        }
+        if let Some(limit) = limit {
+            tier.stop_by(Instant::now() + limit);
+        }
+        tier.queue_blocks(vec![job(1), job(2)]);
+        tier.queue_state(state(2));
+        tier.close();
+        acks.extend(tier.drain_acks());
+        acks.sort_unstable();
+        assert_eq!(acks, [0, 1, 2], "every block reference comes back");
+        assert_eq!(tier.stats_snapshot().pending_bytes, 0);
+        drop(tier);
+
+        let (found, foreign, st) = scan(&tier_cfg(&dir), Some(&live));
+        assert_eq!((found.len(), st.missing), (blocks, 0), "{limit:?}");
+        assert!(foreign.is_empty());
+        for (chain, e) in &found {
+            assert!(read_verified(&dir, chain, &e.key, 8).is_some());
+        }
+        let kept: Manifest =
+            serde_json::from_slice(&fs::read(dir.join(shard_name("ab"))).unwrap()).unwrap();
+        assert_eq!(kept.states.len(), states, "{limit:?}");
+        assert_eq!(fs::read_dir(dir.join("pending")).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// A dump past `--conv-disk-pending-gib` is skipped, not taken for stored: its chain can be queued
+/// again.
+#[test]
+fn a_skipped_dump_can_be_queued_again() {
+    let live = Signature {
+        model: "m".into(),
+        pack: "p".into(),
+        digest: "d".into(),
+        quant: "q".into(),
+        block_bytes: 8,
+        block_tokens: 64,
+    };
+    let bytes = [7u8; 8];
+    let job = || BlockJob {
+        id: 5,
+        slices: vec![Slice {
+            ptr: bytes.as_ptr() as usize,
+            len: 8,
+            mem: Mem::Host,
+        }],
+        tokens: vec![1; 64],
+        chain: "ab0005".into(),
+        prev: None,
+    };
+    let dir = tier_dir(&Manifest {
+        format: FORMAT,
+        blocks: vec![],
+        states: vec![],
+    });
+    let cfg = ConvDiskCfg {
+        // Four bytes: less than one block.
+        pending_gib: 4.0 / (1u64 << 30) as f64,
+        ..tier_cfg(&dir)
+    };
+    let tier = ConvTier::start(cfg, HashMap::new(), Foreign::default(), live).unwrap();
+    for tries in 1..=2 {
+        tier.queue_blocks(vec![job()]);
+        assert_eq!(tier.drain_acks(), [5]);
+        let skipped = tier.inner.stats.dumps_backpressured.load(Ordering::Relaxed);
+        assert_eq!(skipped, tries, "try {tries} was not looked at");
+        assert!(tier.inner.chains.lock().unwrap().is_empty());
+    }
+    assert_eq!(tier.stats_snapshot().pending_bytes, 0);
+    tier.close();
+    drop(tier);
+    let _ = fs::remove_dir_all(&dir);
+}

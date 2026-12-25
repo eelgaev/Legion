@@ -30,6 +30,10 @@ use crate::engine::{Engine, EngineError};
 /// end ([`middleware::InFlight::close`]) before it drops the connections.
 const CLOSE_GRACE: Duration = Duration::from_secs(1);
 
+/// From this long after the first stop signal, another one ends the process at once. Not sooner:
+/// `timeout` sends its signal twice, to the server and to its process group.
+const SIGNAL_AGAIN: Duration = Duration::from_secs(1);
+
 #[derive(Clone)]
 pub struct AppState {
     pub engine: Arc<dyn Engine>,
@@ -152,12 +156,14 @@ async fn listen(addr: SocketAddr, state: AppState) -> anyhow::Result<()> {
     let timeout = Duration::from_secs(state.config.shutdown_timeout_secs);
     let in_flight = state.in_flight.clone();
     let closing = state.in_flight.clone();
+    let engine = state.engine.clone();
     let (signalled_tx, signalled_rx) = tokio::sync::oneshot::channel();
     // The peer's address, for the admin routes' loopback rule (`middleware/auth.rs`).
     let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
     let server = axum::serve(listener, app).with_graceful_shutdown(async move {
         shutdown_signal().await;
         tracing::info!("shutting down, {} requests in flight", in_flight.count());
+        stop_by(engine.as_ref(), timeout);
         let _ = signalled_tx.send(());
     });
     tokio::select! {
@@ -177,7 +183,14 @@ async fn listen(addr: SocketAddr, state: AppState) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Resolves on SIGINT or SIGTERM.
+/// Tells the engine when the process is to be gone (a timeout past the clock's end: never).
+pub(super) fn stop_by(engine: &dyn Engine, timeout: Duration) {
+    if let Some(by) = std::time::Instant::now().checked_add(timeout) {
+        engine.stop_by(by);
+    }
+}
+
+/// Resolves on SIGINT or SIGTERM. From [`SIGNAL_AGAIN`] later on, the next one kills the process.
 pub(super) async fn shutdown_signal() {
     use tokio::signal::unix::{SignalKind, signal};
     let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
@@ -185,4 +198,13 @@ pub(super) async fn shutdown_signal() {
         _ = tokio::signal::ctrl_c() => {}
         _ = term.recv() => {}
     }
+    // tokio's handlers stay for the life of the process and would swallow every later signal.
+    std::thread::spawn(|| {
+        use nix::sys::signal::{SigHandler, Signal, signal};
+        std::thread::sleep(SIGNAL_AGAIN);
+        for s in [Signal::SIGINT, Signal::SIGTERM] {
+            // SAFETY: the default action, no handler of ours runs.
+            let _ = unsafe { signal(s, SigHandler::SigDfl) };
+        }
+    });
 }
