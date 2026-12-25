@@ -41,16 +41,17 @@ impl Rng {
     }
 }
 
-/// `blocks` Q4_K blocks: small scales, every bit of the 6-bit scales, mins and nibbles random.
-pub(super) fn weights(blocks: usize, seed: u64) -> Vec<u8> {
+/// `blocks` blocks of `bytes` bytes: small scales, every bit of the 6-bit scales, mins and codes
+/// random.
+pub(super) fn weights(blocks: usize, bytes: usize, seed: u64) -> Vec<u8> {
     let mut r = Rng::new(seed);
-    let mut out = Vec::with_capacity(blocks * BLOCK_BYTES);
+    let mut out = Vec::with_capacity(blocks * bytes);
     for _ in 0..blocks {
         for v in [0.0001 + 0.00005 * r.unit(), 0.0008 + 0.0004 * r.unit()] {
             // SAFETY: a plain conversion.
             out.extend_from_slice(&unsafe { ffi::ggml_fp32_to_fp16(v) }.to_le_bytes());
         }
-        while !out.len().is_multiple_of(BLOCK_BYTES) {
+        while !out.len().is_multiple_of(bytes) {
             out.extend_from_slice(&((r.next() >> 24) as u32).to_le_bytes());
         }
     }
@@ -107,16 +108,18 @@ fn run(
     Ok((outs[0].len(), differing, best))
 }
 
-/// Every weight shape of `shapes` (`(k, rows)`) and the FFN of `ffn` (`(n_embd, n_ff)`) at every
+/// Every weight shape of `shapes` (`(k, rows)`) of the type `ty` and the FFN of `ffn` (`(n_embd, n_ff)`) at every
 /// step size of `cols` and group of `groups` column tiles (0: the op's own).
 pub fn check(
     gpu: &mut Backend,
+    ty: ffi::ggml_type,
     shapes: &[(i64, i64)],
     ffn: Option<(i64, i64)>,
     cols: &[i64],
     groups: &[i64],
     rounds: usize,
 ) -> Result<Vec<Check>, String> {
+    let block = block_bytes(ty).ok_or("not a weight type of the op")?;
     // Before a weight is allocated.
     let ffn_shapes = ffn.map_or(vec![], |(embd, ff)| vec![(embd, ff), (ff, embd)]);
     for &(k, rows) in shapes.iter().chain(&ffn_shapes) {
@@ -165,13 +168,13 @@ pub fn check(
         ctx.alloc_tensors(gpu.buffer_type()).map_err(err)?;
         for (i, w) in ws.iter().enumerate() {
             let blocks = (w.ne()[0] / QK * w.ne()[1]) as usize;
-            w.set_bytes(&weights(blocks, 2000 + i as u64));
+            w.set_bytes(&weights(blocks, block, 2000 + i as u64));
         }
         Ok(())
     };
     for &(k, rows) in shapes {
         let ctx = Context::new(2, 0);
-        let w = ctx.new_tensor(types::Q4_K, &[k, rows]);
+        let w = ctx.new_tensor(ty, &[k, rows]);
         load(gpu, &ctx, &[w])?;
         // The weight outlives every graph of this block; `wrap` names the graph's context.
         let taken = |n| takes_shape(w, n);
@@ -187,7 +190,7 @@ pub fn check(
     }
     if let Some((embd, ff)) = ffn {
         let ctx = Context::new(5, 0);
-        let up = |k, rows| ctx.new_tensor(types::Q4_K, &[k, rows]);
+        let up = |k, rows| ctx.new_tensor(ty, &[k, rows]);
         let ws = [up(embd, ff), up(embd, ff), up(ff, embd)];
         let nw = ctx.new_tensor(types::F32, &[embd]);
         load(gpu, &ctx, &ws)?;

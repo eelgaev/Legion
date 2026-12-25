@@ -501,7 +501,7 @@ pub struct Switches {
     /// Q4_K matmuls of 9-32 tokens on a GB10 on Legion's op with MMQ's bits
     /// ([`crate::model::core::set_q4k_mmq`]).
     pub q4k_mmq: Option<bool>,
-    /// Muse Glimmer's Q4_K prompt matmuls on a GB10 on Legion's op with MMQ's bits
+    /// Q4_K and Q5_K prompt matmuls on a GB10 on Legion's op with MMQ's bits
     /// ([`crate::model::q4k_mm::set_q4k_mm`]).
     pub q4k_mm: Option<bool>,
     /// qwen4exp's mixer up matmul and gated mix as one op ([`crate::model::qwen4::set_up_mix`]).

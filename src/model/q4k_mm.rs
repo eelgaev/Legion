@@ -1,8 +1,8 @@
-//! Q4_K prompt matmuls on a GB10 with ggml-cuda's MMQ bits (#1460), as external ops
+//! Q4_K and Q5_K prompt matmuls on a GB10 with ggml-cuda's MMQ bits (#1460), as external ops
 //! ([`crate::ggml::ExternalOp`]): the Q4_K sibling of [`crate::model::q40_mm`].
 //!
-//! ggml-cuda runs a prompt step's Q4_K matmuls as MMQ, a CTA per 128 x 128 tile that loads a
-//! piece of K, waits for it and multiplies. The op (`src/cuda/q4k_mm.cu`) runs 64 x 128 tiles
+//! ggml-cuda runs a prompt step's matmuls of these types as MMQ, a CTA per 128 x 128 tile that
+//! loads a piece of K, waits for it and multiplies. The op (`src/cuda/q4k_mm.cu`) runs 64 x 128 tiles
 //! from a two-stage `cp.async` ring, which loads the next piece meanwhile: most of its gain, the
 //! same at every step size.
 //!
@@ -17,9 +17,13 @@
 //!
 //! The same bits as ggml's: each output's sums run over the K sub-blocks in ggml's order from 0 in
 //! one thread, as in ggml's CTA per tile. Only plans on which ggml runs a CTA per tile are taken
-//! ([`takes_shape`]): its stream-k split adds the pieces of a tile in another order. Taken by Muse
-//! Glimmer ([`crate::model::muse`]) at [`MIN_TOKENS`] or more tokens; `legion serve
-//! --q4k-mm-ggml` keeps ggml's MMQ. The CPU implementations are references for the tests.
+//! ([`takes_shape`]): its stream-k split adds the pieces of a tile in another order. Every
+//! model's dense matmuls of [`MIN_TOKENS`] or more tokens take the op in
+//! [`Linear::mul_mat`](crate::model::core::linear::Linear::mul_mat) ([`takes`]); the norm and the
+//! gate and up pair need the model's graph, which Muse Glimmer's ([`crate::model::muse`]) gives
+//! them. `legion serve --q4k-mm-ggml` keeps ggml's MMQ. Q5_K differs from Q4_K only in its block
+//! ([`block_bytes`]): ggml's sums and its quantization of the input are the same. The CPU
+//! implementations are references for the tests.
 
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
@@ -70,9 +74,18 @@ const TILE: i64 = 128;
 /// Fewest values of a column [`quantize_norm`] takes.
 const MIN_NORM: i64 = 1024;
 
-/// Values and bytes of a Q4_K block.
+/// Values of a block.
 const QK: i64 = 256;
-const BLOCK_BYTES: usize = 144;
+
+/// Bytes of a block of a weight type the op takes: 16 of scales and mins, Q5_K's 32 of fifth
+/// bits, 128 of nibbles.
+pub fn block_bytes(ty: ffi::ggml_type) -> Option<usize> {
+    match ty {
+        types::Q4_K => Some(144),
+        types::Q5_K => Some(176),
+        _ => None,
+    }
+}
 
 /// Values of a q8_1 block.
 const SUB: usize = 32;
@@ -80,10 +93,14 @@ const SUB: usize = 32;
 /// Most bytes of quantized input a node takes.
 const MAX_QUANT_BYTES: usize = 256 << 20;
 
-/// The matmuls' dynamic shared memory: two stages of 64 rows of 20 weight words, 4 x 128 columns
-/// of 8 quant words and 4 x 4 rows of 32 scales 36 words apart.
+/// The matmuls' dynamic shared memory, two stages of half a Q4_K block or a whole Q5_K one: 64
+/// rows of its header and codes and, for each of its 4 or 8 sub-blocks of 32 values, 128 columns
+/// of 32 quants and 4 rows of 32 scales 36 words apart.
 #[cfg(feature = "cuda")]
-const SMEM_BYTES: usize = 2 * (64 * 20 + 4 * 128 * 8 + 4 * 4 * 36) * 4;
+fn smem_bytes(q5: bool) -> usize {
+    let (row, subs) = if q5 { (176, 8) } else { (80, 4) };
+    2 * (64 * row + subs * (128 * 32 + 4 * 36 * 4))
+}
 
 /// The quantized input of a group of column tiles that stays in a GB10's 24 MB of L2 beside the
 /// weight tiles in flight.
@@ -110,8 +127,8 @@ pub fn group(k: i64) -> i64 {
 
 /// Whether the matmul of the weight `w` over `n` contiguous F32 columns runs on the op: a
 /// compute capability 12.1 GPU (GB10) holding `w` in its memory, a shape the op takes ([`fits`]), and
-/// ggml's plan a CTA per tile (Q4_K's MMQ config has Q8_0's row tiles and widest column tile, so
-/// the same grids from [`MIN_TOKENS`] columns).
+/// ggml's plan a CTA per tile (the types' MMQ configs have Q8_0's row tiles and
+/// widest column tile, so the same grids from [`MIN_TOKENS`] columns).
 pub fn takes_shape(w: Tensor<'_>, n: i64) -> bool {
     if !(ON.load(Ordering::Relaxed) && cfg!(feature = "cuda")) || w.is_host() || w.is_meta() {
         return false;
@@ -131,16 +148,23 @@ pub fn takes_shape(w: Tensor<'_>, n: i64) -> bool {
         && !crate::model::q8_mmq::plan(w.ne()[1], w.ne()[0], n, sms).split()
 }
 
-/// [`takes_shape`]'s shapes: a Q4_K weight `[k, rows]` with rows 16 bytes aligned, `rows` a
-/// multiple of 128, and `n` columns.
+/// Whether ggml's `mul_mat(w, x)` runs on the op ([`mul_mat`]).
+pub fn takes(w: Tensor<'_>, x: Tensor<'_>) -> bool {
+    block_bytes(w.ty()).is_some() && input_fits(x) && takes_shape(w, x.ne()[1])
+}
+
+/// [`takes_shape`]'s shapes: a Q4_K or Q5_K weight `[k, rows]` with rows 16 bytes aligned,
+/// `rows` a multiple of 128, and `n` columns.
 pub fn fits(ty: ffi::ggml_type, ne: [i64; 4], nb: [usize; 4], n: i64) -> bool {
     let [k, rows, w2, w3] = ne;
-    ty == types::Q4_K
-        && dims_fit(k, rows, n)
+    let Some(block) = block_bytes(ty) else {
+        return false;
+    };
+    dims_fit(k, rows, n)
         && (w2, w3) == (1, 1)
-        && nb[0] == BLOCK_BYTES
+        && nb[0] == block
         && nb[1].is_multiple_of(16)
-        && nb[1] >= (k / QK) as usize * BLOCK_BYTES
+        && nb[1] >= (k / QK) as usize * block
 }
 
 /// The sizes [`fits`] takes: a weight of `rows` rows of `k` values times `n` columns.
@@ -210,6 +234,11 @@ pub fn share_norm<'a>(ctx: &'a Context, h: Tensor<'a>, x: Tensor<'a>, w: Tensor<
     ctx.shared_node(h, SHARED, || quantize_norm(ctx, x, w, eps));
 }
 
+/// ggml's `mul_mat(w, x)` ([`takes`]) over `x`'s [`shared`] quantization.
+pub fn mul_mat<'a>(ctx: &'a Context, w: Tensor<'a>, x: Tensor<'a>) -> Tensor<'a> {
+    mul_mat_q(ctx, w, shared(ctx, x), x.ne()[1])
+}
+
 /// `w` over the `n` columns quantized in `xq`: ggml's `mul_mat`, F32 `[rows, n]`.
 pub fn mul_mat_q<'a>(ctx: &'a Context, w: Tensor<'a>, xq: Tensor<'a>, n: i64) -> Tensor<'a> {
     let [k, rows, _, _] = w.ne();
@@ -271,8 +300,8 @@ fn quantize_col(x: &[f32]) -> (Vec<i8>, Vec<f32>) {
     (q, ds)
 }
 
-/// Row `row` (Q4_K blocks) times a column of [`quantize_col`]: ggml's chain.
-fn row_dot(row: &[u8], q: &[i8], ds: &[f32]) -> f32 {
+/// A row (its blocks, and the bytes of one) times a column of [`quantize_col`]: ggml's chain.
+fn row_dot((row, block): (&[u8], usize), q: &[i8], ds: &[f32]) -> f32 {
     // SAFETY: plain conversions.
     let (to32, to16) = unsafe {
         (
@@ -281,11 +310,12 @@ fn row_dot(row: &[u8], q: &[i8], ds: &[f32]) -> f32 {
         )
     };
     let mut sum = 0f32;
-    for (b, wb) in row.chunks(BLOCK_BYTES).enumerate() {
+    for (b, wb) in row.chunks(block).enumerate() {
         let half = |i: usize| to32(u16::from_le_bytes([wb[i], wb[i + 1]]));
         let (d, dmin, sc) = (half(0), half(2), &wb[4..16]);
+        let (high, low) = wb[16..].split_at(block - 144);
         for s in 0..8 {
-            // `Q4_K`'s 6-bit scales then mins, eight each: four bytes of low bits with the high
+            // The 6-bit scales then mins, eight each: four bytes of low bits with the high
             // two of the other half's in theirs.
             let six = |at: usize| {
                 if s < 4 {
@@ -299,8 +329,9 @@ fn row_dot(row: &[u8], q: &[i8], ds: &[f32]) -> f32 {
             let kb = b * 8 + s;
             let c: i32 = (0..SUB)
                 .map(|i| {
-                    let nib = (wb[16 + s / 2 * 32 + i] >> (4 * (s % 2))) & 0xF;
-                    nib as i32 * q[kb * SUB + i] as i32
+                    let nib = (low[s / 2 * 32 + i] >> (4 * (s % 2))) & 0xF;
+                    let fifth = high.get(i).map_or(0, |b| (b >> s) & 1);
+                    (nib | fifth << 4) as i32 * q[kb * SUB + i] as i32
                 })
                 .sum();
             let bits = ds[kb].to_bits();
@@ -312,10 +343,13 @@ fn row_dot(row: &[u8], q: &[i8], ds: &[f32]) -> f32 {
     sum
 }
 
-unsafe fn weight_row(w: &ffi::ggml_tensor, r: usize) -> &[u8] {
-    let bytes = (w.ne[0] / QK) as usize * BLOCK_BYTES;
-    // SAFETY: the caller's: a host Q4_K weight of more than `r` rows.
-    unsafe { std::slice::from_raw_parts((w.data as *const u8).add(r * w.nb[1]), bytes) }
+/// Row `r` of `w` and its bytes a block.
+unsafe fn weight_row(w: &ffi::ggml_tensor, r: usize) -> (&[u8], usize) {
+    let block = w.nb[0];
+    let bytes = (w.ne[0] / QK) as usize * block;
+    // SAFETY: the caller's: a host weight the op takes, of more than `r` rows.
+    let row = unsafe { std::slice::from_raw_parts((w.data as *const u8).add(r * w.nb[1]), bytes) };
+    (row, block)
 }
 
 unsafe fn cpu_quant(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
@@ -432,8 +466,8 @@ mod cuda {
     }
 
     unsafe extern "C" {
-        /// The quantization, the norm's, the matmul, the FFN pair.
-        static legion_q4k_mm_kernels: [*const c_void; 4];
+        /// The quantization, the norm's, the matmul and the FFN pair of Q4_K weights, then of Q5_K.
+        static legion_q4k_mm_kernels: [*const c_void; 6];
         fn cudaLaunchKernel(
             func: *const c_void,
             grid: Dim3,
@@ -452,7 +486,7 @@ mod cuda {
     const DEVICES: usize = 64;
 
     /// The matmuls' shared-memory opt-in on each device: 0 not yet, 1 done, -1 refused.
-    static SMEM: [[AtomicI8; 2]; DEVICES] = [const { [const { AtomicI8::new(0) }; 2] }; DEVICES];
+    static SMEM: [[AtomicI8; 4]; DEVICES] = [const { [const { AtomicI8::new(0) }; 4] }; DEVICES];
 
     fn kernel(i: usize) -> *const c_void {
         // SAFETY: a constant of src/cuda/q4k_mm.cu.
@@ -486,17 +520,20 @@ mod cuda {
         }
     }
 
-    /// Launches matmul kernel `2 + pair` with its shared memory.
-    fn gemm(pair: usize, p: &mut Params, stream: *mut c_void) -> Result<(), String> {
+    /// Launches the matmul (or the `pair`) of weights of `block`-byte blocks with its shared memory.
+    fn gemm(block: usize, pair: bool, p: &mut Params, stream: *mut c_void) -> Result<(), String> {
+        let q5 = block == 176;
+        let shared = smem_bytes(q5);
+        let i = usize::from(pair) + 2 * usize::from(q5);
         let mut dev: c_int = 0;
         // SAFETY: a plain query.
         if unsafe { cudaGetDevice(&mut dev) } != 0 || !(0..DEVICES as c_int).contains(&dev) {
             return Err("q4k_mm: no current device".into());
         }
-        let func = kernel(2 + pair);
-        let slot = &SMEM[dev as usize][pair];
+        let func = kernel(2 + i);
+        let slot = &SMEM[dev as usize][i];
         if slot.load(Ordering::Relaxed) == 0 {
-            let bytes = SMEM_BYTES as c_int;
+            let bytes = shared as c_int;
             // SAFETY: a matmul of src/cuda/q4k_mm.cu and its shared memory; the carveout is a hint.
             let ok = unsafe {
                 let ok = cudaFuncSetAttribute(func, FUNC_ATTR_MAX_DYNAMIC_SHARED, bytes) == 0;
@@ -509,10 +546,10 @@ mod cuda {
             slot.store(if ok { 1 } else { -1 }, Ordering::Relaxed);
         }
         if slot.load(Ordering::Relaxed) < 0 {
-            return Err(format!("q4k_mm: {SMEM_BYTES} bytes of shared memory"));
+            return Err(format!("q4k_mm: {shared} bytes of shared memory"));
         }
         let grid = (p.ntx as i64 * p.nty as i64, 1);
-        launch(func, grid, 128, SMEM_BYTES, p, stream)
+        launch(func, grid, 128, shared, p, stream)
     }
 
     /// The quants and the scales of a quantization of `k` x `n` at `data`.
@@ -577,7 +614,7 @@ mod cuda {
                 nty: (rows / 64) as i32,
                 group: group(k) as i32,
             };
-            gemm(0, &mut p, stream)
+            gemm(w.nb[0], false, &mut p, stream)
         }
     }
 
@@ -606,7 +643,7 @@ mod cuda {
                 nty: (rows / 32) as i32,
                 group: group(k) as i32,
             };
-            gemm(1, &mut p, stream)
+            gemm(gate.nb[0], true, &mut p, stream)
         }
     }
 }
