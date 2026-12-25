@@ -40,6 +40,12 @@ pub(crate) fn vocab_fits(n_vocab: usize) -> bool {
     n_vocab.is_multiple_of(ROWS) && n_vocab >= 4 * ALIGN
 }
 
+/// [`vocab_fits`] for a head whose kernels take half tiles
+/// ([`crate::model::core::Arch::head_splits_scaled`]).
+pub(crate) fn vocab_fits_half_tile(n_vocab: usize) -> bool {
+    n_vocab.is_multiple_of(ROWS / 2) && n_vocab >= 4 * ALIGN
+}
+
 /// The vocabulary rows of share `half` (1: rank 0's, 2: rank 1's) of a head of `n_vocab` rows
 /// ([`vocab_fits`]): the first row and how many.
 pub(crate) fn range(n_vocab: usize, half: u8) -> (usize, usize) {

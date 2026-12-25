@@ -50,6 +50,17 @@ fn gemma4_head_splits_in_halves() {
 }
 
 #[test]
+fn muse_head_splits_in_half_tiles() {
+    // Muse Glimmer's vocabulary: rank 1's share ends in half a tile.
+    let n = 202_048;
+    assert!(!vocab_fits(n));
+    assert!(vocab_fits_half_tile(n));
+    assert_eq!(range(n, 1), (0, 101_376));
+    assert_eq!(range(n, 2), (101_376, 100_672));
+    assert!(!vocab_fits_half_tile(202_049));
+}
+
+#[test]
 fn only_greedy_decode_and_verify_steps_split() {
     let t = [1u32, 2, 3];
     let greedy = group(vec![

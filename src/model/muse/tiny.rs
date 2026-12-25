@@ -82,8 +82,25 @@ pub fn tensors(seed: u64) -> Vec<TinyTensor> {
     out
 }
 
+/// An NVFP4 output head in ggml's blocks: its rows of [`E`] values and the one scale of them all.
+pub struct Nvfp4Head {
+    pub rows: i64,
+    pub blocks: Vec<u8>,
+    pub scale: f32,
+}
+
 /// Writes the tiny model to `path`.
 pub fn write(path: impl AsRef<Path>, seed: u64) -> Result<(), GgufError> {
+    write_with_head(path, seed, None)
+}
+
+/// [`write`] with `head` in the place of the F32 output head. It may have more rows than the
+/// vocabulary, for tests of the head alone.
+pub fn write_with_head(
+    path: impl AsRef<Path>,
+    seed: u64,
+    head: Option<&Nvfp4Head>,
+) -> Result<(), GgufError> {
     let mut g = GgufWriter::new();
     g.set("general.architecture", &Value::String(ARCH.into()))?;
     g.set("general.name", &Value::String("tiny-muse-glimmer".into()))?;
@@ -105,6 +122,11 @@ pub fn write(path: impl AsRef<Path>, seed: u64) -> Result<(), GgufError> {
     key("attention.sliding_window", u(WINDOW))?;
     key("attention.sliding_window_pattern", u(PATTERN))?;
     for (name, shape, v) in tensors(seed) {
+        if let (Some(h), "output.weight") = (head, name.as_str()) {
+            g.add_tensor(&name, types::NVFP4, &[E, h.rows], &h.blocks)?;
+            g.add_tensor("output.scale", types::F32, &[1], &h.scale.to_ne_bytes())?;
+            continue;
+        }
         let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_ne_bytes()).collect();
         g.add_tensor(&name, types::F32, &shape, &bytes)?;
     }

@@ -952,7 +952,7 @@ pub(super) struct ModelArgs {
     #[arg(long)]
     pub tp_mtp_local_rows: bool,
     /// With --tp-rank on two machines, on rank 0, or with --tp 2 on two GPUs that run as ranks,
-    /// Qwen3.8-Flash-Next (qwen4exp), Gemma 4 or
+    /// Qwen3.8-Flash-Next (qwen4exp), Gemma 4, Muse Glimmer (its NVFP4 head) or
     /// GLM-5.3-Flash with a plain output head (the NVFP4 checkpoints' BF16 heads; Gemma's is
     /// tied to the embeddings, 2.8 GB on the 31B): a decode or verify step whose rows are
     /// all greedy picks computes its output head as two shares of the vocabulary, one on each

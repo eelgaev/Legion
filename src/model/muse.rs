@@ -238,6 +238,21 @@ impl Arch for MuseParams {
         m.muse_layers(pass, x, capture, layers)
     }
 
+    /// Two L40S, the NVFP4 checkpoint's head (202,048 rows): every logit is the whole head's
+    /// (its row's own sum, the scale and soft-cap value by value).
+    fn head_splits(&self) -> bool {
+        true
+    }
+
+    fn head_splits_scaled(&self) -> bool {
+        true
+    }
+
+    /// The NVFP4 head; other checkpoints' heads were not measured split.
+    fn head_splits_type(&self, ty: crate::ggml::ffi::ggml_type) -> bool {
+        ty == types::NVFP4
+    }
+
     /// `logit_scale · logits`, then the soft-cap `c · tanh(x / c)` if the model has one.
     fn logits<'a>(&self, ctx: &'a Context, logits: Tensor<'a>) -> Tensor<'a> {
         let logits = ctx.scale(logits, self.logit_scale);

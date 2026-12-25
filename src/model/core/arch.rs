@@ -480,6 +480,13 @@ pub trait Arch: Debug + Send + Sync + Any {
         false
     }
 
+    /// Whether the split head's weight may also have one scale for the whole tensor, and a
+    /// vocabulary whose second share ends in half a tile of 128 rows: heads whose kernels take
+    /// both and sum each row alone (Muse Glimmer's NVFP4 head of 202,048 rows).
+    fn head_splits_scaled(&self) -> bool {
+        false
+    }
+
     /// The most output rows a step may have to split its head ([`Self::head_splits`]): steps
     /// of more rows keep the whole head on rank 0. No limit by default.
     fn head_split_max_rows(&self) -> usize {

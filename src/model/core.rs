@@ -3566,8 +3566,9 @@ impl Model {
     /// of tensor parallelism ([`head_split`], `--tp-head-split`): an architecture whose split
     /// head was shown to keep the text ([`Arch::head_splits`]), with the core's head as a
     /// plain matmul of `output.weight` (or of `token_embd.weight` for a head tied to the
-    /// embeddings, as the head is built) (no scale, no FP8 activation scale) in one GPU's
-    /// memory, and a vocabulary that splits ([`head_split::vocab_fits`]).
+    /// embeddings, as the head is built) (no scale but [`Arch::head_splits_scaled`]'s, no FP8
+    /// activation scale) in one GPU's memory, and a vocabulary that splits
+    /// ([`head_split::vocab_fits`]).
     pub(crate) fn head_splits(&self) -> bool {
         let (name, input_scale) = match self.w("output.weight") {
             Ok(_) => ("output.weight", "output.input_scale"),
@@ -3576,6 +3577,7 @@ impl Model {
         let Ok(w) = self.w(name) else {
             return false;
         };
+        let scaled = self.hp.arch.head_splits_scaled();
         self.hp.arch.head_splits()
             && self.hp.arch.head_splits_type(w.ty())
             && crate::model::cluster_select::on_cuda()
@@ -3583,8 +3585,11 @@ impl Model {
             && !w.is_host()
             && w.ne()[2] == 1
             && w.ne()[1] == self.hp.n_vocab
-            && head_split::vocab_fits(w.ne()[1] as usize)
-            && linear::scale_name(name).is_none_or(|s| self.w(&s).is_err())
+            && (head_split::vocab_fits(w.ne()[1] as usize)
+                || scaled && head_split::vocab_fits_half_tile(w.ne()[1] as usize))
+            && linear::scale_name(name)
+                .and_then(|s| self.w(&s).ok())
+                .is_none_or(|s| scaled && s.elements() == 1)
             && self.w(input_scale).is_err()
     }
 
@@ -4600,7 +4605,11 @@ impl Model {
                                 let scale = ctx.view_2d(scale, [rows as i64, 1], rows * 4, off * 4);
                                 crate::model::fp8::mul_mat(ctx, part(codes), x, Some(scale))
                             }
-                            None => self.linear.mul_mat(ctx, head, part(w), None, None, x)?,
+                            None => {
+                                // One value for the whole tensor ([`Model::head_splits`]).
+                                let scale = linear::scale_name(head).and_then(|s| self.w(&s).ok());
+                                (self.linear).mul_mat(ctx, head, part(w), scale, None, x)?
+                            }
                         };
                         let logits = arch.logits(ctx, logits);
                         let best = crate::model::cluster_select::argmax_best(ctx, logits);
