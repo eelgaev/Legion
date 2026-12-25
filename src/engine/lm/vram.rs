@@ -189,7 +189,8 @@ pub(super) fn max_head_rows(
 /// `--spec-gate-cost-model off --spec-k 3` a 16-sequence verify step asks for 64 rows, the
 /// pool took that from the room long prompts' lends free, and a 32K prompt's step buffer
 /// spilled 284 MiB into host memory on the last GPU (prefill -42%, #827). Below 64 rows ggml
-/// runs MMQ, which takes only the quantized input (within the reserve): 0.
+/// runs MMQ, which takes only the quantized input (within the reserve): 0. Since #1478 the copy is made
+/// in parts ([`crate::model::core::head_parts`]); only the expert cache still leaves this room.
 pub(super) fn head_pool_bytes(
     volta: bool,
     quantized: bool,
