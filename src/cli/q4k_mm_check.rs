@@ -35,6 +35,7 @@ fn shape(s: &str) -> anyhow::Result<(i64, i64)> {
 }
 
 pub fn run(args: Q4kMmCheckArgs) -> anyhow::Result<()> {
+    super::bench_gpu::require("q4k-mm-check", super::bench_gpu::Needs::AtLeast(80))?;
     let mut gpu = legion::ggml::backend_by_name("CUDA0")?;
     let shapes = (args.weights.iter())
         .map(|s| shape(s))

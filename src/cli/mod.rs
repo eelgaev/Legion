@@ -3,6 +3,7 @@
 
 mod activations;
 mod bench;
+mod bench_gpu;
 mod chat;
 mod comm_bench;
 mod completions;

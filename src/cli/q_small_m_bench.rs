@@ -10,6 +10,8 @@ use legion::model::core::q_small_m::{
     bench::{self, Config},
 };
 
+use super::bench_gpu::{Needs, require};
+
 #[derive(Args)]
 pub struct QSmallMBenchArgs {
     /// Weight types (q4_K, q5_K, q6_K, iq4_xs, q8_0, iq4_nl, q3_K), comma separated; default:
@@ -33,6 +35,7 @@ pub struct QSmallMBenchArgs {
 }
 
 pub fn run(args: QSmallMBenchArgs) -> anyhow::Result<()> {
+    require("q-small-m-bench", Needs::V100)?;
     let mut gpu = legion::ggml::backend_by_name("CUDA0")?;
     let mut cfg = Config {
         cols: args.cols,

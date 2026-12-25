@@ -6,6 +6,8 @@
 use clap::Args;
 use legion::model::core::nvfp4_mvq::bench::{self, Config};
 
+use super::bench_gpu::{Needs, require};
+
 #[derive(Args)]
 pub struct Nvfp4MvqBenchArgs {
     /// Columns per step, comma separated (1-8).
@@ -46,6 +48,7 @@ fn shape(s: &str) -> anyhow::Result<(usize, usize)> {
 }
 
 pub fn run(args: Nvfp4MvqBenchArgs) -> anyhow::Result<()> {
+    require("nvfp4-mvq-bench", Needs::Cc12)?;
     let mut gpu = legion::ggml::backend_by_name("CUDA0")?;
     let mut cfg = Config {
         layers: args.layers,
