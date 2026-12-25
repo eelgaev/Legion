@@ -21,8 +21,8 @@ pub struct Q4kMmqCheckArgs {
     /// CTAs per SM, comma separated; default: the variant the server runs.
     #[arg(long, value_delimiter = ',')]
     warps: Vec<usize>,
-    /// Weight rows of a CTA (16: one warp, up to 32 columns; 32, 64, 128: from 17 columns, two
-    /// stages), comma separated; with --warps, which skips the pairs that are not built.
+    /// Weight rows of a CTA (16: one warp, up to 32 columns; 64: from 17 columns; 128: 17-64; both
+    /// two or three stages), comma separated; with --warps, which skips the pairs that are not built.
     #[arg(long, value_delimiter = ',', default_values_t = [16])]
     rows: Vec<usize>,
     /// Ring depths (2-4), comma separated; with --warps.

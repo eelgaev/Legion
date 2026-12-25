@@ -94,8 +94,8 @@ pub struct Variant {
     /// CTAs per SM.
     pub warps: usize,
     /// Weight rows a CTA computes at a time, one of [`ROWS`]: 16 on one warp (up to
-    /// [`NARROW_COLS`] columns), or 32 for each of its row warps, which share one weight ring
-    /// (from [`WIDE_COLS`] columns, two stages).
+    /// [`NARROW_COLS`] columns), or 32 for each of its row warps, which share one ring
+    /// (from [`WIDE_COLS`] columns, 128 rows up to 64, two or three stages).
     pub rows: usize,
     /// Stages of a warp's `cp.async` ring, one of [`STAGES`].
     pub stages: usize,
@@ -105,7 +105,7 @@ pub struct Variant {
 }
 
 /// The row counts built.
-pub const ROWS: [usize; 4] = [16, 32, 64, 128];
+pub const ROWS: [usize; 3] = [16, 64, 128];
 
 /// Most columns of the 16-row warps.
 pub const NARROW_COLS: i64 = 32;
@@ -121,7 +121,8 @@ impl Variant {
             && ROWS.contains(&self.rows)
             && match self.rows {
                 16 => n <= NARROW_COLS,
-                _ => n >= WIDE_COLS && self.stages == 2,
+                64 => n >= WIDE_COLS && self.stages <= 3,
+                _ => (WIDE_COLS..=64).contains(&n) && self.stages <= 3,
             }
     }
 }
@@ -477,7 +478,7 @@ mod cuda {
 
     /// Kernels of the table: the quantization, 3 column group counts per ring depth of the 16-row
     /// warps, then 10 widths per row count of the larger CTAs.
-    const KERNELS: usize = 40;
+    const KERNELS: usize = 42;
 
     unsafe extern "C" {
         static legion_q4k_mmq_kernels: [*const c_void; KERNELS];
@@ -645,25 +646,26 @@ mod cuda {
                 launch(0, grid, 128, 0, &mut a, stream)?;
             }
             let (ctas, stages, row) = (params[1] as i64, params[2] as usize, params[4] as i64);
-            let ring = stages * row as usize * BLOCK_BYTES;
             let (kernel, threads, smem) = if row == 16 {
                 (
                     1 + 3 * (stages - STAGES.start()) + groups as usize - 2,
                     32,
-                    ring,
+                    stages * 16 * BLOCK_BYTES,
                 )
             } else {
-                let width = if col_warps == 1 {
-                    groups - 3
-                } else {
-                    groups + 1
+                let width = match (col_warps, row) {
+                    (1, 64) => groups - 3,
+                    (1, _) => groups + 3,
+                    _ => groups + 7,
                 };
                 let threads = row * col_warps;
-                // The ring, then a float per output for the pieces of a split tile.
+                // A stage: 5 int4 a row, 72 a column group. After the ring a float per output,
+                // for the pieces of a split tile.
+                let stage = (row * 5 + col_warps * groups * 72) * 16;
                 (
-                    10 + 10 * (row / 32).ilog2() as usize + width as usize,
+                    10 + 16 * (stages - 2) + width as usize,
                     threads,
-                    ring + (threads * 8 * groups * 4) as usize,
+                    stages * stage as usize + (threads * 8 * groups * 4) as usize,
                 )
             };
             opt_in(dev, kernel, smem)?;
