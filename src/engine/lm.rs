@@ -14275,18 +14275,26 @@ impl Worker {
                     && drafting.len() == 1;
                 let runs = |s: &&Seq<'_>| s.runs_depth(crate::spec::depth::FIRST_TIMED, max_ctx);
                 d.set_runs_choice(!fixed && !window && drafting.iter().all(runs));
-                let c = d.choose(&gains, k_max);
+                // A MTP head's fixed depth, or no drafts where they are measured to lose (a
+                // dense head in a long chat, #1479).
+                let c = if fixed && !d.is_block() {
+                    d.fixed_or_none(&gains, k_max)
+                } else {
+                    d.choose(&gains, k_max)
+                };
                 if crate::ggml::stage_graph::stats::logging() {
                     tracing::info!("draft depth: {}", d.explain(&gains, c));
                 }
                 let p_min = self.spec_config.p_min;
                 // A model's fixed depth below the gate ([`nemochonk_mtp_fixed_below_gate`]):
                 // every drafting step below `--spec-max-batch` sequences drafts the ceiling, as
-                // `--spec-fixed` would (`AdaptiveState::select`'s rule). At or past it (only
+                // `--spec-fixed` would (`AdaptiveState::select`'s rule), but where a MTP head's
+                // passes cost more than they bring ([`DepthModel::fixed_or_none`]). At or past it (only
                 // where the gate lets drafts through, e.g. `--spec-gate-cost-model off`) the
                 // cost model picks as before.
                 if fixed {
-                    return (k_max, p_min, p_min, None);
+                    let k = if d.is_block() { k_max } else { c };
+                    return (k, p_min, p_min, None);
                 }
                 // `--spec-block-window`: one sequence drafts the whole block; the next step's
                 // plan verifies as much of it as its drafts' chances pay for
@@ -14634,7 +14642,12 @@ impl Worker {
                             (&mut self.depth, chunks.is_empty() && !ngram_drafts)
                         {
                             depth.set_context(draft_span);
-                            depth.record_passes(batch.len(), passes, ms);
+                            // A round without drafts only writes the head's K/V (#1479).
+                            if batch.iter().any(|r| r.max > 0) {
+                                depth.record_passes(batch.len(), passes, ms);
+                            } else {
+                                depth.record_take_in(batch.len(), ms);
+                            }
                         }
                     }
                     _ => unreachable!(),

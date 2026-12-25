@@ -99,14 +99,129 @@ fn a_shape_timed_once_is_timed_again_before_moving_on() {
 }
 
 #[test]
-fn a_head_that_takes_in_pays_a_pass_at_depth_zero() {
-    for (take_in, want) in [(false, 0.1), (true, 1.0 / 12.0)] {
+fn a_head_pays_its_take_in_at_depth_zero() {
+    // A head on the target's cache takes nothing in.
+    for (take_in, want) in [(false, 0.1), (true, 1.0 / 10.5)] {
         let mut m = DepthModel::new(take_in);
         m.record_step(1, 10.0);
         m.record_passes(1, 1, 2.0);
+        // Free until one was timed.
+        let t = m.throughput(&geo(0.5, 0), 0).unwrap();
+        assert!((t - 0.1).abs() < 1e-12, "take_in {take_in}: {t}");
+        m.record_take_in(1, 0.5);
         let t = m.throughput(&geo(0.5, 0), 0).unwrap();
         assert!((t - want).abs() < 1e-12, "take_in {take_in}: {t}");
+        assert_eq!(m.pass_ms(1), Some(2.0));
     }
+}
+
+/// One user of a MTP head with its own cache: `rounds` rounds whose chains accept `ok` drafts in
+/// turn, with a plain step of 20 ms, 1.5 ms a further row, a take-in of 0.3 ms and a draft pass of
+/// `pass`. `fixed`: [`DepthModel::fixed_or_none`] at 2 drafts, else the policy up to 4. The depths
+/// run, and tokens a millisecond.
+fn mtp_run(
+    m: &mut DepthModel,
+    fixed: bool,
+    pass: f64,
+    ok: &[usize],
+    rounds: usize,
+) -> (Vec<usize>, f64) {
+    let mut seq = AdaptiveState::default();
+    let (mut ks, mut tokens, mut time) = (Vec::new(), 0.0, 0.0);
+    for i in 0..rounds {
+        let gains = vec![(0..=4).map(|k| seq.gain(k)).collect()];
+        let k = if fixed {
+            m.fixed_or_none(&gains, 2)
+        } else {
+            m.choose(&gains, 4)
+        };
+        let round = if k == 0 {
+            m.record_take_in(1, 0.3);
+            0.3
+        } else {
+            m.record_passes(1, k, pass * k as f64);
+            pass * k as f64
+        };
+        let step = 20.0 + 1.5 * k as f64;
+        m.record_step(1 + k, step);
+        let accepted = ok[i % ok.len()].min(k);
+        if k > 0 {
+            seq.record_chain(k, k, accepted);
+            m.record_drafts(k, k, &[], accepted);
+        }
+        tokens += (1 + accepted) as f64;
+        time += round + step;
+        ks.push(k);
+    }
+    (ks, tokens / time)
+}
+
+/// Chains about as NemoChonk's in a chat: 1.3 drafts of 2 accepted a round.
+const CHAT: [usize; 10] = [2, 1, 0, 2, 2, 0, 1, 2, 2, 1];
+
+/// #1479: a pass of 51 ms next to a 20 ms step (a dense head over a 231K-token chat) never pays,
+/// one of 0.1 ms (a short chat) always does, whether the policy picks the depth or it is fixed.
+#[test]
+fn a_mtp_head_stops_where_its_pass_does_not_pay() {
+    let plain = 1.0 / 20.3;
+    for fixed in [false, true] {
+        let mut m = DepthModel::new(true);
+        m.set_context(231_000);
+        let (ks, speed) = mtp_run(&mut m, fixed, 51.0, &CHAT, 300);
+        assert!(ks[40..].iter().all(|&k| k == 0), "fixed {fixed}: {ks:?}");
+        assert!(speed > 0.9 * plain, "fixed {fixed}: {speed} vs {plain}");
+        // The next short chat drafts again.
+        m.set_context(500);
+        m.one_sequence(7);
+        let (ks, speed) = mtp_run(&mut m, fixed, 0.1, &CHAT, 300);
+        let idle = ks.iter().filter(|&&k| k == 0).count();
+        assert!(idle <= 12, "fixed {fixed}: {idle} idle, {ks:?}");
+        assert!(speed > 1.8 * plain, "fixed {fixed}: {speed} vs {plain}");
+    }
+}
+
+/// Drafts all accepted pay for a pass of 15 ms (2 drafts: 3 tokens in 53 ms against 1 in 20.3),
+/// drafts mostly rejected do not, and a fixed depth finds back when they get better.
+#[test]
+fn a_fixed_depth_follows_what_its_drafts_bring() {
+    let mut m = DepthModel::new(true);
+    let (ks, _) = mtp_run(&mut m, true, 15.0, &[2], 100);
+    assert_eq!(ks[..2], [0, 0], "the plain step is timed first");
+    assert!(ks[2..].iter().all(|&k| k == 2), "{ks:?}");
+    m.one_sequence(2);
+    let (ks, speed) = mtp_run(&mut m, true, 15.0, &[0, 1, 0, 0], 600);
+    let late = ks[100..].iter().filter(|&&k| k > 0).count();
+    assert!((1..=20).contains(&late), "{late} probe rounds of 500");
+    assert!(speed > 0.88 / 20.3, "{speed}");
+    // The same sequence goes on, its drafts good from here on: the next probe brings them back.
+    let (ks, _) = mtp_run(&mut m, true, 15.0, &[2], 300);
+    assert!(ks[290..].iter().all(|&k| k == 2), "{ks:?}");
+}
+
+/// The host's share of a step counts when one user's first draft is weighed: 46.5 ms for at most
+/// two tokens do not pay next to plain steps of 20.3, with 20 ms more around each they do.
+#[test]
+fn a_first_draft_is_weighed_with_the_hosts_share() {
+    let mut m = DepthModel::new(true);
+    for _ in 0..3 {
+        m.record_step(1, 20.0);
+        m.record_step(2, 21.5);
+        m.record_take_in(1, 0.3);
+        m.record_passes(1, 1, 25.0);
+    }
+    assert!(!m.first_draft_may_pay(1));
+    m.host.add(20.0);
+    assert!(m.first_draft_may_pay(1));
+}
+
+/// A round that only takes in is no pass: the price of a pass stays what drafting costs.
+#[test]
+fn take_ins_do_not_cheapen_a_mtp_pass() {
+    let mut m = DepthModel::new(true);
+    m.set_context(126_000);
+    mtp_run(&mut m, false, 25.0, &CHAT, 200);
+    let pass = m.pass_ms(1).unwrap();
+    assert!((pass - 25.0).abs() < 1e-9, "{pass}");
 }
 
 #[test]
@@ -2156,7 +2271,7 @@ fn a_choice_explains_its_prices() {
     m.record_passes(4, 1, 3.0);
     let s = m.explain(&vec![vec![1.0, 1.8, 2.4]; 4], 1);
     assert!(
-        s.starts_with("k=1 seqs=4 bucket=0 held=- choice=0 pass=3.00 |"),
+        s.starts_with("k=1 seqs=4 bucket=0 held=- choice=0 pass=3.00 take=- |"),
         "{s}"
     );
     assert!(s.contains("1: tok=7.20 full=- step=18.00*2"), "{s}");
