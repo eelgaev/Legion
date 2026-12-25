@@ -760,6 +760,12 @@ impl Executor {
         out
     }
 
+    /// Whether this is rank 0 of two GPUs of this machine that run as ranks (`--tp-per-gpu`)
+    /// without peer access.
+    pub fn is_far_pair(&self) -> bool {
+        (self.tp.as_ref()).is_some_and(|l| matches!(&l.comm, LeadComm::Pair(s) if s.over_host()))
+    }
+
     /// Whether the next step leaves its captured rows on the device for the DFlash drafter as
     /// asked ([`Executor::set_hidden_on_device`] without [`Executor::set_hidden_on_device_from`],
     /// a decode or verify step's), every rank alike: with `--tp-draft-split`, where every

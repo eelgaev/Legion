@@ -13080,7 +13080,13 @@ impl Worker {
         // captured rows where the step left them, not a copy of all of them on the host (#1181).
         // A plain decode step's rows go to the host for a drafter that holds take-ins back
         // (#1373): most likely the depth policy drafts nothing after it either.
+        // On two GPUs that run as ranks without peer access a step with prompt chunks leaves its rows
+        // there too: read back and uploaded again for the take-in they kept both GPUs idle for 11-18 ms
+        // a step (two L40S; pairs with NVLink were not measured and keep the host copy).
         let on_device = match &self.drafting {
+            Drafting::Model(d) if !plan.chunks.is_empty() && self.exec.is_far_pair() => {
+                d.reads_device_rows()
+            }
             Drafting::Model(d) if d.holds_take_ins() && !plan.verify => None,
             Drafting::Model(d) if plan.chunks.is_empty() => d.reads_device_rows(),
             _ => None,
