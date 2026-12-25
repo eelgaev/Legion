@@ -497,6 +497,10 @@ impl Arch for NemoChonkParams {
         Ok(w)
     }
 
+    fn saves_messages(&self) -> bool {
+        true
+    }
+
     fn is_recurrent(&self, _hp: &Hparams, il: usize) -> bool {
         self.mixers.get(il) == Some(&Mixer::Gdp)
     }

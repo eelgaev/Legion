@@ -10,7 +10,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::engine::lm::{DeviceChoice, LmConfig, LmEngine};
 use crate::engine::{
-    Engine, GenerateRequest, Prompt, SamplingParams, TokenEvent, TokenLogprob, TokenStream,
+    Engine, GenerateRequest, Message, Prompt, Role, SamplingParams, TokenEvent, TokenLogprob,
+    TokenStream,
 };
 use crate::model::core::cvec;
 use crate::model::nemochonk::tiny;
@@ -36,9 +37,13 @@ fn config(model: &Path, ctx: usize, keep: Option<usize>) -> LmConfig {
 }
 
 fn start(e: &LmEngine, prompt: &str, max_tokens: u32) -> TokenStream {
+    submit(e, Prompt::Text(prompt.into()), max_tokens)
+}
+
+fn submit(e: &LmEngine, prompt: Prompt, max_tokens: u32) -> TokenStream {
     e.generate(GenerateRequest {
         model: "tiny".into(),
-        prompt: Prompt::Text(prompt.into()),
+        prompt,
         sampling: SamplingParams {
             temperature: 0.0,
             logprobs: Some(20),
@@ -443,4 +448,102 @@ async fn an_edited_end_of_one_big_step_reads_its_last_micro_chunk_again() {
         assert!(cached >= 2560, "resumed at {cached}");
         assert_eq!(got, ask(&plain, &again, 24).await.0);
     }
+}
+
+/// #1434: a history the server never answered, or a long system prompt, and a long message sent in
+/// one prompt: the message edited anywhere, at its start too, reads only from the last step end
+/// (or micro-chunk start) before it, with a full read's bits. `layer_split`: one step of
+/// micro-chunks over these stages; `tp` ranks; steps of `step` tokens, micro-chunks of `micro`; a
+/// message of `len` after `before` tokens.
+async fn edit_a_long_message(
+    layer_split: Vec<usize>,
+    tp: usize,
+    (step, micro): (usize, usize),
+    (before, len): (usize, usize),
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (model, template) = (dir.path().join("m.gguf"), dir.path().join("t.jinja"));
+    tiny::write(&model, 5, 4096).unwrap();
+    std::fs::write(
+        &template,
+        "{% for m in messages %}[{{ m.role }}]{{ m.content }}{% endfor %}[assistant]",
+    )
+    .unwrap();
+    let load = |states: usize| {
+        LmEngine::load(LmConfig {
+            prefix_cache_states: states,
+            chat_template_file: Some(template.clone()),
+            layer_split: layer_split.clone(),
+            tp,
+            max_batch_tokens: step,
+            prefill_chunk: step,
+            pipeline_prompt: step,
+            pipeline_micro: micro,
+            kv_cache_tokens: Some(16384),
+            ..config(&model, 4096, None)
+        })
+        .unwrap()
+    };
+    let say = |role, content: String| Message {
+        role: Some(role),
+        content,
+        ..Default::default()
+    };
+    let (e, plain) = (load(8), load(0));
+    let message = text('b', len);
+    for system in [false, true] {
+        let prompt = |m: String| {
+            let (system, messages) = if system {
+                (Some(text('s', before - 14)), vec![say(Role::User, m)])
+            } else {
+                let turns = vec![
+                    say(Role::User, text('u', before - 103)),
+                    say(Role::Assistant, text('r', 80)),
+                    say(Role::User, m),
+                ];
+                (None, turns)
+            };
+            Prompt::Chat {
+                system,
+                messages,
+                tools: vec![],
+            }
+        };
+        let (got, cached) = finish(submit(&e, prompt(message.clone()), 8)).await;
+        assert_eq!(cached, 0, "system {system}");
+        let cold = finish(submit(&plain, prompt(message.clone()), 8)).await.0;
+        assert_eq!(got, cold, "system {system}: saving moves no bit");
+        // The first character: from the last 512 tokens' end before the message. Then a place
+        // before the tail saves: from the message's first block, saved where the first edit
+        // branched off.
+        for (at, resumed) in [(0, 2048), (200, before / 64 * 64)] {
+            let edited = format!("{}EDIT{}", &message[..at], &message[at + 4..]);
+            let (got, cached) = finish(submit(&e, prompt(edited.clone()), 8)).await;
+            assert_eq!(cached as usize, resumed, "system {system}: edited at {at}");
+            let cold = finish(submit(&plain, prompt(edited), 8)).await.0;
+            assert_eq!(got, cold, "system {system}: edited at {at}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_message_edited_is_read_alone_in_steps() {
+    edit_a_long_message(vec![], 1, (512, 512), (2314, 900)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_message_edited_is_read_alone_over_two_stages() {
+    edit_a_long_message(vec![2], 1, (4096, 512), (2314, 900)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_message_edited_is_read_alone_by_two_ranks() {
+    edit_a_long_message(vec![], 2, (512, 512), (2314, 900)).await;
+}
+
+/// The message starts soon after a step's end, one of the prompt's last: a tail save's place too,
+/// and more tail saves follow than have slots.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_message_edited_is_read_alone_past_a_step_end() {
+    edit_a_long_message(vec![2], 1, (1024, 256), (2100, 1600)).await;
 }

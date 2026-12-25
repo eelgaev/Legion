@@ -264,6 +264,45 @@ impl Worker {
         }
     }
 
+    /// The latest user message starts inside `seq`'s prompt chunk of `chunk` tokens (#1434): the
+    /// state is saved where the last micro-chunk before it starts
+    /// ([`saved_states::message_save_inside`]), as in [`Self::ask_inside_saves`].
+    pub(super) fn ask_message_save(
+        &mut self,
+        seq: &Seq<'_>,
+        chunk: usize,
+        groups: &[Group<'_>],
+        asked: &mut Vec<StateCapture>,
+    ) {
+        if self.radix.is_none()
+            || !self.saved.saves_messages()
+            || !(seq.n_past + 1..seq.n_past + chunk).contains(&seq.message)
+            || !self.exec.takes_prompt_cuts()
+            || seq.media().is_some()
+        {
+            return;
+        }
+        let starts = self.exec.copy_points(groups);
+        let resumed = seq.active.cached as usize;
+        let Some(at) = saved_states::message_save_inside(&starts, seq.message, resumed, KV_BLOCK)
+        else {
+            return;
+        };
+        // One copy a position: an anchor or a spaced point there saves the same state.
+        if asked.iter().any(|c| c.slot == seq.slot && c.at == at) {
+            return;
+        }
+        if let Some(s) = (self.saved).store(&seq.cache_key()[..at], SaveKind::Message, None) {
+            asked.push(StateCapture {
+                slot: seq.slot,
+                at,
+                saved: s.slot,
+                between: true,
+            });
+            self.exec.set_state_captures(asked.clone());
+        }
+    }
+
     /// After the step: forgets the asked saves the step did not take (or all of them when it
     /// failed), whose slots hold no such state.
     pub(super) fn settle_captures(&mut self, asked: Vec<StateCapture>, ran: bool) {

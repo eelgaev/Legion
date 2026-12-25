@@ -230,3 +230,24 @@ fn qwen4_pre_tokenizer() {
     assert_eq!(pre_regex("qwen35"), Some((RE_QWEN35, false)));
     assert!(pre_splits("qwen4").is_empty());
 }
+
+/// #1434: a prompt's tokens before a place in its text, with a BOS the text has not and without.
+#[test]
+fn tokens_within_stops_at_the_byte() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.gguf");
+    crate::model::nemochonk::tiny::write(&path, 5, 64).unwrap();
+    let mut t = Tokenizer::from_gguf(&GgufFile::open(&path).unwrap()).unwrap();
+    let text = "a history, then a message";
+    for bos in [false, true] {
+        t.add_bos = bos && t.bos.is_some();
+        let ids = t.encode_with(text, true, true);
+        let first = usize::from(t.add_bos);
+        for at in [0, 11, text.len()] {
+            let n = t.tokens_within(&ids, text, at);
+            assert_eq!(t.decode(&ids[first..n]), text[..at], "bos {bos}, {at}");
+        }
+        // Text the tokens are not of.
+        assert_eq!(t.tokens_within(&ids, "no", 2), first);
+    }
+}

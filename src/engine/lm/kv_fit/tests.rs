@@ -88,6 +88,7 @@ fn engine(kv_blocks: usize, spec_k: usize) -> LmEngine {
         conv_tier: None,
         chat_format: super::super::chat_format::ChatFormat::detect(&tokenizer),
         effort_switch: super::super::think_budget::Switch::None,
+        saves_messages: false,
         undeclared_tool_calls: false,
         tool_grammar: false,
         tokenizer,

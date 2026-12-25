@@ -257,7 +257,7 @@ fn the_last_micro_chunk_starts_worth_it_are_saved() {
 
 #[test]
 fn step_saves_and_chats_leave_each_other_their_slots() {
-    let mut s = SavedStates::with_steps(2, 2);
+    let mut s = SavedStates::with_steps(2, 2, 0);
     for p in 1..=3 {
         s.store(&[9, p], Kind::Step, None).unwrap();
     }
@@ -269,6 +269,54 @@ fn step_saves_and_chats_leave_each_other_their_slots() {
     assert!(!s.contains(&[1]) && s.contains(&[2]) && s.contains(&[3]));
     assert!(s.contains(&[9, 2]) && s.contains(&[9, 3]));
     assert_eq!(SavedStates::new(2).store(&[1], Kind::Step, None), None);
+}
+
+#[test]
+fn a_messages_start_has_a_slot_of_its_own() {
+    let mut s = SavedStates::with_steps(2, 2, 1);
+    assert!(s.saves_steps() && s.saves_messages());
+    for p in 1..=2 {
+        store(&mut s, &[p]);
+        s.store(&[9, p], Kind::Step, None).unwrap();
+    }
+    // Other prompts' message starts replace each other, never a chat's or a step's state.
+    for p in 1..=3 {
+        assert_eq!(s.store(&[8, p], Kind::Message, None).unwrap().slot, 4);
+    }
+    assert!(s.contains(&[8, 3]) && !s.contains(&[8, 2]));
+    for p in [&[1][..], &[2], &[9, 1], &[9, 2]] {
+        assert!(s.contains(p), "{p:?}");
+    }
+    // Nor do they take its slot.
+    for p in 3..=6 {
+        store(&mut s, &[p]);
+        s.store(&[9, p], Kind::Step, None).unwrap();
+    }
+    assert!(s.contains(&[8, 3]));
+    let mut s = SavedStates::with_steps(2, 2, 0);
+    assert!(!s.saves_messages());
+    assert_eq!(s.store(&[1], Kind::Message, None), None);
+}
+
+#[test]
+fn the_last_step_end_before_a_message_is_saved() {
+    let due = |at, message, resumed| message_save_due(at, message, resumed, 512, 64);
+    assert!(due(7680, 8010, 0) && due(8000, 8000, 0));
+    assert!(
+        !due(7168, 8010, 0),
+        "the next step ends before the message too"
+    );
+    assert!(!due(8192, 8010, 0), "inside the message");
+    assert!(!due(7700, 8010, 0), "inside a block");
+    assert!(!due(7680, 8010, 7000), "little to read again");
+    assert!(!due(512, 0, 0), "no message");
+    let starts: Vec<usize> = (1..16).map(|k| k * 512).collect();
+    let inside = |message, resumed| message_save_inside(&starts, message, resumed, 64);
+    assert_eq!(inside(8010, 0), Some(7680));
+    assert_eq!(inside(7680, 0), Some(7680));
+    assert_eq!(inside(8010, 6000), None);
+    assert_eq!(inside(1500, 0), None);
+    assert_eq!(message_save_inside(&[2090, 2602], 3000, 0, 64), None);
 }
 
 #[test]

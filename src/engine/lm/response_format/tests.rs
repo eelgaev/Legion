@@ -48,11 +48,11 @@ fn thinking_off_trims_the_qwen_reply_content() {
     req.response_format = None;
     req.template_kwargs = Default::default();
     req.thinking = Some(false);
-    let (_, start, _) = qwen.prompt(&req).unwrap();
+    let (_, start, ..) = qwen.prompt(&req).unwrap();
     assert!(start.trim_content);
     assert_eq!(start.reasoning, Some(false));
     req.thinking = Some(true);
-    let (_, start, _) = qwen.prompt(&req).unwrap();
+    let (_, start, ..) = qwen.prompt(&req).unwrap();
     assert!(!start.trim_content);
     assert_eq!(start.reasoning, Some(true));
     req.thinking = Some(false);
@@ -139,6 +139,7 @@ fn engine_over(arch: Option<&str>, tokenizer: Arc<Tokenizer>) -> LmEngine {
         conv_tier: None,
         chat_format: super::super::chat_format::ChatFormat::detect(&tokenizer).for_arch(arch),
         effort_switch: super::super::think_budget::Switch::None,
+        saves_messages: false,
         undeclared_tool_calls: false,
         tool_grammar: false,
         tokenizer,

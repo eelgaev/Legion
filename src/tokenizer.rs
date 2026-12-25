@@ -429,6 +429,27 @@ impl Tokenizer {
         self.pieces.get(id as usize).map_or(&[], Vec::as_slice)
     }
 
+    /// How many of `ids`, the tokens of `text` ([`Self::encode_with`]), lie in its first `bytes`
+    /// bytes. Fewer where a token's bytes are not the text's (a normalizing tokenizer).
+    pub fn tokens_within(&self, ids: &[u32], text: &str, bytes: usize) -> usize {
+        // A BOS the text does not write itself.
+        let bos = self
+            .bos
+            .filter(|&b| self.add_bos && ids.first() == Some(&b))
+            .is_some_and(|b| !text.as_bytes().starts_with(self.token_to_piece(b)));
+        let text = &text.as_bytes()[..bytes.min(text.len())];
+        let (mut n, mut at) = (usize::from(bos), 0);
+        for &id in &ids[n..] {
+            let piece = self.token_to_piece(id);
+            if piece.is_empty() || !text[at..].starts_with(piece) {
+                break;
+            }
+            at += piece.len();
+            n += 1;
+        }
+        n
+    }
+
     /// Encode with special-token parsing tied to `add_special`: when true, BOS/EOS are added as the
     /// model asks and `<|im_start|>`-style tokens in the text become single ids.
     pub fn encode(&self, text: &str, add_special: bool) -> Vec<u32> {

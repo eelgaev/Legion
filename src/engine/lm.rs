@@ -87,7 +87,9 @@ use super::model_meta::ModelMeta;
 use super::queue::{Scheduling, SchedulingPolicy, Ticket, WaitQueue};
 use super::ring_checkpoints::{self, RingCheckpoints};
 use super::sampling::Sampler;
-use super::saved_states::{Kind as SaveKind, SavedStates, save_points, step_save_due};
+use super::saved_states::{
+    Kind as SaveKind, SavedStates, message_save_due, save_points, step_save_due,
+};
 use super::stop::StopMatcher;
 use super::{
     Engine, EngineError, EngineStats, FinishReason, GenerateRequest, ModelInfo, Prompt, Role,
@@ -2791,6 +2793,9 @@ pub struct LmEngine {
     chat_format: ChatFormat,
     /// How the template takes `reasoning_effort` ([`think_budget::Switch`]).
     effort_switch: think_budget::Switch,
+    /// Whether the worker saves a state where a chat's latest user message starts
+    /// ([`Self::message_start`]).
+    saves_messages: bool,
     grammars: Mutex<GrammarCache>,
     /// `--undeclared-tool-calls call` (the strict-call grammar and the reply's parser).
     undeclared_tool_calls: bool,
@@ -2856,6 +2861,9 @@ struct Job {
     /// The call grammar of strict tools ([`LmEngine::compile_strict_tools`]).
     tool_grammar: Option<crate::grammar::Grammar>,
     prompt: Vec<u32>,
+    /// Its tokens before the latest user message's text; 0 where nothing is saved there
+    /// ([`LmEngine::message_start`]).
+    message: usize,
     /// The prompt's images ([`vision`]).
     media: Option<Arc<Media>>,
     /// What the prefix cache knows the prompt by, when not its tokens ([`Seq::cache_key`]).
@@ -6804,7 +6812,13 @@ impl LmEngine {
             _ if !hp.has_slot_state() => 0,
             _ => super::saved_states::STEP_SLOTS,
         };
-        let saved_slots = cfg.prefix_cache_states + step_slots;
+        // And where the latest user message starts, for a model that asks for it.
+        let message_slots = match step_slots {
+            0 => 0,
+            _ if !hp.arch.saves_messages() => 0,
+            _ => super::saved_states::MESSAGE_SLOTS,
+        };
+        let saved_slots = cfg.prefix_cache_states + step_slots + message_slots;
         // With the expert cache on discrete GPUs the saved states live in pinned host memory:
         // their VRAM goes to expert slots (#441). Also when a context does not fit beside them
         // in VRAM (`saved_states_make_room`, below).
@@ -9421,7 +9435,7 @@ impl LmEngine {
             ring_ckpt_span: cfg.ring_checkpoint_span,
             ring_ckpts_log: cfg.ring_checkpoint_log,
             call_undeclared: cfg.undeclared_tool_calls,
-            saved: SavedStates::with_steps(saved_slots - step_slots, step_slots),
+            saved: SavedStates::with_steps(cfg.prefix_cache_states, step_slots, message_slots),
             conv,
             conv_tmpl,
             conv_saves: Vec::new(),
@@ -9551,6 +9565,7 @@ impl LmEngine {
             template,
             chat_format,
             effort_switch,
+            saves_messages: message_slots > 0,
             grammars: Mutex::new(GrammarCache::default()),
             undeclared_tool_calls: cfg.undeclared_tool_calls,
             tool_grammar: cfg.tool_grammar,
@@ -9615,12 +9630,12 @@ impl LmEngine {
 
     /// The request's prompt tokens (what `generate` runs and reports as `prompt_tokens`), for
     /// chats how the reply starts ([`ReplyStart`]), and its images, placed in the tokens but
-    /// not yet encoded ([`vision`]).
+    /// not yet encoded ([`vision`]); last [`Self::message_start`].
     #[allow(clippy::type_complexity)]
     fn prompt(
         &self,
         req: &GenerateRequest,
-    ) -> Result<(Vec<u32>, ReplyStart, Vec<vision::Pending>), EngineError> {
+    ) -> Result<(Vec<u32>, ReplyStart, Vec<vision::Pending>, usize), EngineError> {
         if req.model != self.info.id {
             return Err(EngineError::ModelNotFound(req.model.clone()));
         }
@@ -9654,63 +9669,101 @@ impl LmEngine {
             Prompt::Text(_) => Vec::new(),
         };
         if images.is_empty() {
-            return Ok((tokens, start, Vec::new()));
+            let message = self.message_start(req, &text, &tokens);
+            return Ok((tokens, start, Vec::new(), message));
         }
         let vision = self.vision.as_ref().ok_or_else(|| {
             EngineError::InvalidRequest("this model does not take images (no --mmproj)".into())
         })?;
         let (tokens, pending) = vision.expand(tokens, &images)?;
-        Ok((tokens, start, pending))
+        Ok((tokens, start, pending, 0))
     }
 
     /// The prompt text, and for chats whether generation starts inside reasoning.
     fn render(&self, req: &GenerateRequest) -> Result<(String, Option<bool>), EngineError> {
-        match &req.prompt {
-            Prompt::Text(text) => Ok((text.clone(), None)),
-            Prompt::Chat {
-                system,
-                messages,
-                tools,
-            } => {
-                let template = self.template.as_ref().ok_or_else(|| {
-                    EngineError::InvalidRequest("this model has no chat template".into())
-                })?;
-                // The client's chat_template_kwargs, with `thinking` (already resolved from
-                // them and reasoning_effort) as the template's `enable_thinking`.
-                let mut kwargs = req.template_kwargs.clone();
-                if let Some(on) = req.response_format.as_ref().map(|_| false).or(req.thinking) {
-                    kwargs.insert("enable_thinking".into(), Value::Bool(on));
-                }
-                // The effort as the template's own `reasoning_effort`, if it reads one (#1421);
-                // the client's kwargs win, and an effort the template raises on is a 400.
-                let effort = kwargs.remove(super::EFFORT_KWARG);
-                kwargs.remove(super::BUDGET_KWARG);
-                let off = kwargs.remove(super::OFF_KWARG) == Some(Value::Bool(true));
-                kwargs.remove(super::CONTROL_VECTOR_KWARG);
-                kwargs.remove(super::TOOL_CHOICE_KWARG);
-                think_budget::effort_kwargs(&mut kwargs, effort, off, &self.effort_switch)
-                    .map_err(EngineError::InvalidRequest)?;
-                // Qwen templates only accept a system message first. Later ones (Claude Code
-                // sends system turns mid-conversation) become user turns at their position,
-                // which keeps the conversation's earlier prefix (and its cache) unchanged.
-                let messages: Vec<super::Message> = messages
-                    .iter()
-                    .enumerate()
-                    .map(|(i, m)| {
-                        let mut m = m.clone();
-                        if m.role == Some(Role::System) && (i > 0 || system.is_some()) {
-                            m.role = Some(Role::User);
-                        }
-                        m
-                    })
-                    .collect();
-                let text = template
-                    .render(system.as_deref(), &messages, tools, true, &kwargs)
-                    .map_err(|e| EngineError::InvalidRequest(e.to_string()))?;
-                let reasoning = self.chat_format.prompt_reasoning(&text);
-                Ok((text, reasoning.filter(|_| req.response_format.is_none())))
-            }
+        let (system, tools) = match &req.prompt {
+            Prompt::Text(text) => return Ok((text.clone(), None)),
+            Prompt::Chat { system, tools, .. } => (system.as_deref(), tools),
+        };
+        let (template, messages, kwargs) = self.template_args(req)?;
+        let text = template
+            .render(system, &messages, tools, true, &kwargs)
+            .map_err(|e| EngineError::InvalidRequest(e.to_string()))?;
+        let reasoning = self.chat_format.prompt_reasoning(&text);
+        Ok((text, reasoning.filter(|_| req.response_format.is_none())))
+    }
+
+    /// How many of `tokens`, a chat's prompt rendered as `text`, come before its latest user
+    /// message's text: where the state is saved for that message edited (#1434). 0 where
+    /// nothing is saved there: no slot for it, a prompt too short, or no such message.
+    fn message_start(&self, req: &GenerateRequest, text: &str, tokens: &[u32]) -> usize {
+        let Prompt::Chat { system, tools, .. } = &req.prompt else {
+            return 0;
+        };
+        if !self.saves_messages || tokens.len() < super::saved_states::INSIDE_SAVE_MIN {
+            return 0;
         }
+        self.template_args(req)
+            .ok()
+            .and_then(|(template, messages, kwargs)| {
+                template.message_start(text, system.as_deref(), &messages, tools, &kwargs)
+            })
+            .map_or(0, |at| self.tokenizer.tokens_within(tokens, text, at))
+    }
+
+    /// The chat template, and the messages and variables it renders `req` with.
+    #[allow(clippy::type_complexity)]
+    fn template_args(
+        &self,
+        req: &GenerateRequest,
+    ) -> Result<
+        (
+            &ChatTemplate,
+            Vec<super::Message>,
+            serde_json::Map<String, Value>,
+        ),
+        EngineError,
+    > {
+        let template = self
+            .template
+            .as_ref()
+            .ok_or_else(|| EngineError::InvalidRequest("this model has no chat template".into()))?;
+        let (system, messages) = match &req.prompt {
+            Prompt::Chat {
+                system, messages, ..
+            } => (system, &messages[..]),
+            Prompt::Text(_) => (&None, &[][..]),
+        };
+        // The client's chat_template_kwargs, with `thinking` (already resolved from
+        // them and reasoning_effort) as the template's `enable_thinking`.
+        let mut kwargs = req.template_kwargs.clone();
+        if let Some(on) = req.response_format.as_ref().map(|_| false).or(req.thinking) {
+            kwargs.insert("enable_thinking".into(), Value::Bool(on));
+        }
+        // The effort as the template's own `reasoning_effort`, if it reads one (#1421);
+        // the client's kwargs win, and an effort the template raises on is a 400.
+        let effort = kwargs.remove(super::EFFORT_KWARG);
+        kwargs.remove(super::BUDGET_KWARG);
+        let off = kwargs.remove(super::OFF_KWARG) == Some(Value::Bool(true));
+        kwargs.remove(super::CONTROL_VECTOR_KWARG);
+        kwargs.remove(super::TOOL_CHOICE_KWARG);
+        think_budget::effort_kwargs(&mut kwargs, effort, off, &self.effort_switch)
+            .map_err(EngineError::InvalidRequest)?;
+        // Qwen templates only accept a system message first. Later ones (Claude Code
+        // sends system turns mid-conversation) become user turns at their position,
+        // which keeps the conversation's earlier prefix (and its cache) unchanged.
+        let messages: Vec<super::Message> = messages
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let mut m = m.clone();
+                if m.role == Some(Role::System) && (i > 0 || system.is_some()) {
+                    m.role = Some(Role::User);
+                }
+                m
+            })
+            .collect();
+        Ok((template, messages, kwargs))
     }
 
     /// Whether the request says no thinking and the template has no off, so the engine ends
@@ -9777,7 +9830,7 @@ impl LmEngine {
             req.template_kwargs.get(super::CONTROL_VECTOR_KWARG),
         )
         .map_err(EngineError::InvalidRequest)?;
-        let (prompt, start, images) = self.prompt(&req)?;
+        let (prompt, start, images, message) = self.prompt(&req)?;
         if prompt.is_empty() {
             return Err(EngineError::InvalidRequest("the prompt is empty".into()));
         }
@@ -9826,6 +9879,7 @@ impl LmEngine {
             grammar,
             tool_grammar,
             prompt,
+            message,
             media,
             key,
             steering,
@@ -9870,6 +9924,7 @@ impl LmEngine {
                 grammar: p.grammar,
                 tool_grammar: p.tool_grammar,
                 prompt: p.prompt,
+                message: p.message,
                 media: p.media,
                 key: p.key,
                 steering: p.steering,
@@ -9903,6 +9958,8 @@ pub struct Prepared {
     grammar: Option<crate::grammar::Grammar>,
     tool_grammar: Option<crate::grammar::Grammar>,
     prompt: Vec<u32>,
+    /// [`Job::message`].
+    message: usize,
     media: Option<Arc<Media>>,
     key: Option<Vec<u32>>,
     steering: steering::Steering,
@@ -10317,6 +10374,8 @@ struct Seq<'t> {
     next: u32,
     /// Prompt positions at which to save the recurrent state for prefix caching, ascending.
     saves: Vec<(usize, SaveKind)>,
+    /// [`Job::message`].
+    message: usize,
     /// A resumed preemption's live cold-tier hydration ([`Job::hydrate`]): a preempted
     /// sequence re-places through [`Worker::resume`], which may still owe uploads.
     hydrate: Option<Arc<conv_tier::HydrateTask>>,
@@ -11058,6 +11117,7 @@ impl Worker {
             } else {
                 save_points(len, matched, resumed, KV_BLOCK, self.prefix_interval)
             },
+            message: job.message,
             started: Instant::now(),
             bytes_at_start: self.exec.model_bytes(),
             history: if self.drafting.is_on() || self.warm_on || self.on_demand() || self.end_saves
@@ -13063,6 +13123,7 @@ impl Worker {
         self.exec.set_prompt_cuts(plan.cuts.clone());
         if let Some(&(i, len)) = plan.chunks.last() {
             self.ask_spaced_between(&prefilling[i], &spaced, &groups, &mut asked);
+            self.ask_message_save(&prefilling[i], len, &groups, &mut asked);
             self.ask_inside_saves(&prefilling[i], len, &groups, &mut asked);
         }
         self.exec.set_prompt_fold(plan.fold);
@@ -14018,6 +14079,22 @@ impl Worker {
                         }
                     }
                 }
+            }
+            // The last step's end before the latest user message: an edit anywhere in it reads
+            // only the message again (#1434). Before the tail save: that one would hold the same
+            // state in a slot the prompt's later ones take.
+            if self.radix.is_some()
+                && message_save_due(
+                    seq.n_past,
+                    seq.message,
+                    seq.active.cached as usize,
+                    len,
+                    KV_BLOCK,
+                )
+                && let Some(s) =
+                    (self.saved).store(&seq.cache_key()[..seq.n_past], SaveKind::Message, None)
+            {
+                copies.push((Pool::Seq, seq.slot, Pool::Saved, s.slot));
             }
             // Where one of a long prompt's last steps ends anyway: the prompt sent again with
             // its end edited resumes there (#1434).
