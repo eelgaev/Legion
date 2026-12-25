@@ -65,10 +65,6 @@ pub(super) struct ChatFormat {
     /// Qwen3-Coder `<tool_call>` blocks that end a reply inside its `<think>` block end the
     /// reasoning when the request has tools (#1267, [`ReasoningParser::with_calls`]).
     calls_end_reasoning: bool,
-    /// The template writes the BOS token itself (NemoChonk's `{{ bos_token }}`): a chat prompt
-    /// that starts with it gets no second one from the tokenizer, as llama.cpp's chat
-    /// rendering drops the template's when the vocabulary adds its own.
-    template_bos: bool,
     /// The tool calls are in the Qwen3-Coder format ([`Qwen3CoderParser`]).
     coder: bool,
     /// The model's tool-call quirks ([`Self::with_tool_quirks`]); none by default.
@@ -128,7 +124,6 @@ impl ChatFormat {
                 stray_close: None,
                 stop_on_close: false,
                 calls_end_reasoning: false,
-                template_bos: false,
                 coder: false,
                 quirks: ToolQuirks::default(),
             };
@@ -158,7 +153,6 @@ impl ChatFormat {
                 stray_close: None,
                 stop_on_close: false,
                 calls_end_reasoning: false,
-                template_bos: false,
                 coder: false,
                 quirks: ToolQuirks::default(),
             };
@@ -188,7 +182,6 @@ impl ChatFormat {
                 stray_close: None,
                 stop_on_close: false,
                 calls_end_reasoning: false,
-                template_bos: false,
                 coder: false,
                 quirks: ToolQuirks::default(),
             };
@@ -222,7 +215,6 @@ impl ChatFormat {
                     .zip(tok.token_id(mistral::END_THINK)),
                 stop_on_close: false,
                 calls_end_reasoning: false,
-                template_bos: true,
                 coder: false,
                 quirks: ToolQuirks::default(),
             };
@@ -313,7 +305,6 @@ impl ChatFormat {
             show_tags: false,
             stop_on_close: false,
             calls_end_reasoning: !gemma4 && !glm && reasoning.0 == "<think>",
-            template_bos: false,
             coder: !gemma4 && !glm,
             quirks: ToolQuirks::default(),
         }
@@ -342,11 +333,6 @@ impl ChatFormat {
     /// `--stop-on-reasoning-close` is on and this format has one ([`super::reasoning_stop`]).
     pub(super) fn reasoning_stop(&self) -> Option<(u32, u32)> {
         self.stray_close.filter(|_| self.stop_on_close)
-    }
-
-    /// Whether the template writes the BOS token itself ([`Self::template_bos`]).
-    pub(super) fn template_bos(&self) -> bool {
-        self.template_bos
     }
 
     /// The markers a thinking budget follows in this format, if it has them.
