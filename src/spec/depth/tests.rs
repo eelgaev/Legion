@@ -143,12 +143,35 @@ fn a_block_drafter_pays_one_pass_at_every_depth() {
     assert!(settle(&mut per_pass).unwrap() < 7);
 }
 
+/// Short passes from a batch size on (#1460): smaller batches keep one price for every depth, the
+/// larger ones are priced by depth, and before their first pass by the smaller ones' passes.
+#[test]
+fn short_blocks_from_a_batch_size_price_only_those_batches_by_depth() {
+    let mut m = DepthModel::block().pass_by_depth(Some(3));
+    for k in [1, 5] {
+        m.record_block_pass(2, k, 8.0);
+    }
+    assert_eq!(m.pass_ms_at(2, 1), Some(8.0));
+    assert_eq!(m.pass_ms_at(2, 5), Some(8.0));
+    assert_eq!(m.pass_ms_at(3, 1), Some(8.0));
+    m.record_block_pass(3, 1, 4.0);
+    m.record_block_pass(3, 5, 12.0);
+    assert_eq!(m.pass_ms_at(3, 1), Some(4.0));
+    assert_eq!(m.pass_ms_at(3, 3), Some(8.0));
+    assert_eq!(m.pass_ms_at(3, 5), Some(12.0));
+    assert_eq!(
+        m.pass_ms_at(2, 1),
+        Some(8.0),
+        "the smaller batch keeps its price"
+    );
+}
+
 /// `--spec-draft-short-block`: a pass costs what its depth's passes took, so a deeper one is not
 /// as cheap as the first. Without it one price holds for every depth, whatever depths ran.
 #[test]
 fn a_short_blocks_pass_is_priced_by_its_depth() {
     let model = |on: bool| {
-        let mut m = past_first(DepthModel::block().pass_by_depth(on));
+        let mut m = past_first(DepthModel::block().pass_by_depth(on.then_some(1)));
         for r in 1..=8 {
             steady(&mut m, r, 20.0);
         }

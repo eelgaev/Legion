@@ -41,7 +41,7 @@ legion serve \
 
 Deterministic client, same requests (2026-12-22): 1 user 39.4 (chat-explain) to 74.8 tok/s, 51.1 median, mean accepted
 length 4.4 (the GGUF target: 30-61, 38.1 median); 4 users 99.6 (52.2 without drafting); 16 users 164.4 (167.0: the
-`--spec-max-batch` gate stops drafting there, as with the GGUF). Prefill 1,228 / 1,171 tok/s at 8,562 / 33,768
+`--spec-max-batch` gate stops drafting there; `--spec-gate-cost-model off --spec-draft-short-block on` lifts it). Prefill 1,228 / 1,171 tok/s at 8,562 / 33,768
 tokens, the same as without it.
 The full-context request: 808 tok/s at 260,064 tokens (810 without drafting).
 

@@ -706,7 +706,10 @@ pub(crate) fn default_mtp_ungated(
 /// machine, #1373). There a verify step's rows cost little next to the weights it reads, so a
 /// few drafts still pay at 16 users; the depth policy drafts nothing where they do not. Also
 /// for Muse Glimmer with `--tp 2` on two GPUs without peer access (`far_pair`): on two L40S the
-/// gate cut 6 users' 1,265 tok/s to 321 at 8 on text the drafter copies. Other
+/// gate cut 6 users' 1,265 tok/s to 321 at 8 on text the drafter copies. And for Muse Glimmer on
+/// one integrated GPU (#1460), with the short passes of [`default_short_block_from`], where
+/// `one_muse` says so: a Q4_K target ([`mostly_q4k`]; the NVFP4 one's prose at 16 users was a
+/// little slower drafting) without `--spec-max-batch`, as a gate the user set holds. Other
 /// targets' existing DFlash commands stay gated (`--spec-gate-cost-model off` ungates them).
 pub(crate) fn default_block_ungated(
     arch: &str,
@@ -715,9 +718,38 @@ pub(crate) fn default_block_ungated(
     integrated: bool,
     single: bool,
     far_pair: bool,
+    one_muse: bool,
 ) -> bool {
-    let one_integrated = integrated && single && arch == "qwen4exp";
-    block && !fixed && (one_integrated || far_pair && arch == crate::model::muse::ARCH)
+    let muse = arch == crate::model::muse::ARCH;
+    let one_integrated = integrated && single && (arch == "qwen4exp" || muse && one_muse);
+    block && !fixed && (one_integrated || far_pair && muse)
+}
+
+/// `--spec-draft-short-block` where it is not given: the fewest drafting sequences whose pass
+/// runs only the positions asked for, if any. For a Muse Glimmer target's DFlash 2 drafter
+/// (`dflash`; DFlash's passes are short anyway) without a fixed depth, with a Q4_K target
+/// (`q4k`) on one integrated GPU (`single`), the batches from [`MUSE_DFLASH_MAX_BATCH`] on
+/// (#1460): with whole blocks of 16 for every user, prose at 16 users gained little over not
+/// drafting. Smaller batches run whole blocks, as the drafter was trained.
+pub(crate) fn default_short_block_from(
+    arch: &str,
+    dflash: bool,
+    fixed: bool,
+    single: bool,
+    q4k: bool,
+) -> Option<usize> {
+    (arch == crate::model::muse::ARCH && dflash && !fixed && single && q4k)
+        .then_some(MUSE_DFLASH_MAX_BATCH)
+}
+
+/// Whether more than half of the layers' weights `ty` finds are Q4_K (a UD-Q4_K_XL file keeps
+/// some layers in other types).
+pub(crate) fn mostly_q4k(
+    layers: usize,
+    ty: impl Fn(usize) -> Option<crate::ggml::ffi::ggml_type>,
+) -> bool {
+    let q4k = (0..layers).filter(|&il| ty(il) == Some(crate::ggml::types::Q4_K));
+    q4k.count() * 2 > layers
 }
 
 /// `--spec-draft-hold-take-ins` where it is not given: for a qwen4exp target (#1373) and for Muse
@@ -6855,6 +6887,21 @@ impl LmEngine {
         // read of the 202K-row head each.
         cfg.spec.draft_one_pass.get_or_insert(muse);
         cfg.spec.draft_shared_prior.get_or_insert(qwen4exp);
+        // And short draft passes for a Q4_K one's large batches on one integrated GPU (#1460).
+        let muse_q4k = muse
+            && mostly_q4k(hp.n_layer, |il| {
+                let gate = model.w(&format!("blk.{il}.ffn_gate.weight")).ok()?;
+                Some(gate.ty())
+            });
+        if cfg.spec.draft_short_block_from.is_none() {
+            cfg.spec.draft_short_block_from = default_short_block_from(
+                hp.arch.name(),
+                dflash,
+                cfg.spec.fixed,
+                integrated && one_gpu,
+                muse_q4k,
+            );
+        }
         // `--spec-max-batch` not given: the model's default where it has one (#1377).
         if !cfg.spec.max_batch_given
             && let Some(n) = default_max_batch(
@@ -6964,7 +7011,8 @@ impl LmEngine {
         }
         // `--spec-gate-cost-model` not given: a qwen4exp target's block drafter's cost model,
         // not the gate, decides its depth at many users on one integrated GPU (#1373), and
-        // Muse Glimmer's with `--tp 2` without peer access.
+        // Muse Glimmer's with `--tp 2` without peer access, or a Q4_K one on one integrated GPU
+        // (#1460).
         if !cfg.spec.gate_cost_model_given
             && default_block_ungated(
                 hp.arch.name(),
@@ -6973,6 +7021,7 @@ impl LmEngine {
                 integrated,
                 one_gpu,
                 cfg.tp_pair.as_ref().is_some_and(|p| p.sum.over_host()),
+                muse_q4k && !cfg.spec.max_batch_given,
             )
         {
             cfg.spec.gate_cost_model = false;
@@ -8942,7 +8991,7 @@ impl LmEngine {
             let (take_in, steady) = (!exec.mtp_shares_kv(), exec.meta_co_init());
             let pad_longest = cfg.spec.pad_longest && cfg.spec.row_cost;
             let fast_climb = cfg.spec.fast_climb;
-            let short_block = cfg.spec.draft_short_block;
+            let short_from = cfg.spec.draft_short_block_from;
             // Only where the problem was measured: `--tp 2` on two GPUs without peer access (#1467).
             let clean_prices = cfg.tp_pair.as_ref().is_some_and(|p| p.sum.over_host());
             // Batches the gate would stop, there: weighed against a plain step timed steady.
@@ -8960,7 +9009,7 @@ impl LmEngine {
                         } else {
                             crate::spec::depth::DepthModel::block()
                         }
-                        .pass_by_depth(short_block);
+                        .pass_by_depth(short_from);
                         if let Some(n) = plain_from {
                             d.time_plain_from(n);
                         }

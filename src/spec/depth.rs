@@ -603,8 +603,8 @@ pub struct DepthModel {
     take_in: bool,
     /// Whether one pass drafts any depth (a block drafter, [`Self::block`]).
     block: bool,
-    /// Whether that pass is priced by the depth it drafts ([`Self::pass_by_depth`]).
-    by_depth: bool,
+    /// The fewest sequences whose pass is priced by the depth it drafts ([`Self::pass_by_depth`]).
+    by_depth: Option<usize>,
     /// Whether shapes are priced from their steady steps, with what a switch step takes more
     /// charged once per depth change ([`Self::record_step`]): a block drafter, and a MTP head
     /// whose switch steps cost far more than its steady ones ([`Self::steady_prices`]).
@@ -711,7 +711,7 @@ impl DepthModel {
         Self {
             take_in,
             block: false,
-            by_depth: false,
+            by_depth: None,
             steady: false,
             buckets: vec![Costs::default()],
             active: 0,
@@ -999,11 +999,11 @@ impl DepthModel {
         }
     }
 
-    /// A block drafter whose pass runs only the positions the round's deepest sequence drafts
-    /// (`--spec-draft-short-block`): its passes are priced by that depth too, not one price for
-    /// all. Off, every depth pays the same pass.
-    pub fn pass_by_depth(mut self, on: bool) -> Self {
-        self.by_depth = on && self.block;
+    /// A block drafter whose pass over `from` sequences or more runs only the positions the
+    /// round's deepest sequence drafts (`--spec-draft-short-block`): those passes are priced by
+    /// that depth too, not one price for all. `None`: every depth pays the same pass.
+    pub fn pass_by_depth(mut self, from: Option<usize>) -> Self {
+        self.by_depth = from.filter(|_| self.block);
         self
     }
 
@@ -1307,7 +1307,7 @@ impl DepthModel {
     /// took `ms`.
     pub fn record_block_pass(&mut self, seqs: usize, depth: usize, ms: f64) {
         self.record_passes(seqs, 1, ms);
-        if !self.by_depth || seqs == 0 || depth == 0 || !ms.is_finite() {
+        if !self.prices_by_depth(seqs) || seqs == 0 || depth == 0 || !ms.is_finite() {
             return;
         }
         let at = &mut self.buckets[self.active].pass_at;
@@ -1471,12 +1471,19 @@ impl DepthModel {
 
     /// Predicted time of a draft pass of a step at depth `k`: [`Self::pass_ms`], or with
     /// [`Self::pass_by_depth`] that of the passes of that depth (depths never run: between
-    /// their neighbours, or held, as [`Self::step_ms`]).
+    /// their neighbours, or held, as [`Self::step_ms`]). Before the first of those: the passes
+    /// of smaller batches.
     fn pass_ms_at(&self, seqs: usize, k: usize) -> Option<f64> {
-        if !self.by_depth || k == 0 {
+        if !self.prices_by_depth(seqs) || k == 0 {
             return self.pass_ms(seqs);
         }
         self.nearest(|c| predict_by(c.pass_at.len(), |s| predict(&c.pass_at[s], k), seqs))
+            .or_else(|| self.pass_ms(seqs))
+    }
+
+    /// Whether a pass over `seqs` sequences is one of [`Self::pass_by_depth`]'s.
+    fn prices_by_depth(&self, seqs: usize) -> bool {
+        self.by_depth.is_some_and(|from| seqs >= from)
     }
 
     /// `f` of the active bucket, else of the nearest bucket where it has a value (the shorter
