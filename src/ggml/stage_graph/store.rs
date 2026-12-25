@@ -127,6 +127,15 @@ impl<T> Store<T> {
         }
     }
 
+    /// Takes every set kept on `dev` out (sets taken for a graph stay with it), for the caller
+    /// to drop outside its lock.
+    pub(crate) fn take_dev(&mut self, dev: usize) -> Vec<Kept<T>> {
+        self.sets
+            .extract_if(|(d, _), _| *d == dev)
+            .map(|(_, k)| k)
+            .collect()
+    }
+
     /// Drops the sets unused for `unused`.
     pub(crate) fn sweep(&mut self, now: Instant, unused: Duration) {
         self.sets

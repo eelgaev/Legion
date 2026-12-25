@@ -807,6 +807,17 @@ impl Backend {
         unsafe { ffi::ggml_backend_synchronize(self.raw.as_ptr()) }
     }
 
+    /// Destroys the captured CUDA graphs no kept graph holds ([`super::stage_graph`]'s store and
+    /// spares) on a CUDA backend, so their device memory goes back to the device; how many sets
+    /// of captures and spares went.
+    pub fn release_captures(&self) -> (usize, usize) {
+        #[cfg(feature = "cuda")]
+        if let Some(dev) = (self.name().strip_prefix("CUDA")).and_then(|n| n.parse().ok()) {
+            return super::stage_graph::release_unheld(self.raw.as_ptr() as usize, dev);
+        }
+        (0, 0)
+    }
+
     /// The `cudaStream_t` this backend computes on, if it is a CUDA backend (not a meta one).
     #[cfg(feature = "cuda")]
     pub fn cuda_stream(&self) -> Option<*mut std::ffi::c_void> {

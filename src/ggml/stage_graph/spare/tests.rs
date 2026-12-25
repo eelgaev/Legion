@@ -89,3 +89,15 @@ fn pick_idle_takes_the_longest_unlaunched_past_the_minimum() {
     assert_eq!(pick_idle([12, 40, 40, 11].into_iter(), 10), Some(1), "ties");
     assert_eq!(pick_idle([0, 0].into_iter(), 0), Some(0));
 }
+
+/// A device's spares are taken out together, the other device's stay.
+#[test]
+fn a_devices_spares_are_taken_out_together() {
+    let mut s = Spares::default();
+    for (dev, x) in [(0, 1), (1, 2), (0, 3)] {
+        assert!(s.put(dev, MIN_NODES, 0, x, 8).is_empty());
+    }
+    assert_eq!(s.take_dev(0), [1, 3]);
+    assert_eq!((s.len(0), s.len(1)), (0, 1));
+    assert!(s.take_dev(0).is_empty());
+}
