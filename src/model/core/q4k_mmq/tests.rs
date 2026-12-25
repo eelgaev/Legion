@@ -4,6 +4,7 @@ use crate::ggml::{Backend, ComputeAllocator};
 
 const V: Variant = Variant {
     warps: 5,
+    rows: 16,
     stages: 2,
     ahead: 4,
 };
@@ -76,7 +77,7 @@ fn the_kernels_walk_is_the_pieces_reversed() {
 #[test]
 fn variants_by_shape() {
     let v = |k, rows| {
-        let v = variant(k, rows, 48);
+        let v = variant(k, rows, 16, 48);
         (v.warps, v.ahead)
     };
     assert_eq!(v(6656, 4096), (12, 4));
@@ -110,9 +111,9 @@ fn shapes_it_takes() {
     let ctx = Context::new(16, 0);
     let x = |k, n| ctx.new_tensor(types::F32, &[k, n]);
     let q4 = ctx.new_tensor(types::Q4_K, &[1024, 256]);
-    assert!(fits(q4, x(1024, 9)) && fits(q4, x(1024, 32)));
+    assert!(fits(q4, x(1024, 9)) && fits(q4, x(1024, 128)));
     // MMVQ's columns, too many, another weight type.
-    assert!(!fits(q4, x(1024, 8)) && !fits(q4, x(1024, 33)));
+    assert!(!fits(q4, x(1024, 8)) && !fits(q4, x(1024, 129)));
     assert!(!fits(
         ctx.new_tensor(types::Q8_0, &[1024, 256]),
         x(1024, 16)
@@ -178,15 +179,32 @@ fn cuda_bits_are_ggmls() {
         return;
     };
     let mut gpu = crate::ggml::backend_by_name("CUDA0").expect("CUDA0");
-    let v = |warps, stages, ahead| Variant {
+    let v = |warps, rows, stages, ahead| Variant {
         warps,
+        rows,
         stages,
         ahead,
     };
-    let variants = [V, v(2, 2, 0), v(5, 4, -1), v(16, 3, 3)];
+    let variants = [
+        V,
+        v(2, 16, 2, 0),
+        v(5, 16, 4, -1),
+        v(16, 16, 3, 3),
+        v(4, 32, 2, 4),
+        v(2, 64, 2, 0),
+        v(1, 128, 2, -1),
+    ];
     let weights = [(6656, 4096), (4096, 6656), (2560, 260), (512, 1000)];
-    let rows = check::check(&mut gpu, sms, &variants, &weights, &[9, 16, 32], 0, 1)
-        .expect("the check runs");
+    let rows = check::check(
+        &mut gpu,
+        sms,
+        &variants,
+        &weights,
+        &[9, 16, 32, 33, 64, 100, 128],
+        0,
+        1,
+    )
+    .expect("the check runs");
     for c in rows {
         assert_eq!(c.differing, 0, "{c:?}");
     }

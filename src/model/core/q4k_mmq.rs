@@ -42,7 +42,7 @@ static Q4K_MMQ: ExternalOp = ExternalOp {
 pub const MIN_COLS: i64 = 9;
 
 /// Most columns the op takes.
-pub const MAX_COLS: i64 = 32;
+pub const MAX_COLS: i64 = 128;
 
 /// Fewest rows [`faster`] takes: a warp per 16 rows leaves most SMs idle on fewer (Muse Glimmer's
 /// 256-row K and V; 1,000 rows take 1.6 times ggml's time).
@@ -76,7 +76,7 @@ const GROUP: i64 = 8;
 const GROUP_BYTES: usize = (4 * 32 + 4 * 4) * 16;
 
 /// Most bytes of quantized input the scratch holds.
-pub const MAX_QUANT_BYTES: usize = 2 << 20;
+pub const MAX_QUANT_BYTES: usize = 3 << 20;
 
 /// Whether the op runs where it applies ([`set_q4k_mmq`]).
 static ON: AtomicBool = AtomicBool::new(true);
@@ -91,13 +91,39 @@ pub fn set_q4k_mmq(on: bool) {
 /// graph never replays another variant's launches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Variant {
-    /// Warps (CTAs of one warp) per SM.
+    /// CTAs per SM.
     pub warps: usize,
+    /// Weight rows a CTA computes at a time, one of [`ROWS`]: 16 on one warp (up to
+    /// [`NARROW_COLS`] columns), or 32 for each of its row warps, which share one weight ring
+    /// (from [`WIDE_COLS`] columns, two stages).
+    pub rows: usize,
     /// Stages of a warp's `cp.async` ring, one of [`STAGES`].
     pub stages: usize,
     /// Units (256 values) of each of a warp's rows prefetched into L2 at a time, 0 none, -1 a
     /// block's whole rows when it starts, -2 also the next block's halfway through one.
     pub ahead: i32,
+}
+
+/// The row counts built.
+pub const ROWS: [usize; 4] = [16, 32, 64, 128];
+
+/// Most columns of the 16-row warps.
+pub const NARROW_COLS: i64 = 32;
+
+/// Fewest columns of the CTAs of 32 rows and more.
+pub const WIDE_COLS: i64 = 17;
+
+impl Variant {
+    /// Whether the variant is built for `n` columns.
+    pub fn runs(self, n: i64) -> bool {
+        self.warps > 0
+            && STAGES.contains(&self.stages)
+            && ROWS.contains(&self.rows)
+            && match self.rows {
+                16 => n <= NARROW_COLS,
+                _ => n >= WIDE_COLS && self.stages == 2,
+            }
+    }
 }
 
 /// The ring depths built.
@@ -109,7 +135,15 @@ pub const STAGES: std::ops::RangeInclusive<usize> = 2..=4;
 /// costs a third of the time), with rows of up to 4,096 values prefetched whole. Larger ones walk:
 /// few warps keep the prefetched rows of long weights in the L2 (the head, the 19,968-value FFN
 /// down weight), 20 do better at up to 32 blocks an SM (gate, up).
-pub fn variant(k: i64, rows: i64, sms: i64) -> Variant {
+pub fn variant(k: i64, rows: i64, n: i64, sms: i64) -> Variant {
+    if n > NARROW_COLS {
+        return Variant {
+            warps: 4,
+            rows: 64,
+            stages: 2,
+            ahead: 4,
+        };
+    }
     let blocks = (rows + 15) / 16;
     let (warps, ahead) = if k > LONG_K {
         (5, 8)
@@ -122,6 +156,7 @@ pub fn variant(k: i64, rows: i64, sms: i64) -> Variant {
     };
     Variant {
         warps,
+        rows: 16,
         stages: 2,
         ahead,
     }
@@ -169,9 +204,18 @@ pub fn plan(rows: i64, k: i64, sms: i64) -> Plan {
     }
 }
 
+/// Column warps of a CTA and column groups of a warp for `n` columns: up to 8 groups on one, more
+/// on two.
+fn split(n: i64) -> (i64, i64) {
+    let groups = (n + GROUP - 1) / GROUP;
+    let warps = if groups > 8 { 2 } else { 1 };
+    (warps, (groups + warps - 1) / warps)
+}
+
 /// Bytes of the quantized input of `n` columns of `k` values.
 pub fn quant_bytes(k: i64, n: i64) -> usize {
-    (k as usize / QK) * ((n + GROUP - 1) / GROUP) as usize * GROUP_BYTES
+    let (warps, groups) = split(n);
+    (k as usize / QK) * (warps * groups) as usize * GROUP_BYTES
 }
 
 /// Whether `w @ x` takes the op: switched on, a 12.x GPU, inside stage graphs (between ggml's
@@ -222,7 +266,7 @@ pub fn fits(w: Tensor<'_>, x: Tensor<'_>) -> bool {
 /// `w @ x` (F32 `[rows, n]`, ggml's `mul_mat`'s shape and bits) for operands [`takes`] takes.
 pub fn mul_mat<'a>(ctx: &'a Context, w: Tensor<'a>, x: Tensor<'a>) -> Tensor<'a> {
     let sms = gpu_sms(w);
-    let v = variant(w.ne()[0], w.ne()[1], sms);
+    let v = variant(w.ne()[0], w.ne()[1], x.ne()[1], sms);
     mul_mat_as(ctx, w, x, sms, v)
 }
 
@@ -235,7 +279,7 @@ pub fn mul_mat_as<'a>(
     v: Variant,
 ) -> Tensor<'a> {
     assert!(
-        fits(w, x) && sms > 0 && STAGES.contains(&v.stages) && v.warps > 0,
+        fits(w, x) && sms > 0 && v.runs(x.ne()[1]),
         "q4k_mmq: w {:?}, x {:?}, {v:?}",
         w.ne(),
         x.ne()
@@ -245,7 +289,13 @@ pub fn mul_mat_as<'a>(
         types::F32,
         [w.ne()[1], x.ne()[1], 1, 1],
         &[x, w],
-        &[sms as i32, v.warps as i32, v.stages as i32, v.ahead],
+        &[
+            sms as i32,
+            v.warps as i32,
+            v.stages as i32,
+            v.ahead,
+            v.rows as i32,
+        ],
     )
 }
 
@@ -425,8 +475,9 @@ mod cuda {
     /// `cudaLaunchAttributeProgrammaticStreamSerialization`.
     const ATTR_PROGRAMMATIC_STREAM_SERIALIZATION: c_int = 6;
 
-    /// Kernels of the table: the quantization, then 3 column group counts per ring depth.
-    const KERNELS: usize = 10;
+    /// Kernels of the table: the quantization, 3 column group counts per ring depth of the 16-row
+    /// warps, then 10 widths per row count of the larger CTAs.
+    const KERNELS: usize = 40;
 
     unsafe extern "C" {
         static legion_q4k_mmq_kernels: [*const c_void; KERNELS];
@@ -588,16 +639,36 @@ mod cuda {
                 ctas: p.ctas as i32,
                 ahead: params[3],
             };
-            let groups = (n + GROUP - 1) / GROUP;
+            let (col_warps, groups) = split(n);
             if quantizes(dst) {
-                launch(0, [groups * GROUP, (k + 511) / 512], 128, 0, &mut a, stream)?;
+                let grid = [col_warps * groups * GROUP, (k + 511) / 512];
+                launch(0, grid, 128, 0, &mut a, stream)?;
             }
-            let (warps, stages) = (params[1] as i64, params[2] as usize);
-            let kernel = 1 + 3 * (stages - STAGES.start()) + groups as usize - 2;
-            let smem = stages * 16 * BLOCK_BYTES;
+            let (ctas, stages, row) = (params[1] as i64, params[2] as usize, params[4] as i64);
+            let ring = stages * row as usize * BLOCK_BYTES;
+            let (kernel, threads, smem) = if row == 16 {
+                (
+                    1 + 3 * (stages - STAGES.start()) + groups as usize - 2,
+                    32,
+                    ring,
+                )
+            } else {
+                let width = if col_warps == 1 {
+                    groups - 3
+                } else {
+                    groups + 1
+                };
+                let threads = row * col_warps;
+                // The ring, then a float per output for the pieces of a split tile.
+                (
+                    10 + 10 * (row / 32).ilog2() as usize + width as usize,
+                    threads,
+                    ring + (threads * 8 * groups * 4) as usize,
+                )
+            };
             opt_in(dev, kernel, smem)?;
-            let grid = [((rows + 15) / 16).min(params[0] as i64 * warps), 1];
-            launch(kernel, grid, 32, smem, &mut a, stream)
+            let grid = [((rows + row - 1) / row).min(params[0] as i64 * ctas), 1];
+            launch(kernel, grid, threads as u32, smem, &mut a, stream)
         }
     }
 }

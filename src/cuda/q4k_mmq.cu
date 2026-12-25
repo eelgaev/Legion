@@ -1,4 +1,4 @@
-// Q4_K matmuls of 9-32 columns (the verify steps of a drafter, a DFlash draft block) with
+// Q4_K matmuls of 9-128 columns (the verify steps of a drafter, a DFlash draft block) with
 // ggml-cuda's MMQ bits from a streaming main loop (#1460). The host side, the shapes and the CPU
 // reference are in src/model/core/q4k_mmq.rs, which launches the kernels of
 // `legion_q4k_mmq_kernels` with cudaLaunchKernelExC.
@@ -174,6 +174,61 @@ struct walk {
     }
 };
 
+// The L2 prefetches of a CTA of `THREADS` threads (`tid` one of them) and R rows a block, blocks
+// `step` rows apart: a call reads a window of units and moves on, by the units in the order the
+// loops below take them and into the CTA's next blocks, at least one window ahead of the loop.
+template <int R, int THREADS>
+struct prefetcher {
+    const legion_q4k_mmq & p;
+    const int tid, step;
+    int  row;
+    walk pf;
+
+    __device__ __forceinline__ prefetcher(const legion_q4k_mmq & p, const int tid, const int step)
+        : p(p), tid(tid), step(step), row(blockIdx.x * R), pf(p, min(row, p.rows - 1) / 128) {}
+
+    __device__ __forceinline__ void operator()() {
+        if (row >= p.rows) {
+            return;
+        }
+        const int64_t bytes = (int64_t) p.nb * QB;
+        const uintptr_t w0  = (uintptr_t) (p.w + (int64_t) row * p.w_ld);
+        if (p.ahead < 0) {
+            const int  rows  = min(R, p.rows - row);
+            const bool whole = p.w_ld == bytes;
+            for (int r = 0; r < (whole ? 1 : rows); ++r) {
+                const uintptr_t a0 = w0 + (int64_t) r * p.w_ld;
+                const uintptr_t a1 = a0 + (whole ? rows * bytes : bytes);
+                for (uintptr_t a = (a0 & ~uintptr_t(127)) + 128 * tid; a < a1; a += 128 * THREADS) {
+                    prefetch_l2(a);
+                }
+            }
+        } else {
+            const int e = min(pf.u + p.ahead, pf.end);
+            for (int r = THREADS > WARP_SIZE ? tid / WARP_SIZE : 0; r < min(R, p.rows - row); r += THREADS / WARP_SIZE) {
+                const uintptr_t w  = w0 + (int64_t) r * p.w_ld;
+                const uintptr_t a1 = w + (int64_t) (e - pf.t0) * QB;
+                for (uintptr_t a = ((w + (int64_t) (pf.u - pf.t0) * QB) & ~uintptr_t(127)) + 128 * (tid % WARP_SIZE);
+                     a < a1; a += 128 * WARP_SIZE) {
+                    prefetch_l2(a);
+                }
+            }
+            if (e < pf.end) {
+                pf.u = e;
+                return;
+            }
+            if (pf.start > pf.t0) {
+                pf.piece(pf.start);
+                return;
+            }
+        }
+        row += step;
+        if (row < p.rows) {
+            pf = walk(p, row / 128);
+        }
+    }
+};
+
 // ggml-cuda/mmq-load-tiles.cuh (MIT): a Q4_K block's 6-bit scales, four per int.
 __device__ __forceinline__ int unpack_scales(const int * scales, const int ksc) {
     return ((scales[(ksc%2) + (ksc!=0)] >> (4 * (ksc & (ksc/2)))) & 0x0F0F0F0F) |
@@ -199,50 +254,7 @@ __global__ void __launch_bounds__(WARP_SIZE) mm(const legion_q4k_mmq p) {
 
     pdl_launch_dependents();
 
-    // The L2 prefetches: `pf` walks the units as the loop below does, a window at a time and at
-    // least one window ahead of it, on into the CTA's next blocks.
-    int  pf_row = blockIdx.x * NROWS;
-    walk pf(p, min(pf_row, p.rows - 1) / 128);
-    const auto window = [&]() {
-        if (pf_row >= p.rows) {
-            return;
-        }
-        const int64_t bytes = (int64_t) p.nb * QB;
-        const uintptr_t w0  = (uintptr_t) (p.w + (int64_t) pf_row * p.w_ld);
-        if (p.ahead < 0) {
-            const int  rows  = min(NROWS, p.rows - pf_row);
-            const bool whole = p.w_ld == bytes;
-            for (int r = 0; r < (whole ? 1 : rows); ++r) {
-                const uintptr_t a0 = w0 + (int64_t) r * p.w_ld;
-                const uintptr_t a1 = a0 + (whole ? rows * bytes : bytes);
-                for (uintptr_t a = (a0 & ~uintptr_t(127)) + 128 * lane; a < a1; a += 128 * WARP_SIZE) {
-                    prefetch_l2(a);
-                }
-            }
-        } else {
-            const int e = min(pf.u + p.ahead, pf.end);
-            for (int r = 0; r < min(NROWS, p.rows - pf_row); ++r) {
-                const uintptr_t row = w0 + (int64_t) r * p.w_ld;
-                const uintptr_t a1  = row + (int64_t) (e - pf.t0) * QB;
-                for (uintptr_t a = ((row + (int64_t) (pf.u - pf.t0) * QB) & ~uintptr_t(127)) + 128 * lane; a < a1;
-                     a += 128 * WARP_SIZE) {
-                    prefetch_l2(a);
-                }
-            }
-            if (e < pf.end) {
-                pf.u = e;
-                return;
-            }
-            if (pf.start > pf.t0) {
-                pf.piece(pf.start);
-                return;
-            }
-        }
-        pf_row += step;
-        if (pf_row < p.rows) {
-            pf = walk(p, pf_row / 128);
-        }
-    };
+    prefetcher<NROWS, WARP_SIZE> window(p, lane, step);
     if (p.ahead != 0) {
         window();
     }
@@ -398,17 +410,203 @@ __global__ void __launch_bounds__(WARP_SIZE) mm(const legion_q4k_mmq p) {
 #endif
 }
 
+// 17-128 columns: a warp sums 32 rows x NG groups of 8 columns, a CTA is WR x NW warps over
+// 32 WR rows x 8 NG NW columns that share one ring of weights, NST stages, loaded by all of them
+// in turns. Beyond 32 columns the sums cost as much as the weight reads and the activations of a
+// unit are many times its weights, so they are read once for all the CTA's rows: the row warps run
+// in step (a barrier a stage) and find each other's activations in L1. The same pieces in the
+// same order as `mm`; a tile's last piece waits in dst and the others' sum in shared memory, as
+// the 64 sums of a thread leave no registers for them.
+template <int NW, int NG, int WR, int NST>
+__global__ void __launch_bounds__(WARP_SIZE * NW * WR) wide(const legion_q4k_mmq p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int THREADS = WARP_SIZE * NW * WR;
+    constexpr int R = 32 * WR, MT = 2, SLOT = R * QB, COPIES = SLOT / 16;
+    extern __shared__ __align__(16) char ring[];
+    const int tid = threadIdx.x, lane = tid % WARP_SIZE, wp = tid / WARP_SIZE;
+    const int g = lane / 4, t = lane % 4;
+    const int wn = wp % NW, wr = wp / NW;
+    const int step = gridDim.x * R;
+    float * rest = (float *) (ring + NST * SLOT);
+
+    pdl_launch_dependents();
+    prefetcher<R, THREADS> window(p, tid, step);
+    if (p.ahead != 0) {
+        window();
+    }
+    pdl_wait();
+
+    for (int row0 = blockIdx.x * R; row0 < p.rows; row0 += step) {
+        if (p.ahead == -1 && row0 >= step) {
+            window();
+        }
+        walk ahead(p, row0 / 128);
+        walk at = ahead;
+        const int t0 = at.t0;
+
+        const auto load = [&](const int st) {
+            if (st < p.nb) {
+                const char * src = p.w + (int64_t) (ahead.u - t0) * QB;
+                char * dst = ring + (st % NST) * SLOT;
+#pragma unroll
+                for (int c = tid; c < COPIES; c += THREADS) {
+                    const int r = c / (QB / 16), ch = c % (QB / 16);
+                    cp16(dst + c * 16, src + (int64_t) min(row0 + r, p.rows - 1) * p.w_ld + ch * 16);
+                }
+                ahead.next();
+            }
+            asm volatile("cp.async.commit_group;\n" ::);
+        };
+        const auto out = [&](const int mt, const int c, const int l, const auto & f) {
+            const int i = row0 + wr * 32 + mt * 16 + g + 8 * (l / 2);
+            const int j = (wn * NG + c) * NCOLS + 2 * t + l % 2;
+            if (i < p.rows && j < p.n) {
+                f(p.dst[(int64_t) j * p.rows + i], rest[((mt * NG + c) * 4 + l) * THREADS + tid]);
+            }
+        };
+
+        float acc[MT][NG][4];
+#pragma unroll
+        for (int i = 0; i < MT * NG * 4; ++i) {
+            acc[i / (NG * 4)][i / 4 % NG][i % 4] = 0.0f;
+        }
+        int pieces = 0;  // summed and put away
+
+#pragma unroll
+        for (int st = 0; st < NST - 1; ++st) {
+            load(st);
+        }
+        for (int st = 0; st < p.nb; ++st) {
+            if (p.ahead > 0 ? st % p.ahead == 0 : p.ahead == -2 && st == p.nb / 2) {
+                window();
+            }
+            asm volatile("cp.async.wait_group %0;\n" ::"n"(NST - 2));
+            __syncthreads();  // stage st is there, stage st - 1 read, for every warp
+            load(st + NST - 1);
+
+            const int4 * y  = p.y + ((int64_t) (at.u - t0) * NW + wn) * (NG * Y_INT4);
+            const char * xs = ring + (st % NST) * SLOT + wr * 32 * QB;
+            int   sc[MT][2][2], mn[MT][2][2];
+            half2 dm[MT][2];
+#pragma unroll
+            for (int i = 0; i < MT * 2; ++i) {
+                const block_q4_K * bx = (const block_q4_K *) (xs + (g + 8 * i) * QB);
+                const int4 hdr = *(const int4 *) bx;
+                const int scales[3] = {hdr.y, hdr.z, hdr.w};
+                sc[i / 2][i % 2][0] = unpack_scales(scales, 0);
+                sc[i / 2][i % 2][1] = unpack_scales(scales, 1);
+                mn[i / 2][i % 2][0] = unpack_scales(scales, 2);
+                mn[i / 2][i % 2][1] = unpack_scales(scales, 3);
+                dm[i / 2][i % 2] = *(const half2 *) &hdr.x * make_half2(1.0f, -1.0f);
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                // Sub-blocks 2 j and 2 j + 1: the nibbles and scales of the warp's 32 rows.
+                int    a[2][MT][4];
+                float2 dmA[2][MT][2];
+#pragma unroll
+                for (int i = 0; i < MT * 2; ++i) {
+                    const block_q4_K * bx = (const block_q4_K *) (xs + (g + 8 * i) * QB);
+                    const int q0 = get_int_b4(bx->qs + 32 * j, t), q1 = get_int_b4(bx->qs + 32 * j + 16, t);
+                    const int mt = i / 2, h = i % 2;
+#pragma unroll
+                    for (int e = 0; e < 2; ++e) {
+                        const int s = 2 * j + e;
+                        a[e][mt][h]     = (q0 >> (4 * e)) & 0x0F0F0F0F;
+                        a[e][mt][h + 2] = (q1 >> (4 * e)) & 0x0F0F0F0F;
+                        const unsigned int sc8 = ((unsigned int) sc[mt][h][s / 4] >> (8 * (s % 4))) & 0xFF;
+                        const unsigned int mn8 = ((unsigned int) mn[mt][h][s / 4] >> (8 * (s % 4))) & 0xFF;
+                        dmA[e][mt][h] = __half22float2(dm[mt][h] * make_half2((float) sc8, (float) mn8));
+                    }
+                }
+#pragma unroll
+                for (int c = 0; c < NG; ++c) {
+                    const int4 b4 = __ldg(y + c * Y_INT4 + j * WARP_SIZE + lane);
+                    const int4 d4 = __ldg(y + c * Y_INT4 + 4 * WARP_SIZE + 4 * t + j);
+#pragma unroll
+                    for (int e = 0; e < 2; ++e) {
+                        const int b0 = e == 0 ? b4.x : b4.z, b1 = e == 0 ? b4.y : b4.w;
+                        const int h0 = e == 0 ? d4.x : d4.z, h1 = e == 0 ? d4.y : d4.w;
+                        const float2 dsB[2] = {__half22float2(*(const half2 *) &h0),
+                                               __half22float2(*(const half2 *) &h1)};
+#pragma unroll
+                        for (int mt = 0; mt < MT; ++mt) {
+                            int m[4] = {MAGIC_BITS, MAGIC_BITS, MAGIC_BITS, MAGIC_BITS};
+                            asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, "
+                                "{%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                                : "+r"(m[0]), "+r"(m[1]), "+r"(m[2]), "+r"(m[3])
+                                : "r"(a[e][mt][0]), "r"(a[e][mt][1]), "r"(a[e][mt][2]), "r"(a[e][mt][3]),
+                                  "r"(b0), "r"(b1));
+#pragma unroll
+                            for (int l = 0; l < 4; ++l) {
+                                const float cf = __int_as_float(m[l]) - MAGIC;
+                                acc[mt][c][l] += dmA[e][mt][l / 2].x * dsB[l % 2].x * cf;
+                                acc[mt][c][l] += dmA[e][mt][l / 2].y * dsB[l % 2].y;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (at.last() && st + 1 < p.nb) {
+#pragma unroll
+                for (int i = 0; i < MT * NG * 4; ++i) {
+                    float & v = acc[i / (NG * 4)][i / 4 % NG][i % 4];
+                    out(i / (NG * 4), i / 4 % NG, i % 4, [&](float & d, float & r) {
+                        if (pieces == 0) {
+                            d = v;
+                            r = 0.0f;
+                        } else {
+                            r += v;
+                        }
+                    });
+                    v = 0.0f;
+                }
+                pieces++;
+            }
+            at.next();
+        }
+        asm volatile("cp.async.wait_group 0;\n" ::);
+
+#pragma unroll
+        for (int i = 0; i < MT * NG * 4; ++i) {
+            const float v = acc[i / (NG * 4)][i / 4 % NG][i % 4];
+            out(i / (NG * 4), i / 4 % NG, i % 4, [&](float & d, float & r) { d = pieces == 0 ? v : d + (r + v); });
+        }
+        __syncthreads();
+    }
+#else
+    NO_DEVICE_CODE;
+#endif
+}
+
 }  // namespace
 
-// `quantize`, then `mm<NG, NST>` for NG 2-4 and NST 2-4 (index 1 + 3 (NST - 2) + NG - 2).
+// `quantize`, then `mm<NG, NST>` for NG 2-4 and NST 2-4 (index 1 + 3 (NST - 2) + NG - 2), then
+// `wide<NW, NG, WR, 2>` for WR 1, 2 and 4: NW 1 with NG 3-8 and NW 2 with NG 5-8 (index
+// 10 + 10 log2(WR) + (NW 1: NG - 3, NW 2: NG + 1)).
 #define LEGION_Q4K_MMQ(NST)                          \
     reinterpret_cast<const void *>(&mm<2, NST>),     \
     reinterpret_cast<const void *>(&mm<3, NST>),     \
     reinterpret_cast<const void *>(&mm<4, NST>)
+#define LEGION_Q4K_WIDE(WR)                              \
+    reinterpret_cast<const void *>(&wide<1, 3, WR, 2>),  \
+    reinterpret_cast<const void *>(&wide<1, 4, WR, 2>),  \
+    reinterpret_cast<const void *>(&wide<1, 5, WR, 2>),  \
+    reinterpret_cast<const void *>(&wide<1, 6, WR, 2>),  \
+    reinterpret_cast<const void *>(&wide<1, 7, WR, 2>),  \
+    reinterpret_cast<const void *>(&wide<1, 8, WR, 2>),  \
+    reinterpret_cast<const void *>(&wide<2, 5, WR, 2>),  \
+    reinterpret_cast<const void *>(&wide<2, 6, WR, 2>),  \
+    reinterpret_cast<const void *>(&wide<2, 7, WR, 2>),  \
+    reinterpret_cast<const void *>(&wide<2, 8, WR, 2>)
 
-extern "C" const void * const legion_q4k_mmq_kernels[10] = {
+extern "C" const void * const legion_q4k_mmq_kernels[40] = {
     reinterpret_cast<const void *>(&quantize),
     LEGION_Q4K_MMQ(2),
     LEGION_Q4K_MMQ(3),
     LEGION_Q4K_MMQ(4),
+    LEGION_Q4K_WIDE(1),
+    LEGION_Q4K_WIDE(2),
+    LEGION_Q4K_WIDE(4),
 };

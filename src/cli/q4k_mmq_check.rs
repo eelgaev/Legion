@@ -1,9 +1,9 @@
-//! `legion q4k-mmq-check`: the streaming Q4_K op of 9-32 columns (#1460), its bits and time
+//! `legion q4k-mmq-check`: the streaming Q4_K op of 9-128 columns (#1460), its bits and time
 //! against ggml's `mul_mat` on one GPU (a development tool, so a build tree's release binary can
 //! check the box it runs on; pick the GPU with `CUDA_VISIBLE_DEVICES`).
 
 use clap::Args;
-use legion::model::core::q4k_mmq::{STAGES, Variant, check};
+use legion::model::core::q4k_mmq::{ROWS, STAGES, Variant, check};
 
 #[derive(Args)]
 pub struct Q4kMmqCheckArgs {
@@ -15,12 +15,16 @@ pub struct Q4kMmqCheckArgs {
         default_values = ["6656x19968", "19968x6656", "6656x4096", "4096x6656", "6656x256", "6656x202048"]
     )]
     weights: Vec<String>,
-    /// Columns (tokens) per step, comma separated (9-32).
-    #[arg(long, value_delimiter = ',', default_values_t = [9, 16, 24, 32])]
+    /// Columns (tokens) per step, comma separated (9-128).
+    #[arg(long, value_delimiter = ',', default_values_t = [9, 16, 24, 32, 48, 64, 96, 128])]
     cols: Vec<usize>,
-    /// Warps per SM, comma separated; default: the variant the server runs.
+    /// CTAs per SM, comma separated; default: the variant the server runs.
     #[arg(long, value_delimiter = ',')]
     warps: Vec<usize>,
+    /// Weight rows of a CTA (16: one warp, up to 32 columns; 32, 64, 128: from 17 columns, two
+    /// stages), comma separated; with --warps, which skips the pairs that are not built.
+    #[arg(long, value_delimiter = ',', default_values_t = [16])]
+    rows: Vec<usize>,
     /// Ring depths (2-4), comma separated; with --warps.
     #[arg(long, value_delimiter = ',', default_values_t = [2])]
     stages: Vec<usize>,
@@ -53,17 +57,22 @@ pub fn run(args: Q4kMmqCheckArgs) -> anyhow::Result<()> {
     let sms = gpu_sms();
     anyhow::ensure!(sms > 0, "cannot query the GPU's SM count");
     anyhow::ensure!(
-        args.stages.iter().all(|s| STAGES.contains(s)) && !args.warps.contains(&0),
-        "--stages: {STAGES:?}; --warps: 1 or more"
+        args.stages.iter().all(|s| STAGES.contains(s))
+            && args.rows.iter().all(|r| ROWS.contains(r))
+            && !args.warps.contains(&0),
+        "--stages: {STAGES:?}; --rows: {ROWS:?}; --warps: 1 or more"
     );
     let mut variants = Vec::new();
     for &warps in &args.warps {
-        for &stages in &args.stages {
-            variants.extend(args.ahead.iter().map(|&ahead| Variant {
-                warps,
-                stages,
-                ahead,
-            }));
+        for &rows in &args.rows {
+            for &stages in &args.stages {
+                variants.extend(args.ahead.iter().map(|&ahead| Variant {
+                    warps,
+                    rows,
+                    stages,
+                    ahead,
+                }));
+            }
         }
     }
     let weights = args
@@ -87,7 +96,7 @@ pub fn run(args: Q4kMmqCheckArgs) -> anyhow::Result<()> {
     )
     .map_err(anyhow::Error::msg)?;
     println!(
-        "{:>6} {:>7} {:>4} {:>5} {:>5} {:>9} {:>9} {:>9} {:>9} {:>7} {:>9} {:>9}",
+        "{:>6} {:>7} {:>4} {:>8} {:>5} {:>9} {:>9} {:>9} {:>9} {:>7} {:>9} {:>9}",
         "k",
         "rows",
         "cols",
@@ -104,11 +113,14 @@ pub fn run(args: Q4kMmqCheckArgs) -> anyhow::Result<()> {
     let gbs = |bytes: usize, s: f64| if s > 0.0 { bytes as f64 / s / 1e9 } else { 0.0 };
     for c in &rows {
         println!(
-            "{:>6} {:>7} {:>4} {:>5} {:>5} {:>9} {:>9} {:>9.2} {:>9.2} {:>7.3} {:>9.1} {:>9.1}",
+            "{:>6} {:>7} {:>4} {:>8} {:>5} {:>9} {:>9} {:>9.2} {:>9.2} {:>7.3} {:>9.1} {:>9.1}",
             c.k,
             c.rows,
             c.cols,
-            format!("{}x{}", c.variant.warps, c.variant.stages),
+            format!(
+                "{}x{}x{}",
+                c.variant.warps, c.variant.rows, c.variant.stages
+            ),
             c.variant.ahead,
             c.outputs,
             c.differing,

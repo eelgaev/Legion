@@ -116,12 +116,15 @@ pub fn check(
         for &n in cols {
             let xs = input(k, n, 1000 + (wi * 256 + n) as u64);
             let dims = [k as i64, n as i64];
-            let own = [variant(k as i64, rows as i64, sms)];
+            let own = [variant(k as i64, rows as i64, n as i64, sms)];
             for &v in if variants.is_empty() {
                 &own[..]
             } else {
                 variants
             } {
+                if !v.runs(n as i64) {
+                    continue;
+                }
                 let ctx = Context::new(16, 16);
                 let x = ctx.new_tensor(types::F32, &dims).as_input();
                 if !fits(ws[0], x) {
