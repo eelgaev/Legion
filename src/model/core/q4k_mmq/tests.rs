@@ -1,6 +1,6 @@
 use super::check::{input, weights};
 use super::*;
-use crate::ggml::Backend;
+use crate::ggml::{Backend, ComputeAllocator};
 
 const V: Variant = Variant {
     warps: 5,
@@ -123,17 +123,21 @@ fn shapes_it_takes() {
 #[test]
 fn cpu_reference_matches_ggml_closely() {
     let (k, rows, n) = (1024usize, 256usize, 10usize);
-    let ctx = Context::new(16, 1 << 22);
-    let w = ctx.new_tensor(types::Q4_K, &[k as i64, rows as i64]);
-    let x = ctx.new_tensor(types::F32, &[k as i64, n as i64]);
-    w.set_bytes(&weights(rows * k / QK, 7));
-    x.set_f32(&input(k, n, 8));
-    let theirs = ctx.mul_mat(w, x);
-    let ours = mul_mat_as(&ctx, w, x, 48, V);
+    let ctx = Context::new(16, 16);
+    let w = ctx
+        .new_tensor(types::Q4_K, &[k as i64, rows as i64])
+        .as_input();
+    let x = ctx.new_tensor(types::F32, &[k as i64, n as i64]).as_input();
+    let theirs = ctx.mul_mat(w, x).as_output();
+    let ours = mul_mat_as(&ctx, w, x, 48, V).as_output();
     let mut graph = ctx.new_graph(16);
     graph.expand(theirs);
     graph.expand(ours);
     let mut cpu = Backend::cpu().expect("the CPU backend");
+    ctx.alloc_graph(&graph, ComputeAllocator::new(cpu.buffer_type()))
+        .expect("host memory");
+    w.set_bytes(&weights(rows * k / QK, 7));
+    x.set_f32(&input(k, n, 8));
     cpu.compute(&graph).expect("CPU graph");
     let (a, b) = (ours.to_f32(), theirs.to_f32());
     let rms = |v: &[f32]| (v.iter().map(|x| x * x).sum::<f32>() / v.len() as f32).sqrt();
@@ -162,6 +166,7 @@ fn an_input_is_quantized_once_in_a_row() {
 /// ggml-cuda's bits in several variants (a GB10; elsewhere the test does nothing).
 #[cfg(feature = "cuda")]
 #[test]
+#[ignore = "needs a GPU (compute capability 12.x)"]
 fn cuda_bits_are_ggmls() {
     let Some(sms) = crate::residency::cuda::caps(0)
         .filter(|c| c.cc_major == 12)
