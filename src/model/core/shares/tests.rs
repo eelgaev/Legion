@@ -173,3 +173,25 @@ fn only_big_steps_of_a_pair_that_asks() {
         assert_eq!((s.rank, s.ranks, s.net()), (rank, 2, None));
     }
 }
+
+/// `--tp-sum-bf16`: the sums of a layer's outputs, which Flash-Next's layers take from here, send
+/// BF16; any other sum stays F32.
+#[test]
+fn layer_sums_may_send_bf16() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.gguf");
+    tiny::write_tp(&path, None, 5).unwrap();
+    let g = GgufFile::open(&path).unwrap();
+    let buft = Backend::cpu().unwrap().buffer_type();
+    let mut m = Model::load(&g, |_| buft).unwrap();
+    let sum = Arc::new(PairSum::new([buft, buft], buft, 4096).unwrap());
+    m.set_tp_pair(Some((sum, 0)));
+    let ctx = Context::new(16, 0);
+    let x = ctx.new_tensor(crate::ggml::types::F32, &[64, 8]);
+    for on in [true, false] {
+        sum::HALF_HERE.set(Some(on));
+        assert_eq!(sum::sends_half(m.tp_sum_shares(&ctx, x, None)), on);
+        assert!(!sum::sends_half(m.tp_sum(&ctx, x)));
+    }
+    sum::HALF_HERE.set(None);
+}

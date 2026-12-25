@@ -475,9 +475,26 @@ pub(crate) fn all_reduce_layer<'a>(
     t
 }
 
+/// Whether the node `t` of a sum sends BF16, for tests.
+#[cfg(test)]
+pub(crate) fn sends_half(t: Tensor<'_>) -> bool {
+    // SAFETY: a node made by [`node`], whose params lie behind ggml's custom-op header.
+    external_params(unsafe { &*t.raw() })[P_HALF] != 0
+}
+
 /// [`set_half`]'s setting.
 fn half() -> bool {
+    #[cfg(test)]
+    if let Some(on) = HALF_HERE.get() {
+        return on;
+    }
     HALF.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// [`set_half`] for the graphs one test builds: others run beside it and compare exact values.
+    pub(crate) static HALF_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Rank `me`'s share of the sum of both ranks' `x` (F32 `[row, cols]`, each rank's part of every

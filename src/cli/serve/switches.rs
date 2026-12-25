@@ -132,8 +132,9 @@ pub(in crate::cli) struct SwitchArgs {
         value_parser = clap::value_parser!(u16).range(128..)
     )]
     tp_overlap_sums: Option<u16>,
-    /// Muse Glimmer with --tp 2 on two GPUs without peer access: the layers' partial sums cross
-    /// host memory as BF16 instead of F32, half the bytes. Changes the output slightly. Off by default.
+    /// Muse Glimmer, Qwen3.8-Flash-Next and Qwen4-35B-A3B with --tp 2 on two GPUs without peer
+    /// access: the layers' partial sums cross host memory as BF16 instead of F32, half the bytes.
+    /// Changes the output slightly (not measured on Qwen4-35B-A3B). Off by default.
     #[arg(long, help_heading = HEADING)]
     tp_sum_bf16: bool,
     /// With --hc-fp8, CUDA, compute capability 8.0+: the hyper-connection mixers of steps of

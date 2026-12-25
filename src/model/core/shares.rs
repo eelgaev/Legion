@@ -140,7 +140,7 @@ impl Model {
         })
     }
 
-    /// [`Self::tp_sum`], or with `s` the sum of this rank's share of `x`'s columns only.
+    /// [`Self::tp_sum_layer`], or with `s` the sum of this rank's share of `x`'s columns only.
     pub(crate) fn tp_sum_shares<'a>(
         &self,
         ctx: &'a Context,
@@ -149,7 +149,7 @@ impl Model {
     ) -> Tensor<'a> {
         match s {
             Some(s) => s.reduce_scatter(ctx, x),
-            None => self.tp_sum(ctx, x),
+            None => self.tp_sum_layer(ctx, x),
         }
     }
 }

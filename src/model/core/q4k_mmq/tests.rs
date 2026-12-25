@@ -119,7 +119,8 @@ fn shapes_it_takes() {
     ));
 }
 
-/// The CPU reference is close to ggml's CPU `mul_mat`.
+/// The CPU reference is close to ggml's CPU `mul_mat`. Without the input's large value: ggml's CPU
+/// quantizes 256 values with one scale, so next to it the others round to zero there.
 #[test]
 fn cpu_reference_matches_ggml_closely() {
     let (k, rows, n) = (1024usize, 256usize, 10usize);
@@ -137,7 +138,9 @@ fn cpu_reference_matches_ggml_closely() {
     ctx.alloc_graph(&graph, ComputeAllocator::new(cpu.buffer_type()))
         .expect("host memory");
     w.set_bytes(&weights(rows * k / QK, 7));
-    x.set_f32(&input(k, n, 8));
+    let mut xs = input(k, n, 8);
+    xs[k / 2 + 7] = 1.0;
+    x.set_f32(&xs);
     cpu.compute(&graph).expect("CPU graph");
     let (a, b) = (ours.to_f32(), theirs.to_f32());
     let rms = |v: &[f32]| (v.iter().map(|x| x * x).sum::<f32>() / v.len() as f32).sqrt();
