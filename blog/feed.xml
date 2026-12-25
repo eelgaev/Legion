@@ -5,8 +5,17 @@
   <link href="https://eelgaev.github.io/Legion/blog/"/>
   <link rel="self" href="https://eelgaev.github.io/Legion/blog/feed.xml"/>
   <id>https://eelgaev.github.io/Legion/blog/</id>
-  <updated>2026-12-23T20:16:00Z</updated>
+  <updated>2026-12-25T17:03:00Z</updated>
   <author><name>Legion</name></author>
+  <entry>
+    <title>Muse Glimmer 1.5 30B (UD-Q4_K_XL) on one DGX Spark: long prompts now read 50% faster, 25% ahead of llama.cpp</title>
+    <link href="https://eelgaev.github.io/Legion/blog/2026-12-25-muse-prompts-dgx-spark.html"/>
+    <id>https://eelgaev.github.io/Legion/blog/2026-12-25-muse-prompts-dgx-spark.html</id>
+    <updated>2026-12-25T17:03:00Z</updated>
+    <summary>Legion used to read long prompts slower than llama.cpp with Muse Glimmer 1.5 30B on a DGX Spark. A new Q4_K matmul for prompts turns that around: 1,346 tok/s at 8K instead of 897, with exactly the same output bits as ggml.</summary>
+    <category term="dgx-spark" label="DGX Spark"/>
+    <category term="muse" label="Muse"/>
+  </entry>
   <entry>
     <title>Legion now supports Control Vectors</title>
     <link href="https://eelgaev.github.io/Legion/blog/2026-12-23-legion-control-vectors.html"/>
