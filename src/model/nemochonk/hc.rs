@@ -22,7 +22,7 @@
 
 #[cfg(feature = "cuda")]
 use std::os::raw::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use crate::ggml::{Context, ExternalOp, Tensor, ffi, types};
 
@@ -99,8 +99,31 @@ impl Order {
 
 static ON: AtomicBool = AtomicBool::new(true);
 
-/// Whether [`check_cublas`] found the op's values to be the linked cuBLAS's bits.
-static CHECKED: AtomicBool = AtomicBool::new(false);
+/// What [`check_cublas`] found so far in this process ([`Checks`]).
+static CHECKED: Checks = Checks::new();
+
+/// The checks of every GPU of the process: ranks and replicas load beside each other. One GPU
+/// that failed keeps the op off for good, in whichever order the checks end, so no GPU runs
+/// arithmetic its own check rejected.
+struct Checks(AtomicU8);
+
+impl Checks {
+    const PASSED: u8 = 1;
+    const FAILED: u8 = 2;
+
+    const fn new() -> Self {
+        Self(AtomicU8::new(0))
+    }
+
+    fn add(&self, passed: bool) {
+        let found = if passed { Self::PASSED } else { Self::FAILED };
+        self.0.fetch_max(found, Ordering::Relaxed);
+    }
+
+    fn all_passed(&self) -> bool {
+        self.0.load(Ordering::Relaxed) == Self::PASSED
+    }
+}
 
 /// Whether graphs built from now on take the op (`legion serve --no-nc-hc`: `false`).
 pub fn set_on(on: bool) {
@@ -114,7 +137,7 @@ pub fn set_on(on: bool) {
 pub fn takes(e: i64, n: i64) -> bool {
     let most = match crate::model::dense_mv::compute_capability() {
         Some(70) => MAX_TOKENS,
-        Some(89) if CHECKED.load(Ordering::Relaxed) => MAX_TOKENS_89,
+        Some(89) if CHECKED.all_passed() => MAX_TOKENS_89,
         _ => return false,
     };
     crate::model::cluster_select::on_cuda()
@@ -126,7 +149,7 @@ pub fn takes(e: i64, n: i64) -> bool {
 /// The one-time check of the linked cuBLAS on compute capability 8.9 (another version, or another
 /// GPU's SM count, can pick another kernel): updates of 1 to [`MAX_TOKENS_89`] tokens of `e` values
 /// on each GPU of `gpus`, the streams and both reads against ggml's nodes, bit for bit. Graphs take
-/// the op only if none differs. Does nothing on other GPUs or with the op switched off.
+/// the op only if none differs on any GPU of the process ([`Checks`]). Does nothing on other GPUs or with the op switched off.
 pub fn check_cublas(gpus: &mut [crate::ggml::Backend], e: i64, eps: f32) {
     if crate::model::dense_mv::compute_capability() != Some(89)
         || !ON.load(Ordering::Relaxed)
@@ -141,6 +164,7 @@ pub fn check_cublas(gpus: &mut [crate::ggml::Backend], e: i64, eps: f32) {
             match differing(gpu, e, n, eps) {
                 Ok(0) => ran += 1,
                 Ok(d) => {
+                    CHECKED.add(false);
                     tracing::warn!(
                         "nc_hc: {d} values of a {n}-token update differ from this cuBLAS's: the \
                          hyper-connections keep ggml's nodes"
@@ -148,6 +172,7 @@ pub fn check_cublas(gpus: &mut [crate::ggml::Backend], e: i64, eps: f32) {
                     return;
                 }
                 Err(err) => {
+                    CHECKED.add(false);
                     tracing::warn!(
                         "nc_hc: the check against cuBLAS failed ({err}): the hyper-connections \
                          keep ggml's nodes"
@@ -158,7 +183,7 @@ pub fn check_cublas(gpus: &mut [crate::ggml::Backend], e: i64, eps: f32) {
         }
     }
     if ran > 0 {
-        CHECKED.store(true, Ordering::Relaxed);
+        CHECKED.add(true);
         let ms = start.elapsed().as_secs_f64() * 1e3;
         tracing::info!("nc_hc: cuBLAS's bits in {ran} updates ({ms:.0} ms): on");
     }

@@ -303,3 +303,19 @@ fn each_gpu_has_its_own_order() {
     assert_eq!(Order::of(Some(89), 6144), o(3, true));
     assert_eq!(Order::of(Some(89), 2048), o(2, false));
 }
+
+/// Ranks and replicas check their GPUs beside each other: one failure keeps the op off, before
+/// or after another GPU's success.
+#[test]
+fn one_failed_check_keeps_the_op_off() {
+    let none = Checks::new();
+    assert!(!none.all_passed());
+    none.add(true);
+    none.add(true);
+    assert!(none.all_passed());
+    for order in [[true, false], [false, true]] {
+        let checks = Checks::new();
+        order.iter().for_each(|&passed| checks.add(passed));
+        assert!(!checks.all_passed());
+    }
+}
