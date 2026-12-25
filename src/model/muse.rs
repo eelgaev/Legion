@@ -266,26 +266,34 @@ impl Model {
         let (ctx, tap, eps) = (pass.ctx, &pass.tap, self.hp.rms_eps);
         // `add(post_norm(t), res)`, and with `next` (the weight of the norm that reads that sum
         // next) its norm too where one kernel makes both: the ranks of tensor parallelism on
-        // V100s (#1437), right after their sum, with the bits of the ops. A step that steers
+        // V100s (#1437) and on compute capability 8.9, right after their sum, with the bits of the
+        // ops, and as BF16 too where the matmuls of `reader` (that norm's first reader) take it so.
+        // A step that steers
         // ([`Pass::sublayer_out`]) does so between the post norm and the add: the ops.
-        let post = |t: Tensor<'a>, il: usize, name: &str, res: Tensor<'a>, next: Option<_>| {
-            let w = self.lw(il, &format!("{name}.weight"))?;
-            if self.tp_on() && !tap.on && !pass.needs_write() && meta_ops::rank_takes(t, w, res) {
-                return Ok::<_, ModelError>(match next {
-                    Some(w2) if meta_ops::rank_takes_norm(t, w2) => {
-                        let both = (POST_NORM_EPS, eps);
-                        let (r, h) = meta_ops::norm_add_norm(ctx, t, w, res, None, w2, both);
-                        (r, Some(h))
-                    }
-                    _ => (meta_ops::norm_add(ctx, t, w, res, POST_NORM_EPS), None),
-                });
-            }
-            let t = ctx.mul(ctx.rms_norm(t, POST_NORM_EPS), w);
-            let ffn = name != "post_attention_norm";
-            tap.tap(POST_TAPS[usize::from(ffn)], il, t);
-            let sub = if ffn { "ffn" } else { "attn" };
-            Ok((pass.add_write(self, il, sub, t, res), None))
-        };
+        let post =
+            |t: Tensor<'a>, il: usize, name: &str, res: Tensor<'a>, next: Option<(_, String)>| {
+                let w = self.lw(il, &format!("{name}.weight"))?;
+                if self.tp_on() && !tap.on && !pass.needs_write() && meta_ops::rank_takes(t, w, res)
+                {
+                    return Ok::<_, ModelError>(match next {
+                        Some((w2, reader)) if meta_ops::rank_takes_norm(t, w2) => {
+                            let both = (POST_NORM_EPS, eps);
+                            let (r, h) = if self.reads_w4a16(&reader, pass.n) {
+                                meta_ops::norm_add_norm_bf16(ctx, t, w, res, w2, both)
+                            } else {
+                                meta_ops::norm_add_norm(ctx, t, w, res, None, w2, both)
+                            };
+                            (r, Some(h))
+                        }
+                        _ => (meta_ops::norm_add(ctx, t, w, res, POST_NORM_EPS), None),
+                    });
+                }
+                let t = ctx.mul(ctx.rms_norm(t, POST_NORM_EPS), w);
+                let ffn = name != "post_attention_norm";
+                tap.tap(POST_TAPS[usize::from(ffn)], il, t);
+                let sub = if ffn { "ffn" } else { "attn" };
+                Ok((pass.add_write(self, il, sub, t, res), None))
+            };
         let mut hidden = Vec::new();
         let end = layers.end;
         // This layer's input norm, where the last layer's last op made it.
@@ -300,7 +308,10 @@ impl Model {
             // (`tp_net::shard::muse`): summed before the post norm.
             let o = self.tp_sum(ctx, self.muse_attention(pass, il, h)?);
             let ffn_norm = self.lw(il, "ffn_norm.weight")?;
-            let (ffn_inp, h) = post(o, il, "post_attention_norm", x, Some(ffn_norm))?;
+            let (ffn_inp, h) = {
+                let next = Some((ffn_norm, format!("blk.{il}.ffn_gate.weight")));
+                post(o, il, "post_attention_norm", x, next)?
+            };
             tap.tap("ffn_inp", il, ffn_inp);
 
             let h = h.unwrap_or_else(|| self.norm_mul(pass, ffn_inp, ffn_norm));
@@ -309,9 +320,10 @@ impl Model {
             tap.tap("ffn_out", il, ffn);
             // What reads this layer's output: the next layer's norm, or the final one.
             let next = if il + 1 < end {
-                self.lw(il + 1, "attn_norm.weight").ok()
+                (self.lw(il + 1, "attn_norm.weight").ok())
+                    .map(|w| (w, format!("blk.{}.attn_q.weight", il + 1)))
             } else if il + 1 == self.hp.n_layer {
-                self.w("output_norm.weight").ok()
+                (self.w("output_norm.weight").ok()).map(|w| (w, "output.weight".to_string()))
             } else {
                 None
             };

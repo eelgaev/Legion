@@ -3562,6 +3562,14 @@ impl Model {
         self.linear.mul_mat(ctx, name, w, scale, input_scale, x)
     }
 
+    /// Whether a step of `n` tokens reads the input of the weight `name` as BF16 (Legion's
+    /// W4A16 kernels, [`linear::Linear::w4a16`]).
+    pub(crate) fn reads_w4a16(&self, name: &str, n: i64) -> bool {
+        let scale = linear::scale_name(name).and_then(|s| self.w(&s).ok());
+        self.w(name)
+            .is_ok_and(|w| self.linear.w4a16(name, w, scale, n))
+    }
+
     /// Whether a greedy step's head may run as two shares of the vocabulary on the two ranks
     /// of tensor parallelism ([`head_split`], `--tp-head-split`): an architecture whose split
     /// head was shown to keep the text ([`Arch::head_splits`]), with the core's head as a

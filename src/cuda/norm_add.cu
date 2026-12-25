@@ -8,6 +8,7 @@
 // reduced by warp 0), so all of them get the same scale, and each writes only its own slice of
 // the columns, every element by ggml's expression `scale * x * w + a`.
 
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
 
@@ -40,6 +41,7 @@ struct legion_norm_add_norm {
     const float * s;  // [1] or null (no scale)
     const float * w2; // [ncols]
     float * out;      // r [ncols, n_rows] contiguous, then h [ncols, n_rows] contiguous
+    void * out_bf16;  // h as BF16 [ncols, n_rows] contiguous (ggml-cuda's cast of it), or null
     int32_t ncols, n_rows, parts;
     float eps, eps2;  // of x's norm and of r's
 };
@@ -111,8 +113,8 @@ __device__ __forceinline__ float block_sum(float tmp, float * s_sum) {
 
 // Block (part, row) of norm_add_norm, ncols <= BLOCK * ITEMS: both sums of squares in ggml's
 // order (r kept in registers, thread t holding columns t, t + BLOCK, ...), then the part's
-// slice of r and h.
-template <int BLOCK, int ITEMS>
+// slice of r and h. BF16: h's cast too (a kernel of its own, so a V100's keeps its registers).
+template <int BLOCK, int ITEMS, bool BF16>
 __global__ void __launch_bounds__(BLOCK) norm_add_norm_kernel(legion_norm_add_norm p) {
     __shared__ float s_sum[32];
     __shared__ float s_sum2[32];
@@ -156,22 +158,35 @@ __global__ void __launch_bounds__(BLOCK) norm_add_norm_kernel(legion_norm_add_no
         const int col = tid + k * BLOCK;
         if (col >= lo && col < hi) {
             out[col] = r[k];
-            out2[col] = scale2 * r[k] * p.w2[col];
+            const float h = scale2 * r[k] * p.w2[col];
+            out2[col] = h;
+            if constexpr (BF16) {
+                ((__nv_bfloat16 *) p.out_bf16)[row * (int64_t) ncols + col] = __float2bfloat16(h);
+            }
         }
     }
 }
 
 }  // namespace
 
+template <bool BF16>
+static void norm_add_norm_start(const legion_norm_add_norm & p, dim3 grid, cudaStream_t st) {
+    if (p.ncols < 1024) {
+        norm_add_norm_kernel<256, 4, BF16><<<grid, 256, 0, st>>>(p);
+    } else {
+        norm_add_norm_kernel<1024, 8, BF16><<<grid, 1024, 0, st>>>(p);
+    }
+}
+
 int legion_norm_add_norm_launch(const legion_norm_add_norm * p, void * stream) {
     if (p->ncols < 1 || p->n_rows < 1 || p->n_rows > 65535 || p->parts < 1 || p->ncols > 8192) {
         return -1;
     }
     const dim3 grid((unsigned) p->parts, (unsigned) p->n_rows, 1);
-    if (p->ncols < 1024) {
-        norm_add_norm_kernel<256, 4><<<grid, 256, 0, (cudaStream_t) stream>>>(*p);
+    if (p->out_bf16) {
+        norm_add_norm_start<true>(*p, grid, (cudaStream_t) stream);
     } else {
-        norm_add_norm_kernel<1024, 8><<<grid, 1024, 0, (cudaStream_t) stream>>>(*p);
+        norm_add_norm_start<false>(*p, grid, (cudaStream_t) stream);
     }
     return (int) cudaGetLastError();
 }

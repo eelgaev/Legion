@@ -387,7 +387,13 @@ impl Linear {
     /// Whether `w @ x` for `n` tokens runs on Legion's W4A16 NVFP4 kernels
     /// ([`crate::model::nvfp4_mm`]): an NVFP4 weight on a GPU that keeps 8-bit or wider
     /// activations, a batch [`Nvfp4Mm`] gives to them and a per-tensor (or per-expert) scale.
-    fn w4a16(&self, name: &str, w: Tensor<'_>, scale: Option<Tensor<'_>>, n: i64) -> bool {
+    pub(crate) fn w4a16(
+        &self,
+        name: &str,
+        w: Tensor<'_>,
+        scale: Option<Tensor<'_>>,
+        n: i64,
+    ) -> bool {
         let batch = match self.nvfp4_mm {
             Nvfp4Mm::Auto => n > NVFP4_GGML_MAX_N,
             Nvfp4Mm::Legion => true,

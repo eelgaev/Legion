@@ -202,6 +202,66 @@ fn norm_add_norm_matches_the_chain() {
     }
 }
 
+/// `norm_add_norm_bf16`'s r, h and BF16 rows of h, and those of `norm_add_norm` and a cast.
+fn case_bf16(backend: &mut Backend, ncols: i64, n: i64) -> [Vec<u32>; 6] {
+    let eps = (1e-8f32, 1e-5f32);
+    let ctx = Context::new(48, 48);
+    let x = ctx.new_tensor(types::F32, &[ncols, n]).as_input();
+    let w = ctx.new_tensor(types::F32, &[ncols]).as_input();
+    let a = ctx.new_tensor(types::F32, &[ncols, n]).as_input();
+    let w2 = ctx.new_tensor(types::F32, &[ncols]).as_input();
+    let (r, h) = norm_add_norm_bf16(&ctx, x, w, a, w2, eps);
+    let b = ctx.shared_cast(h, types::BF16).expect("the op's BF16 rows");
+    let (cr, ch) = norm_add_norm(&ctx, x, w, a, None, w2, eps);
+    let cb = ctx.cast(ch, types::BF16);
+    let out = [
+        r,
+        h,
+        ctx.cast(b, types::F32),
+        cr,
+        ch,
+        ctx.cast(cb, types::F32),
+    ]
+    .map(|t| t.as_output());
+    let mut graph = ctx.new_graph(48);
+    for t in out {
+        graph.expand(t);
+    }
+    ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+    x.set_f32(&noise((ncols * n) as usize, 21));
+    w.set_f32(&noise(ncols as usize, 22));
+    a.set_f32(&noise((ncols * n) as usize, 23));
+    w2.set_f32(&noise(ncols as usize, 24));
+    backend.compute(&graph).unwrap();
+    out.map(|t| t.to_f32().iter().map(|v| v.to_bits()).collect())
+}
+
+#[test]
+fn norm_add_norm_bf16_is_the_op_and_its_cast() {
+    let mut backend = Backend::cpu().unwrap();
+    for (ncols, n) in CASES {
+        let [r, h, b, cr, ch, cb] = case_bf16(&mut backend, ncols, n);
+        assert!(r == cr && h == ch && b == cb, "{ncols}x{n}");
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_norm_add_norm_bf16_is_the_op_and_its_cast() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let mut gpu = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    for (ncols, n) in CASES.into_iter().chain([(6656, 6), (6656, 20)]) {
+        let [r, h, b, cr, ch, cb] = case_bf16(&mut gpu, ncols, n);
+        assert!(r == cr && h == ch && b == cb, "{ncols}x{n}");
+    }
+}
+
 /// On a GPU both outputs are ggml-cuda's kernels' bits (fused rms_norm + mul + add, the
 /// broadcast mul, fused rms_norm + mul).
 #[cfg(feature = "cuda")]
@@ -254,11 +314,13 @@ fn norm_add_norm_fits_rows_in_registers() {
 
 #[test]
 fn fused_parts_and_argmax_parts() {
-    assert_eq!(norm_add_norm_parts(1), 6);
-    assert_eq!(norm_add_norm_parts(4), 6);
-    assert_eq!(norm_add_norm_parts(8), 4);
-    assert_eq!(norm_add_norm_parts(16), 2);
-    assert_eq!(norm_add_norm_parts(63), 1);
+    assert_eq!(norm_add_norm_parts(1, false), 6);
+    assert_eq!(norm_add_norm_parts(4, false), 6);
+    assert_eq!(norm_add_norm_parts(8, false), 4);
+    assert_eq!(norm_add_norm_parts(16, false), 2);
+    assert_eq!(norm_add_norm_parts(63, false), 1);
+    assert_eq!(norm_add_norm_parts(6, true), 6);
+    assert_eq!(norm_add_norm_parts(64, true), 2);
     assert_eq!(argmax_parts(1), 64);
     assert_eq!(argmax_parts(2), 64);
     assert_eq!(argmax_parts(3), 42);
