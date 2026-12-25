@@ -1281,3 +1281,15 @@ fn fp8_all_is_the_whole_set() {
     let own = serve_args(&["--fp8-all", "--hc-fp8-mma=5"]);
     assert_eq!(own.engine.model.flag_switches().hc_fp8_mma, Some(5));
 }
+
+/// `--head-fp8` and `--hc-fp8` each work without `--dense-fp8` (#1467).
+#[test]
+fn head_and_mixer_copies_do_not_need_the_dense_ones() {
+    for (flags, copies) in [
+        (&["--head-fp8"][..], [false, false, true, false]),
+        (&["--hc-fp8"][..], [false, false, false, true]),
+        (&["--head-fp8", "--hc-fp8"][..], [false, false, true, true]),
+    ] {
+        assert_eq!(serve_args(flags).engine.model.fp8_copies(), copies);
+    }
+}

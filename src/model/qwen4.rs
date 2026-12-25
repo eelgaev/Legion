@@ -1339,8 +1339,9 @@ impl Model {
         let hc = &self.qwen4().hc;
         let w = |s: &str| self.w(&format!("{prefix}_{s}.weight"));
         let scale = 1.0 / hc.n as f32;
-        // `--hc-fp8` (#1375): steps of 1-8 tokens that read the dense copies run the whole
-        // mixer after its norm on the FP8 copies of its down and up matrices, one op.
+        // `--hc-fp8` (#1375): steps of 1-8 tokens that read the dense copies (any such step
+        // without `--dense-fp8`) run the whole mixer after its norm on the FP8 copies of its
+        // down and up matrices, one op.
         if lo.is_none()
             && let Some(down) = self.mixer_twin(&format!("{prefix}_down.weight"))
             && let Some(up) = self.mixer_twin(&format!("{prefix}_up.weight"))

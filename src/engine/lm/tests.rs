@@ -2166,6 +2166,14 @@ fn dense_fp8_runs_over_machines_not_one_machines_tp() {
     }
     let e = check_dense_fp8(&LmConfig { tp: 2, ..base() }).unwrap_err();
     assert!(e.contains("--tp"), "{e}");
+    // The head's and the mixers' copies by themselves are refused there too.
+    let e = check_dense_fp8(&LmConfig {
+        tp: 2,
+        hc_fp8: true,
+        ..LmConfig::new("model.gguf", DeviceChoice::Cuda)
+    })
+    .unwrap_err();
+    assert!(e.starts_with("--hc-fp8 does not run"), "{e}");
     // Without the flag nothing is checked.
     assert!(
         check_dense_fp8(&LmConfig {

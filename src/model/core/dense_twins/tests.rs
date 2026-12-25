@@ -33,7 +33,7 @@ fn only_small_steps_of_a_file_with_copies_read_them() {
         on: true,
         prompt: false,
         bare: false,
-        active: Cell::new(false),
+        ..DenseTwins::default()
     };
     let w = "blk.0.attn_q.weight";
     assert_eq!(on.copy_of(w), None, "outside a graph build");
@@ -70,7 +70,7 @@ fn prompt_rows_keep_bf16_at_any_length() {
         on: true,
         prompt: false,
         bare: false,
-        active: Cell::new(false),
+        ..DenseTwins::default()
     };
     let w = "blk.0.attn_q.weight";
     for (n, rows, reads) in [
@@ -95,7 +95,7 @@ fn prompt_mode_reads_the_copies_in_every_step() {
         on: true,
         prompt: false,
         bare: false,
-        active: Cell::new(false),
+        ..DenseTwins::default()
     };
     assert!(on.set_prompt(true));
     let w = "blk.0.attn_q.weight";
@@ -127,7 +127,7 @@ fn a_bare_load_reads_the_copies_everywhere() {
         on: true,
         prompt: false,
         bare: true,
-        active: Cell::new(false),
+        ..DenseTwins::default()
     };
     assert!(bare.set_prompt(true));
     let w = "blk.0.attn_q.weight";
@@ -271,7 +271,7 @@ fn the_head_reads_its_copy_in_copy_steps_only() {
         on: true,
         prompt: false,
         bare: true,
-        active: Cell::new(false),
+        ..DenseTwins::default()
     };
     assert!(!t.reads_copies(), "outside a graph build, bare or not");
     {
@@ -295,4 +295,30 @@ fn the_head_reads_its_copy_in_copy_steps_only() {
     let off = DenseTwins::default();
     let _g = off.step(1, false);
     assert!(!off.reads_copies(), "no copies in the file");
+}
+
+/// `--head-fp8` or `--hc-fp8` without `--dense-fp8`: every step reads those copies, prompt steps
+/// too, none outside a graph build; the projections and the mode the ranks compare stay as in a
+/// file without copies.
+#[test]
+fn head_and_mixer_copies_alone_are_read_in_every_step() {
+    let t = DenseTwins {
+        alone: true,
+        ..DenseTwins::default()
+    };
+    assert!(!t.reads_copies(), "outside a graph build");
+    for (n, rows) in [
+        (1, false),
+        (64, false),
+        (65, false),
+        (7, true),
+        (4096, true),
+    ] {
+        let _g = t.step(n, rows);
+        assert!(t.reads_copies(), "{n} tokens, prompt rows {rows}");
+        assert_eq!(t.copy_of("blk.0.attn_q.weight"), None);
+        assert_eq!(t.copy_of("blk.0.attn_q.scale"), None);
+    }
+    assert!(!t.reads_copies(), "after the builds");
+    assert_eq!(t.mode(), 0);
 }

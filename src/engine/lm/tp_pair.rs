@@ -160,10 +160,12 @@ pub(super) fn check(cfg: &LmConfig) -> Result<(), LoadError> {
     }
     // Its shares are the ones `--tp-rank` copies (#1183), tried on a GPU pair with
     // Qwen3.8-Flash-Next only (#1467).
-    if cfg.dense_fp8 && !flash_next_checkpoint(&cfg.model_path) {
-        return Err(err(
-            "not with --dense-fp8 (one GPU per layer, or one machine per rank with --tp-rank)",
-        ));
+    if let Some(flag) = super::fp8_copy_flag(cfg)
+        && !flash_next_checkpoint(&cfg.model_path)
+    {
+        return Err(err(format!(
+            "not with {flag} (one GPU per layer, or one machine per rank with --tp-rank)"
+        )));
     }
     // Each rank sizes its cache as one GPU does, for the paged kernels' small compute buffers:
     // gather attention's grow with the prompt (an 8K prompt at --ctx-size 40960 ran out of

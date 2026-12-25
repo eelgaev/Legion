@@ -1110,18 +1110,31 @@ fn hf_options(cfg: &LmConfig) -> crate::hf::OpenOptions {
     }
 }
 
+/// The first of `--dense-fp8`, `--head-fp8` and `--hc-fp8` in `cfg`, for an error's text.
+fn fp8_copy_flag(cfg: &LmConfig) -> Option<&'static str> {
+    [
+        (cfg.dense_fp8, "--dense-fp8"),
+        (cfg.head_fp8, "--head-fp8"),
+        (cfg.hc_fp8, "--hc-fp8"),
+    ]
+    .into_iter()
+    .find_map(|(on, flag)| on.then_some(flag))
+}
+
 /// `--dense-fp8` runs on one device per layer, or under tensor parallelism over machines
 /// (`--tp-rank`, #1183), where each rank copies its share of the weights with the whole rows'
 /// scales ([`crate::tp_net::shard::qwen4::copy_piece`]), or `--tp-per-gpu` (the same shares in
 /// one process, #1467), whose check says for which models. Not on `--tp`'s meta device: it
 /// splits weights by its own rules, which would cut the copies' rows from their per-row scales.
+/// The same for `--head-fp8` and `--hc-fp8`, given with it or by themselves.
 fn check_dense_fp8(cfg: &LmConfig) -> Result<(), String> {
-    if cfg.dense_fp8 && cfg.tp > 1 {
-        return Err(
-            "--dense-fp8 does not run under tensor parallelism over one machine's GPUs yet \
+    if let Some(flag) = fp8_copy_flag(cfg)
+        && cfg.tp > 1
+    {
+        return Err(format!(
+            "{flag} does not run under tensor parallelism over one machine's GPUs yet \
              (--tp; over machines, --tp-rank, it does)"
-                .into(),
-        );
+        ));
     }
     // `--head-fp8`: a model split over machines checks only the dense copies' mode between
     // ranks. Under tensor parallelism over machines every rank holds the head, and so its copy,
@@ -2119,13 +2132,13 @@ pub struct LmConfig {
     /// ([`crate::model::core::Model::set_dense_fp8_prompt`]); the BF16 weights they copy are
     /// then not loaded ([`crate::hf::dense_fp8::left_out`]).
     pub dense_fp8_prompt: bool,
-    /// `--head-fp8`: with `dense_fp8`, a qwen4exp checkpoint's BF16 output head gets an FP8
-    /// copy too, read by the steps that read the dense copies
+    /// `--head-fp8`: a qwen4exp checkpoint's BF16 output head gets an FP8 copy, read by the
+    /// steps that read the dense copies, or by every step without `dense_fp8`
     /// ([`crate::hf::OpenOptions::head_fp8`]).
     pub head_fp8: bool,
-    /// `--hc-fp8`: with `dense_fp8`, a qwen4exp checkpoint's BF16 hyper-connection mixer
-    /// matrices get FP8 copies too, read by the few-token mixer op in the steps that read the
-    /// dense copies ([`crate::hf::OpenOptions::hc_fp8`]).
+    /// `--hc-fp8`: a qwen4exp checkpoint's BF16 hyper-connection mixer matrices get FP8 copies,
+    /// read by the few-token mixer op in the steps that read the dense copies, or in every step
+    /// it takes without `dense_fp8` ([`crate::hf::OpenOptions::hc_fp8`]).
     pub hc_fp8: bool,
     /// `--dense-nvfp4`: with `dense_fp8`, a GLM-5.3-Flash checkpoint's copies are NVFP4
     /// ([`crate::hf::OpenOptions::dense_nvfp4`]).

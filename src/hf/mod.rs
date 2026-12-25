@@ -76,10 +76,10 @@ pub struct OpenOptions {
     /// copies made at load, for decode-sized steps ([`dense_fp8`]). Other architectures ignore
     /// it.
     pub dense_fp8: bool,
-    /// `--head-fp8` (with `dense_fp8`): a `qwen4_exp` checkpoint's BF16 output head gets an FP8
+    /// `--head-fp8` (with `dense_fp8` or without): a `qwen4_exp` checkpoint's BF16 output head gets an FP8
     /// copy too ([`dense_fp8::HEAD`]). Other architectures ignore it.
     pub head_fp8: bool,
-    /// `--hc-fp8` (with `dense_fp8`): a `qwen4_exp` checkpoint's BF16 hyper-connection mixer
+    /// `--hc-fp8` (with `dense_fp8` or without): a `qwen4_exp` checkpoint's BF16 hyper-connection mixer
     /// matrices (down and up) get FP8 copies too ([`dense_fp8::takes_mixer`]). Other
     /// architectures ignore it.
     pub hc_fp8: bool,
@@ -125,8 +125,8 @@ pub(crate) fn open(dir: &Path, opts: &OpenOptions) -> Result<GgufFile, GgufError
             model_type.as_str(),
             QWEN4_TYPES!() | "glm5_next" | "glm5_next_text"
         );
-    b.head_fp8 = b.dense_fp8_on && opts.head_fp8 && matches!(model_type.as_str(), QWEN4_TYPES!());
-    b.hc_fp8 = b.dense_fp8_on && opts.hc_fp8 && matches!(model_type.as_str(), QWEN4_TYPES!());
+    b.head_fp8 = opts.head_fp8 && matches!(model_type.as_str(), QWEN4_TYPES!());
+    b.hc_fp8 = opts.hc_fp8 && matches!(model_type.as_str(), QWEN4_TYPES!());
     b.dense_nvfp4 = b.dense_fp8_on
         && opts.dense_nvfp4
         && matches!(model_type.as_str(), "glm5_next" | "glm5_next_text");

@@ -315,6 +315,12 @@ fn tp_hello_checks_the_ranks_agree_on_dense_fp8() {
     );
     let e = check_tp_dense(1, 5).unwrap_err();
     assert!(e.contains("this rank with --dense-fp8 --hc-fp8:"), "{e}");
+    // The head's and the mixers' copies without the projections'.
+    let e = check_tp_dense(0, 12).unwrap_err();
+    assert!(
+        e.starts_with("rank 0 runs without --dense-fp8, this rank with --hc-fp8 --head-fp8:"),
+        "{e}"
+    );
 }
 
 /// A rank takes rank 0's whole-image steps (#1217) only when its rings hold them: rings sized

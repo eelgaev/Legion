@@ -16,7 +16,8 @@
 //! weight bytes in two launches. Activations stay F32 (the weights decoded to F32 exactly, F32
 //! sums): the only rounding added is the copies' (as `--dense-fp8`'s projections). Opt-in,
 //! output-moving: only the steps of graphs that read the dense copies take it (decode and
-//! verify; with `--dense-fp8-prompt` prompt steps of up to [`MAX_TOKENS`] tokens too). The CPU
+//! verify; with `--dense-fp8-prompt` prompt steps of up to [`MAX_TOKENS`] tokens too), or
+//! without `--dense-fp8` every step of up to [`MAX_TOKENS`] tokens. The CPU
 //! implementation is the reference (plain F32 sums).
 //!
 //! `--hc-fp8-mma` (#1467, [`set_mma`]): steps from a given size to [`MMA_TOKENS`] tokens

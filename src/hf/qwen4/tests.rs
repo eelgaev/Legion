@@ -353,3 +353,43 @@ fn fused_head_experts_of_the_wrong_shape_are_refused() {
     let err = fused_experts(&mut b, &s, &d, N as u64, E as u64, FF as u64).unwrap_err();
     assert!(err.contains("gate_up_proj"), "{err}");
 }
+
+/// `--head-fp8` and `--hc-fp8` without `--dense-fp8` (#1467): the file gets the head's and the
+/// mixers' copies, lists no dense ones, and its model reads them in every step; without the
+/// flags it has none.
+#[test]
+fn head_and_mixer_copies_do_not_need_the_dense_ones() {
+    use crate::hf::dense_fp8;
+    use crate::model::core::dense_twins::DenseTwins;
+    let dir = tempfile::tempdir().unwrap();
+    let names = [
+        (dense_fp8::HEAD, "head"),
+        (dense_fp8::LAST_MIXER, "up"),
+        ("blk.0.attn_q.weight", "q"),
+    ];
+    let tensors: Vec<_> = names
+        .iter()
+        .map(|(_, src)| (src.to_string(), "F32", vec![2, 64], [0u8; 512].to_vec()))
+        .collect();
+    write_file(&dir.path().join("model.safetensors"), &tensors);
+    let file = |head: bool, mixers: bool| {
+        let mut b = Builder::new(Arc::new(Checkpoint::open(dir.path()).unwrap()));
+        (b.head_fp8, b.hc_fp8) = (head, mixers);
+        b.dense_fp8_layers = Some((1, 0));
+        for (name, src) in names {
+            b.dense_fp8(name, src, None, None, None).unwrap();
+        }
+        b.finish(dir.path().to_path_buf()).unwrap()
+    };
+    for (head, mixers) in [(true, false), (false, true), (true, true), (false, false)] {
+        let g = file(head, mixers);
+        let has = |name: &str| g.tensor(&dense_fp8::copy_names(name).0).is_some();
+        assert_eq!(has(dense_fp8::HEAD), head);
+        assert_eq!(has(dense_fp8::LAST_MIXER), mixers);
+        assert!(!has("blk.0.attn_q.weight"));
+        assert!(dense_fp8::listed(&g).is_empty());
+        let twins = DenseTwins::from_gguf(&g, |_| true);
+        let _step = twins.step(4096, true);
+        assert_eq!(twins.reads_copies(), head || mixers);
+    }
+}

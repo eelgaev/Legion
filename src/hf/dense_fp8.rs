@@ -131,6 +131,10 @@ pub const PROJECTIONS: &[&str] = &[
 /// ~0.95 GiB of the ~4.8 GiB a decode step reads with the BF16 dense weights.
 pub const HEAD: &str = "output.weight";
 
+/// The final mixer's up matrix, which every checkpoint with `--hc-fp8` copies ([`takes_mixer`])
+/// has a copy of.
+pub const LAST_MIXER: &str = "output_hc_up.weight";
+
 /// `--hc-fp8` (#1375): the hyper-connection mixers' low-rank down and up matrices on
 /// `qwen4_exp` checkpoints, copied as a projection is (one scale per row): every layer's
 /// attention and FFN mixer (the model's own layers, [`takes_trunk`]'s) and the final mixer
@@ -318,8 +322,9 @@ fn with_rows<R>(
 }
 
 impl Builder {
-    /// With `--dense-fp8`, the FP8 copy of `name` (from `src`, ggml `shape` or the source's,
-    /// `rows` and `bytes` as the weight takes them) when [`takes`] picks it and its source is
+    /// The FP8 copy of `name` (from `src`, ggml `shape` or the source's, `rows` and `bytes` as
+    /// the weight takes them) when `--dense-fp8` ([`takes`]), `--head-fp8` ([`HEAD`]) or
+    /// `--hc-fp8` ([`takes_mixer`]), each by itself, picks it and its source is
     /// a 2-D float tensor with rows of a multiple of 64: its recipes, its tensors pushed by
     /// [`Self::finish`]. The weight itself loads as usual.
     pub(super) fn dense_fp8(
@@ -338,7 +343,7 @@ impl Builder {
             && self
                 .dense_fp8_layers
                 .is_some_and(|(trunk, _)| takes_mixer(name, trunk));
-        if !self.dense_fp8_on || !(head || mixer || takes(name)) {
+        if !(head || mixer || self.dense_fp8_on && takes(name)) {
             return Ok(());
         }
         // The model's own layers only: an MTP layer keeps BF16 ([`takes_trunk`]).

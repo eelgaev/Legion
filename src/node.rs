@@ -1497,13 +1497,16 @@ pub fn check_tp_dense(dense: u32, mine: u32) -> Result<(), String> {
     }
     let runs = |m: u32| {
         let dense = match m & 3 {
-            0 => "without --dense-fp8",
-            1 => "with --dense-fp8",
-            _ => "with --dense-fp8 --dense-fp8-prompt",
+            0 => "",
+            1 => " --dense-fp8",
+            _ => " --dense-fp8 --dense-fp8-prompt",
         };
         let mixers = if m & 4 != 0 { " --hc-fp8" } else { "" };
         let head = if m & 8 != 0 { " --head-fp8" } else { "" };
-        format!("{dense}{mixers}{head}")
+        match m {
+            0 => "without --dense-fp8".to_string(),
+            _ => format!("with{dense}{mixers}{head}"),
+        }
     };
     Err(format!(
         "rank 0 runs {}, this rank {}: give every rank the same --dense-fp8, \

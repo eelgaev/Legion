@@ -2516,7 +2516,11 @@ impl Model {
             let (codes, _) = crate::hf::dense_fp8::copy_names(name);
             self.weights.get(&codes).is_some()
         };
-        let mixers = if has("output_hc_up.weight") { 4 } else { 0 };
+        let mixers = if has(crate::hf::dense_fp8::LAST_MIXER) {
+            4
+        } else {
+            0
+        };
         let head = if has(crate::hf::dense_fp8::HEAD) {
             8
         } else {
@@ -2527,8 +2531,8 @@ impl Model {
 
     /// `--head-fp8` (#1375): the output head's FP8 copy (I8 codes `[k, n_vocab]`, F32 row
     /// scales `[n_vocab]`, [`crate::hf::dense_fp8::HEAD`]) while the graph being built reads
-    /// the dense projections' copies ([`dense_twins::DenseTwins::reads_copies`]) and the file
-    /// has one; `None` otherwise: the BF16 head.
+    /// the copies ([`dense_twins::DenseTwins::reads_copies`]: the dense projections' steps, or
+    /// every step without copies of those) and the file has one; `None` otherwise: the BF16 head.
     pub(crate) fn head_twin(&self) -> Option<(Tensor<'_>, Tensor<'_>)> {
         if !self.dense_twins.reads_copies() {
             return None;
@@ -2543,7 +2547,7 @@ impl Model {
 
     /// `--hc-fp8` (#1375): the FP8 copy of the hyper-connection mixer matrix `name` (I8 codes
     /// `[k, m]`, F32 row scales `[m]`, [`crate::hf::dense_fp8::takes_mixer`]) while the graph
-    /// being built reads the dense projections' copies, as [`Self::head_twin`]; `None` otherwise
+    /// being built reads the copies, as [`Self::head_twin`]; `None` otherwise
     /// or where the file has none: the BF16 matrix.
     pub(crate) fn mixer_twin(&self, name: &str) -> Option<(Tensor<'_>, Tensor<'_>)> {
         if !self.dense_twins.reads_copies() {

@@ -314,26 +314,28 @@ pub(super) struct ModelArgs {
     /// --dense-fp8 alone. With --tp-rank, give every rank both flags.
     #[arg(long, requires = "dense_fp8")]
     pub dense_fp8_prompt: bool,
-    /// With --dense-fp8, Qwen3.8-Flash-Next and Qwen4-35B-A3B safetensors checkpoints only: an
-    /// FP8 E4M3 copy of the BF16 output head too (one scale per vocabulary row, made at load),
-    /// which the steps that read the dense copies multiply instead of the BF16 head (decode
-    /// and verify steps; with --dense-fp8-prompt, the prompt steps' last rows too). Half the
+    /// Qwen3.8-Flash-Next and Qwen4-35B-A3B safetensors checkpoints only: an FP8 E4M3 copy of
+    /// the BF16 output head (one scale per vocabulary row, made at load), which steps multiply
+    /// instead of the BF16 head: every step, or with --dense-fp8 the steps that read the dense
+    /// copies (decode and verify; with --dense-fp8-prompt, the prompt steps' last rows too).
+    /// With --dense-fp8 or without it. Half the
     /// head's bytes per step (Qwen4-35B-A3B: ~0.5 of its ~0.95 GiB). The BF16 head stays
     /// loaded for everything else that reads it (MTP and DFlash drafting, the 4-bit draft
     /// head), so the copy takes ~0.5 GiB more memory. Faster decode; moves the decoded text.
     /// With --tp-rank every rank must pass it, and with --tp-head-split each reads its half of
     /// the copy. Not with a model split over machines. Other models ignore it.
-    #[arg(long, requires = "dense_fp8", conflicts_with = "dense_nvfp4")]
+    #[arg(long, conflicts_with = "dense_nvfp4")]
     pub head_fp8: bool,
-    /// With --dense-fp8, Qwen3.8-Flash-Next and Qwen4-35B-A3B safetensors checkpoints only: FP8
-    /// E4M3 copies of the hyper-connection mixers' BF16 down and up matrices too (one scale per
-    /// row, made at load), which steps of 1 to 8 tokens that read the dense copies (decode,
-    /// verify, a few users) multiply in a few-token mixer op instead of the BF16 matrices. Half
+    /// Qwen3.8-Flash-Next and Qwen4-35B-A3B safetensors checkpoints only: FP8 E4M3 copies of the
+    /// hyper-connection mixers' BF16 down and up matrices (one scale per row, made at load),
+    /// which steps of 1 to 8 tokens (decode, verify, a few users; --hc-fp8-mma takes larger
+    /// ones) multiply in a few-token mixer op instead of the BF16 matrices. With --dense-fp8 or
+    /// without it; with it, only the steps that read the dense copies. Half
     /// the mixers' bytes per step (Qwen4-35B-A3B: ~0.32 of ~0.64 GiB). The BF16 matrices stay
     /// loaded for the prompt steps, so the copies take ~0.32 GiB more memory. Faster decode;
     /// moves the decoded text. With --tp-rank every rank must pass it. Not with a model split
     /// over machines. Other models ignore it.
-    #[arg(long, requires = "dense_fp8", conflicts_with = "dense_nvfp4")]
+    #[arg(long, conflicts_with = "dense_nvfp4")]
     pub hc_fp8: bool,
     /// Qwen3.8-Flash-Next and Qwen4-35B-A3B safetensors checkpoints, CUDA: every 16-bit weight that has
     /// an FP8 copy is read from it, on the kernels made for small steps. The same as --dense-fp8
