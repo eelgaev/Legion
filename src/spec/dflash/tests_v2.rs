@@ -400,6 +400,27 @@ fn held_take_ins_match(fx: &Fixture, path: &std::path::Path) {
     }
 }
 
+/// `--spec-draft-short-block` from a batch size on (#1460): smaller passes run the whole block.
+#[test]
+fn passes_run_short_blocks_from_a_batch_size_on() {
+    let fx = Fixture::new();
+    let path = fx.gguf("d.gguf", &v2_draft());
+    let load = |from| {
+        let opts = DflashOptions {
+            short_block_from: from,
+            ..DflashOptions::default()
+        };
+        fx.load(&path, opts)
+    };
+    let (d, whole) = (load(Some(3)), load(None));
+    let block = whole.block_rows(3, 2);
+    assert!(block > 3);
+    assert_eq!(d.block_rows(2, 2), block);
+    assert!(d.block_rows(3, 2) < block);
+    assert_eq!(d.block_rows(3, block), block);
+    assert_eq!(load(Some(usize::MAX)).block_rows(16, 2), block);
+}
+
 #[test]
 fn batched_attention_drafts_what_sequences_draft_alone() {
     // `--spec-draft-batched-attn`: one flash attention per layer over the pool's slots, whose

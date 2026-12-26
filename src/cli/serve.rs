@@ -2303,7 +2303,8 @@ impl EngineArgs {
             draft_batched_attn: self.draft_settings.spec_draft_batched_attn,
             draft_hold_take_ins: self.draft_settings.spec_draft_hold_take_ins,
             draft_one_pass: self.draft_settings.spec_draft_one_pass,
-            draft_short_block: self.draft_settings.spec_draft_short_block == Some(true),
+            draft_short_block_from: (self.draft_settings.spec_draft_short_block)
+                .map(|on| if on { 1 } else { usize::MAX }),
             draft_shared_prior: self.draft_settings.spec_draft_shared_prior,
             // --deterministic (#1261): every draft of the fixed depth, so the verify steps'
             // contents do not follow the draft head's probabilities.

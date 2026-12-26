@@ -54,6 +54,30 @@ fn gate_cost_model_takes_on_and_off() {
     assert_eq!(parse("maybe"), None);
 }
 
+/// `--spec-draft-short-block`: every batch, none, or the engine's default (#1460).
+#[test]
+fn short_block_flag_wins_over_the_default() {
+    let parse = |extra: &[&str]| {
+        let Command::Serve(args) = crate::cli::try_parse(
+            ["legion", "serve", "--spec", "dflash", "--spec-draft", "d"]
+                .into_iter()
+                .chain(extra.iter().copied()),
+        )
+        .unwrap()
+        .command
+        else {
+            unreachable!()
+        };
+        args.engine.spec().unwrap().draft_short_block_from
+    };
+    assert_eq!(parse(&[]), None);
+    assert_eq!(parse(&["--spec-draft-short-block", "on"]), Some(1));
+    assert_eq!(
+        parse(&["--spec-draft-short-block", "off"]),
+        Some(usize::MAX)
+    );
+}
+
 #[test]
 fn row_cost_defaults_on_and_turns_off() {
     let parse = |extra: &[&str]| {

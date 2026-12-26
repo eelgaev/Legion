@@ -301,12 +301,38 @@ fn a_block_drafter_pays_one_pass_at_every_depth() {
     assert!(settle(&mut per_pass).unwrap() < 7);
 }
 
+/// Short passes from a batch size on (#1460): smaller batches keep one price for every depth, the
+/// larger ones are priced by depth, and before their first pass by the smaller ones' passes.
+#[test]
+fn short_blocks_from_a_batch_size_price_only_those_batches_by_depth() {
+    let mut m = DepthModel::block().pass_by_depth(Some(3));
+    for k in [1, 5] {
+        m.record_block_pass(2, 2, k, 8.0);
+    }
+    assert_eq!(m.pass_ms_at(2, 1), Some(8.0));
+    assert_eq!(m.pass_ms_at(2, 5), Some(8.0));
+    assert_eq!(m.pass_ms_at(3, 1), Some(8.0));
+    m.record_block_pass(3, 3, 1, 4.0);
+    m.record_block_pass(3, 3, 5, 12.0);
+    assert_eq!(m.pass_ms_at(3, 1), Some(4.0));
+    assert_eq!(m.pass_ms_at(3, 3), Some(8.0));
+    assert_eq!(m.pass_ms_at(3, 5), Some(12.0));
+    assert_eq!(
+        m.pass_ms_at(2, 1),
+        Some(8.0),
+        "the smaller batch keeps its price"
+    );
+    // Three sequences of which two ask: a whole block, not one of the short passes.
+    m.record_block_pass(3, 2, 5, 90.0);
+    assert_eq!(m.pass_ms_at(3, 5), Some(12.0));
+}
+
 /// `--spec-draft-short-block`: a pass costs what its depth's passes took, so a deeper one is not
 /// as cheap as the first. Without it one price holds for every depth, whatever depths ran.
 #[test]
 fn a_short_blocks_pass_is_priced_by_its_depth() {
     let model = |on: bool| {
-        let mut m = past_first(DepthModel::block().pass_by_depth(on));
+        let mut m = past_first(DepthModel::block().pass_by_depth(on.then_some(1)));
         for r in 1..=8 {
             steady(&mut m, r, 20.0);
         }
@@ -317,7 +343,7 @@ fn a_short_blocks_pass_is_priced_by_its_depth() {
     let t = short.throughput(&geo(0.5, 7), 3).unwrap();
     assert!((t - geometric_gain(0.5, 3) as f64 / 22.0).abs() < 1e-9);
     for k in [1, 5] {
-        short.record_block_pass(1, k, 4.0 * k as f64);
+        short.record_block_pass(1, 1, k, 4.0 * k as f64);
     }
     let cost = |m: &DepthModel, k: usize| {
         geometric_gain(0.5, k) as f64 / m.throughput(&geo(0.5, 7), k).unwrap()
@@ -332,7 +358,7 @@ fn a_short_blocks_pass_is_priced_by_its_depth() {
     // The same timings without the flag: the prices and depths of plain passes.
     let (mut off, mut plain) = (model(false), model(false));
     for k in [1, 5, 2, 7] {
-        off.record_block_pass(1, k, 4.0 * k as f64);
+        off.record_block_pass(1, 1, k, 4.0 * k as f64);
         plain.record_passes(1, 1, 4.0 * k as f64);
     }
     for k in 0..=7 {
@@ -344,8 +370,8 @@ fn a_short_blocks_pass_is_priced_by_its_depth() {
     let mut flat = model(false);
     for k in 1..=7 {
         for _ in 0..2 {
-            short.record_block_pass(1, k, 4.0 * k as f64);
-            flat.record_block_pass(1, k, 4.0);
+            short.record_block_pass(1, 1, k, 4.0 * k as f64);
+            flat.record_block_pass(1, 1, k, 4.0);
         }
     }
     let settle = |m: &mut DepthModel| (0..12).map(|_| m.choose(&geo(0.5, 7), 7)).last().unwrap();

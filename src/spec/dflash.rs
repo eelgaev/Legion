@@ -179,9 +179,10 @@ pub struct DflashOptions {
     /// take-in and a pass each. The engine sets it for a Muse Glimmer target without a fixed
     /// depth.
     pub one_pass: bool,
-    /// DFlash 2: a pass runs the block's rows up to the round's deepest draft only
-    /// ([`DflashDrafter::block_rows`], `--spec-draft-short-block`).
-    pub short_block: bool,
+    /// DFlash 2: a pass over this many drafting sequences or more runs the block's rows up to the
+    /// round's deepest draft only ([`DflashDrafter::block_rows`], `--spec-draft-short-block`);
+    /// `None`: every pass runs the whole block.
+    pub short_block_from: Option<usize>,
     /// Tensor parallelism over machines: this rank's share of the drafter's FFN
     /// (`--tp-draft-split`); `None`: all of it.
     pub tp: Option<TpShare>,
@@ -246,7 +247,7 @@ impl Default for DflashOptions {
             batched_attn: false,
             hold_take_ins: false,
             one_pass: false,
-            short_block: false,
+            short_block_from: None,
             tp: None,
             reserve_caches: false,
             embd_host: false,
@@ -745,10 +746,11 @@ impl DflashDrafter {
         self.model.cfg.block_size - self.model.first_row
     }
 
-    /// The rows of each block of a DFlash 2 pass whose deepest sequence asks for `max` drafts.
-    fn block_rows(&self, max: usize) -> usize {
+    /// The rows of each block of a DFlash 2 pass over `seqs` drafting sequences, the deepest of
+    /// which asks for `max` drafts.
+    fn block_rows(&self, seqs: usize, max: usize) -> usize {
         let block = self.model.cfg.block_size;
-        if self.opts.short_block {
+        if self.opts.short_block_from.is_some_and(|n| seqs >= n) {
             (max + self.model.first_row).min(block)
         } else {
             block
@@ -1389,7 +1391,8 @@ impl DflashDrafter {
                 conv: conv_of(i),
             })
             .collect();
-        let n = self.block_rows(asking.iter().map(|&i| batch[i].max).max().unwrap_or(0));
+        let deepest = asking.iter().map(|&i| batch[i].max).max().unwrap_or(0);
+        let n = self.block_rows(asking.len(), deepest);
         let rows = self.model.draft_many(
             &mut self.backend,
             &mut self.draft_alloc,
@@ -1463,7 +1466,7 @@ impl DflashDrafter {
         // non-causal attention see every position), and keeps the first `max` drafts, unless
         // `--spec-draft-short-block` runs only those.
         let n = if v2 {
-            self.block_rows(r.max)
+            self.block_rows(1, r.max)
         } else {
             (r.max + first).min(self.model.cfg.block_size)
         };
@@ -1595,12 +1598,15 @@ impl DflashDrafter {
         let deepest = (batch.iter().filter(|r| !r.tokens.is_empty()))
             .map(|r| r.max)
             .max();
+        let asking = (batch.iter())
+            .filter(|r| r.max > 0 && !r.tokens.is_empty())
+            .count();
         let shape = RoundShape {
             v2,
             n_layer: c.n_layer,
             n_embd: c.n_embd,
             block: if v2 {
-                self.block_rows(deepest.unwrap_or(0))
+                self.block_rows(asking, deepest.unwrap_or(0))
             } else {
                 c.block_size
             },

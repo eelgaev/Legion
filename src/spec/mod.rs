@@ -514,8 +514,10 @@ pub struct SpecConfig {
     /// take-in graph (`--spec-draft-one-pass`, #1377); `None`: the engine's default (on for
     /// Muse Glimmer targets without a fixed depth).
     pub draft_one_pass: Option<bool>,
-    /// DFlash 2: draft passes of only the positions asked for (`--spec-draft-short-block`).
-    pub draft_short_block: bool,
+    /// DFlash 2: draft passes over this many sequences or more run only the positions asked for
+    /// (`--spec-draft-short-block`: `on` 1, `off` `usize::MAX`); `None`: the engine's default
+    /// (`lm::default_short_block_from`), else never.
+    pub draft_short_block_from: Option<usize>,
     /// A block drafter's new sequences start their depth estimates from the drafter's recent
     /// chains, not the fixed prior (`--spec-draft-shared-prior`, #1373); `None`: the engine's
     /// default (on for qwen4exp targets only).
@@ -564,7 +566,7 @@ impl std::fmt::Debug for SpecConfig {
             .field("draft_batched_attn", &self.draft_batched_attn)
             .field("draft_hold_take_ins", &self.draft_hold_take_ins)
             .field("draft_one_pass", &self.draft_one_pass)
-            .field("draft_short_block", &self.draft_short_block)
+            .field("draft_short_block_from", &self.draft_short_block_from)
             .field("draft_shared_prior", &self.draft_shared_prior)
             .field("mtp_ngram", &self.mtp_ngram)
             .field("mtp_ngram_k", &self.mtp_ngram_k)
