@@ -8133,19 +8133,31 @@ impl LmEngine {
                 // kept beside the prompt step's. With paged attention a batch's buffers grow
                 // with the context its sequences read together (sparse attention lists every
                 // sequence's pools), which the KV pool bounds: a full batch whose sequences share
-                // the pool. Gather attention pads every sequence to the longest: a full batch
-                // at the end of the context.
+                // the pool, or one long sequence beside short ones (`fit::beside`, #1381),
+                // whichever takes more. Gather attention pads every sequence to the longest: a
+                // full batch at the end of the context.
                 let past = if exec.steps_paged() {
                     let shared = (n_blocks * KV_BLOCK / max_seqs.max(1)).min(cfg.ctx_size);
                     shared.saturating_sub(spec_k + 1)
                 } else {
                     cfg.ctx_size.saturating_sub(spec_k + 1)
                 };
-                let decode = exec
-                    .measure_step(max_seqs, 1, past, false)
-                    .map_err(err(format!("a {max_seqs}-sequence decode step")))?;
+                let paged = exec.steps_paged();
+                let mut batch = |n_tok: usize, verify: bool| {
+                    let mut most = exec.measure_step(max_seqs, n_tok, past, verify)?;
+                    let pool = n_blocks * KV_BLOCK;
+                    let beside = fit::beside(max_seqs, n_tok, pool, cfg.ctx_size, verify);
+                    if let Some(parts) = beside.filter(|_| paged) {
+                        for (m, b) in most.iter_mut().zip(exec.measure_groups(&parts)?) {
+                            *m = b.max(*m);
+                        }
+                    }
+                    Ok(most)
+                };
+                let decode =
+                    batch(1, false).map_err(err(format!("a {max_seqs}-sequence decode step")))?;
                 let verify = if spec_k > 0 {
-                    exec.measure_step(max_seqs, spec_k + 1, past, true)
+                    batch(spec_k + 1, true)
                         .map_err(err(format!("a {max_seqs}-sequence verify step")))?
                 } else {
                     vec![0; prompt.len()]
