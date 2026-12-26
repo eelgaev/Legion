@@ -120,3 +120,40 @@ fn a_stopped_pair_ends_the_process() {
     // A failed test ends with 101.
     assert_eq!(out.status.code(), Some(1), "{said}\n{err}");
 }
+
+/// Run by [`a_second_signal_kills_the_process`] only: it ends its process.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "run by another test (it ends the process)"]
+async fn signalled_child() {
+    use nix::sys::signal::{Signal, raise};
+    let mut stop = crate::server::StopSignals::install().unwrap();
+    let first = tokio::spawn(async move { stop.recv().await });
+    raise(Signal::SIGTERM).unwrap();
+    first.await.unwrap();
+    // `timeout` sends its signal twice: that is one stop, not two.
+    raise(Signal::SIGTERM).unwrap();
+    println!("one stop");
+    tokio::time::sleep(2 * crate::server::SIGNAL_AGAIN).await;
+    raise(Signal::SIGTERM).unwrap();
+    println!("still here");
+}
+
+#[test]
+fn a_second_signal_kills_the_process() {
+    use std::os::unix::process::ExitStatusExt;
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "server::stop::tests::signalled_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        said.contains("one stop") && !said.contains("still here"),
+        "{said}"
+    );
+    assert_eq!(out.status.signal(), Some(libc::SIGTERM), "{said}");
+}
