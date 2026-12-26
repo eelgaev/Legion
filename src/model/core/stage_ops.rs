@@ -138,6 +138,9 @@ pub(crate) const PURE: &[&str] = &[
     // or without the SwiGLU), kernels picked by the shapes.
     "q8_group",
     "q8_quantize",
+    // The graph compiler's kernels (#1446): one each, named by the node, its arguments the
+    // node's memory.
+    "graph_fuse",
     // One-column Q8_0 projections of 6,144 values on a V100 (#814): q8_head's kernel (the one
     // q8_group's row matvecs launch), its variant fixed at startup.
     "q8_head_out",

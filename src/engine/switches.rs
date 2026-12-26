@@ -306,6 +306,16 @@ pub struct Switches {
     pub tp_moe_ep_skip: Option<bool>,
     /// Paged attention of 2-16-token groups split over the key blocks
     /// ([`crate::model::core::paged::set_verify_split`]).
+    /// The graph compiler ([`crate::model::core::graph_fuse`]).
+    pub graph_fuse: Option<bool>,
+    /// Where it keeps compiled kernels ([`crate::ptx_cache`]; `None`: the default place).
+    pub graph_fuse_cache: Option<std::path::PathBuf>,
+    /// Also on a GPU its tests have not passed on.
+    pub graph_fuse_unchecked: Option<bool>,
+    /// Groups it leaves to ggml, by the names its log gives them.
+    pub graph_fuse_skip: Vec<String>,
+    /// Runs of every kind of step compared with the plain graph.
+    pub graph_fuse_check: Option<usize>,
     pub paged_verify_split: Option<bool>,
     /// Paged attention of 2-16-token groups split over the keys at fixed places, every this
     /// many keys ([`crate::model::core::paged::set_verify_split_keys`]).
@@ -1006,6 +1016,14 @@ impl Switches {
             self.moe_pad_skip_layout_only,
             crate::model::core::pad_rows::set_skip_layout_only,
         );
+        if self.graph_fuse == Some(true) {
+            let dir = self.graph_fuse_cache.clone();
+            core::graph_fuse::set_check(self.graph_fuse_check.unwrap_or(0));
+            core::graph_fuse::set_skip(self.graph_fuse_skip.clone());
+            crate::ptx_cache::set_dir(dir.or_else(crate::ptx_cache::default_dir));
+        }
+        set(self.graph_fuse, core::graph_fuse::set_enabled);
+        set(self.graph_fuse_unchecked, core::graph_fuse::set_unchecked);
         set(
             self.paged_verify_split,
             crate::model::core::paged::set_verify_split,
@@ -1022,7 +1040,7 @@ impl Switches {
         set(self.node_fuse, core::set_node_fuse);
         crate::ggml::post_alloc::set_order(crate::tp_net::seq_par::order_pass);
         crate::ggml::post_alloc::set_rewrite(core::node_fuse::rewrite);
-        crate::ggml::post_alloc::set_relayout(core::node_fuse::fold::RELAYOUT);
+        crate::ggml::post_alloc::set_relayout(core::graph_fuse::RELAYOUT);
         crate::ggml::post_alloc::set_note(crate::tp_net::note_graph);
         if let Some(p) = self.moe_pair_out {
             PairOut::set_default(p);

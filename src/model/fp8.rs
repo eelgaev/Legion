@@ -53,6 +53,19 @@ pub(crate) fn mm_node<'a>(ctx: &'a Context, t: Tensor<'a>) -> Option<Tensor<'a>>
     is_mm(s).then(|| ctx.wrap(s))
 }
 
+/// Whether `t` is a [`mul_mat`] node (sources: weight, activations and, if it has one, scale).
+pub(crate) fn is_mul_mat(t: *mut ffi::ggml_tensor) -> bool {
+    // SAFETY: callers pass valid tensors.
+    unsafe { crate::ggml::op_of(t) }.is_some_and(|op| std::ptr::eq(op, &FP8_MM))
+}
+
+/// Whether the [`mul_mat`] node `t` is launched on the side stream ([`P_SIDE`]).
+pub(crate) fn runs_on_side(t: *mut ffi::ggml_tensor) -> bool {
+    // SAFETY: a valid node of ours.
+    let params = unsafe { crate::ggml::external_params(&*t) };
+    params[P_SIDE] != 0
+}
+
 /// Whether graphs built from now on run W8A16 matmuls of 5-9 tokens on the GEMV
 /// ([`set_small_batch_gemv`]).
 static SMALL_BATCH_GEMV: AtomicBool = AtomicBool::new(false);

@@ -1272,6 +1272,11 @@ impl ModelArgs {
     pub(super) fn served_switches(&self) -> Switches {
         let mut s = self.flag_switches();
         s.stage_graphs = self.stage_graphs().then_some(true);
+        // Whole or not at all: a rank's graph is a part of the step with exchanges in it.
+        if s.graph_fuse == Some(true) && (self.tp > 1 || self.tp_rank.is_some()) {
+            tracing::warn!("graph fuse: nothing fused, the plain graph runs: --tp splits the step");
+            s.graph_fuse = None;
+        }
         s
     }
 
@@ -3007,6 +3012,9 @@ pub async fn run(
         warmup::shapes(engine.as_ref(), &sizes).await;
         if let Some(w) = engine.verify_warmup() {
             warmup::verify(engine.as_ref(), &w).await;
+        }
+        if e.model.switches.graph_fuse_check.is_some() {
+            warmup::graph_fuse_check(engine.as_ref(), e.max_seqs).await?;
         }
     }
     let warmed = if e.warmup_prompt > 0 {

@@ -1158,6 +1158,31 @@ unsafe fn run_graph(
     late: Option<LateInput<'_>>,
     kept: Option<super::stage_graph::kept_words::KeptRun<'_>>,
 ) -> Result<(), GgmlError> {
+    // SAFETY: the caller's; the checked runs wait for their end, and for what ran before them.
+    let checked = unsafe {
+        super::twin::run(g, raw, late.is_some(), || {
+            ffi::ggml_backend_synchronize(raw);
+            run_graph_now(raw, g, true, None, None)
+        })
+    };
+    match checked {
+        Some(done) => done,
+        // SAFETY: the caller's.
+        None => unsafe { run_graph_now(raw, g, sync, late, kept) },
+    }
+}
+
+/// [`run_graph`], unchecked by [`super::twin`].
+///
+/// # Safety
+/// As for [`run_graph`].
+unsafe fn run_graph_now(
+    raw: *mut ffi::ggml_backend,
+    g: *mut ffi::ggml_cgraph,
+    sync: bool,
+    late: Option<LateInput<'_>>,
+    kept: Option<super::stage_graph::kept_words::KeptRun<'_>>,
+) -> Result<(), GgmlError> {
     let mut late = late;
     if let Some(k) = &kept {
         super::input_audit::on_run(k.serial);
