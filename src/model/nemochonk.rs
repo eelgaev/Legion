@@ -83,7 +83,7 @@ use crate::model::core::{
     Arch, ArchRef, AttnInputs, Group, GroupShape, Hparams, InputSink, Inputs, KV_BLOCK, Model,
     ModelError, Pass, Recurrent, Replay, SpecPool, StatePool, cols, concat_cols,
 };
-use crate::model::core::{fused, gdn, stable_fusions};
+use crate::model::core::{fused, gdn, gdn_scan, stable_fusions};
 use crate::model::qwen4::qsa_attn;
 
 /// The GGUF architecture (llama.cpp's).
@@ -1506,6 +1506,13 @@ impl Model {
             // Steps of up to 63 delta-rule steps on a GPU: ggml's rows and bits, the final
             // states written over the slots by the op itself (no copy from its tail, #1414).
             let out = gdn::rows_in_place(ctx, q, k, value, gg, beta, state);
+            expand(out);
+            out
+        } else if advance && v % 32 == 0 && gdn_scan::fits(q, value, gg, state, steps, true) {
+            // Prompt groups on the GPUs ggml-cuda runs token after token at these head counts:
+            // Legion's kernel with ggml's bits, over the value's own dims only (the padding's
+            // state columns are zeros and stay so), the final states written over the slots.
+            let out = gdn_scan::gdn_scan_in_place(ctx, [q, k, value, gg, beta, state], v);
             expand(out);
             out
         } else {
