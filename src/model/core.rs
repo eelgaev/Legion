@@ -6279,6 +6279,14 @@ impl Model {
         ) {
             return Ok(out);
         }
+        // Q4_K or Q5_K prompt steps on a GB10: gate and up as one op that writes the down
+        // matmul's quantized input, ggml's bits (#1460).
+        if let Some(out) = self.q4k_swiglu_ffn(ctx, il, h) {
+            return Ok(match fusion.res {
+                Some(res) => ctx.add(out, res),
+                None => out,
+            });
+        }
         // gate, up, then one SwiGLU (llama.cpp's build_ffn): ggml-cuda fuses the three into
         // one matvec kernel in decode steps.
         let gate = self.lmm(ctx, il, "ffn_gate.weight", h)?;
@@ -6302,6 +6310,26 @@ impl Model {
             fp8_act::share(ctx, act, fp8_act::gate(ctx, gate, up, true));
         }
         self.lmm_add(ctx, il, "ffn_down.weight", act, fusion.res)
+    }
+
+    /// Layer `il`'s SwiGLU FFN over `h` where the Q4_K prompt op ([`crate::model::q4k_mm`]) takes
+    /// all three matmuls and the gate and up as its pair.
+    fn q4k_swiglu_ffn<'a>(
+        &'a self,
+        ctx: &'a Context,
+        il: usize,
+        h: Tensor<'a>,
+    ) -> Option<Tensor<'a>> {
+        use crate::model::q4k_mm;
+        let n = h.ne()[1];
+        let gate = self.q4k_weight(il, "ffn_gate.weight", n)?;
+        let up = self.q4k_weight(il, "ffn_up.weight", n)?;
+        let down = self.q4k_weight(il, "ffn_down.weight", n)?;
+        if !(q4k_mm::input_fits(h) && q4k_mm::pair_fits(gate, up)) {
+            return None;
+        }
+        let act = q4k_mm::mul_mat_swiglu_q(ctx, gate, up, q4k_mm::shared(ctx, h), n);
+        Some(q4k_mm::mul_mat_q(ctx, down, act, n))
     }
 
     /// Whether [`Self::ffn_fused`] of layer `il` over `n` tokens normed from `h` by `nw`

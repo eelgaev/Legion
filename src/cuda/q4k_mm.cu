@@ -1,21 +1,23 @@
-// Q4_K prompt matmuls with ggml-cuda's MMQ bits from a pipelined main loop (most of the gain)
+// Q4_K and Q5_K prompt matmuls with ggml-cuda's MMQ bits from a pipelined main loop (most of the gain)
 // in an order made to keep the input in L2 (#1460; src/model/q4k_mm.rs): the Q4_K sibling of q40_mm.cu, whose
 // quantized input layout, 64 x 128 tiles, two-stage cp.async ring and groups of column tiles it
 // takes over.
 //
-// The bits. For a Q4_K weight ggml's MMQ (MMA path, sm_75 and newer) sums, for every output, over
+// The bits. For a Q4_K or Q5_K weight ggml's MMQ (MMA path, sm_75 and newer) sums, for every output, over
 // the 32-value sub-blocks of K in order (mmq-vec-dot.cuh, ggml_cuda_mmq_vec_dot_q8_1_q8_1_mma)
 //     sum = fma(dA * dB, C, sum); sum = fma(mA, sB, sum)
-// from sum = 0: C the exact integer dot product of the nibbles and the int8 activations, (dA, mA)
+// from sum = 0: C the exact integer dot product of the codes and the int8 activations, (dA, mA)
 // = half2(d, -dmin) * half2(scale, min) in F16 (mmq-load-tiles.cuh), (dB, sB) the activation
 // sub-block's scale and value sum as F16. Where ggml runs a CTA per tile (src/model/q4k_mm.rs
 // takes only those plans) an output's whole chain runs in one thread in K order, so any tiling
 // and raster order that keeps the chain gives the same bits. Here the integer dot product starts
-// at 0x4B400000 (1.5 * 2^23 as a float's bits) in the MMA's accumulator: |C| <= 32 * 15 * 127 <
+// at 0x4B400000 (1.5 * 2^23 as a float's bits) in the MMA's accumulator: |C| <= 32 * 31 * 127 <
 // 2^22, so its result read as a float less 1.5 * 2^23 is C exactly.
 //
-// A stage is 128 K values, half a Q4_K block: the block's 16-byte header (d, dmin, the packed
-// scales and mins), which both halves read, and the half's 64 bytes of nibbles.
+// A Q4_K stage is 128 K values, half a block: the block's 16-byte header (d, dmin, the packed
+// scales and mins), which both halves read, and the half's 64 bytes of nibbles. Q5_K's blocks have
+// the codes' fifth bits between the two, 32 bytes for all 256 values: its stage is a whole block,
+// which reads them once and is faster there (half blocks are faster for Q4_K).
 
 #include <cuda_fp16.h>
 
@@ -25,7 +27,7 @@ extern "C" {
 
 // The matmuls' launch arguments (src/model/q4k_mm.rs, `Params`).
 struct legion_q4k_mm {
-    const void * w;     // Q4_K weight, rows w_nb1 bytes apart, 16-byte aligned (the pair: the gate)
+    const void * w;     // Q4_K or Q5_K weight, rows w_nb1 bytes apart, 16-byte aligned (the pair: the gate)
     const void * w2;    // the pair: the up weight, rows w_nb1 bytes apart too
     const int * yq;     // quantized input [k / 32][n_pad][8 words] (q40_mm.cu's layout 1)
     const float * yd;   // its (d, sum) as half2 [k / 32][n_pad]
@@ -176,7 +178,7 @@ __device__ __forceinline__ void cp_wait() {
     asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
 }
 
-// d = a x b + (MAGIC_BITS, ..), a unsigned nibbles (which are s8 values too).
+// d = a x b + (MAGIC_BITS, ..), a unsigned 4- or 5-bit codes (which are s8 values too).
 __device__ __forceinline__ void mma(int (&d)[4], const uint32_t (&a)[4], const int b0, const int b1) {
     const int m = MAGIC_BITS;
     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
@@ -185,7 +187,7 @@ __device__ __forceinline__ void mma(int (&d)[4], const uint32_t (&a)[4], const i
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(m), "r"(m), "r"(m), "r"(m));
 }
 
-// ggml-cuda/mmq-load-tiles.cuh (MIT): a Q4_K block's 6-bit scales, four per int.
+// ggml-cuda/mmq-load-tiles.cuh (MIT): a Q4_K or Q5_K block's 6-bit scales, four per int.
 __device__ __forceinline__ uint32_t unpack_scales(const int * scales, const int ksc) {
     return ((scales[(ksc%2) + (ksc!=0)] >> (4 * (ksc & (ksc/2)))) & 0x0F0F0F0F) |
            ((scales[ksc/2]              >> (2 * (ksc % 2)))       & 0x30303030);
@@ -200,13 +202,22 @@ __device__ __forceinline__ float silu(float x) {
 
 constexpr int BM = 64, BN = 128;           // the tile: 4 warps of 32 rows x 64 columns
 constexpr int THREADS = 128, MT = 2, NT = 8;
-constexpr int SB = 4;                      // K sub-blocks a stage
-constexpr int WRS = 20;                    // words a weight row a stage: the header, the nibbles
 constexpr int D_BL = 144;                  // scale words a sub-block: 4 rows of 32, 36 apart
-constexpr int W_WORDS = BM * WRS, Q_WORDS = SB * BN * 8, D_WORDS = SB * D_BL;
-constexpr int STAGE_WORDS = W_WORDS + Q_WORDS + D_WORDS;
-constexpr int WCH = BM * 5, WCPT = (WCH + THREADS - 1) / THREADS;  // 16-byte weight copies a stage
-constexpr int QCPT = SB * BN * 2 / THREADS;                        // and quant copies
+
+// A weight type of BITS (4: Q4_K, 5: Q5_K) bits a code.
+template <int BITS>
+struct wt {
+    static constexpr int SB = BITS == 5 ? 8 : 4;         // K sub-blocks a stage: a block or half
+    static constexpr int Q_WORDS = SB * BN * 8, D_WORDS = SB * D_BL;
+    static constexpr int BLOCK = BITS == 5 ? 176 : 144;  // bytes a block
+    static constexpr int BOTH  = BITS == 5 ? 3 : 1;      // its 16-byte pieces before the nibbles
+    static constexpr int CH    = BOTH + SB;               // a row's 16-byte copies a stage
+    static constexpr int WRS   = CH * 4;                 // and words
+    static constexpr int W_WORDS     = BM * WRS;
+    static constexpr int STAGE_WORDS = W_WORDS + Q_WORDS + D_WORDS;
+    static constexpr int WCH         = BM * CH;
+    static constexpr int WCPT        = (WCH + THREADS - 1) / THREADS;  // weight copies a thread
+};
 
 // A CTA per tile (grid ntx * nty), STAGES * STAGE_WORDS * 4 bytes of dynamic shared memory: tiles
 // in groups of p.group column tiles, row tiles slowest in a group (src/model/q40_mm.rs, `tile_of`).
@@ -216,10 +227,14 @@ constexpr int QCPT = SB * BN * 2 / THREADS;                        // and quant 
 // warp row 1 the up's, each output's chain as in EPI 0. The epilogue stages both in shared memory
 // and writes the quantization of ggml's swiglu_split(gate, up), silu(gate) * up, as the down
 // matmul's input.
-template <int STAGES, int MINB, int EPI>
+template <int BITS, int STAGES, int MINB, int EPI>
 __global__ void __launch_bounds__(THREADS, MINB) gemm(const legion_q4k_mm p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr int HR = BM / 2;
+    using W = wt<BITS>;
+    constexpr int SB = W::SB;
+    constexpr int HR = BM / 2, WRS = W::WRS, WCPT = W::WCPT, STAGE_WORDS = W::STAGE_WORDS;
+    constexpr int QCPT = SB * BN * 2 / THREADS;  // 16-byte quant copies a thread a stage
+    constexpr bool WHOLE = SB == 8;              // a stage is a whole block
     extern __shared__ __align__(16) uint32_t smem[];
     const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32, g = lane / 4, q = lane % 4;
     const int wm = warp % 2, wn = warp / 2;
@@ -234,17 +249,17 @@ __global__ void __launch_bounds__(THREADS, MINB) gemm(const legion_q4k_mm p) {
     const int col0      = (c0 + in % gsz) * BN;
     const int nst       = p.k / (32 * SB);
 
-    // This thread's weight copies: copy c = tid + i * THREADS is row c / 5's 16 bytes c % 5, the
-    // block's header (0) or 16 of the half's bytes of nibbles.
+    // This thread's weight copies: copy c = tid + i * THREADS is row c / CH's 16 bytes c % CH,
+    // of those both halves read (the header first) or of the half's bytes of nibbles.
     const char * wp[WCPT];
-    bool head[WCPT];
+    bool both[WCPT];
 #pragma unroll
     for (int i = 0; i < WCPT; i++) {
-        const int c = tid + i * THREADS, r = c / 5, ch = c % 5;
+        const int c = tid + i * THREADS, r = c / W::CH, ch = c % W::CH;
         const char * base = (const char *) (EPI && r >= HR ? p.w2 : p.w);
         const long long row = EPI ? (long long) it * HR + r % HR : (long long) it * BM + r;
         wp[i]   = base + row * p.w_nb1 + ch * 16;
-        head[i] = ch == 0;
+        both[i] = ch < W::BOTH;
     }
     const long long qstep = (long long) p.n_pad * 8;  // words a sub-block
     const int * qg = p.yq + (long long) col0 * 8;
@@ -256,15 +271,15 @@ __global__ void __launch_bounds__(THREADS, MINB) gemm(const legion_q4k_mm p) {
     auto load = [&](const int st) {
         if (st < nst) {
             uint32_t * sw = smem + (st % STAGES) * STAGE_WORDS;
-            uint32_t * sq = sw + W_WORDS;
-            uint32_t * sd = sq + Q_WORDS;
-            const long long blk = (long long) (st >> 1) * 144;
-            const int half = (st & 1) * 64;
+            uint32_t * sq = sw + W::W_WORDS;
+            uint32_t * sd = sq + W::Q_WORDS;
+            const long long blk = (long long) (WHOLE ? st : st >> 1) * W::BLOCK;
+            const int half = WHOLE ? 0 : (st & 1) * 64;
 #pragma unroll
             for (int i = 0; i < WCPT; i++) {
                 const int c = tid + i * THREADS;
-                if (c < WCH) {
-                    cp16(sw + c * 4, wp[i] + blk + (head[i] ? 0 : half));
+                if (c < W::WCH) {
+                    cp16(sw + c * 4, wp[i] + blk + (both[i] ? 0 : half));
                 }
             }
             const long long kb0 = (long long) st * SB;
@@ -273,7 +288,10 @@ __global__ void __launch_bounds__(THREADS, MINB) gemm(const legion_q4k_mm p) {
                 const int c = tid + i * THREADS, bl = c / (2 * BN), wi = c % (2 * BN);
                 cp16(sq + bl * BN * 8 + wi * 4, qg + (kb0 + bl) * qstep + wi * 4);
             }
-            cp16(sd + ds, dg + kb0 * p.n_pad);
+#pragma unroll
+            for (int i = 0; i < SB; i += 4) {
+                cp16(sd + i * D_BL + ds, dg + (kb0 + i) * p.n_pad);
+            }
         }
         asm volatile("cp.async.commit_group;\n" ::);
     };
@@ -300,12 +318,12 @@ __global__ void __launch_bounds__(THREADS, MINB) gemm(const legion_q4k_mm p) {
         load(st + STAGES - 1);
 
         const uint32_t * sw = smem + (st % STAGES) * STAGE_WORDS;
-        const uint32_t * sq = sw + W_WORDS;
-        const half2    * sd = (const half2 *) (sq + Q_WORDS);
+        const uint32_t * sq = sw + W::W_WORDS;
+        const half2    * sd = (const half2 *) (sq + W::Q_WORDS);
         const uint32_t * sa = sw + (wm * 32 + g) * WRS;
 
         // The warp's rows wm * 32 + mt * 16 + g (+ 8): the half's scales and mins, (d, -dmin).
-        uint32_t sc[MT][2], mn[MT][2];
+        uint32_t sc[SB / 4][MT][2], mn[SB / 4][MT][2];
         half2 dm[MT][2];
 #pragma unroll
         for (int mt = 0; mt < MT; mt++) {
@@ -313,10 +331,26 @@ __global__ void __launch_bounds__(THREADS, MINB) gemm(const legion_q4k_mm p) {
             for (int h = 0; h < 2; h++) {
                 const int4 hdr = *reinterpret_cast<const int4 *>(sa + (mt * 16 + h * 8) * WRS);
                 const int scales[3] = {hdr.y, hdr.z, hdr.w};
-                const bool hi = st & 1;
-                sc[mt][h] = hi ? unpack_scales(scales, 1) : unpack_scales(scales, 0);
-                mn[mt][h] = hi ? unpack_scales(scales, 3) : unpack_scales(scales, 2);
+#pragma unroll
+                for (int i = 0; i < SB / 4; i++) {
+                    const bool hi = WHOLE ? i : st & 1;
+                    sc[i][mt][h] = hi ? unpack_scales(scales, 1) : unpack_scales(scales, 0);
+                    mn[i][mt][h] = hi ? unpack_scales(scales, 3) : unpack_scales(scales, 2);
+                }
                 dm[mt][h] = *reinterpret_cast<const half2 *>(&hdr.x) * make_half2(1.0f, -1.0f);
+            }
+        }
+        // Q5_K: bit s of byte i of the block's 32 is the fifth of its value 32 s + i.
+        uint32_t hb[MT][4];
+        if constexpr (BITS == 5) {
+#pragma unroll
+            for (int mt = 0; mt < MT; mt++) {
+#pragma unroll
+                for (int h = 0; h < 2; h++) {
+                    const uint32_t * hw = sa + (mt * 16 + h * 8) * WRS + 4 + q;
+                    hb[mt][h]     = hw[0];
+                    hb[mt][h + 2] = hw[4];
+                }
             }
         }
 #pragma unroll
@@ -329,10 +363,15 @@ __global__ void __launch_bounds__(THREADS, MINB) gemm(const legion_q4k_mm p) {
             for (int mt = 0; mt < MT; mt++) {
 #pragma unroll
                 for (int h = 0; h < 2; h++) {
-                    const uint32_t * rw = sa + (mt * 16 + h * 8) * WRS + 4 + 8 * j + q;
+                    const uint32_t * rw = sa + (mt * 16 + h * 8) * WRS + W::BOTH * 4 + 8 * j + q;
                     a[mt][h]     = (rw[0] >> shift) & 0x0F0F0F0Fu;  // values 4 q .. 4 q + 3
                     a[mt][h + 2] = (rw[4] >> shift) & 0x0F0F0F0Fu;  // values 16 + 4 q ..
-                    const unsigned s8 = (sc[mt][h] >> (8 * bl)) & 0xFF, m8 = (mn[mt][h] >> (8 * bl)) & 0xFF;
+                    if constexpr (BITS == 5) {  // the shifts stay in range: one arm is constant
+                        a[mt][h]     |= (bl < 5 ? hb[mt][h] << (4 - bl) : hb[mt][h] >> (bl - 4)) & 0x10101010u;
+                        a[mt][h + 2] |= (bl < 5 ? hb[mt][h + 2] << (4 - bl) : hb[mt][h + 2] >> (bl - 4)) & 0x10101010u;
+                    }
+                    const unsigned s8 = (sc[bl / 4][mt][h] >> (8 * (bl % 4))) & 0xFF,
+                                   m8 = (mn[bl / 4][mt][h] >> (8 * (bl % 4))) & 0xFF;
                     dmA[mt][h] = __half22float2(dm[mt][h] * make_half2((float) s8, (float) m8));
                 }
             }
@@ -423,19 +462,22 @@ __global__ void __launch_bounds__(THREADS, MINB) gemm(const legion_q4k_mm p) {
 #endif
 }
 
-static_assert(2 * STAGE_WORDS * 4 == 47616, "src/model/q4k_mm.rs SMEM_BYTES");
+static_assert(2 * wt<4>::STAGE_WORDS * 4 == 47616 && 2 * wt<5>::STAGE_WORDS * 4 == 97280,
+              "src/model/q4k_mm.rs, smem_bytes");
 
 }  // namespace
 
 extern "C" {
 
 // src/model/q4k_mm.rs: the quantization (grid (n, k / 256), 64 threads), the norm's (grid n, 256
-// threads), the matmul and the FFN pair (grid ntx * nty, 128 threads).
-extern const void * const legion_q4k_mm_kernels[4] = {
+// threads), the matmul and the FFN pair (grid ntx * nty, 128 threads) of Q4_K weights, then of Q5_K.
+extern const void * const legion_q4k_mm_kernels[6] = {
     reinterpret_cast<const void *>(&quant),
     reinterpret_cast<const void *>(&quant_norm),
-    reinterpret_cast<const void *>(&gemm<2, 2, 0>),
-    reinterpret_cast<const void *>(&gemm<2, 2, 1>),
+    reinterpret_cast<const void *>(&gemm<4, 2, 2, 0>),
+    reinterpret_cast<const void *>(&gemm<4, 2, 2, 1>),
+    reinterpret_cast<const void *>(&gemm<5, 2, 2, 0>),
+    reinterpret_cast<const void *>(&gemm<5, 2, 2, 1>),
 };
 
 }
