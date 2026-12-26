@@ -22,8 +22,9 @@ pub struct Sched {
 /// The steps measured for context `ctx`, each as its groups in the scheduler's order (the
 /// decode or verify group first, then one group per prompt chunk). No step gathers more keys
 /// than one sequence at the full context (the executor's gather budget splits the others),
-/// so these are the corners of that budget: one long sequence, or all of them sharing it; a
-/// gather step's buffer grows with sequences × span and with tokens.
+/// so these are the corners of that budget: one long sequence, all of them sharing it, or one
+/// long sequence beside the others at their shortest ([`beside`]); a gather step's buffer grows
+/// with sequences × span and with tokens.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Corners {
     /// Steps with more than one token per sequence (prompt chunks, verify batches): one kept
@@ -64,6 +65,16 @@ pub fn corners(s: &Sched, ctx: usize) -> Corners {
     c.decode
         .push(vec![part(max_seqs, 1, share(budget, max_seqs), false)]);
     c.decode.push(vec![part(1, 1, budget, false)]);
+    let long = budget.saturating_sub((max_seqs - 1) * pad).max(pad);
+    if max_seqs > 1 {
+        c.decode.push(vec![
+            part(1, 1, long, false),
+            part(max_seqs - 1, 1, pad, false),
+        ]);
+        if verify {
+            c.mixed.push(vec![batch(1, long), batch(max_seqs - 1, pad)]);
+        }
+    }
     if verify {
         c.mixed.push(vec![batch(max_seqs, share(budget, max_seqs))]);
         c.mixed.push(vec![batch(1, budget)]);
@@ -100,6 +111,31 @@ pub fn corners(s: &Sched, ctx: usize) -> Corners {
     c.drafts.push((max_seqs, share(budget, max_seqs)));
     c.drafts.push((1, budget));
     c
+}
+
+/// The step of `n_seqs` sequences of `n_tok` tokens each that takes the most with paged
+/// attention, whose buffers grow with the context the sequences read together, in a pool of
+/// `pool` positions and a context of `ctx` (#1381): one sequence as long as both allow, the
+/// others sharing what is left, a block each where that is nothing. `None` for one sequence:
+/// it has the pool to itself. (All of them sharing the pool evenly is the other corner.)
+pub fn beside(
+    n_seqs: usize,
+    n_tok: usize,
+    pool: usize,
+    ctx: usize,
+    verify: bool,
+) -> Option<Vec<StepPart>> {
+    let others = n_seqs.checked_sub(1).filter(|&n| n > 0)?;
+    let long = pool.saturating_sub(others * KV_BLOCK).min(ctx);
+    let rest = (pool.saturating_sub(long) / others / KV_BLOCK * KV_BLOCK)
+        .clamp(KV_BLOCK, ctx.max(KV_BLOCK));
+    let part = |n_seqs, span: usize| StepPart {
+        n_seqs,
+        n_tok,
+        n_past: span.saturating_sub(n_tok),
+        verify,
+    };
+    Some(vec![part(1, long), part(others, rest)])
 }
 
 /// [`corners`] for a cache in sequence slots (`Executor::set_kv_slot_blocks`): nothing is
