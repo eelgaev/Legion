@@ -9,7 +9,8 @@
 //! (one GEMM), positions added, each block's LayerNorm, `qkv` GEMM, the 2-D rotation, full
 //! attention per head in chunks of queries (scores GEMM, softmax, values GEMM), output GEMM
 //! with the residual, LayerNorm and the GELU MLP; then the merger. Its scratch memory is
-//! stream-ordered (`cudaMallocAsync`), freed when the image is done.
+//! stream-ordered (`cudaMallocAsync`), freed when the image is done; what does not fit in VRAM
+//! goes to pinned host memory ([`super::place`], #1487).
 //!
 //! The CPU tower is the oracle: the rows are close to its rows, not the same bits
 //! (`LEGION_DEBUG_VISION_CPU=1` runs the CPU tower instead, for A/B runs).
@@ -19,11 +20,14 @@ use std::os::raw::{c_int, c_void};
 use crate::cpu::gpu_exact::{f16_to_f32, f32_to_f16};
 use crate::ggml::{Tensor, types};
 
+#[cfg(test)]
+use super::place::Place;
 use super::qwen3vl::{Encoder, EncoderConfig, ImageEmbedding};
 #[cfg(test)]
 use super::share::Share;
 use super::share::{Caps, Turns};
 use super::{Preprocessed, VisionError, VisionHparams};
+use room::Rooms;
 
 /// Scores and probabilities of one chunk of queries (all heads) take at most this much.
 const ATTN_BUDGET: usize = 128 << 20;
@@ -204,6 +208,8 @@ unsafe extern "C" {
         kind: c_int,
         s: *mut c_void,
     ) -> c_int;
+    fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> c_int;
+    fn cudaGetLastError() -> c_int;
     fn cudaMemsetAsync(p: *mut c_void, v: c_int, n: usize, s: *mut c_void) -> c_int;
 }
 
@@ -483,6 +489,16 @@ impl GpuEncoder {
         }
     }
 
+    /// Puts the scratch at `place` from now on, as if VRAM were short (tests).
+    #[cfg(test)]
+    pub(crate) fn set_place(&mut self, place: Place) {
+        match self {
+            Self::Qwen(g) => g.rooms.force = Some(place),
+            Self::Gemma(g) => g.rooms.force = Some(place),
+            Self::Glm(g) => g.rooms.force = Some(place),
+        }
+    }
+
     /// Encodes with `share` from now on (tests).
     #[cfg(test)]
     pub(crate) fn set_share(&mut self, share: Share) {
@@ -575,6 +591,7 @@ pub struct QwenGpu {
     n_ff: usize,
     pin_in: Pinned,
     pin_out: Pinned,
+    rooms: Rooms,
     /// The shares of the GPU to encode with, in turn ([`super::share`]).
     turns: Turns,
     /// The share of the encode under way.
@@ -660,6 +677,7 @@ impl QwenGpu {
                 "cudaStreamCreateWithFlags",
             )?
         };
+        let rooms = Rooms::new(device as c_int, stream)?;
         Ok(Some(Self {
             hp: enc.hparams().clone(),
             device: device as i32,
@@ -675,6 +693,7 @@ impl QwenGpu {
             cfg: c,
             pin_in,
             pin_out,
+            rooms,
             turns: Turns::new(sms),
             caps: Caps::default(),
         }))
@@ -883,37 +902,19 @@ impl QwenGpu {
             );
         }
 
-        let st = self.stream;
-        let mut base = std::ptr::null_mut::<c_void>();
-        // SAFETY: the encoder's device and stream; `base` is freed on the stream below.
-        unsafe { ok(cudaMallocAsync(&mut base, total, st), "cudaMallocAsync")? };
-        let ptr = |o: usize| -> *mut c_void {
-            // SAFETY: offsets within the allocation.
-            unsafe { base.cast::<u8>().add(o).cast() }
-        };
+        // The scores and probabilities are one range, up to the rows' offset.
+        let largest = self.scratch_bytes();
+        let room = self.rooms.take(total, o_s..o_out, largest)?;
+        let ptr = |o: usize| room.at(o);
         let result = (|| -> Result<(), VisionError> {
-            // SAFETY: copies into the scratch from the pinned buffers, on the stream; the
-            // pixels and the rotation table each to their own (aligned) offset.
+            // SAFETY: into the scratch from the pinned buffers, the pixels and the rotation
+            // table each to their own (aligned) offset; the padded values start as zeros.
             unsafe {
                 let px_bytes = p.pixels.len() * 4;
-                ok(
-                    cudaMemcpyAsync(ptr(o_pix), pin_in, px_bytes, H2D, st),
-                    "cudaMemcpyAsync",
-                )?;
-                ok(
-                    cudaMemcpyAsync(
-                        ptr(o_cs),
-                        pin_in.cast::<u8>().add(px_bytes).cast(),
-                        in_bytes - px_bytes,
-                        H2D,
-                        st,
-                    ),
-                    "cudaMemcpyAsync",
-                )?;
-                ok(
-                    cudaMemsetAsync(ptr(o_vt), 0, heads * d * kpad * 2, st),
-                    "cudaMemsetAsync",
-                )?;
+                room.put(o_pix, pin_in, px_bytes)?;
+                let table = pin_in.cast::<u8>().add(px_bytes).cast();
+                room.put(o_cs, table, in_bytes - px_bytes)?;
+                room.zero(o_vt, heads * d * kpad * 2)?;
             }
             let x = ptr(o_x).cast::<f32>();
             let h = ptr(o_h).cast::<u16>();
@@ -1078,20 +1079,10 @@ impl QwenGpu {
                 std::ptr::null(),
                 0,
             )?;
-            // SAFETY: into the pinned output buffer, on the stream.
-            unsafe {
-                ok(
-                    cudaMemcpyAsync(pin_out, ptr(o_out), out_bytes, D2H, st),
-                    "cudaMemcpyAsync",
-                )
-            }
+            // SAFETY: into the pinned output buffer, which holds the rows.
+            unsafe { room.fetch(pin_out, o_out, out_bytes) }
         })();
-        // SAFETY: the scratch is freed in stream order; the stream is then drained so the
-        // pinned buffers are free to reuse.
-        let done = unsafe {
-            cudaFreeAsync(base, st);
-            cudaStreamSynchronize(st)
-        };
+        let done = room.release();
         result?;
         ok(done, "the vision tower's stream")?;
         let mut data = vec![0f32; n_tok * n_out];
@@ -1120,6 +1111,7 @@ impl Drop for QwenGpu {
 
 mod gemma4v;
 mod glm5v;
+mod room;
 
 #[cfg(test)]
 mod tests;

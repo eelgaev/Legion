@@ -6,6 +6,8 @@ mod gemma4v;
 mod glm5v;
 #[cfg(feature = "cuda")]
 mod gpu;
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+mod place;
 mod preprocess;
 mod qwen3vl;
 pub mod share;
@@ -30,7 +32,7 @@ pub enum VisionError {
     StbDecode,
     #[error(transparent)]
     Decode(#[from] image::ImageError),
-    #[error("vision encoder: {0}")]
+    #[error("{0}")]
     Compute(String),
 }
 
