@@ -229,7 +229,7 @@ impl Model {
                 let en = ctx.repeat_4d(ctx.reshape_3d(en, e, 1, n), [e, hc, n, 1]);
                 ctx.concat(en, hn, 0)
             };
-            ctx.mul_mat(eh, ctx.reshape_2d(cat, 2 * e, hc * n))
+            self.plain_mv(ctx, eh, ctx.reshape_2d(cat, 2 * e, hc * n))
         };
         let res = ctx.reshape_3d(proj, e, hc, n);
 

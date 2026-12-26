@@ -907,14 +907,21 @@ impl<'a> Tensor<'a> {
 
     /// Copies the tensor's contents out (host or device).
     pub fn bytes(self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.bytes_into(&mut out);
+        out
+    }
+
+    /// [`Self::bytes`] into `out`, whose old contents go and whose memory is used again.
+    pub fn bytes_into(self, out: &mut Vec<u8>) {
         assert!(
             self.is_allocated(),
             "tensor `{}` has no memory yet",
             self.name()
         );
-        let mut out = vec![0u8; self.nbytes()];
+        out.clear();
+        out.resize(self.nbytes(), 0);
         unsafe { ffi::ggml_backend_tensor_get(self.raw(), out.as_mut_ptr().cast(), 0, out.len()) };
-        out
     }
 
     /// The tensor's data address: host bytes for host buffers and a tiered buffer's
