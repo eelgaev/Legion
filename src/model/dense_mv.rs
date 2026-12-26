@@ -231,6 +231,11 @@ pub fn set_dense_mv(on: bool) {
     ON.store(on, Ordering::Relaxed);
 }
 
+/// Whether the op is on ([`set_dense_mv`]).
+pub(crate) fn on() -> bool {
+    ON.load(Ordering::Relaxed)
+}
+
 /// Whether `w @ x` takes the op: [`fits`], the op on ([`set_dense_mv`]), a weight of at least
 /// [`MIN_BYTES`] in a GPU's memory (not host memory, not split over GPUs), and a GPU where the
 /// op runs ([`device_supported`]).

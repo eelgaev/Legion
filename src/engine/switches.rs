@@ -192,7 +192,7 @@ pub struct Switches {
     /// MoE routers read from their BF16 copies where exact
     /// ([`crate::model::core::set_router_bf16`]).
     pub router_bf16: Option<bool>,
-    /// Packed copies of the large BF16 weights for one-token steps
+    /// Packed copies of the large BF16 weights for steps of 1-16 tokens
     /// ([`crate::model::core::set_bf16_pack`]).
     pub bf16_pack: Option<bool>,
     /// MoE routers' logits of 17+ token steps in Legion's kernel

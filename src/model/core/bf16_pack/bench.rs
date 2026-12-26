@@ -1,13 +1,21 @@
-//! The packed matvec against ggml's `mul_mat` on a checkpoint's own BF16 matrices (#1422), one
-//! token on one GPU: every output's bits compared, and both timed per matrix. Used by `legion
+//! The packed matmuls against ggml's `mul_mat` and Legion's kernel for the plain weights
+//! ([`dense_mv`]) on a checkpoint's own BF16 matrices (#1422), steps of 1 to 16 tokens on one
+//! GPU: every output's bits compared, and all timed per matrix. Used by `legion
 //! bf16-pack-bench` (a build tree's binary on the GPU box).
 
-use super::{ROW_LENGTHS, mul_mat, pack, unpack};
+use super::{MIN_CC, ROW_LENGTHS, mul_mat, mul_mats, pack, unpack};
 use crate::ggml::{Backend, ComputeAllocator, Context, Tensor, types};
+use crate::model::dense_mv;
 use crate::safetensors::Checkpoint;
 
-/// The variants: ggml's matmul, then the op with 1 and 2 rows a CTA.
-pub const VARIANTS: [&str; 3] = ["ggml", "pack r1", "pack r2"];
+/// The variants for `n` tokens: ggml's matmul, then for one token the op with 1 and 2 rows a CTA,
+/// for more what a step runs on the plain weights, and the op.
+pub fn variants(n: usize) -> [&'static str; 3] {
+    match n {
+        1 => ["ggml", "pack r1", "pack r2"],
+        _ => ["ggml", "plain", "pack"],
+    }
+}
 
 /// The matrices of one name pattern.
 #[derive(Clone, Debug)]
@@ -15,6 +23,8 @@ pub struct Row {
     pub k: usize,
     pub rows: usize,
     pub tensors: usize,
+    /// Tokens in the step.
+    pub tokens: usize,
     /// BF16 bytes and packed bytes of all of them.
     pub bytes: usize,
     pub packed: usize,
@@ -39,9 +49,26 @@ fn noise(n: usize, seed: u64) -> Vec<f32> {
         .collect()
 }
 
+/// An error where CUDA device `dev` cannot run the packed kernels: they trap instead of falling
+/// back.
+fn supported(dev: usize) -> Result<(), String> {
+    if !crate::hw::per_device::cc(dev).is_some_and(|cc| cc >= MIN_CC) {
+        return Err("the packed matmuls need a GPU of compute capability 9.0 or newer".into());
+    }
+    crate::hw::cuda_arch::check(dev, || format!("CUDA{dev}")).map_or(Ok(()), Err)
+}
+
 /// Every BF16 matrix of `ck` whose name ends in `suffix` (language model layers and head only),
-/// `rounds` timed rounds: ggml, r1, r2, then back (A B C C B A).
-pub fn run(gpu: &mut Backend, ck: &Checkpoint, suffix: &str, rounds: usize) -> Result<Row, String> {
+/// for each token count of `tokens`: `rounds` timed rounds over the [`variants`], forth and back
+/// (A B C C B A). `gpu` is CUDA device 0.
+pub fn run(
+    gpu: &mut Backend,
+    ck: &Checkpoint,
+    suffix: &str,
+    tokens: &[usize],
+    rounds: usize,
+) -> Result<Vec<Row>, String> {
+    supported(0)?;
     let infos: Vec<_> = ck
         .tensors()
         .into_iter()
@@ -90,19 +117,42 @@ pub fn run(gpu: &mut Backend, ck: &Checkpoint, suffix: &str, rounds: usize) -> R
         w.set_bytes(raw);
         p.set_bytes(pack);
     }
-    let ctxs = [(); 3].map(|_| Context::new(n + 8, n + 8));
+    let packed = packs.iter().map(Vec::len).sum();
+    (tokens.iter())
+        .map(|&t| run_tokens(gpu, &ws, [k, rows, t], packed, rounds))
+        .collect()
+}
+
+/// [`run`] for the matrices `ws` (plain and packed) of `rows` rows of `k` values and `nt` tokens.
+fn run_tokens(
+    gpu: &mut Backend,
+    ws: &[(Tensor<'_>, Tensor<'_>)],
+    [k, rows, nt]: [usize; 3],
+    packed: usize,
+    rounds: usize,
+) -> Result<Row, String> {
+    let n = ws.len();
+    let ctxs = [(); 3].map(|_| Context::new(2 * n + 8, 2 * n + 8));
     let mut graphs = Vec::new();
     for (vi, ctx) in ctxs.iter().enumerate() {
-        let x = ctx.new_tensor(types::F32, &[k as i64, 1]).as_input();
-        let mut graph = ctx.new_graph(n + 4);
+        let x = ctx.new_tensor(types::F32, &[k as i64, nt as i64]);
+        // Read again by every run of the graph: its memory may not be given to an output.
+        let x = x.as_input().as_output();
+        let mut graph = ctx.new_graph(2 * n + 4);
         let mut outs = Vec::new();
-        for &(w, p) in &ws {
-            let y = match vi {
-                0 => ctx.mul_mat(w, x),
+        for &(w, p) in ws {
+            let y = match (vi, nt) {
+                (0, _) => ctx.mul_mat(w, x),
+                (1, 2..) if dense_mv::fits(w, x) => dense_mv::mul_mat(ctx, &[w], x)[0],
+                (_, 2..) if dense_mv::fits(w, x) => mul_mats(ctx, &[(p, rows)], x)[0],
+                (_, 2..) => return Err(format!("{nt} tokens: shapes")),
                 _ => mul_mat(ctx, p, rows, x, [1, 1, 2][vi]),
             };
             let y = y.as_output();
             graph.expand(y);
+            // A short node behind it that starts after it ends, as in a step: without one the
+            // matmuls overlap (they start early and need nothing of each other).
+            graph.expand(ctx.scale(y, 1.5).as_output());
             outs.push(y);
         }
         ctx.alloc_graph(&graph, ComputeAllocator::new(gpu.buffer_type()))
@@ -114,7 +164,8 @@ pub fn run(gpu: &mut Backend, ck: &Checkpoint, suffix: &str, rounds: usize) -> R
         rows,
         tensors: n,
         bytes: n * k * rows * 2,
-        packed: packs.iter().map(Vec::len).sum(),
+        packed,
+        tokens: nt,
         best: [0.0; 3],
         median: [0.0; 3],
         differ: [0; 3],
@@ -122,7 +173,7 @@ pub fn run(gpu: &mut Backend, ck: &Checkpoint, suffix: &str, rounds: usize) -> R
     };
     // The bits, over inputs of small and large spread.
     for seed in 0..4u64 {
-        let xs: Vec<f32> = noise(k, 11 + seed)
+        let xs: Vec<f32> = noise(k * nt, 11 + seed)
             .iter()
             .map(|v| if seed % 2 == 0 { *v } else { v * v * v * 40.0 })
             .collect();

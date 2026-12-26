@@ -1,5 +1,5 @@
-//! BF16 weights packed losslessly to 12 bits a value, and the one-token matvec that reads them
-//! (#1422).
+//! BF16 weights packed losslessly to 12 bits a value, and the matmuls of 1 to 16 tokens that read
+//! them (#1422).
 //!
 //! A trained matrix's BF16 exponents carry ~2.6 bits of information (DFloat11, arXiv
 //! 2504.11651, Huffman-codes them). Here every value takes a fixed 12 bits: its sign and
@@ -10,7 +10,9 @@
 //!
 //! A one-token step is bound by reading its weights, and reads 3/4 of the bytes here. The kernel
 //! (`src/cuda/bf16_pack.cu`) does ggml-cuda's `mul_mat_vec_f` arithmetic in its order, so every
-//! output has its bits.
+//! output has its bits. Steps of 2 to 16 tokens (MTP verify steps, a few users) read the same
+//! bytes, once for all their tokens, with the bits of its `mul_mat_f` ([`mul_mats`],
+//! `src/cuda/sm80/bf16_pack_mm.cuh`).
 //!
 //! The packed bytes ([`pack`]): the row headers (`u32` each: the lowest exponent, and from bit 8
 //! the row's first exception), padded to 128 bytes; per row `k` sign-and-mantissa bytes, then
@@ -20,9 +22,8 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(feature = "cuda")]
-use crate::ggml::external_params;
-use crate::ggml::{BufferType, Context, ExternalOp, Tensor, ffi, types};
+use crate::ggml::{BufferType, Context, ExternalOp, Tensor, external_params, ffi, types};
+use crate::model::dense_mv;
 
 #[doc(hidden)]
 pub mod bench;
@@ -34,6 +35,15 @@ static BF16_PACK: ExternalOp = ExternalOp {
     cpu: cpu_bf16_pack,
     #[cfg(feature = "cuda")]
     cuda: Some(cuda_bf16_pack),
+    #[cfg(not(feature = "cuda"))]
+    cuda: None,
+};
+
+static BF16_PACK_MM: ExternalOp = ExternalOp {
+    name: "bf16_pack_mm",
+    cpu: cpu_bf16_pack_mm,
+    #[cfg(feature = "cuda")]
+    cuda: Some(cuda_bf16_pack_mm),
     #[cfg(not(feature = "cuda"))]
     cuda: None,
 };
@@ -201,7 +211,7 @@ pub fn unpack(p: &[u8], k: usize, rows: usize) -> Vec<u16> {
 static ON: AtomicBool = AtomicBool::new(false);
 
 /// Whether models loaded from now on keep a packed copy of their large BF16 weights beside the
-/// plain ones, for one-token steps (`legion serve --bf16-pack`; off by default: the copies take
+/// plain ones, for steps of 1 to 16 tokens (`legion serve --bf16-pack`; off by default: the copies take
 /// 3/4 of the weights' bytes more).
 pub fn set_bf16_pack(on: bool) {
     ON.store(on, Ordering::Relaxed);
@@ -215,6 +225,11 @@ pub fn on() -> bool {
 /// Weights of this size or less keep ggml's matvec: a 512-row one ran no faster packed on a
 /// GB10, and ggml fuses a shared expert's gate and up with their SwiGLU.
 const MIN_BYTES: usize = 2 << 20;
+
+/// The longest rows steps of 2 to 16 tokens read packed. A hyper-connection mixer's way down (256
+/// rows of 8,192) is 16 CTAs there, which wait on each load: no faster packed when it runs alone,
+/// and slower in a step.
+const MM_MAX_K: usize = 4096;
 
 /// Whether the weight `w` may get a packed copy: a contiguous BF16 matrix in a GPU's memory
 /// with rows the kernel takes, larger than [`MIN_BYTES`].
@@ -234,10 +249,13 @@ fn candidate(w: Tensor<'_>) -> bool {
         && unsafe { (*w.raw()).view_src.is_null() }
 }
 
+/// The compute capability the kernels need.
+const MIN_CC: (i32, i32) = (9, 0);
+
 /// Whether the GPU that holds `w`, and so runs its steps, runs the op: compute capability 9.0 or
 /// newer. Asked per weight, a layer split may mix GPUs.
 fn gpu_runs(w: Tensor<'_>) -> bool {
-    (w.cuda_device().and_then(crate::hw::per_device::cc)).is_some_and(|cc| cc >= (9, 0))
+    (w.cuda_device().and_then(crate::hw::per_device::cc)).is_some_and(|cc| cc >= MIN_CC)
 }
 
 /// The rows a CTA computes for rows of `k` values: the faster of 1 and 2 on a GB10.
@@ -307,7 +325,7 @@ impl Packs {
             weights = copies.len(),
             plain_mb = plain / 1_000_000,
             packed_mb = packed / 1_000_000,
-            "--bf16-pack: one-token steps read packed copies"
+            "--bf16-pack: steps of 1 to 16 tokens read packed copies"
         );
         Some(Self { copies })
     }
@@ -321,12 +339,73 @@ impl Packs {
         x: Tensor<'a>,
     ) -> Option<Tensor<'a>> {
         let k = w.ne()[0];
-        if x.ne() != [k, 1, 1, 1] || x.ty() != types::F32 || x.nb()[0] != 4 || !candidate(w) {
+        if x.ne() != [k, 1, 1, 1] || x.ty() != types::F32 || x.nb()[0] != 4 {
             return None;
         }
-        let p = self.copies.get(&addr(w))?.tensor(COPY)?;
+        let p = self.copy(w)?;
         let rows = w.ne()[1] as usize;
         Some(mul_mat(ctx, p, rows, x, rows_per_cta(k as usize)))
+    }
+
+    /// `w @ x` for each of `ws` in a step of 2 to 16 tokens, with the bits of ggml's `mul_mat_f`
+    /// ([`dense_mv::mul_mat`]'s): those with a packed copy from it, in one launch, the rest
+    /// together from the plain weights (ggml's matmul under `--dense-mv-ggml`). `None` where none has a copy, one is no weight
+    /// [`dense_mv::fits`] takes with `x`, or the rows are longer than [`MM_MAX_K`]: run the
+    /// plain weights.
+    pub(super) fn mul_mats<'a>(
+        &'a self,
+        ctx: &'a Context,
+        ws: &[Tensor<'a>],
+        x: Tensor<'a>,
+    ) -> Option<Vec<Tensor<'a>>> {
+        let fits = |w: Tensor<'_>| w.ty() == types::BF16 && dense_mv::fits(w, x);
+        if x.ne()[0] as usize > MM_MAX_K
+            || ws.len() > dense_mv::MAX_WEIGHTS
+            || !ws.iter().all(|&w| fits(w))
+        {
+            return None;
+        }
+        let copies: Vec<_> = ws.iter().map(|&w| self.copy(w)).collect();
+        let packed: Vec<_> = (ws.iter().zip(&copies))
+            .filter_map(|(w, p)| Some(((*p)?, w.ne()[1] as usize)))
+            .collect();
+        if packed.is_empty() {
+            return None;
+        }
+        let plain: Vec<_> = (ws.iter().zip(&copies))
+            .filter(|(_, p)| p.is_none())
+            .map(|(&w, _)| w)
+            .collect();
+        let mut packed = mul_mats(ctx, &packed, x).into_iter();
+        let mut plain = match plain[..] {
+            [] => vec![],
+            _ if !dense_mv::on() => plain.iter().map(|&w| ctx.mul_mat(w, x)).collect(),
+            _ => dense_mv::mul_mat(ctx, &plain, x),
+        }
+        .into_iter();
+        copies
+            .iter()
+            .map(|p| {
+                if p.is_some() {
+                    packed.next()
+                } else {
+                    plain.next()
+                }
+            })
+            .collect()
+    }
+
+    /// Whether every weight of `ws` has a packed copy.
+    pub(super) fn has_copies(&self, ws: &[Tensor<'_>]) -> bool {
+        ws.iter().all(|&w| self.copy(w).is_some())
+    }
+
+    /// The packed copy of the weight `w`.
+    fn copy(&self, w: Tensor<'_>) -> Option<Tensor<'_>> {
+        if !candidate(w) {
+            return None;
+        }
+        self.copies.get(&addr(w))?.tensor(COPY)
     }
 
     /// The copies (for counting what graphs read of the weights).
@@ -363,6 +442,88 @@ pub fn mul_mat<'a>(
     )
 }
 
+/// `w @ x` for each packed weight `(its bytes, its rows)` of `ps` (1 to
+/// [`dense_mv::MAX_WEIGHTS`]) and an F32 `x` of 2 to 16 tokens in one op, with the bits of ggml's
+/// `mul_mat_f`: F32 `[rows, n]` each, contiguous.
+pub fn mul_mats<'a>(
+    ctx: &'a Context,
+    ps: &[(Tensor<'a>, usize)],
+    x: Tensor<'a>,
+) -> Vec<Tensor<'a>> {
+    let n = x.ne()[1];
+    let total: usize = ps.iter().map(|p| p.1).sum();
+    if let &[(_, rows)] = ps {
+        return vec![mm_node(ctx, ps, x, [rows as i64, n, 1, 1])];
+    }
+    let node = mm_node(ctx, ps, x, [total as i64 * n, 1, 1, 1]);
+    let mut off = 0;
+    ps.iter()
+        .map(|&(_, rows)| {
+            let v = ctx.view_2d(node, [rows as i64, n], rows * 4, off);
+            off += rows * n as usize * 4;
+            v
+        })
+        .collect()
+}
+
+fn mm_node<'a>(
+    ctx: &'a Context,
+    ps: &[(Tensor<'a>, usize)],
+    x: Tensor<'a>,
+    ne: [i64; 4],
+) -> Tensor<'a> {
+    let k = x.ne()[0] as usize;
+    assert!(
+        (1..=dense_mv::MAX_WEIGHTS).contains(&ps.len())
+            && ROW_LENGTHS.contains(&k)
+            && (2..=dense_mv::MAX_TOKENS).contains(&x.ne()[1])
+            && x.ne()[2..] == [1, 1]
+            && x.ty() == types::F32
+            && x.nb()[0] == 4
+            && x.nb()[1] % 8 == 0
+            && ps.iter().all(|&(p, rows)| {
+                rows % 16 == 0 && p.ty() == types::I32 && p.nbytes() >= fixed_bytes(k, rows)
+            }),
+        "bf16_pack_mm: shapes"
+    );
+    let rows: Vec<i32> = ps.iter().map(|p| p.1 as i32).collect();
+    let mut args = vec![x];
+    args.extend(ps.iter().map(|p| p.0));
+    ctx.external_with(&BF16_PACK_MM, types::F32, ne, &args, &rows)
+}
+
+/// The rows of each weight of a [`BF16_PACK_MM`] node.
+fn mm_rows(dst: &ffi::ggml_tensor) -> Vec<usize> {
+    let p = &external_params(dst)[..dense_mv::MAX_WEIGHTS];
+    let rows = p.iter().take_while(|&&r| r != 0);
+    rows.map(|&r| r as usize).collect()
+}
+
+unsafe fn cpu_bf16_pack_mm(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
+    // SAFETY: a node made by `mm_node`, contiguous host weights and results.
+    unsafe {
+        let x = &*dst.src[0];
+        let (k, n) = (x.ne[0] as usize, x.ne[1] as usize);
+        let weights = mm_rows(dst);
+        let mut out = dst.data as *mut f32;
+        for (i, &rows) in weights.iter().enumerate() {
+            let w = &*dst.src[1 + i];
+            let p = std::slice::from_raw_parts(w.data as *const u8, w.ne[0] as usize * 4);
+            for r in (ith..rows).step_by(nth) {
+                for t in 0..n {
+                    let col = (x.data as *const u8).add(t * x.nb[1]) as *const f32;
+                    let mut s = 0f32;
+                    for c in 0..k {
+                        s += f32::from_bits(u32::from(value(p, k, rows, r, c)) << 16) * *col.add(c);
+                    }
+                    *out.add(t * rows + r) = s;
+                }
+            }
+            out = out.add(rows * n);
+        }
+    }
+}
+
 unsafe fn cpu_bf16_pack(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
     // SAFETY: a node made by `mul_mat`, contiguous host tensors.
     unsafe {
@@ -394,9 +555,26 @@ struct Params {
     rows_per_cta: i32,
 }
 
+/// `legion_bf16_pack_mm` of `src/cuda/bf16_pack.cu`.
+#[cfg(feature = "cuda")]
+#[repr(C)]
+struct MmParams {
+    hdr: [*const u8; dense_mv::MAX_WEIGHTS],
+    body: [*const u8; dense_mv::MAX_WEIGHTS],
+    exc: [*const u8; dense_mv::MAX_WEIGHTS],
+    dst: [*mut f32; dense_mv::MAX_WEIGHTS],
+    rows: [i64; dense_mv::MAX_WEIGHTS],
+    x: *const f32,
+    x_ld: i64,
+    k: i32,
+    n: i32,
+    nw: i32,
+}
+
 #[cfg(feature = "cuda")]
 unsafe extern "C" {
     fn legion_bf16_pack_launch(p: *const Params, stream: *mut std::os::raw::c_void) -> i32;
+    fn legion_bf16_pack_mm_launch(p: *const MmParams, stream: *mut std::os::raw::c_void) -> i32;
 }
 
 #[cfg(feature = "cuda")]
@@ -422,6 +600,45 @@ unsafe fn cuda_bf16_pack(
         match legion_bf16_pack_launch(&p, stream) {
             0 => Ok(()),
             e => Err(format!("bf16_pack: error {e}")),
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+unsafe fn cuda_bf16_pack_mm(
+    dst: &ffi::ggml_tensor,
+    stream: *mut std::os::raw::c_void,
+) -> Result<(), String> {
+    // SAFETY: a node made by `mm_node`, device tensors of the stream's device.
+    unsafe {
+        let x = &*dst.src[0];
+        let (k, n) = (x.ne[0] as usize, x.ne[1] as usize);
+        let weights = mm_rows(dst);
+        let mut p = MmParams {
+            hdr: [std::ptr::null(); dense_mv::MAX_WEIGHTS],
+            body: [std::ptr::null(); dense_mv::MAX_WEIGHTS],
+            exc: [std::ptr::null(); dense_mv::MAX_WEIGHTS],
+            dst: [std::ptr::null_mut(); dense_mv::MAX_WEIGHTS],
+            rows: [0; dense_mv::MAX_WEIGHTS],
+            x: x.data as *const f32,
+            x_ld: (x.nb[1] / 4) as i64,
+            k: k as i32,
+            n: n as i32,
+            nw: weights.len() as i32,
+        };
+        let mut out = dst.data as *mut f32;
+        for (i, &rows) in weights.iter().enumerate() {
+            let hdr = (*dst.src[1 + i]).data as *const u8;
+            p.hdr[i] = hdr;
+            p.body[i] = hdr.add(header_bytes(rows));
+            p.exc[i] = hdr.add(fixed_bytes(k, rows));
+            p.dst[i] = out;
+            p.rows[i] = rows as i64;
+            out = out.add(rows * n);
+        }
+        match legion_bf16_pack_mm_launch(&p, stream) {
+            0 => Ok(()),
+            e => Err(format!("bf16_pack_mm: error {e}")),
         }
     }
 }
