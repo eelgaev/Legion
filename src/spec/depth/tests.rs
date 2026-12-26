@@ -198,6 +198,49 @@ fn a_fixed_depth_follows_what_its_drafts_bring() {
     assert!(ks[290..].iter().all(|&k| k == 2), "{ks:?}");
 }
 
+/// A head never sure of its first draft: its steps stay plain ones and no chain is judged. Dear
+/// passes stop after a few rounds and are probed rarely, cheap ones go on, and the first drafts
+/// it makes bring a dear head back.
+#[test]
+fn a_fixed_depth_stops_where_the_head_makes_no_draft() {
+    let run = |m: &mut DepthModel, pass: f64, rounds: usize| {
+        let seq = AdaptiveState::default();
+        let mut drafting = 0;
+        for _ in 0..rounds {
+            let k = m.fixed_or_none(&[(0..=4).map(|k| seq.gain(k)).collect()], 2);
+            if k > 0 {
+                m.record_passes(1, 1, pass);
+                drafting += 1;
+            } else {
+                m.record_take_in(1, 0.3);
+            }
+            m.record_step(1, 20.0);
+        }
+        drafting
+    };
+    let mut m = DepthModel::new(true);
+    m.set_context(231_000);
+    let dear = run(&mut m, 15.0, 600);
+    assert!((4..=30).contains(&dear), "{dear} of 600");
+    let (ks, _) = mtp_run(&mut m, true, 15.0, &[2], 300);
+    assert!(ks[290..].iter().all(|&k| k == 2), "{ks:?}");
+    let mut m = DepthModel::new(true);
+    assert!(run(&mut m, 0.1, 200) >= 190);
+}
+
+/// Another context's prices start without the back-off of the one left.
+#[test]
+fn a_fixed_depths_back_off_ends_with_its_context() {
+    let mut m = DepthModel::new(true);
+    m.set_context(231_000);
+    mtp_run(&mut m, true, 15.0, &[0], 600);
+    assert!(m.fixed.idle.is_some() && m.fixed.gap > PROBE_EVERY);
+    m.set_context(231_001);
+    assert!(m.fixed.gap > PROBE_EVERY, "the same bucket");
+    m.set_context(500);
+    assert!(m.fixed.idle.is_none() && m.fixed.gap == PROBE_EVERY);
+}
+
 /// The host's share of a step counts when one user's first draft is weighed: 46.5 ms for at most
 /// two tokens do not pay next to plain steps of 20.3, with 20 ms more around each they do.
 #[test]

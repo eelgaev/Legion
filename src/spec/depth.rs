@@ -486,6 +486,11 @@ struct FixedDepth {
     idle: Option<usize>,
     /// Rounds without drafts before the next probe.
     gap: usize,
+    /// The last rounds in a row whose passes made no draft: the head was not sure of its first
+    /// one. Such a round's step is a plain one and no chain of it is judged.
+    bare: usize,
+    /// The round chosen last runs passes, and made no draft so far.
+    tried: bool,
 }
 
 impl Default for FixedDepth {
@@ -493,6 +498,8 @@ impl Default for FixedDepth {
         Self {
             idle: None,
             gap: PROBE_EVERY,
+            bare: 0,
+            tried: false,
         }
     }
 }
@@ -1100,6 +1107,10 @@ impl DepthModel {
         accepted: usize,
     ) {
         self.length.record(cap, drafted);
+        self.fixed.tried = false;
+        if cap > 0 && drafted > 0 {
+            self.fixed.bare = 0;
+        }
         let full = if self.batch > 1 {
             &mut self.full_batch
         } else {
@@ -1139,6 +1150,10 @@ impl DepthModel {
         let was = std::mem::replace(&mut self.active, context_bucket(span));
         if self.buckets.len() <= self.active {
             self.buckets.resize(self.active + 1, Costs::default());
+        }
+        if was != self.active {
+            // What stopped a fixed depth, and its back-off, are the other context's.
+            self.fixed = FixedDepth::default();
         }
         // A probe of the context left is not run again before this one's first depths.
         let costs = &self.buckets[self.active];
@@ -1661,9 +1676,12 @@ impl DepthModel {
     /// priced from there on: the tokens expected are the gain estimates' or, where higher, what
     /// one sequence's last chains gained. While nothing is drafted no chain is judged, so
     /// [`FIXED_PROBE`] rounds draft after [`PROBE_EVERY`], then twice as many each time up to
-    /// [`MAX_PROBE_GAP`], and none where even chains accepted whole would not pay.
+    /// [`MAX_PROBE_GAP`], and none where even chains accepted whole would not pay. Passes that
+    /// make no draft at all stop it the same way ([`Self::makes_no_draft`]).
     pub fn fixed_or_none(&mut self, gains: &[Vec<f32>], k: usize) -> usize {
+        self.fixed.bare += usize::from(self.fixed.tried);
         let k = self.fixed_choice(gains, k);
+        self.fixed.tried = k > 0;
         self.arm_cycle(gains.len(), k);
         k
     }
@@ -1683,6 +1701,9 @@ impl DepthModel {
                 tries[b] += 1;
                 return 0;
             }
+        }
+        if self.makes_no_draft(b, k) {
+            return self.fixed_idle(k, true);
         }
         // Nothing to weigh before this context timed its drafting steps.
         if !self.settled(b) || !self.settled(b * (1 + k)) || !self.pass_settled(b) {
@@ -1714,6 +1735,26 @@ impl DepthModel {
             *f = FixedDepth::default();
             return k;
         }
+        self.fixed_idle(k, whole_pays)
+    }
+
+    /// Whether the last rounds' passes made no draft and cost more than drafts may still bring:
+    /// after `bare` such rounds in a row the next one drafts with a chance of about
+    /// `1 / (bare + 1)`, and at best saves `k` plain steps. Neither the verify step's shape nor
+    /// the gains learn from these rounds, so the prices alone would keep them going.
+    fn makes_no_draft(&self, b: usize, k: usize) -> bool {
+        let bare = self.fixed.bare;
+        if bare < FIXED_PROBE || !self.settled(b) || !self.pass_settled(b) {
+            return false;
+        }
+        let costs = self.pass_ms(b).zip(self.step_cost(b, 0));
+        costs.is_some_and(|(pass, plain)| pass * (bare + 1) as f64 > k as f64 * plain)
+    }
+
+    /// A round of a fixed depth that does not pay: 0, or `k` for a probe where chains accepted
+    /// whole would pay (`whole_pays`).
+    fn fixed_idle(&mut self, k: usize, whole_pays: bool) -> usize {
+        let f = &mut self.fixed;
         let idle = f.idle.unwrap_or(0) + 1;
         f.idle = Some(idle);
         if idle <= f.gap {
