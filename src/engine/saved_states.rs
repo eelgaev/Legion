@@ -105,7 +105,7 @@ pub const MESSAGE_SLOTS: usize = 8;
 /// Positions less than this past where the prompt resumed (0: read from its start) are not worth
 /// a [`Kind::Step`] save: reading so little again is quick, and the small steps of an edited
 /// end would push out the states farther back, which the next edit may need.
-const STEP_SAVE_MIN: usize = 2048;
+pub const STEP_SAVE_MIN: usize = 2048;
 
 /// Whether the state is saved where a prompt step of `ran` tokens just ended, after `n_past` of
 /// `prompt_len` tokens, the first `resumed` of them from the cache: at whole blocks, and near the prompt's end (its rest fits in

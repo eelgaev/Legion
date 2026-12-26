@@ -126,8 +126,8 @@ impl ChatTemplate {
         kwargs: &Map<String, serde_json::Value>,
     ) -> Option<usize> {
         let last = (messages.iter()).rposition(|m| m.role == Some(Role::User))?;
-        // Another first character, past what a template may trim.
-        let other = match messages[last].content.trim_start().starts_with('x') {
+        // Another first character, past what a template may trim, in either case.
+        let other = match (messages[last].content.trim_start()).starts_with(['x', 'X']) {
             true => "y",
             false => "x",
         };

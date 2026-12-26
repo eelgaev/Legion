@@ -9700,7 +9700,7 @@ impl LmEngine {
         let Prompt::Chat { system, tools, .. } = &req.prompt else {
             return 0;
         };
-        if !self.saves_messages || tokens.len() < super::saved_states::INSIDE_SAVE_MIN {
+        if !self.saves_messages || tokens.len() <= super::saved_states::STEP_SAVE_MIN {
             return 0;
         }
         self.template_args(req)

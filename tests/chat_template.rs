@@ -339,4 +339,11 @@ fn message_start_is_where_the_latest_user_text_starts() {
         let no_user = [say(Role::Assistant, "hi")];
         assert_eq!(t.message_start(&full, None, &no_user, &[], &none), None);
     }
+    // A template that writes the messages in lower case.
+    let source = "{% for m in messages %}[{{ m.content | lower }}]{% endfor %}";
+    let t = ChatTemplate::new(source, "", "").unwrap();
+    let messages = [say(Role::User, "X marks it")];
+    let full = t.render(None, &messages, &[], true, &none).unwrap();
+    let at = t.message_start(&full, None, &messages, &[], &none);
+    assert_eq!(at, Some(1), "{full}");
 }
