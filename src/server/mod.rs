@@ -2,7 +2,7 @@
 
 mod collect;
 pub mod config;
-mod convert;
+pub(crate) mod convert;
 pub mod error;
 pub mod fair_share;
 mod listener;

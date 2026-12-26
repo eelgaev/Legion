@@ -395,7 +395,7 @@ curl -s localhost:8090/v1/messages/count_tokens -H 'content-type: application/js
 | `temperature` | float | Optional. |
 | `top_p` | float | Optional. |
 | `stream` | boolean | Default `false`. |
-| `reasoning` | object | Optional. |
+| `reasoning` | object | Optional. `effort` is the reasoning effort, as `reasoning_effort` on chat completions (the levels are in `/v1/models`; one the template refuses gets a 400); see [Thinking budget](#thinking-budget). |
 | `text.format` | object | JSON output format; see [JSON output](#json-output). |
 | `previous_response_id` | string | Optional. |
 | `store` | boolean | Optional. |

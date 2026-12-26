@@ -22,21 +22,22 @@ type Kwargs = serde_json::Map<String, Value>;
 
 /// NemoChonk's levels: low, high (the default) and max, anything else refused, and no off.
 /// Earlier replies keep their closed reasoning; the prompt opens the next one.
-const LEVELS_ONLY: &str = "{% set e = reasoning_effort | default('high', true) %}\
+pub(super) const LEVELS_ONLY: &str = "{% set e = reasoning_effort | default('high', true) %}\
     {% if e not in ['low', 'high', 'max'] %}{{ raise_exception('low, high or max') }}{% endif %}\
     ({{ e }}){% for m in messages %}{% if m.role == 'assistant' %}[THINK][/THINK]{{ m.content }}\
     {% else %}({{ m.role }}){{ m.content }}{% endif %}{% endfor %}[THINK]";
 /// Always opens `<think>`, reads nothing.
-const NO_SWITCH: &str = "{% for m in messages %}({{ m.role }}){{ m.content }}{% endfor %}<think>\n";
+pub(super) const NO_SWITCH: &str =
+    "{% for m in messages %}({{ m.role }}){{ m.content }}{% endfor %}<think>\n";
 /// Qwen3.5's switch.
 const OWN_OFF: &str = "{% for m in messages %}({{ m.role }}){{ m.content }}{% endfor %}\
     {% if enable_thinking is defined and enable_thinking is false %}<think>\n\n</think>\n\n\
     {% else %}<think>\n{% endif %}";
 
-const MISTRAL: [&str; 4] = ["[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]"];
-const QWEN: [&str; 4] = ["<think>", "</think>", "<tool_call>", "</tool_call>"];
+pub(super) const MISTRAL: [&str; 4] = ["[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]"];
+pub(super) const QWEN: [&str; 4] = ["<think>", "</think>", "<tool_call>", "</tool_call>"];
 
-fn template(name: &str) -> ChatTemplate {
+pub(super) fn template(name: &str) -> ChatTemplate {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/data/chat_template/templates")
         .join(format!("{name}.jinja"));
@@ -181,7 +182,7 @@ fn capabilities_say_who_turns_thinking_off() {
 }
 
 /// The tiny model with an MTP head, `markup` in its vocabulary and `template`.
-fn load(
+pub(super) fn load(
     dir: &Path,
     markup: &'static [&'static str],
     template: &'static str,
@@ -415,6 +416,10 @@ fn closed_reply(markup: &[&str], pre: &str, opened: bool, after: &str) -> Vec<To
         strict: false,
     }];
     let mut reasoning = format.reasoning_parser(opened, &tools, false);
+    // As the engine does for a budget of 0 in a prompt that opened the reasoning.
+    if opened {
+        reasoning = reasoning.with_first_newline_dropped();
+    }
     let mut calls = format.tool_parser(&tools, false);
     let mut events = Vec::new();
     let mut through = |evs: Vec<TokenEvent>, events: &mut Vec<TokenEvent>| {
@@ -488,8 +493,13 @@ fn tool_calls_follow_a_closed_reasoning() {
             serde_json::from_str::<Value>(calls[0].1).unwrap(),
             json!({"n": 3})
         );
-        let thought =
-            |e: &TokenEvent| matches!(e, TokenEvent::Reasoning(t) if !t.trim().is_empty());
-        assert!(!events.iter().any(thought), "{pre}: {events:?}");
+        let reasoning: String = events
+            .iter()
+            .filter_map(|e| match e {
+                TokenEvent::Reasoning(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasoning, "", "{pre}: {events:?}");
     }
 }
