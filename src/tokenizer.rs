@@ -475,6 +475,21 @@ impl Tokenizer {
         out
     }
 
+    /// The tokens of a rendered chat template. Many templates write the BOS token themselves
+    /// (Gemma 4, Muse Glimmer, NemoChonk): such a text gets no second one, as in llama.cpp and
+    /// vLLM. A tokenizer that appends EOS still does.
+    pub fn encode_chat(&self, text: &str) -> Vec<u32> {
+        let mut out = self.encode_with(text, false, true);
+        // By its id: a vocabulary without token types reads the BOS's spelling as plain text.
+        if let Some(bos) = self.bos.filter(|b| self.add_bos && out.first() != Some(b)) {
+            out.insert(0, bos);
+        }
+        if self.add_eos {
+            out.extend(self.eos);
+        }
+        out
+    }
+
     /// Port of `tokenizer_st_partition`: cut the text at special tokens, longest token first.
     /// Control and unknown tokens only match when `parse_special` is on.
     fn partition(&self, text: &str, parse_special: bool) -> Vec<Fragment> {

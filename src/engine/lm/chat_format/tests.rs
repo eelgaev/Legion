@@ -135,7 +135,6 @@ fn mistral_markup_takes_its_parsers() {
     assert_eq!(format.shown_for(false, true), shown[2..]);
     assert!(format.shown_for(false, false).is_empty());
     assert!(!format.framed());
-    assert!(format.template_bos());
     assert_eq!(
         format.prompt_reasoning("[INST]hi[/INST][THINK]a[/THINK]b</s>[INST]more[/INST]"),
         Some(false)

@@ -9641,20 +9641,10 @@ impl LmEngine {
                 && (self.chat_format.trims_content(&text)
                     || (self.engine_off(req) && close_space())),
         };
-        // A template that writes the BOS token itself (NemoChonk) gets no second one.
-        let bos_in_text = matches!(req.prompt, Prompt::Chat { .. })
-            && self.chat_format.template_bos()
-            && self.tokenizer.add_bos()
-            && self
-                .tokenizer
-                .bos_id()
-                .and_then(|b| self.tokenizer.token_text(b))
-                .is_some_and(|b| !b.is_empty() && text.starts_with(b));
-        let mut tokens = self.tokenizer.encode_with(&text, !bos_in_text, true);
-        // Only the BOS is dropped: a tokenizer that appends EOS still gets it.
-        if bos_in_text && self.tokenizer.add_eos() {
-            tokens.extend(self.tokenizer.eos_id());
-        }
+        let tokens = match &req.prompt {
+            Prompt::Chat { .. } => self.tokenizer.encode_chat(&text),
+            Prompt::Text(_) => self.tokenizer.encode_with(&text, true, true),
+        };
         let images: Vec<&super::ImageInput> = match &req.prompt {
             Prompt::Chat { messages, .. } => messages.iter().flat_map(|m| &m.images).collect(),
             Prompt::Text(_) => Vec::new(),
