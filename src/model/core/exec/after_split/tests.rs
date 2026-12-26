@@ -75,7 +75,7 @@ use crate::residency::{ExpertMode, ResidencyConfig};
 
 fn cpu() -> Backend {
     let mut b = Backend::cpu().unwrap();
-    b.set_threads(2);
+    b.set_threads(1);
     b.set_use_ref(true);
     b
 }

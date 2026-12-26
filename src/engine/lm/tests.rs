@@ -1518,7 +1518,7 @@ fn load_report_placement_matches_the_layout() {
     let cfg = LmConfig {
         model_name: Some("tiny".into()),
         ctx_size: 256,
-        threads: 2,
+        threads: 1,
         max_seqs: 2,
         layer_split: vec![1, 3],
         ..LmConfig::new(&path, DeviceChoice::Cpu)
@@ -1659,7 +1659,7 @@ fn engram_tables_load_as_a_lookup_table() {
     .unwrap();
     let cfg = LmConfig {
         ctx_size: 256,
-        threads: 2,
+        threads: 1,
         max_seqs: 2,
         ..LmConfig::new(&path, DeviceChoice::Cpu)
     };

@@ -15,7 +15,7 @@ fn prompt() -> Vec<u32> {
 /// the CPU: two sequence slots, two saved ones.
 fn exec(gguf: &GgufFile) -> Executor {
     let mut b = Backend::cpu().unwrap();
-    b.set_threads(2);
+    b.set_threads(1);
     b.set_use_ref(true);
     let host = b.buffer_type();
     let model = Model::load(gguf, |_| host).unwrap();
@@ -127,7 +127,7 @@ fn states_saved_between_micro_chunks_are_those_of_steps_that_end_there() {
     let two = || {
         let cpu = || {
             let mut b = Backend::cpu().unwrap();
-            b.set_threads(2);
+            b.set_threads(1);
             b.set_use_ref(true);
             b
         };
@@ -222,7 +222,7 @@ fn states_saved_in_a_dataflow_step_resume_as_a_fresh_prompt() {
     let staged = |cuts: &[usize]| {
         let cpu = || {
             let mut b = Backend::cpu().unwrap();
-            b.set_threads(2);
+            b.set_threads(1);
             b.set_use_ref(true);
             b
         };

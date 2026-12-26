@@ -32,20 +32,7 @@ pub(super) fn hparams(head_dim: i64, n_head: i64, n_head_kv: i64) -> Hparams {
     }
 }
 
-pub(super) use crate::test_threads::{f16_bytes, round_pool_f16};
-
-/// Deterministic values in [-1, 1).
-pub(super) fn noise(n: usize, seed: u64) -> Vec<f32> {
-    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-    (0..n)
-        .map(|_| {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            (x >> 40) as f32 / (1u64 << 23) as f32 - 1.0
-        })
-        .collect()
-}
+pub(super) use crate::test_threads::{f16_bytes, noise, round_pool_f16};
 
 /// The largest |a - b|, or NaN if any difference is NaN: `f32::max` skips a NaN, so a fold
 /// with it would let an all-NaN output pass as a difference of 0.
@@ -129,15 +116,14 @@ pub(super) fn oracle(
         } else {
             w.iter().map(|&x| x as f64).collect()
         };
-        (0..d)
-            .map(|i| {
-                let acc: f64 = (first..visible)
-                    .zip(&w)
-                    .map(|(p, &w)| w * v[cell(p) + i] as f64)
-                    .sum();
-                acc as f32
-            })
-            .collect()
+        // Value by value in the cache's order, each of the row's sums over the keys in turn.
+        let mut acc = vec![0f64; d];
+        for (p, &w) in (first..visible).zip(&w) {
+            for (acc, &v) in acc.iter_mut().zip(&v[cell(p)..][..d]) {
+                *acc += w * v as f64;
+            }
+        }
+        acc.into_iter().map(|x| x as f32).collect()
     })
 }
 

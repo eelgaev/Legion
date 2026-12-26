@@ -1018,10 +1018,26 @@ fn xpf_reset() {
 /// Random BF16 values (bits) of `n` elements.
 #[cfg(feature = "cuda")]
 fn xpf_bf16(n: usize, seed: u64) -> Vec<u8> {
-    let mut rng = gemm_bench::Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
-    (0..n)
-        .flat_map(|_| bf16_bits(rng.value()).to_le_bytes())
-        .collect()
+    const PART: usize = 1 << 16;
+    let state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    crate::test_threads::xorshift_parts(state, n.div_ceil(PART), PART, |i, state| {
+        let mut rng = gemm_bench::Rng(state);
+        (i * PART..n.min((i + 1) * PART))
+            .flat_map(|_| bf16_bits(rng.value()).to_le_bytes())
+            .collect()
+    })
+}
+
+/// [`gemm_bench::weights`]' bytes, made over the machine's threads.
+#[cfg(feature = "cuda")]
+fn xpf_weights(bytes: usize, seed: u64) -> Vec<u8> {
+    const BLOCKS: usize = 1 << 12;
+    let state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let parts = bytes.div_ceil(BLOCKS * 36);
+    crate::test_threads::xorshift_parts(state, parts, BLOCKS * 5, |i, state| {
+        let len = (bytes - i * BLOCKS * 36).min(BLOCKS * 36);
+        gemm_bench::weights_from(gemm_bench::Rng(state), len)
+    })
 }
 
 /// One bit test case: a routed SwiGLU FFN of `n_expert` NVFP4 experts (`hidden` by `ffn`),
@@ -1060,10 +1076,11 @@ fn xpf_check(
         gpu.compute(graph).unwrap();
         for (i, (got, want)) in read(outs).iter().zip(&want).enumerate() {
             assert_eq!(got.len(), want.len());
-            let differ = got.iter().zip(want).filter(|(a, b)| a != b).count();
-            assert_eq!(
-                differ, 0,
-                "{what}, output {i}, xpf {xpf:?}: {differ} bytes differ"
+            // The whole output at once; the count is for the message only.
+            assert!(
+                got == want,
+                "{what}, output {i}, xpf {xpf:?}: {} bytes differ",
+                got.iter().zip(want).filter(|(a, b)| a != b).count()
             );
         }
     }
@@ -1084,9 +1101,9 @@ fn xpf_case(gpu: &mut crate::ggml::Backend, case: &XpfCase) {
     let wu = weights.new_tensor(types::NVFP4, &[hidden as i64, ffn as i64, n_expert as i64]);
     let scales = [0, 1, 2].map(|_| weights.new_tensor(types::F32, &[n_expert as i64]));
     weights.alloc_tensors(gpu.buffer_type()).unwrap();
-    wd.set_bytes(&gemm_bench::weights(blocks(ffn, hidden), 3));
-    wg.set_bytes(&gemm_bench::weights(blocks(hidden, ffn), 4));
-    wu.set_bytes(&gemm_bench::weights(blocks(hidden, ffn), 5));
+    wd.set_bytes(&xpf_weights(blocks(ffn, hidden), 3));
+    wg.set_bytes(&xpf_weights(blocks(hidden, ffn), 4));
+    wu.set_bytes(&xpf_weights(blocks(hidden, ffn), 5));
     for (i, s) in scales.iter().enumerate() {
         let v: Vec<f32> = (0..n_expert)
             .map(|e| 0.002 + ((e * 7 + i * 3) % 1000) as f32 * 1e-5)
@@ -1245,9 +1262,9 @@ fn cuda_down_x_prefetch_bench() {
     let wu = weights.new_tensor(types::NVFP4, &[hidden as i64, ffn as i64, n_expert as i64]);
     let scales = [0, 1, 2].map(|_| weights.new_tensor(types::F32, &[n_expert as i64]));
     weights.alloc_tensors(gpu.buffer_type()).unwrap();
-    wd.set_bytes(&gemm_bench::weights(blocks(ffn, hidden), 3));
-    wg.set_bytes(&gemm_bench::weights(blocks(hidden, ffn), 4));
-    wu.set_bytes(&gemm_bench::weights(blocks(hidden, ffn), 5));
+    wd.set_bytes(&xpf_weights(blocks(ffn, hidden), 3));
+    wg.set_bytes(&xpf_weights(blocks(hidden, ffn), 4));
+    wu.set_bytes(&xpf_weights(blocks(hidden, ffn), 5));
     for s in scales {
         s.set_f32(&vec![0.004; n_expert]);
     }
@@ -1458,7 +1475,7 @@ fn wst_case(gpu: &mut crate::ggml::Backend, case: &WstCase) {
     let wd = weights.new_tensor(types::NVFP4, &[k as i64, m as i64, n_expert as i64]);
     let scale = weights.new_tensor(types::F32, &[n_expert as i64]);
     weights.alloc_tensors(gpu.buffer_type()).unwrap();
-    wd.set_bytes(&gemm_bench::weights(k / 64 * 36 * m * n_expert, 13));
+    wd.set_bytes(&xpf_weights(k / 64 * 36 * m * n_expert, 13));
     let s: Vec<f32> = (0..n_expert)
         .map(|e| 0.002 + (e * 7 % 1000) as f32 * 1e-5)
         .collect();
@@ -1629,7 +1646,7 @@ fn cuda_down_wide_store_bench() {
     let wd = weights.new_tensor(types::NVFP4, &[ffn as i64, hidden as i64, n_expert as i64]);
     let scale = weights.new_tensor(types::F32, &[n_expert as i64]);
     weights.alloc_tensors(gpu.buffer_type()).unwrap();
-    wd.set_bytes(&gemm_bench::weights(blocks, 3));
+    wd.set_bytes(&xpf_weights(blocks, 3));
     scale.set_f32(&vec![0.004; n_expert]);
     let variants: [(&str, i32); 4] = [
         ("old (fragments)", 0),
@@ -1839,8 +1856,8 @@ fn glu_wst_case(gpu: &mut crate::ggml::Backend, case: &GluWstCase) {
     let wu = weights.new_tensor(types::NVFP4, &[k as i64, m as i64, n_expert as i64]);
     let scales = [0, 1].map(|_| weights.new_tensor(types::F32, &[n_expert as i64]));
     weights.alloc_tensors(gpu.buffer_type()).unwrap();
-    wg.set_bytes(&gemm_bench::weights(blocks, 21));
-    wu.set_bytes(&gemm_bench::weights(blocks, 22));
+    wg.set_bytes(&xpf_weights(blocks, 21));
+    wu.set_bytes(&xpf_weights(blocks, 22));
     for (i, s) in scales.iter().enumerate() {
         let v: Vec<f32> = (0..n_expert)
             .map(|e| 0.002 + ((e * 7 + i * 3) % 1000) as f32 * 1e-5)
@@ -1999,9 +2016,9 @@ fn cuda_glu_wide_store_bench() {
     let wu = weights.new_tensor(types::NVFP4, &[hidden as i64, ffn as i64, n_expert as i64]);
     let scales = [0, 1, 2].map(|_| weights.new_tensor(types::F32, &[n_expert as i64]));
     weights.alloc_tensors(gpu.buffer_type()).unwrap();
-    wd.set_bytes(&gemm_bench::weights(blocks(ffn, hidden), 3));
-    wg.set_bytes(&gemm_bench::weights(blocks(hidden, ffn), 4));
-    wu.set_bytes(&gemm_bench::weights(blocks(hidden, ffn), 5));
+    wd.set_bytes(&xpf_weights(blocks(ffn, hidden), 3));
+    wg.set_bytes(&xpf_weights(blocks(hidden, ffn), 4));
+    wu.set_bytes(&xpf_weights(blocks(hidden, ffn), 5));
     for s in scales {
         s.set_f32(&vec![0.004; n_expert]);
     }

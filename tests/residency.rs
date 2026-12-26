@@ -594,7 +594,7 @@ fn tiered_case(ty: legion::ggml::ffi::ggml_type, k: i64, rows: i64) {
         (seed % 2000) as f32 / 1000.0 - 1.0
     };
     let w: Vec<f32> = (0..k * rows * n_expert).map(|_| rnd()).collect();
-    let bytes = legion::ggml::quantize(ty, &w, k as usize);
+    let bytes = legion::ggml::quantize_threaded(ty, &w, k as usize);
     let weights = Context::new(2, 0);
     let in_vram = weights.new_tensor(ty, &[k, rows, n_expert]).named("vram");
     weights.alloc_tensors(dev.buffer_type()).unwrap();
@@ -746,7 +746,7 @@ fn cuda_fused_moe_over_staged_experts_matches_vram() {
     let mut data = Vec::new();
     for (i, &(ty, k, m)) in kinds.iter().enumerate() {
         let w: Vec<f32> = (0..k * m * n_expert).map(|_| 0.1 * rnd()).collect();
-        data.push(legion::ggml::quantize(ty, &w, k as usize));
+        data.push(legion::ggml::quantize_threaded(ty, &w, k as usize));
         vram.push(
             vram_ctx
                 .new_tensor(ty, &[k, m, n_expert])
@@ -872,7 +872,7 @@ fn cuda_lend_and_restore_the_cache() {
                 .new_tensor(ty, &[k, m, n_expert as i64])
                 .named(&format!("blk.{il}.{kind}.weight"));
             let w: Vec<f32> = (0..k * m * n_expert as i64).map(|_| 0.1 * rnd()).collect();
-            made.push((t, legion::ggml::quantize(ty, &w, k as usize)));
+            made.push((t, legion::ggml::quantize_threaded(ty, &w, k as usize)));
         }
     }
     ctx.alloc_tensors(arena).unwrap();

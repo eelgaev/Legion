@@ -60,7 +60,7 @@ fn tiny_gguf(dir: &tempfile::TempDir) -> GgufFile {
 
 fn cpu() -> Backend {
     let mut b = Backend::cpu().unwrap();
-    b.set_threads(2);
+    b.set_threads(1);
     b
 }
 
@@ -187,6 +187,8 @@ fn specs() {
 #[test]
 fn applies_per_column() {
     let mut b = cpu();
+    // The op splits its columns over the threads.
+    b.set_threads(2);
     check_op(&mut b);
 }
 

@@ -154,7 +154,7 @@ fn leaving_the_lanes_keeps_no_more_buffers_than_charged() {
     let lens = [40, 25, 20, 15, 10];
     let run = |lanes: bool| -> (Vec<u32>, Vec<usize>) {
         let mut b = Backend::cpu().unwrap();
-        b.set_threads(2);
+        b.set_threads(1);
         let host = Backend::cpu().unwrap().buffer_type();
         let mut m = Model::load(&gguf, |info| match Model::placement(&info.name, false) {
             Placement::Host => host,

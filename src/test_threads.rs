@@ -30,10 +30,64 @@ pub(crate) fn rows<T: Send>(n: usize, f: impl Fn(usize) -> Vec<T> + Sync) -> Vec
             .collect()
     });
     parts.sort_unstable_by_key(|p| p.0);
-    parts.into_iter().flat_map(|p| p.1).collect()
+    let mut out = Vec::with_capacity(parts.iter().map(|p| p.1.len()).sum());
+    for (_, part) in parts {
+        out.extend(part);
+    }
+    out
 }
 
-/// Values a thread converts at a time, below.
+/// One step of the tests' random generator (xorshift64).
+fn xorshift(mut x: u64) -> u64 {
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    x
+}
+
+/// `f` over the parts of one xorshift stream from `state`, on [`rows`]' threads: `f(i, s)` gets
+/// the state after `i * draws` draws, so parts that take `draws` draws each give what one thread
+/// drawing on would. A step is linear over GF(2): `draws` of them are a 64 x 64 bit matrix.
+pub(crate) fn xorshift_parts<T: Send>(
+    state: u64,
+    parts: usize,
+    draws: usize,
+    f: impl Fn(usize, u64) -> Vec<T> + Sync,
+) -> Vec<T> {
+    let apply =
+        |m: &[u64; 64], x: u64| (0..64).filter(|b| x >> b & 1 == 1).fold(0, |y, b| y ^ m[b]);
+    let (mut jump, mut power) = (
+        std::array::from_fn::<u64, 64, _>(|b| 1 << b),
+        std::array::from_fn::<u64, 64, _>(|b| xorshift(1 << b)),
+    );
+    let mut n = draws;
+    while n > 0 {
+        if n & 1 == 1 {
+            jump = jump.map(|x| apply(&power, x));
+        }
+        power = power.map(|x| apply(&power, x));
+        n >>= 1;
+    }
+    let states: Vec<u64> = std::iter::successors(Some(state), |&s| Some(apply(&jump, s)))
+        .take(parts)
+        .collect();
+    rows(parts, |i| f(i, states[i]))
+}
+
+/// Deterministic values in [-1, 1).
+pub(crate) fn noise(n: usize, seed: u64) -> Vec<f32> {
+    let state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    xorshift_parts(state, n.div_ceil(PART), PART, |i, mut x| {
+        (i * PART..n.min((i + 1) * PART))
+            .map(|_| {
+                x = xorshift(x);
+                (x >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+            })
+            .collect()
+    })
+}
+
+/// Values a thread makes or converts at a time.
 const PART: usize = 1 << 16;
 
 /// `v` as F16 bytes.

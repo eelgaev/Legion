@@ -1,6 +1,7 @@
 //! The prompt kernels timed at qwen4exp's shape (`legion qsa-bench`, #828), and the synthetic
 //! data the tests share with it.
 
+#[cfg(feature = "cuda")]
 use super::*;
 #[cfg(feature = "cuda")]
 use crate::ggml::Backend;
@@ -1027,6 +1028,7 @@ pub fn pool_tables_ms(
     (best[0], best[1], differ)
 }
 
+#[cfg(feature = "cuda")]
 pub(crate) fn f16_bytes(v: &[f32]) -> Vec<u8> {
     let mut h = vec![0u16; v.len()];
     // SAFETY: equal lengths.

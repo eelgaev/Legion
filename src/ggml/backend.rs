@@ -434,10 +434,21 @@ impl Backend {
         )
     }
 
-    /// Worker threads for the CPU backend. No effect on other backends.
+    /// Worker threads for the CPU backend, or for each CPU backend a meta backend runs on (as in
+    /// the tests). No effect on other backends.
     pub fn set_threads(&mut self, n: usize) {
-        if self.device.kind() == DeviceKind::Cpu {
-            unsafe { ffi::ggml_backend_cpu_set_n_threads(self.raw.as_ptr(), n.max(1) as i32) }
+        // SAFETY: a live backend; a meta backend's simple backends live as long as it.
+        unsafe {
+            if self.is_meta() {
+                for j in 0..self.n_devices() {
+                    let b = ffi::ggml_backend_meta_simple_backend(self.raw.as_ptr(), j);
+                    if ffi::ggml_backend_is_cpu(b) {
+                        ffi::ggml_backend_cpu_set_n_threads(b, n.max(1) as i32);
+                    }
+                }
+            } else if self.device.kind() == DeviceKind::Cpu {
+                ffi::ggml_backend_cpu_set_n_threads(self.raw.as_ptr(), n.max(1) as i32);
+            }
         }
     }
 

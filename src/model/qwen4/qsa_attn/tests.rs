@@ -6,7 +6,8 @@ use super::*;
 use crate::ggml::{Backend, ComputeAllocator};
 use crate::model::core::{KvPool, KvType, KvTypes, cols};
 
-pub(super) use super::bench::{f16_bytes, hparams, noise, topk_scores};
+pub(super) use super::bench::{hparams, topk_scores};
+pub(super) use crate::test_threads::{f16_bytes, noise};
 
 fn bytes(v: &[i32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_ne_bytes()).collect()
@@ -172,16 +173,14 @@ fn oracle(c: &Case, q: &[f32], k: &[f32], v: &[f32], want: &[Vec<i32>], round: b
             round_f16(&mut r);
             w = r.into_iter().map(f64::from).collect();
         }
-        (0..d)
-            .map(|i| {
-                let acc: f64 = sel
-                    .iter()
-                    .zip(&w)
-                    .map(|(&p, &w)| w * v[cell(p) + i] as f64)
-                    .sum();
-                acc as f32
-            })
-            .collect()
+        // Value by value in the cache's order, each of the row's sums over the keys in turn.
+        let mut acc = vec![0f64; d];
+        for (&p, &w) in sel.iter().zip(&w) {
+            for (acc, &v) in acc.iter_mut().zip(&v[cell(p)..][..d]) {
+                *acc += w * v as f64;
+            }
+        }
+        acc.into_iter().map(|x| x as f32).collect()
     })
 }
 
@@ -213,19 +212,57 @@ fn run(c: &Case, backend: &mut Backend, q_scale: f32) -> Diffs {
 /// [`run`] with K and V caches of `types`: the oracles read the values the cache holds as F16
 /// (a quantized cache's dequantized and rounded to F16, as the gather path reads them).
 pub(super) fn run_typed(c: &Case, backend: &mut Backend, q_scale: f32, types: KvTypes) -> Diffs {
-    run_typed_with(c, backend, q_scale, types, &mut |_| {})
+    let Outputs {
+        op: a,
+        gather: g,
+        q,
+        k,
+        v,
+        want,
+    } = outputs(c, backend, q_scale, types, &mut |_| {});
+    let rounded = oracle(c, &q, &k, &v, &want, true);
+    let exact = oracle(c, &q, &k, &v, &want, false);
+    let bias: f64 = a
+        .iter()
+        .zip(&exact)
+        .map(|(&x, &y)| x as f64 - y as f64)
+        .sum();
+    let mag: f64 = exact.iter().map(|&y| (y as f64).abs()).sum();
+    Diffs {
+        op_rounded: max_diff(&a, &rounded),
+        op_exact: max_diff(&a, &exact),
+        op_bias: bias / mag,
+        op_gather: max_diff(&a, &g),
+        gather_rounded: max_diff(&g, &rounded),
+        gather_exact: max_diff(&g, &exact),
+        op_hash: bits_hash(&a),
+    }
 }
 
-/// [`run_typed`], then `rerun` gets a function that computes the graph again (on the same
-/// inputs) and returns the attention op's output hash: for comparing kernel variants without
-/// running the oracles again.
-pub(super) fn run_typed_with(
+/// The outputs of a case and what they come from.
+pub(super) struct Outputs {
+    /// The attention op's.
+    pub(super) op: Vec<f32>,
+    /// The gather path's.
+    gather: Vec<f32>,
+    /// Query, keys and values as attention reads them.
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    /// The positions each token attends to.
+    want: Vec<Vec<i32>>,
+}
+
+/// Computes a case as [`run_typed`] checks it, without the oracles; then `rerun` gets a function
+/// that computes the graph again (on the same inputs) and returns the attention op's output hash:
+/// for comparing kernel variants.
+pub(super) fn outputs(
     c: &Case,
     backend: &mut Backend,
     q_scale: f32,
     types: KvTypes,
     rerun: &mut dyn FnMut(&mut dyn FnMut() -> u64),
-) -> Diffs {
+) -> Outputs {
     let hp = hparams(c.d as i64, c.n_head as i64, c.n_head_kv as i64);
     let n_blocks = *c.tables.iter().flatten().max().unwrap() as usize + 1;
     let kv = KvPool::new_ring(&hp, backend.buffer_type(), n_blocks, &[0], None, types).unwrap();
@@ -234,12 +271,15 @@ pub(super) fn run_typed_with(
     // The values written to a pool of `ty`, as attention reads them.
     let store = |t: Tensor<'_>, ty: KvType, x: Vec<f32>| -> Vec<f32> {
         let mut y = if ty == KvType::F16 {
-            t.set_bytes(&crate::test_threads::f16_bytes(&x));
+            t.set_bytes(&f16_bytes(&x));
             x
         } else {
             let raw = crate::ggml::quantize_threaded(ty.ggml(), &x, row);
             t.set_bytes(&raw);
-            crate::ggml::dequantize(ty.ggml(), &raw, x.len())
+            let bytes = crate::ggml::row_size(ty.ggml(), row);
+            crate::test_threads::rows(raw.len() / bytes, |i| {
+                crate::ggml::dequantize(ty.ggml(), &raw[i * bytes..][..bytes], row)
+            })
         };
         crate::test_threads::round_pool_f16(&mut y);
         y
@@ -344,22 +384,13 @@ pub(super) fn run_typed_with(
         );
         bits_hash(&att.to_f32())
     });
-    let rounded = oracle(c, &qdat, &kdat, &vdat, &tb.want, true);
-    let exact = oracle(c, &qdat, &kdat, &vdat, &tb.want, false);
-    let bias: f64 = a
-        .iter()
-        .zip(&exact)
-        .map(|(&x, &y)| x as f64 - y as f64)
-        .sum();
-    let mag: f64 = exact.iter().map(|&y| (y as f64).abs()).sum();
-    Diffs {
-        op_rounded: max_diff(&a, &rounded),
-        op_exact: max_diff(&a, &exact),
-        op_bias: bias / mag,
-        op_gather: max_diff(&a, &g),
-        gather_rounded: max_diff(&g, &rounded),
-        gather_exact: max_diff(&g, &exact),
-        op_hash: bits_hash(&a),
+    Outputs {
+        op: a,
+        gather: g,
+        q: qdat,
+        k: kdat,
+        v: vdat,
+        want: tb.want,
     }
 }
 

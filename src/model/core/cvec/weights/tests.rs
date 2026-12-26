@@ -81,7 +81,7 @@ fn model(dir: &tempfile::TempDir, ty: ffi::ggml_type) -> GgufFile {
 /// The logits and every sub-layer's write at each prompt token.
 fn run(g: &GgufFile, hook: Option<&ControlVector>) -> (Vec<f32>, Vec<TracedTensor>) {
     let mut b = Backend::cpu().unwrap();
-    b.set_threads(2);
+    b.set_threads(1);
     let mut m = Model::load(g, |_| b.buffer_type()).unwrap();
     m.set_control_vector(hook).unwrap();
     let toks: Vec<u32> = (0..20).map(|i| (i * 11 + 5) % 60).collect();

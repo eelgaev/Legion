@@ -76,7 +76,7 @@ fn decode_matches_prompt() {
     let dir = tempfile::tempdir().unwrap();
     let g = tiny_model(&dir, 5, 4096);
     let mut b = Backend::cpu().unwrap();
-    b.set_threads(2);
+    b.set_threads(1);
     let m = Model::load(&g, |_| b.buffer_type()).unwrap();
     let toks: Vec<u32> = (0..20).map(|i| (i * 11 + 5) % 60).collect();
     let whole = m.prompt_logits_all(&mut b, &toks).unwrap();
@@ -104,7 +104,7 @@ fn selection_within_budget_is_dense() {
     let dense = tiny_model(&dir, 7, 4096);
     let sparse = tiny_model(&dir, 7, 32);
     let mut b = Backend::cpu().unwrap();
-    b.set_threads(2);
+    b.set_threads(1);
     let toks: Vec<u32> = (0..24).map(|i| (i * 7 + 3) % 50).collect();
     let md = Model::load(&dense, |_| b.buffer_type()).unwrap();
     let want = md.prompt_logits_all(&mut b, &toks).unwrap();
@@ -126,7 +126,7 @@ fn selection_over_budget_drops_keys() {
     let dense = tiny_model(&dir, 9, 4096);
     let sparse = tiny_model(&dir, 9, 8);
     let mut b = Backend::cpu().unwrap();
-    b.set_threads(2);
+    b.set_threads(1);
     let toks: Vec<u32> = (0..20).map(|i| (i * 13 + 2) % 55).collect();
     let md = Model::load(&dense, |_| b.buffer_type()).unwrap();
     let want = md.prompt_logits_all(&mut b, &toks).unwrap();
@@ -254,7 +254,7 @@ pub(super) fn two_sequences_of(
     use crate::model::core::{Executor, Logits, SeqInput};
     let cpu = || {
         let mut b = Backend::cpu().unwrap();
-        b.set_threads(2);
+        b.set_threads(1);
         b
     };
     let b = cpu();
@@ -443,7 +443,7 @@ fn captures_of_any_layer_match_over_stages() {
     for split in [None, Some(3)] {
         let cpu = || {
             let mut b = Backend::cpu().unwrap();
-            b.set_threads(2);
+            b.set_threads(1);
             b
         };
         let b = cpu();
@@ -565,7 +565,7 @@ fn one_seq_step(
 /// The model `m` in an executor of 16 blocks and 2 slots on the CPU.
 fn exec_of(m: Model) -> crate::model::core::Executor {
     let mut b = Backend::cpu().unwrap();
-    b.set_threads(2);
+    b.set_threads(1);
     let n_layer = m.hp.n_layer;
     crate::model::core::Executor::new_staged_ring(
         m,

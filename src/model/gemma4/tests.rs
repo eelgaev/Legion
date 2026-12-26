@@ -64,7 +64,7 @@ fn cell_gather_matches_block_gather() {
     let gguf = crate::gguf::GgufFile::open(&path).unwrap();
     let run = |cells: bool| {
         let mut b = Backend::cpu().unwrap();
-        b.set_threads(2);
+        b.set_threads(1);
         let mut m = Model::load(&gguf, |_| b.buffer_type()).unwrap();
         m.set_cell_gather(cells);
         let mut st = m.new_state(b.buffer_type(), 256).unwrap();
@@ -109,7 +109,7 @@ fn meta_device_matches_one_device() {
     let prompt: Vec<u32> = (0..40).map(|i| (i * 7 + 3) % 50).collect();
     let host = Backend::cpu().unwrap().buffer_type();
     let run = |mut b: Backend| {
-        b.set_threads(2);
+        b.set_threads(1);
         let mut m = Model::load(&gguf, |info| match Model::placement(&info.name, false) {
             crate::model::core::Placement::Host => host,
             crate::model::core::Placement::Device => b.buffer_type(),
@@ -163,7 +163,7 @@ fn meta_executor_alternates_kept_graphs() {
     let hp = crate::model::core::Hparams::from_gguf(&gguf).unwrap();
     let host = Backend::cpu().unwrap().buffer_type();
     let run = |mut b: Backend, ring: bool| -> Vec<u32> {
-        b.set_threads(2);
+        b.set_threads(1);
         let mut m = Model::load(&gguf, |info| match Model::placement(&info.name, false) {
             crate::model::core::Placement::Host => host,
             crate::model::core::Placement::Device => b.buffer_type(),
@@ -255,7 +255,7 @@ fn meta_executor_runs_the_assistant() {
     let hp = crate::model::core::Hparams::from_gguf(&gguf).unwrap();
     let host = Backend::cpu().unwrap().buffer_type();
     let run = |mut b: Backend| -> Vec<u32> {
-        b.set_threads(2);
+        b.set_threads(1);
         let place = |info: &crate::gguf::TensorInfo| match Model::placement(&info.name, false) {
             crate::model::core::Placement::Host => host,
             crate::model::core::Placement::Device => b.buffer_type(),
@@ -334,7 +334,7 @@ fn meta_steps_stay_within_measured_buffers() {
         crate::ggml::meta::meta_device(&[cpu, cpu], crate::model::core::tp::megatron_rule(&hp, 2))
             .unwrap();
     let mut b = meta.init().unwrap();
-    b.set_threads(2);
+    b.set_threads(1);
     let host = crate::ggml::Backend::cpu().unwrap().buffer_type();
     let place = |info: &crate::gguf::TensorInfo| match Model::placement(&info.name, false) {
         crate::model::core::Placement::Host => host,
@@ -454,7 +454,7 @@ fn gather_budget_splits_steps_without_changing_them() {
         } else {
             Backend::cpu().unwrap()
         };
-        b.set_threads(2);
+        b.set_threads(1);
         let host = Backend::cpu().unwrap().buffer_type();
         let place = |info: &crate::gguf::TensorInfo| match Model::placement(&info.name, false) {
             crate::model::core::Placement::Host => host,
@@ -554,7 +554,7 @@ fn windowed_ring_gather_matches_whole_span() {
     let gguf = crate::gguf::GgufFile::open(&path).unwrap();
     let run = |windowed: bool| -> (Vec<u32>, Vec<f32>) {
         let mut b = Backend::cpu().unwrap();
-        b.set_threads(2);
+        b.set_threads(1);
         let host = Backend::cpu().unwrap().buffer_type();
         let mut m = Model::load(&gguf, |info| match Model::placement(&info.name, false) {
             crate::model::core::Placement::Host => host,
@@ -640,7 +640,7 @@ fn meta_executor_readies_alternating_graphs() {
     let lens = [20usize, 300, 600];
     let blocks: Vec<Vec<u32>> = vec![(0..1).collect(), (1..6).collect(), (6..16).collect()];
     let run = |mut b: Backend| -> Vec<u32> {
-        b.set_threads(2);
+        b.set_threads(1);
         let place = |info: &crate::gguf::TensorInfo| match Model::placement(&info.name, false) {
             crate::model::core::Placement::Host => host,
             crate::model::core::Placement::Device => b.buffer_type(),
@@ -728,7 +728,7 @@ fn windowed_gather_spans_long_chunks_and_two_rings() {
     let blocks: Vec<Vec<u32>> = vec![(0..16).collect(), (16..24).collect(), (24..32).collect()];
     let run = |windowed: bool| -> (Vec<u32>, Vec<f32>) {
         let mut b = Backend::cpu().unwrap();
-        b.set_threads(2);
+        b.set_threads(1);
         let host = Backend::cpu().unwrap().buffer_type();
         let mut m = Model::load(&gguf, |info| match Model::placement(&info.name, false) {
             crate::model::core::Placement::Host => host,
@@ -885,7 +885,7 @@ fn meta_backend_reinitializes_only_what_was_dropped() {
     // it, and for a second target step right after that one; and the target step's first
     // (whole) initialization.
     let run = |mut b: Backend| -> (Vec<u32>, Vec<[u64; 3]>, u64) {
-        b.set_threads(2);
+        b.set_threads(1);
         let place = |info: &crate::gguf::TensorInfo| match Model::placement(&info.name, false) {
             crate::model::core::Placement::Host => host,
             crate::model::core::Placement::Device => b.buffer_type(),
@@ -1014,7 +1014,7 @@ fn image_prompt_rows(
     let blocks: Vec<u32> = (0..8).collect();
     let cpu = || {
         let mut b = Backend::cpu().unwrap();
-        b.set_threads(2);
+        b.set_threads(1);
         b
     };
     let b = cpu();

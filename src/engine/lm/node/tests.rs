@@ -136,7 +136,7 @@ fn rank_1_drafts_as_one_machine_does() {
     // An executor over `layers` (to the last: with the MTP head and the last layer's rows).
     let exec = |dir: &std::path::Path, layers: Option<Range<usize>>| {
         let mut b = Backend::cpu().unwrap();
-        b.set_threads(2);
+        b.set_threads(1);
         b.set_use_ref(true);
         let mut m = Model::load(&GgufFile::open(dir.join("tiny.gguf")).unwrap(), |_| {
             b.buffer_type()

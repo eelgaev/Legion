@@ -58,7 +58,7 @@ fn run(
     cells: bool,
 ) -> (Vec<u32>, Vec<f32>) {
     let mut b = Backend::cpu().unwrap();
-    b.set_threads(2);
+    b.set_threads(1);
     let mut m = Model::load(gguf, |_| b.buffer_type()).unwrap();
     if compact {
         assert_eq!(m.set_gemma4_compact_global_kv(), [tiny::K_EQ_V_LAYER]);
@@ -157,7 +157,7 @@ fn compact_cache_on_a_meta_device() {
     let hp = crate::model::core::Hparams::from_gguf(&gguf).unwrap();
     let host = Backend::cpu().unwrap().buffer_type();
     let forward = |mut b: Backend| {
-        b.set_threads(2);
+        b.set_threads(1);
         let mut m = Model::load(&gguf, |info| match Model::placement(&info.name, false) {
             crate::model::core::Placement::Host => host,
             crate::model::core::Placement::Device => b.buffer_type(),
@@ -200,7 +200,7 @@ fn compact_cache_split_by_heads() {
     let hp = crate::model::core::Hparams::from_gguf(&gguf).unwrap();
     let host = Backend::cpu().unwrap().buffer_type();
     let run = |mut b: Backend, types: KvTypes| -> (Vec<u32>, Vec<f32>) {
-        b.set_threads(2);
+        b.set_threads(1);
         let mut m = Model::load(&gguf, |info| match Model::placement(&info.name, false) {
             crate::model::core::Placement::Host => host,
             crate::model::core::Placement::Device => b.buffer_type(),
@@ -264,7 +264,7 @@ fn assistant_reads_the_compact_cache() {
     let agguf = crate::gguf::GgufFile::open(&apath).unwrap();
     let run = |compact: bool, attention: Attention| -> Vec<u32> {
         let mut b = Backend::cpu().unwrap();
-        b.set_threads(2);
+        b.set_threads(1);
         let mut m = Model::load(&gguf, |_| b.buffer_type()).unwrap();
         if compact {
             m.set_gemma4_compact_global_kv();
@@ -335,7 +335,7 @@ fn compact_cache_slots_split_by_heads() {
     let hp = crate::model::core::Hparams::from_gguf(&gguf).unwrap();
     let host = Backend::cpu().unwrap().buffer_type();
     let run = |mut b: Backend, types: KvTypes, slots: bool| -> (Vec<u32>, Vec<f32>) {
-        b.set_threads(2);
+        b.set_threads(1);
         let mut m = Model::load(&gguf, |info| match Model::placement(&info.name, false) {
             crate::model::core::Placement::Host => host,
             crate::model::core::Placement::Device => b.buffer_type(),
