@@ -490,8 +490,8 @@ pub struct Model {
     /// small steps' router ops; made at load ([`Self::prepare_router_bf16`]) or by the first
     /// graph that asks. Each copy is checked against the router it was made from on use.
     router_bf16: std::cell::OnceCell<Option<router_bf16::RouterBf16>>,
-    /// `--bf16-pack`: packed copies of the large BF16 weights ([`bf16_pack`]), read by one-token
-    /// steps; made at load ([`Self::prepare_bf16_pack`]).
+    /// `--bf16-pack`: packed copies of the large BF16 weights ([`bf16_pack`]), read by steps
+    /// of 1 to 16 tokens; made at load ([`Self::prepare_bf16_pack`]).
     bf16_packs: std::cell::OnceCell<bf16_pack::Packs>,
     /// Host memory of the weights pinned for GPUs that cannot read pageable memory
     /// ([`Self::keep_host_pins`]). Before the weights, so it is released while they are mapped.
@@ -2890,14 +2890,18 @@ impl Model {
     }
 
     /// `w @ x` from the packed copy of the plain BF16 weight `w` (`--bf16-pack`), ggml's bits;
-    /// `None` where `w` has none or `x` is not one token's.
+    /// `None` where `w` has none or `x` is not of 1 to 16 tokens.
     pub(crate) fn packed_mv<'a>(
         &'a self,
         ctx: &'a Context,
         w: Tensor<'a>,
         x: Tensor<'a>,
     ) -> Option<Tensor<'a>> {
-        self.bf16_packs.get()?.mul_mat(ctx, w, x)
+        let packs = self.bf16_packs.get()?;
+        match x.ne()[1] {
+            1 => packs.mul_mat(ctx, w, x),
+            _ => packs.mul_mats(ctx, &[w], x).map(|r| r[0]),
+        }
     }
 
     /// ggml's `mul_mat(w, x)`, from `w`'s packed copy where there is one ([`Self::packed_mv`]).
@@ -3381,6 +3385,20 @@ impl Model {
             return Some(out);
         }
         let ws = self.dense_weights(il, names)?;
+        if let Some(packs) = self.bf16_packs.get() {
+            if let Some(out) = packs.mul_mats(ctx, &ws, x) {
+                return Some(out);
+            }
+            // A DeltaNet layer's four projections at 9-16 tokens: qkv and z are asked for
+            // alone next and read their copies; beta and alpha then run on ggml's cuBLAS path,
+            // whose bits they have here.
+            if ws.len() > 2
+                && dense_mv::chain_count(&ws, x) == Some(2)
+                && packs.has_copies(&ws[..2])
+            {
+                return None;
+            }
+        }
         if dense_mv::takes_all(&ws, x) {
             return Some(dense_mv::mul_mat(ctx, &ws, x));
         }

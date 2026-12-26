@@ -534,10 +534,10 @@ pub(in crate::cli) struct SwitchArgs {
     #[arg(long, help_heading = HEADING)]
     no_router_bf16: bool,
     /// Keep a losslessly packed copy (12 bits a value) of every BF16 weight over 2 MiB beside the
-    /// plain one, and read the copy in one-token steps: the same bits from 3/4 of the bytes, for
-    /// GPUs whose one-user decode waits on memory (#1422). Steps of two or more tokens (prompts,
-    /// verify steps, several users) keep reading the plain weights, so the copies cost 3/4 of
-    /// those weights' memory on top. CUDA, compute capability 9.0+. Off by default.
+    /// plain one, and read the copy in steps of 1 to 16 tokens (decode, verify steps, a few users): the
+    /// same bits from 3/4 of the bytes, for GPUs whose decode waits on memory (#1422). Longer
+    /// steps (prompts) keep reading the plain weights, so the copies cost 3/4 of those weights'
+    /// memory on top. CUDA, compute capability 9.0+. Off by default.
     #[arg(long, help_heading = HEADING)]
     bf16_pack: bool,
     /// Compute the MoE routers' logits in steps of 17 or more tokens (prompt steps, verify steps

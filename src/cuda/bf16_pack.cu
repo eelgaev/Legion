@@ -8,8 +8,11 @@
 // ggml's warp_reduce_sum) from the same 16 bits per weight, so every output has its bits. A row's
 // bytes are laid out by thread: one load gives a thread the sign and mantissa bytes of up to eight
 // weights, a second one their exponent codes.
+//
+// Steps of 2 to 16 tokens read the same bytes with mul_mat_f's bits: sm80/bf16_pack_mm.cuh.
 
 #include "device_cache.cuh"
+#include "launch_pdl.cuh"
 
 #include <cstdint>
 
@@ -26,6 +29,20 @@ struct legion_bf16_pack {
 };
 
 int legion_bf16_pack_launch(const legion_bf16_pack * p, void * stream);
+
+// 2 to 16 tokens, up to four packed weights with one input.
+struct legion_bf16_pack_mm {
+    const uint32_t * hdr[4];
+    const uint8_t * body[4];
+    const uint16_t * exc[4];
+    float * dst[4];          // [n][rows]
+    int64_t rows[4];         // multiples of 16
+    const float * x;         // [n][x_ld]
+    int64_t x_ld;            // even
+    int32_t k, n, nw;
+};
+
+int legion_bf16_pack_mm_launch(const legion_bf16_pack_mm * p, void * stream);
 
 // Whether the current device runs the op (compute capability 9.0+).
 int legion_bf16_pack_supported(void);
@@ -148,6 +165,23 @@ __global__ void __launch_bounds__(256) bf16_pack_kernel(const legion_bf16_pack p
     }
 }
 
+#include "sm80/bf16_pack_mm.cuh"
+
+template <int K>
+int pack_mm_go(const legion_bf16_pack_mm & p, cudaStream_t s) {
+    int64_t tiles = 0;
+    for (int i = 0; i < p.nw; ++i) {
+        tiles += p.rows[i] / 16;
+    }
+    const dim3 grid((unsigned) tiles), block(32, pack_warps<K>);
+    if (p.n <= 8) {
+        launch_pdl(bf16_pack_mm_kernel<K, 1>, grid, block, 0, s, p);
+    } else {
+        launch_pdl(bf16_pack_mm_kernel<K, 2>, grid, block, 0, s, p);
+    }
+    return (int) cudaGetLastError();
+}
+
 template <int NG, int G>
 int pack_go(const legion_bf16_pack * p, int bs, cudaStream_t s) {
     switch (p->rows_per_cta) {
@@ -177,6 +211,27 @@ int legion_bf16_pack_launch(const legion_bf16_pack * p, void * stream) {
         case 2048: return pack_go<1, 4>(p, 256, s);
         case 4096: return pack_go<2, 4>(p, 256, s);
         case 8192: return pack_go<4, 4>(p, 256, s);
+        default: return -1;
+    }
+}
+
+int legion_bf16_pack_mm_launch(const legion_bf16_pack_mm * p, void * stream) {
+    if (p->nw < 1 || p->nw > 4 || p->n < 2 || p->n > 16 || p->x_ld % 2 != 0) {
+        return -1;
+    }
+    for (int i = 0; i < p->nw; ++i) {
+        if (p->rows[i] < 1 || p->rows[i] % 16 != 0) {
+            return -1;
+        }
+    }
+    const cudaStream_t s = (cudaStream_t) stream;
+    switch (p->k) {
+        case 256:  return pack_mm_go<256>(*p, s);
+        case 512:  return pack_mm_go<512>(*p, s);
+        case 1024: return pack_mm_go<1024>(*p, s);
+        case 2048: return pack_mm_go<2048>(*p, s);
+        case 4096: return pack_mm_go<4096>(*p, s);
+        case 8192: return pack_mm_go<8192>(*p, s);
         default: return -1;
     }
 }
