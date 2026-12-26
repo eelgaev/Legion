@@ -48,7 +48,7 @@ fn info(f: &Fixture) -> TargetInfo {
         model: f.gguf.clone(),
         draft: Some(f.head.clone()),
         gpu: false,
-        threads: 4,
+        threads: 1,
         ctx_size: 512,
         max_seqs: 4,
         use_ref: false,
@@ -57,7 +57,7 @@ fn info(f: &Fixture) -> TargetInfo {
 
 fn drafter(f: &Fixture, mode: DraftMode) -> Eagle3Drafter {
     let mut backend = Backend::cpu().unwrap();
-    backend.set_threads(4);
+    backend.set_threads(1);
     Eagle3Drafter::load_on(&info(f), Eagle3Options { mode }, backend).unwrap()
 }
 
@@ -638,7 +638,7 @@ fn engine(gguf: &Path, spec: SpecConfig) -> LmEngine {
     LmEngine::load(LmConfig {
         model_name: Some("tiny".into()),
         ctx_size: 512,
-        threads: 4,
+        threads: 1,
         max_seqs: 3,
         // Prompts prefill in several steps next to decoding sequences.
         max_batch_tokens: 40,
@@ -780,7 +780,7 @@ async fn sampled_decoding_with_draft_distributions_runs() {
 fn truths(path: &Path) -> Vec<(Vec<u32>, Vec<u32>)> {
     let gguf = legion::gguf::GgufFile::open(path).unwrap();
     let mut backend = Backend::cpu().unwrap();
-    backend.set_threads(4);
+    backend.set_threads(1);
     backend.set_use_ref(true);
     let model = legion::model::core::Model::load(&gguf, |_| backend.buffer_type()).unwrap();
     prompts()

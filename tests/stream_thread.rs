@@ -17,7 +17,7 @@ fn engine(path: &std::path::Path, stream_thread_seqs: usize) -> LmEngine {
     LmEngine::load(LmConfig {
         model_name: Some("tiny".into()),
         ctx_size: 512,
-        threads: 2,
+        threads: 1,
         max_seqs: 6,
         stream_thread_seqs,
         ..LmConfig::new(path.to_path_buf(), DeviceChoice::Cpu)

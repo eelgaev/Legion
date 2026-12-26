@@ -1239,10 +1239,11 @@ fn auto_recover_memory_flag() {
             "{s}"
         );
     }
+    // With `=`: clap takes a separate `-1s` for a flag of its own.
     for bad in [
         "", "0", "0s", "-1s", "abc", "1x", "1.2.3s", "nan", "2d", "25h",
     ] {
-        let e = parse(&["--auto-recover-memory", bad]);
+        let e = parse(&[&format!("--auto-recover-memory={bad}")]);
         assert!(e.is_err(), "{bad:?}");
         assert!(
             e.unwrap_err().to_string().contains("--auto-recover-memory"),

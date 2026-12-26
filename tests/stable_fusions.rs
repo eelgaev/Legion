@@ -9,7 +9,7 @@ use legion::model::core::{Model, set_stable_fusions};
 
 fn cpu() -> Backend {
     let mut b = Backend::cpu().unwrap();
-    b.set_threads(4);
+    b.set_threads(1);
     b.set_use_ref(true);
     b
 }

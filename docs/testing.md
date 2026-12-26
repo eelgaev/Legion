@@ -53,3 +53,11 @@ A test that can only find out by itself that this GPU is not for it prints `skip
 
 Compute independent rows over the machine's threads: `test_threads::rows` in the library's tests,
 `ggml::quantize_threaded` for random weights. Both give the bits of one thread.
+
+## Tiny engines on the CPU take one ggml thread
+
+A test that runs a tiny model on the CPU sets `threads: 1` (`set_threads(1)` on a backend of its own).
+ggml's threads spin at a barrier after every op and never give their CPU away. With as many of them as
+CPUs, each one that has to wait for a CPU holds up all the others: on CI's 4 shared CPUs the same test
+file took 6 seconds in one run and 16 minutes in another. One thread has no barrier, and models
+this small gain little from more. Tests of an op that splits its work over the threads keep several.

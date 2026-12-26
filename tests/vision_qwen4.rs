@@ -62,7 +62,7 @@ fn image_rows_replace_the_token_embeddings() {
     };
     let logits = |media: Option<&Media>| {
         let mut cpu = Backend::cpu().unwrap();
-        cpu.set_threads(2);
+        cpu.set_threads(1);
         cpu.set_use_ref(true);
         let model = Model::load(&gguf, |_| cpu.buffer_type()).unwrap();
         let mut exec = Executor::new(model, cpu, 2, 1, 0).unwrap();
@@ -100,7 +100,7 @@ fn engine(dir: &Path, spec: SpecConfig, max_batch_tokens: usize) -> LmEngine {
         model_name: Some("tiny".into()),
         mmproj: Some(dir.join("mmproj.gguf")),
         ctx_size: 512,
-        threads: 2,
+        threads: 1,
         max_seqs: 2,
         max_batch_tokens,
         spec,
@@ -336,7 +336,7 @@ fn checkpoint_tower_is_the_converted_mmproj() {
     }
     let encode = |g: &GgufFile, img: &ImageInput| {
         let mut cpu = Backend::cpu().unwrap();
-        cpu.set_threads(2);
+        cpu.set_threads(1);
         let mut enc = Encoder::from_gguf(g, cpu).unwrap();
         enc.encode_bytes(&img.bytes).unwrap()
     };

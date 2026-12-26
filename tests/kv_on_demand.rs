@@ -36,7 +36,7 @@ fn qwen_streaming(
     LmEngine::load(LmConfig {
         model_name: Some("tiny".into()),
         ctx_size: 512,
-        threads: 2,
+        threads: 1,
         max_seqs: 6,
         max_batch_tokens: 64,
         prefill_chunk: 40,
@@ -65,7 +65,7 @@ fn gemma(dir: &std::path::Path, kv_admission: KvAdmission) -> LmEngine {
     LmEngine::load(LmConfig {
         model_name: Some("tiny".into()),
         ctx_size: 512,
-        threads: 2,
+        threads: 1,
         max_seqs: 6,
         max_batch_tokens: 64,
         prefill_chunk: 40,

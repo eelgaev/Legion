@@ -186,18 +186,10 @@ jobs:
           ccache --show-stats
       - name: no POWER10 instructions
         run: bash .github/ci/check-no-power10.sh target/release/legion
-      # Not in the library: what a benchmark file may say (#1470), so that no path, address or key
-      # of a server's command line gets into one.
-      - name: benchmark file tests
-        run: |
-          rc=0
-          cargo test --release --bin legion -- cli::bench cli::serve::public_command cli::serve::setup_facts || rc=1
-          cargo test --release --test bench_submit || rc=1
-          exit $rc
       # #1433: the first two fail on ppc64le only, load_io's failed there once; the other two
       # assert wall-clock times that a busy 4-CPU runner misses. Skipped until #1433 is fixed.
-      # --release reuses the build step's dependencies. Two tests at a time: ggml's CPU threads spin
-      # while they wait, and three Gemma tests took 8 of 13 minutes with four at once on 4 CPUs.
+      # Two tests at a time: ggml's CPU threads spin while they wait, and three Gemma tests
+      # took 8 of 13 minutes with four at once on 4 CPUs.
       - name: CPU unit tests
         env:
           RUST_TEST_THREADS: 2
@@ -267,27 +259,29 @@ jobs:
           key: ppc64le-cargo-${{ steps.host.outputs.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: ppc64le-cargo-${{ steps.host.outputs.os }}-
       - name: build the tests
-        run: cargo test --release --test '*' --no-run
-      # Every file but the ones in SLOW: whole engines whose CPU threads spin while they wait, which on
-      # these 4 CPUs takes far too long (gemma4_ring had not finished after 1 h 45 min). No CI job runs
-      # those. One test at a time, for the same reason.
+        id: build
+        run: cargo test --release --bin legion --test '*' --no-run
+      # The binary's own: the flags, `legion serve`'s settings and warmup, what a benchmark file may say.
+      - name: the binary's unit tests
+        run: timeout -k 10 5m cargo test --release --bin legion
+      # Every file by itself, so that one that stalls is named and the others still run. One test at a
+      # time: the ranks of a tensor parallel test spin while they wait for each other.
       - name: CPU integration tests
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         env:
           RUST_TEST_THREADS: 1
-          SLOW: >-
-            gemma4_ring gemma4_tiny gemma4_tp_net gemma4_tp_per_gpu kv_types qwen4_tp_net qwen4exp
-            residency spec spec_dflash spec_draft spec_dspark spec_eagle3 spec_engine spec_mtp
-            spec_mtp_qwen35 vision_qwen4_tp
         run: |
-          for t in $SLOW; do
-            test -f "tests/$t.rs" || { echo "tests/$t.rs is gone: take it out of SLOW"; exit 1; }
-          done
-          files=()
+          failed=()
           for f in tests/*.rs; do
             t=$(basename "$f" .rs)
-            case " $SLOW " in
-              *" $t "*) ;;
-              *) files+=(--test "$t") ;;
+            s0=$SECONDS; rc=0
+            timeout -k 10 15m cargo test --release --test "$t" || rc=$?
+            echo "tests/$t.rs: $((SECONDS - s0)) s"
+            case $rc in
+              0) ;;
+              124|137) failed+=("tests/$t.rs: no result after 15 minutes") ;;
+              *) failed+=("tests/$t.rs failed") ;;
             esac
           done
-          cargo test --release --no-fail-fast "${files[@]}"
+          for t in "${failed[@]}"; do echo "::error::$t"; done
+          [ ${#failed[@]} = 0 ]

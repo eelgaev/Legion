@@ -28,7 +28,7 @@ fn engine_of(dir: &std::path::Path, model: &str, spec: SpecConfig) -> LmEngine {
     LmEngine::load(LmConfig {
         model_name: Some("tiny".into()),
         ctx_size: 512,
-        threads: 4,
+        threads: 1,
         max_seqs: 3,
         max_batch_tokens: 48,
         spec,
@@ -186,7 +186,7 @@ fn executor_with(dir: &std::path::Path, requant: bool) -> legion::model::core::E
     use legion::gguf::GgufFile;
     use legion::model::core::{Executor, Model};
     let mut b = Backend::cpu().unwrap();
-    b.set_threads(4);
+    b.set_threads(1);
     b.set_use_ref(true);
     let mut m = Model::load(&GgufFile::open(dir.join("tiny-mtp.gguf")).unwrap(), |_| {
         b.buffer_type()
@@ -519,7 +519,7 @@ async fn qwen35_mtp_draft_vocab_keeps_greedy_output() {
         let e = LmEngine::load(LmConfig {
             model_name: Some("tiny".into()),
             ctx_size: 512,
-            threads: 4,
+            threads: 1,
             max_seqs: 3,
             max_batch_tokens: 48,
             spec: mtp(None, 3, 0.0),
@@ -551,7 +551,7 @@ async fn qwen35_mtp_q4_lm_head_keeps_greedy_output() {
         let e = LmEngine::load(LmConfig {
             model_name: Some("tiny".into()),
             ctx_size: 512,
-            threads: 4,
+            threads: 1,
             max_seqs: 3,
             max_batch_tokens: 48,
             spec: SpecConfig {
@@ -626,7 +626,7 @@ fn qwen35_mtp_take_in_pieces_over_a_growing_context() {
     let fed: Vec<u32> = (0..=n).map(|i| (i * 7 % 200) as u32 + 10).collect();
     let new = || {
         let mut b = Backend::cpu().unwrap();
-        b.set_threads(4);
+        b.set_threads(1);
         b.set_use_ref(true);
         let m = Model::load(
             &GgufFile::open(dir.path().join("tiny-mtp.gguf")).unwrap(),

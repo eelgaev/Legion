@@ -17,7 +17,7 @@ fn engine(path: &std::path::Path, spec: SpecConfig) -> LmEngine {
     LmEngine::load(LmConfig {
         model_name: Some("tiny".into()),
         ctx_size: 2048,
-        threads: 2,
+        threads: 1,
         max_seqs: 3,
         prefix_cache_states: 0,
         use_ref: true,

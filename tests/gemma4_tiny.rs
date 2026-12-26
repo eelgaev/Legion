@@ -36,7 +36,7 @@ fn prompts() -> Vec<String> {
 
 fn cpu() -> Backend {
     let mut b = Backend::cpu().unwrap();
-    b.set_threads(4);
+    b.set_threads(1);
     b.set_use_ref(true);
     b
 }
@@ -163,7 +163,7 @@ fn engine(path: &std::path::Path, spec: SpecConfig) -> LmEngine {
     LmEngine::load(LmConfig {
         model_name: Some("tiny".into()),
         ctx_size: 512,
-        threads: 4,
+        threads: 1,
         max_seqs: 3,
         // Small enough that prompts prefill in several chunks next to decoding sequences.
         max_batch_tokens: 40,

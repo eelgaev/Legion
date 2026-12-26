@@ -30,7 +30,7 @@ fn engine(path: &std::path::Path, spec: SpecConfig) -> LmEngine {
     LmEngine::load(LmConfig {
         model_name: Some("tiny".into()),
         ctx_size: 512,
-        threads: 4,
+        threads: 1,
         max_seqs: 3,
         // Small enough that a prompt prefills in several steps next to decoding sequences.
         max_batch_tokens: 40,
@@ -244,7 +244,7 @@ fn engine_load_reports_a_missing_or_wrong_drafter() {
     let load = |spec: SpecConfig| {
         LmEngine::load(LmConfig {
             ctx_size: 512,
-            threads: 2,
+            threads: 1,
             max_seqs: 1,
             spec,
             use_ref: true,

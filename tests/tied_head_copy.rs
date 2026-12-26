@@ -13,7 +13,7 @@ const COPY: (&str, &str) = ("output.weight", "token_embd.weight");
 
 fn cpu() -> Backend {
     let mut b = Backend::cpu().unwrap();
-    b.set_threads(4);
+    b.set_threads(1);
     b.set_use_ref(true);
     b
 }

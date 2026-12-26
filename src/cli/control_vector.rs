@@ -6,34 +6,36 @@ use legion::model::core::cvec::{Mode, Options, parse_spec};
 #[cfg(test)]
 mod tests;
 
+/// On each flag: a `next_help_heading` on the struct would also take in the flags flattened after it.
+const HEADING: &str = "Control vector";
+
 #[derive(clap::Args, Debug, Clone, Default)]
-#[command(next_help_heading = "Control vector")]
 pub struct ControlVectorArgs {
     /// Control vector GGUF (llama.cpp's format, rank 1 or more a layer) applied to what each
     /// sub-layer writes, times SCALE (1 if not given). Requests opt in with `"control_vector": true`
     /// or a factor (see --control-vector-default). Every architecture but Gemma 4,
     /// GLM-DSA and Kimi K3.
-    #[arg(long, value_name = "FILE[:SCALE]")]
+    #[arg(long, help_heading = HEADING, value_name = "FILE[:SCALE]")]
     pub control_vector: Option<String>,
     /// Only these layers of the vector, first and last (0-based, e.g. 8-31); all it has when not
     /// given.
-    #[arg(long, value_name = "FIRST-LAST", value_parser = parse_range, requires = "control_vector")]
+    #[arg(long, help_heading = HEADING, value_name = "FIRST-LAST", value_parser = parse_range, requires = "control_vector")]
     pub control_vector_layers: Option<(usize, usize)>,
     /// How it is applied, in place of the file's mode_hint: add (h += s v) or project (removes
     /// a (h . v) v). A file without a hint adds.
-    #[arg(long, value_name = "MODE", value_enum, requires = "control_vector")]
+    #[arg(long, help_heading = HEADING, value_name = "MODE", value_enum, requires = "control_vector")]
     pub control_vector_mode: Option<ModeArg>,
 }
 
 /// [`ControlVectorArgs`] of `serve`, with the setting of requests that do not say.
 #[derive(clap::Args, Debug, Clone, Default)]
-#[command(next_help_heading = "Control vector")]
 pub struct ControlVectorServe {
     #[command(flatten)]
     vector: ControlVectorArgs,
     /// Whether requests without a `control_vector` field are steered.
     #[arg(
         long,
+        help_heading = HEADING,
         value_name = "ON|OFF",
         value_enum,
         default_value_t,
@@ -45,6 +47,7 @@ pub struct ControlVectorServe {
     /// models that add a sub-layer's output to the residual stream as it is (NemoChonk so far).
     #[arg(
         long,
+        help_heading = HEADING,
         requires = "control_vector",
         conflicts_with = "control_vector_default"
     )]

@@ -35,7 +35,7 @@ fn engine(
     LmEngine::load(LmConfig {
         model_name: Some("tiny".into()),
         ctx_size: 512,
-        threads: 4,
+        threads: 1,
         max_seqs: 3,
         max_batch_tokens: 40,
         prefill_chunk: 16,
@@ -164,7 +164,7 @@ async fn micro_chunks_keep_their_sequence_ring() {
         LmEngine::load(LmConfig {
             model_name: Some("tiny".into()),
             ctx_size: 512,
-            threads: 4,
+            threads: 1,
             max_seqs: 3,
             max_batch_tokens: 40,
             prefill_chunk: 16,

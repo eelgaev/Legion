@@ -78,7 +78,7 @@ fn config(target: &Path, spec: SpecConfig) -> LmConfig {
     LmConfig {
         model_name: Some("tiny".into()),
         ctx_size: CTX,
-        threads: 4,
+        threads: 1,
         max_seqs: 3,
         // Small enough that a prompt prefills in several steps next to decoding sequences.
         max_batch_tokens: 40,
@@ -293,7 +293,7 @@ fn drafts_follow_the_true_history_after_partial_acceptance() {
         model: m.target.clone(),
         draft: Some(m.draft.clone()),
         gpu: false,
-        threads: 4,
+        threads: 1,
         ctx_size: CTX,
         max_seqs: 4,
         use_ref: true,
@@ -304,7 +304,7 @@ fn drafts_follow_the_true_history_after_partial_acceptance() {
 
     let gguf = GgufFile::open(&m.draft).unwrap();
     let mut backend = Backend::cpu().unwrap();
-    backend.set_threads(4);
+    backend.set_threads(1);
     backend.set_use_ref(true);
     let model = Model::load(&gguf, |_| backend.buffer_type()).unwrap();
 
