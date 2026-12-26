@@ -134,6 +134,19 @@ fn requests_round_trip() {
             pairs: vec![(3, 600), (4, 601)],
         },
         Request::TpKvCopy { pairs: vec![] },
+        Request::TpSettings(vec![
+            Setting {
+                name: "--hc-fp8-mma".into(),
+                value: "5".into(),
+                given: true,
+            },
+            Setting {
+                name: "--gdn-mma".into(),
+                value: "off".into(),
+                given: false,
+            },
+        ]),
+        Request::TpSettings(vec![]),
         Request::TpMediaDrop { ids: vec![7, 2] },
         Request::TpMediaDrop { ids: vec![] },
         Request::TpMtpChain {

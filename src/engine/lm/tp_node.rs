@@ -11,12 +11,12 @@ use std::time::Duration;
 
 use super::kv_vmm::KvLend;
 use super::tp_pair::{End, Halves};
-use super::{LmConfig, LoadError};
+use super::{LmConfig, LoadError, rank_settings};
 use crate::ggml::BufferType;
 use crate::gguf::GgufFile;
 use crate::model::core::pair::sum::PairSum;
 use crate::model::core::{Executor, MediaTable, Model, Pool, TpLead, from_wire_with};
-use crate::node::{ExpertsOp, Link, Reply, Request, RowsPart};
+use crate::node::{ExpertsOp, Link, Reply, Request, RowsPart, Setting};
 use crate::tp_net::{self, CommHandle, ControlListener, StepLaps, StepProfile, TpNetConfig};
 
 #[cfg(test)]
@@ -121,6 +121,8 @@ fn take_rows(table: &Arc<crate::residency::lookup_table::LookupTable>, s: std::n
 pub(super) struct Start {
     rank: usize,
     via: Via,
+    /// What the ranks compare over machines ([`rank_settings`], #1484).
+    settings: Vec<Setting>,
 }
 
 /// How the ranks reach each other.
@@ -175,6 +177,11 @@ impl Start {
     /// This rank.
     pub fn rank(&self) -> usize {
         self.rank
+    }
+
+    /// This rank's `settings`, which rank 0 has compared on every rank.
+    pub fn compare(&mut self, settings: Vec<Setting>) {
+        self.settings = settings;
     }
 
     /// Makes `model` sum its layers' partial outputs over the ranks.
@@ -294,7 +301,14 @@ pub(super) fn start(
             end,
             halves: (cfg.tp_prefill == super::TpPrefill::Experts).then(|| p.halves.clone()),
         };
-        return Ok((share, Some(Start { rank: p.rank, via })));
+        return Ok((
+            share,
+            Some(Start {
+                rank: p.rank,
+                via,
+                settings: Vec::new(),
+            }),
+        ));
     }
     let Some(t) = &cfg.tp_net else {
         return Ok((gguf, None));
@@ -359,6 +373,7 @@ pub(super) fn start(
                 comm: tp_net::register(comm),
                 control: mesh.control,
             },
+            settings: Vec::new(),
         }),
     ))
 }
@@ -590,6 +605,11 @@ pub(super) fn lead(
                 hello(link.wait(), to, &mut blocks)?;
             }
             presized = made.map_err(device)?;
+            // Every rank must run rank 0's kernels (#1484).
+            for (link, to) in links.iter_mut().zip(1..) {
+                link.call(Request::TpSettings(start.settings.clone()))
+                    .map_err(|e| device(format!("rank {to}: {e}")))?;
+            }
             serve_rows(exec, &cfg);
             let mut lead = TpLead::new(links, comm, cfg.profile);
             lead.set_mtp_chains(cfg.mtp_chain);
@@ -751,6 +771,9 @@ pub(super) fn follow(
     let mut rows = Default::default();
     let mut media = MediaTable::default();
     let r = crate::node::serve_one(stream, &mut |req| {
+        if let Request::TpSettings(theirs) = &req {
+            return same_settings(theirs, &start.settings);
+        }
         let state = (
             &mut blocks,
             &mut profile,
@@ -1056,6 +1079,25 @@ fn follow_experts(exec: &mut Executor, kv: Option<&KvLend>, op: ExpertsOp) {
     };
     if let Err(e) = done {
         tracing::warn!(?op, error = %e, "tensor parallel: this rank's expert cache did not follow rank 0's");
+    }
+}
+
+/// This rank's answer to rank 0's settings `theirs`, its own being `mine` (#1484).
+fn same_settings(theirs: &[Setting], mine: &[Setting]) -> Reply {
+    match rank_settings::check(theirs, mine) {
+        Ok(differ) => {
+            if let Some(differ) = differ {
+                tracing::warn!(
+                    "tensor parallelism over machines: the ranks' GPUs pick different kernels, so \
+                     their hidden states can drift apart: {differ}"
+                );
+            }
+            Reply::Done
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "tensor parallelism over machines: rank 0 is refused");
+            Reply::Error(e)
+        }
     }
 }
 
@@ -1443,6 +1485,8 @@ fn handle(
             }
             Reply::Done
         }
+        // Over machines the caller answers it; the ranks of one process share their settings.
+        Request::TpSettings(_) => return Err("the ranks of one process compare no settings".into()),
         Request::TpDraftRelease { seq } => {
             drafter.as_mut().ok_or(NO_DRAFT_SPLIT)?.release(seq);
             release_held(&mut rows.held, seq);

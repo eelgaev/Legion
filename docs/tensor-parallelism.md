@@ -166,6 +166,9 @@ Machine 1:
 legion serve --model M --device cuda --tp-rank 1 --tp-peers IP0:PORT,IP1:PORT
 ```
 
+At startup rank 0 sends the flags that pick the kernels to the other ranks. If one differs, nothing starts and the error
+names the flag and both values. Flags only rank 0 acts on, like `--max-batch-tokens`, aren't compared. Two kinds of GPU that pick different kernels by themselves only log a warning.
+
 RDMA is used when both ends have it (`--tp-transport`). For two DGX Sparks, [set up the cable](dgx-spark-cable.md) first.
 Tested commands:
 

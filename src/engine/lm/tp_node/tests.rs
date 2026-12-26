@@ -199,7 +199,19 @@ fn an_error_on_rank_1_stops_the_pair() {
                 end: End::Serve(serve),
                 halves: None,
             };
-            follow(exec, Start { rank: 1, via }, 4, vec![], None, None, 1);
+            follow(
+                exec,
+                Start {
+                    rank: 1,
+                    via,
+                    settings: Vec::new(),
+                },
+                4,
+                vec![],
+                None,
+                None,
+                1,
+            );
         }
     });
     let grow = Request::TpKvGrow { reserve: 0 };
