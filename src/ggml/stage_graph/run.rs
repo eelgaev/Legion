@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::os::raw::{c_int, c_void};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -12,6 +12,7 @@ use super::super::external::{cuda, op_of};
 use super::super::{GgmlError, ffi};
 use super::cond::{self, CondExec};
 use super::kept_words::{self, KeptRun, KeptSlot, LateAt};
+use super::room::Refused;
 use super::store::{Kept, Store, hash};
 use super::{Piece, Unit, plan, props, props_same, props_same_diff, srcs_are_nodes, stats, units};
 
@@ -263,8 +264,9 @@ struct Entry {
     /// Its set of captures in the store ([`Cache::sets`]), once planned: the hash of its words
     /// (full form) and the set's id.
     set: Option<(u64, u64)>,
-    /// A capture of it failed: it runs directly until its words change.
-    refused: bool,
+    /// Whether a capture of it failed: it runs directly until its words change, or for a while where
+    /// only VRAM was short.
+    refused: Refused,
     /// Its units behind a device condition ([`cond`]), once a run asked for it.
     cond: Option<CondExec>,
     /// Building `cond` failed: it runs plainly until its words change.
@@ -420,6 +422,108 @@ pub(in crate::ggml) fn release_unheld(raw: usize, dev: c_int) -> (usize, usize) 
         reclaim(dev);
     }
     gone
+}
+
+/// `cudaErrorMemoryAllocation`.
+const NO_MEMORY: c_int = 2;
+
+/// Per device: the most VRAM one capture took ([`took`]).
+static TOOK: [AtomicUsize; 64] = [const { AtomicUsize::new(0) }; 64];
+
+/// Notes that a capture on device `dev` took `bytes` of VRAM.
+fn took(dev: c_int, bytes: usize) {
+    if let Some(t) = usize::try_from(dev).ok().and_then(|d| TOOK.get(d)) {
+        t.fetch_max(bytes, Ordering::Relaxed);
+    }
+}
+
+/// Device `dev`'s free VRAM; `None` on an integrated GPU, whose captures are in the machine's memory.
+fn free_vram(dev: c_int) -> Option<usize> {
+    let (mut was, mut free, mut total, mut integrated) = (dev, 0, 0, 0);
+    // SAFETY: queries on `dev`; the thread's device is put back.
+    unsafe {
+        if dev < 0
+            || cudaDeviceGetAttribute(&mut integrated, ATTR_INTEGRATED, dev) != 0
+            || integrated != 0
+        {
+            return None;
+        }
+        cudaGetDevice(&mut was);
+        cudaSetDevice(dev);
+        let ok = cudaMemGetInfo(&mut free, &mut total) == 0;
+        cudaSetDevice(was);
+        ok.then_some(free)
+    }
+}
+
+/// Makes room for one more capture on backend `raw` of device `dev` where its VRAM is short of it
+/// ([`super::room`]): the captures no kept graph holds go first, then those unlaunched longest (for at
+/// least `--stage-graph-exec-steal-ms`, 0: none). Whether there is room now.
+fn room_for_capture(raw: usize, dev: c_int) -> bool {
+    let most = usize::try_from(dev)
+        .ok()
+        .and_then(|d| TOOK.get(d))
+        .map_or(0, |t| t.load(Ordering::Relaxed));
+    let fits = || free_vram(dev).is_none_or(|free| super::room::fits(free, most));
+    if fits() {
+        return true;
+    }
+    let (sets, spares) = release_unheld(raw, dev);
+    let mut idle = 0;
+    // Again while it helps: `most` is the biggest capture, those that went may have held less.
+    while !fits() {
+        let n = drop_idle(dev, most);
+        if n == 0 {
+            break;
+        }
+        idle += n;
+    }
+    let room = fits();
+    tracing::debug!(
+        dev,
+        sets,
+        spares,
+        idle,
+        capture_mib = most >> 20,
+        free_mib = free_vram(dev).unwrap_or(0) >> 20,
+        room,
+        "little VRAM left: captures dropped for a new one"
+    );
+    room
+}
+
+/// Destroys the big captures of device `dev` that [`super::room::pick`] names, `most` bytes each. Their
+/// sets capture them again if they run again ([`ExecCell::taken`]). How many went.
+fn drop_idle(dev: c_int, most: usize) -> usize {
+    let ms = super::exec_steal_ms();
+    let Some(free) = free_vram(dev).filter(|_| ms > 0) else {
+        return 0;
+    };
+    let min = ms.saturating_mul(1_000_000);
+    let cells: Vec<Exec> = {
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        live.iter()
+            .filter_map(Weak::upgrade)
+            .filter(|c| c.dev == dev && !c.taken())
+            .collect()
+    };
+    let now = now_ns();
+    let idle = |c: &Exec| now.saturating_sub(c.used.load(Ordering::Relaxed));
+    let ages: Vec<u64> = cells.iter().map(idle).collect();
+    let mut gone = Vec::new();
+    for i in super::room::pick(&ages, min, free, most) {
+        let mut x = cells[i].x.lock().unwrap_or_else(|e| e.into_inner());
+        // Launched again since: it stays.
+        if idle(&cells[i]) >= min {
+            gone.extend(x.take());
+        }
+    }
+    let n = gone.len();
+    drop(gone);
+    if n > 0 {
+        reclaim(dev);
+    }
+    n
 }
 
 /// Has CUDA give device `dev` back the memory it keeps of destroyed graphs ([`release_unheld`]):
@@ -594,7 +698,7 @@ pub(in crate::ggml) unsafe fn compute(
         };
         e.units = units(n, &ext, late_at);
         e.same = 0;
-        e.refused = false;
+        e.refused = Refused::No;
         // The last words' captures stay kept under them; these words' own, made by a graph
         // with the same words before (a kept step graph built again), are launched from this
         // run on.
@@ -632,9 +736,10 @@ pub(in crate::ggml) unsafe fn compute(
         };
         // A graph marked to wait for its reuse, unchanged since its first run and not
         // captured yet: run directly once more, captured behind it (`capture_on_reuse`).
-        let second =
-            super::second_now(mmq_ids(), e.same, set.is_some(), e.refused, cond::current());
-        let done = if (e.same == 0 && set.is_none()) || e.refused || second {
+        let refused = e.refused.now();
+        let second = super::second_now(mmq_ids(), e.same, set.is_some(), refused, cond::current());
+        let fresh_run = e.same == 0 && set.is_none();
+        let done = if fresh_run || refused || second {
             if let Some(k) = kept {
                 let split = if mtp(k) {
                     stats::Split::DirectMtp
@@ -642,6 +747,13 @@ pub(in crate::ggml) unsafe fn compute(
                     stats::Split::DirectStep
                 };
                 stats::count_split(split, 1);
+            }
+            if fresh_run {
+                // A kernel's first launch loads its code into VRAM (2 MiB at a time), and fails the
+                // step where captures left none.
+                let mut dev = -1;
+                cudaGetDevice(&mut dev);
+                room_for_capture(raw as usize, dev);
             }
             let r = units.iter().try_for_each(|u| run.unit(*u, late));
             // On the graph's device (set above).
@@ -809,9 +921,9 @@ pub(in crate::ggml) unsafe fn precapture(
             units: &units,
             captured: std::cell::Cell::new(0),
         };
-        let mut refused = false;
+        let mut refused = Refused::No;
         run.capture_pieces(&mut val, &mut refused);
-        if refused {
+        if refused.now() {
             return false;
         }
         stats::count_precapture();
@@ -831,11 +943,35 @@ pub(in crate::ggml) unsafe fn precapture(
 struct Refusal {
     call: &'static str,
     status: c_int,
+    /// Not CUDA's: [`room_for_capture`] found too little VRAM.
+    room: bool,
 }
 
 impl Refusal {
     fn new(call: &'static str, status: c_int) -> Self {
-        Self { call, status }
+        Self {
+            call,
+            status,
+            room: false,
+        }
+    }
+
+    /// No room for the capture ([`super::room`]).
+    fn no_room() -> Self {
+        Self {
+            call: "no VRAM for one more capture",
+            status: NO_MEMORY,
+            room: true,
+        }
+    }
+
+    /// What its graph's entry notes.
+    fn lasts(&self) -> Refused {
+        if self.room {
+            Refused::NoRoom(Instant::now())
+        } else {
+            Refused::ByCuda
+        }
     }
 }
 
@@ -959,7 +1095,7 @@ impl Run<'_> {
     unsafe fn pieces(
         &self,
         e: &mut Captured,
-        refused: &mut bool,
+        refused: &mut Refused,
         late: &mut Option<LateInput<'_>>,
     ) -> Result<(), GgmlError> {
         let mut next = 0;
@@ -975,7 +1111,7 @@ impl Run<'_> {
                 Piece::Captured(r) => r.clone(),
             };
             // None yet, or taken over by a capture of the same topology ([`steal`]).
-            if !*refused && e.execs[k].as_ref().is_none_or(|x| x.taken()) {
+            if !refused.now() && e.execs[k].as_ref().is_none_or(|x| x.taken()) {
                 let t = Instant::now();
                 // SAFETY: the caller's.
                 match unsafe { self.capture(&self.units[range.clone()]) } {
@@ -984,14 +1120,15 @@ impl Run<'_> {
                         e.execs[k] = Some(x);
                     }
                     Err(why) => {
-                        // A refused head has not run: whole, once, before giving up.
-                        let whole = super::unsplit(&mut e.pieces, &mut e.execs, k);
+                        // A refused head has not run: whole, once, before giving up. Not where
+                        // VRAM is short: whole it takes no less.
+                        let whole = !why.room && super::unsplit(&mut e.pieces, &mut e.execs, k);
                         // SAFETY: the caller's.
                         unsafe { self.log_refused(k, &range, &why, whole) };
                         if whole {
                             continue;
                         }
-                        *refused = true;
+                        *refused = why.lasts();
                     }
                 }
             }
@@ -1093,7 +1230,7 @@ impl Run<'_> {
     ///
     /// # Safety
     /// As for [`Self::unit`].
-    unsafe fn capture_pieces(&self, e: &mut Captured, refused: &mut bool) {
+    unsafe fn capture_pieces(&self, e: &mut Captured, refused: &mut Refused) {
         let mut next = 0;
         while next < e.pieces.len() {
             let k = next;
@@ -1111,13 +1248,13 @@ impl Run<'_> {
                 }
                 Err(why) => {
                     // As in [`Self::pieces`]: a refused head whole, once.
-                    let whole = super::unsplit(&mut e.pieces, &mut e.execs, k);
+                    let whole = !why.room && super::unsplit(&mut e.pieces, &mut e.execs, k);
                     // SAFETY: the caller's.
                     unsafe { self.log_refused(k, &r, &why, whole) };
                     if whole {
                         continue;
                     }
-                    *refused = true;
+                    *refused = why.lasts();
                     return;
                 }
             }
@@ -1126,7 +1263,7 @@ impl Run<'_> {
 
     /// Warns that the capture of piece `k`, units `r`, was refused (`why`): a head is captured
     /// with the rest of its capture next (`whole`), else the graph runs directly, without
-    /// replay, until its words change. Once per shape of refusal: a graph built again step
+    /// replay, until its words change (for a while where only VRAM was short). Once per shape of refusal: a graph built again step
     /// after step does not fill the log.
     ///
     /// # Safety
@@ -1140,6 +1277,8 @@ impl Run<'_> {
                  {}..{} of {} ({nodes}): {}, CUDA status {}",
                 if whole {
                     "capturing it unsplit"
+                } else if why.room {
+                    "the graph runs without replay for now"
                 } else {
                     "the graph runs without replay"
                 },
@@ -1160,6 +1299,26 @@ impl Run<'_> {
     /// # Safety
     /// As for [`Self::unit`].
     unsafe fn capture(&self, units: &[Unit]) -> Result<Exec, Refusal> {
+        let mut dev = -1;
+        // SAFETY: the graph's device is the current one (the caller's).
+        unsafe { cudaGetDevice(&mut dev) };
+        if !room_for_capture(self.raw as usize, dev) {
+            return Err(Refusal::no_room());
+        }
+        let before = free_vram(dev);
+        // SAFETY: the caller's.
+        let made = unsafe { self.instantiate(units) };
+        if let (Ok(x), Some(b), Some(a)) = (&made, before, free_vram(dev)) {
+            took(dev, super::room::measured(b, a, x.nodes));
+        }
+        made
+    }
+
+    /// [`Self::capture`], the room for it made.
+    ///
+    /// # Safety
+    /// As for [`Self::unit`].
+    unsafe fn instantiate(&self, units: &[Unit]) -> Result<Exec, Refusal> {
         // SAFETY: the caller's; the stream is the backend's and captures nothing else now (the
         // backend is this thread's until `compute` returns).
         unsafe {
