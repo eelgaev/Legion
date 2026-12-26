@@ -106,7 +106,7 @@ Supported devices: `cpu` or `cuda`.
 | `--control-vector`, `--control-vector-layers`, `--control-vector-mode`, `--control-vector-default` | - | off | Steer replies with a control vector file (requests opt in). See [Control vectors](#control-vectors). |
 | `--control-vector-override` | - | off | Apply the control vector to the weights at load instead: no cost per step, always on. See [In the weights](#in-the-weights---control-vector-override). |
 | `--api-key` | `LEGION_API_KEY` | - | Require this API key (`Authorization: Bearer <key>` or `x-api-key: <key>`) on every route except GET /health. |
-| `--admin-key` | `LEGION_ADMIN_KEY` | - | Require this admin key on the admin routes (`/v1/stats`, `/v1/stats/stream`, `/v1/logs/stream`: `legion top` and the web UI's Dashboard; `/v1/setup`: `legion bench --submit`). Repeatable; an admin key also works on the chat routes, an `--api-key` gets 403 on the admin routes. Without it the admin routes answer callers on this machine only (not through a reverse proxy that sends `Forwarded`, `X-Forwarded-For` or `X-Real-IP`). See [dashboard.md](dashboard.md#access). |
+| `--admin-key` | `LEGION_ADMIN_KEY` | - | Require this admin key on the admin routes (`/v1/stats`, `/v1/stats/stream`, `/v1/logs/stream`: `legion top` and the web UI's Dashboard; `/v1/setup`: `legion bench --submit`; `/v1/control_vector`). Repeatable; an admin key also works on the chat routes, an `--api-key` gets 403 on the admin routes. Without it the admin routes answer callers on this machine only (not through a reverse proxy that sends `Forwarded`, `X-Forwarded-For` or `X-Real-IP`). See [dashboard.md](dashboard.md#access). |
 | `--cors` | - | - | Allow this origin in CORS responses, e.g. `http://localhost:3000`. |
 | `--no-webui` | - | `false` | Do not serve the built-in web UI at `/`. |
 | `--max-request-mb` | - | `64` | Refuse request bodies larger than this many megabytes. |
@@ -674,7 +674,7 @@ in with a `control_vector` field:
 | `true` | steered, at the file's `SCALE` (default 1) |
 | `false`, `0` | not steered |
 | a number | steered, at `SCALE` times it |
-| left out | not steered; steered at `SCALE` with `--control-vector-default on` |
+| left out | not steered; steered at `SCALE` with `--control-vector-default on`. An admin can [change it](#change-the-default-while-the-server-runs) while the server runs |
 
 The field works on `/v1/chat/completions`, `/v1/completions`, `/v1/messages` and `/v1/responses`.
 Without `--control-vector` a request that asks for steering gets a 400. `/v1/models` says whether the
@@ -687,6 +687,33 @@ legion serve --model NemoChonk.gguf --device cuda --control-vector style.gguf:0.
 curl localhost:8090/v1/chat/completions -H 'content-type: application/json' \
   -d '{"model": "NemoChonk", "control_vector": 0.5, "messages": [{"role": "user", "content": "Hi"}]}'
 ```
+
+#### Change the default while the server runs
+
+`/v1/control_vector` reads and sets what requests without the field get. It's an admin route: it takes the
+`--admin-key`, or without one answers only callers on the server's own machine
+([Access](dashboard.md#access)).
+
+```sh
+curl localhost:8090/v1/control_vector -H 'authorization: Bearer ADMIN_KEY' \
+  -H 'content-type: application/json' -d '{"control_vector": 0.5}'
+```
+
+```json
+{"control_vector":0.5,"vector":{"file":"style.gguf","mode":"add","scale":0.8,"default":"on","layers":[8,31]}}
+```
+
+- `control_vector` means the same as in a request: `true`, `false`, or a number times the file's `SCALE`. A
+  `GET` returns the same object without changing anything.
+- Requests that arrive after the change get it. Replies being written and requests already waiting keep what
+  they started with, and a request's own `control_vector` always wins. The web UI sends the field with
+  every message, so there the change only moves where the switch starts, in a browser that has no setting of its
+  own saved for the model, once the page is reloaded.
+- The change isn't saved: after a restart the server is back at `--control-vector-default`.
+- Without a loaded vector the route answers 400. So does `false` or another strength when the vector is
+  [in the weights](#in-the-weights---control-vector-override).
+
+#### The file
 
 The file is llama.cpp's control vector GGUF, with more than one direction a layer allowed:
 
@@ -784,6 +811,7 @@ applied where blocks write and switched per request as in XeStrata.
 | `GET` | `/v1/stats` | The live dashboard's snapshot (JSON, [dashboard.md](dashboard.md)); admin route (`--admin-key`, or local callers only) |
 | `GET` | `/v1/stats/stream` | The snapshot as server-sent events (`?interval_ms=` 100-5000, default 250) |
 | `GET` | `/v1/setup` | The machine, versions and cleaned command for a benchmark file ([bench.md](bench.md#send-in-a-result)); admin route |
+| `GET`, `POST` | `/v1/control_vector` | Read or set the [control vector](#change-the-default-while-the-server-runs)'s default for requests that don't say; admin route |
 | `GET` | `/v1/logs/stream` | The last 2,000 log lines and new ones as server-sent events (`?level=`) |
 
 ## Clients
