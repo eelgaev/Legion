@@ -785,7 +785,8 @@ fn lent_scratch(device: Device, held: usize, buffer: String) -> Result<(), GgmlE
 /// #1194: after a step graph's compute buffer was allocated in `stage`'s VRAM (not while the
 /// expert cache is lent: [`lent_scratch`]): the out-of-memory error the allocation would have
 /// been, should it leave ggml-cuda's pool less than [`pool_room::growth_room`] for a step of
-/// `tokens` tokens to grow in. Only where the buffer can spill into host memory instead
+/// `tokens` tokens to grow in, also once the captures no kept graph holds went
+/// ([`Backend::release_captures`]). Only where the buffer can spill into host memory instead
 /// ([`spill_type`]), and not for a buffer of a spill type already (it keeps its own room).
 fn pool_backstop(
     stage: &Stage,
@@ -802,6 +803,25 @@ fn pool_backstop(
     // The spill type last: made on first use, as the out-of-memory path below makes it.
     if pool_room::leaves_room(free, tokens) || spill_type(stage).is_none() {
         return Ok(());
+    }
+    // The captures no kept graph holds go first (#1467): refused, a small step would take over the
+    // buffer of a long prompt's step, which then finds less VRAM than it had and spills further.
+    let (sets, spares) = stage.backend.release_captures();
+    if sets + spares > 0 {
+        let now = device.memory().0;
+        tracing::debug!(
+            device = %stage.backend.name(),
+            tokens,
+            sets,
+            spares,
+            free_mib = free >> 20,
+            now_mib = now >> 20,
+            "a step's compute buffer leaves ggml-cuda's pool no room to grow: the captures no kept \
+             graph holds dropped"
+        );
+        if pool_room::leaves_room(now, tokens) {
+            return Ok(());
+        }
     }
     let held = ctx.allocator_size();
     tracing::debug!(
