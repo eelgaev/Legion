@@ -67,7 +67,7 @@ fn qwen4exp_mtp_drafts_ungated_on_one_integrated_gpu() {
 #[test]
 fn block_drafters_draft_ungated_on_one_integrated_gpu() {
     let ungated = |arch, block, fixed, integrated, single| {
-        default_block_ungated(arch, block, fixed, integrated, single, false)
+        default_block_ungated(arch, block, fixed, integrated, single, false, false)
     };
     assert!(ungated("qwen4exp", true, false, true, true));
     // Not a block drafter, a fixed depth, a discrete GPU, several GPUs or machines: gated.
@@ -78,7 +78,41 @@ fn block_drafters_draft_ungated_on_one_integrated_gpu() {
     // Other targets' DFlash commands keep the gate (#1373 is qwen4exp's).
     assert!(!ungated("gemma4", true, false, true, true));
     assert!(!ungated("qwen35", true, false, true, true));
-    assert!(!ungated("muse-glimmer", true, false, true, true));
+}
+
+/// #1460: a Q4_K Muse Glimmer's DFlash 2 drafter past the gate on one integrated GPU, with short
+/// passes from the gate's batch size on; not with another target or a `--spec-max-batch` given.
+#[test]
+fn muse_block_drafter_drafts_ungated_on_one_integrated_gpu() {
+    let muse = crate::model::muse::ARCH;
+    let ungated = |block, fixed, integrated, single, one_muse| {
+        default_block_ungated(muse, block, fixed, integrated, single, false, one_muse)
+    };
+    assert!(ungated(true, false, true, true, true));
+    assert!(!ungated(true, false, true, true, false));
+    assert!(!ungated(false, false, true, true, true), "DFlash 1.0");
+    assert!(!ungated(true, true, true, true, true), "a fixed depth");
+    assert!(!ungated(true, false, false, true, true), "a discrete GPU");
+    assert!(!ungated(true, false, true, false, true), "several GPUs");
+
+    let from = default_short_block_from;
+    let some = Some(MUSE_DFLASH_MAX_BATCH);
+    assert_eq!(from(muse, true, false, true, true), some);
+    assert_eq!(from(muse, false, false, true, true), None);
+    assert_eq!(from(muse, true, true, true, true), None);
+    assert_eq!(from(muse, true, false, false, true), None);
+    assert_eq!(from(muse, true, false, true, false), None);
+    assert_eq!(from("qwen4exp", true, false, true, true), None);
+}
+
+#[test]
+fn mostly_q4k_takes_a_mixed_file() {
+    use crate::ggml::types;
+    let mixed = |il: usize| Some(if il < 2 { types::Q5_K } else { types::Q4_K });
+    assert!(mostly_q4k(6, mixed));
+    assert!(!mostly_q4k(4, mixed), "half");
+    assert!(!mostly_q4k(6, |_| Some(types::Q8_0)));
+    assert!(!mostly_q4k(6, |_| None));
 }
 
 /// Held take-ins by default: not where a pair with peer access splits the drafter (#1428).
@@ -102,7 +136,8 @@ fn plain_steps_are_timed_first_where_muse_is_ungated_on_a_far_pair() {
 /// `--tp 2` on two GPUs without peer access: two discrete GPUs, two ranks.
 #[test]
 fn muse_block_drafter_drafts_ungated_on_a_pair_without_peer_access() {
-    let far = |arch, block, fixed| default_block_ungated(arch, block, fixed, false, false, true);
+    let far =
+        |arch, block, fixed| default_block_ungated(arch, block, fixed, false, false, true, false);
     assert!(far("muse-glimmer", true, false));
     assert!(!far("muse-glimmer", false, false), "not a block drafter");
     assert!(!far("muse-glimmer", true, true), "a fixed depth");
