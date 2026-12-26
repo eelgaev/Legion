@@ -448,6 +448,18 @@ fn staged() -> bool {
     yes
 }
 
+/// Whether [`gdn_mma_gn`] takes `n_k` key and `n_v` value heads on device 0: ggml-cuda keeps its
+/// own head counts on compute capability 8.0, 8.6 and 9.0 (see [`takes`]), where a case of those
+/// has no node to compare.
+#[cfg(feature = "cuda")]
+fn taken((n_k, n_v, _): (i64, i64, i64)) -> bool {
+    let yes = takes(n_k, n_v, Some(0));
+    if !yes {
+        println!("{n_k} key and {n_v} value heads: ggml-cuda's own on this GPU, not compared");
+    }
+    yes
+}
+
 /// [`force_schedule`]`(None)` when dropped: the schedule rule again, also after a failed case.
 #[cfg(feature = "cuda")]
 struct Unforce;
@@ -553,16 +565,15 @@ fn codes_case(gpu: &mut Backend, (n_k, n_v, nt): (i64, i64, i64)) -> i8 {
 fn cuda_codes_match_norm_then_fp8_act() {
     let _lock = lock();
     let mut gpu = codes_gpu();
-    if !staged() {
-        return;
-    }
     for c in [
         (16, 48, 777),
         (16, 48, 4096 + 5),
         (8, 24, 300),
         (16, 48, 64),
     ] {
-        codes_case(&mut gpu, c);
+        if taken(c) {
+            codes_case(&mut gpu, c);
+        }
     }
 }
 
@@ -689,16 +700,17 @@ fn f32_case(gpu: &mut Backend, (n_k, n_v, nt): (i64, i64, i64)) {
 fn cuda_f32_norm_matches_ggml_chain() {
     let _lock = lock();
     let mut gpu = codes_gpu();
-    if !staged() {
-        return;
-    }
     let _unforce = Unforce;
     for c in [(16, 32, 777), (16, 32, 4096 + 5), (8, 24, 300)] {
-        f32_case(&mut gpu, c);
+        if taken(c) {
+            f32_case(&mut gpu, c);
+        }
     }
     force_schedule(Some(Schedule::Heads));
     for c in [(16, 32, 777), (8, 24, 300)] {
-        f32_case(&mut gpu, c);
+        if taken(c) {
+            f32_case(&mut gpu, c);
+        }
     }
 }
 

@@ -313,6 +313,14 @@ pub(super) fn outputs(
     let blocks = input(types::I32, &[(n_kv / KV_BLOCK * ns) as i64]);
     let mask = input(types::F32, &[n_kv as i64, nt, 1, ns as i64]);
     let (k, vt) = kv.read(&ctx, 0, blocks, n_kv as i64, ns as i64);
+    // On a GPU the reference reads the cache as F32: over F16, ggml-cuda has cuBLAS compute longer
+    // steps in F16, whose rounding depends on the GPU (on an L40S 2.3e-3 off the exact output,
+    // where the op is within 1e-6). In F32 cuBLAS still rounds the factors to TF32 (4.6e-4 there).
+    let (k, vt) = if backend.buffer_type().is_host() {
+        (k, vt)
+    } else {
+        (ctx.cast(k, types::F32), ctx.cast(vt, types::F32))
+    };
     let kq = ctx.mul_mat(ctx.permute(k, [0, 2, 1, 3]), ctx.permute(q, [0, 2, 1, 3]));
     let kq = ctx.soft_max_ext(kq, mask, 1.0 / (d as f32).sqrt(), 0.0);
     let gathered = ctx
@@ -396,6 +404,10 @@ pub(super) fn outputs(
 
 /// See paged attention's tests: ggml's CPU matmuls on aarch64 accumulate F16 products in F16.
 pub(super) const GATHER_TOLERANCE: f32 = 2e-3;
+
+/// The same on a GPU, where the dense path reads the cache as F32: cuBLAS's TF32 products.
+#[cfg(feature = "cuda")]
+pub(super) const DENSE_TOLERANCE: f32 = 1e-3;
 
 #[test]
 fn attn_half_codes_round_trip() {
@@ -700,7 +712,11 @@ fn cuda_matches_oracle_and_dense_path() {
             );
             assert!(r.op_exact < 3e-5, "|op - exact| {}", r.op_exact);
             assert!(r.op_bias.abs() < 1e-6, "relative bias {}", r.op_bias);
-            assert!(r.op_gather < 2e-3, "|op - dense| {}", r.op_gather);
+            assert!(
+                r.op_gather < DENSE_TOLERANCE,
+                "|op - dense| {}",
+                r.op_gather
+            );
         }
     }
 }

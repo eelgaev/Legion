@@ -54,7 +54,10 @@ pub struct Nvfp4OnceBenchArgs {
 pub fn run(args: Nvfp4OnceBenchArgs) -> anyhow::Result<()> {
     check(&args)?;
     let (k, m) = (args.k, args.m);
-    require("nvfp4-once-bench", Needs::AtLeast(90))?;
+    // The one-token kernels run anywhere; the ring kernels of larger steps copy in bulk.
+    if args.toks.is_empty() || args.toks.iter().any(|&t| t > 1) {
+        require("nvfp4-once-bench", Needs::AtLeast(90))?;
+    }
     let mut gpu = legion::ggml::backend_by_name("CUDA0")?;
     let mut cfg = Config {
         k: args.k,

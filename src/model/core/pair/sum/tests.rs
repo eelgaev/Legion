@@ -277,7 +277,7 @@ fn the_kernel_does_not_add_a_slot_that_was_never_sent() {
 /// odd number): the exact sums and columns on both, and the time of each.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs two GPUs"]
+#[ignore = "needs two GPUs (peer access)"]
 fn two_gpus_exchange_shares() {
     crate::model::core::pair::link::enable_peers(&[(0, 1)]).unwrap();
     let gpu = |i: usize| crate::ggml::backend_by_name(&format!("CUDA{i}")).unwrap();

@@ -10,6 +10,8 @@ mod tests;
 pub enum Needs {
     /// 7.0.
     V100,
+    /// 7.x.
+    Cc7,
     /// This one or newer.
     AtLeast(i32),
     /// 12.x.
@@ -20,6 +22,7 @@ impl Needs {
     fn met(self, cc: i32) -> bool {
         match self {
             Needs::V100 => cc == 70,
+            Needs::Cc7 => cc / 10 == 7,
             Needs::AtLeast(min) => cc >= min,
             Needs::Cc12 => cc / 10 == 12,
         }
@@ -28,6 +31,7 @@ impl Needs {
     fn name(self) -> String {
         match self {
             Needs::V100 => "a V100 (compute capability 7.0)".into(),
+            Needs::Cc7 => "a GPU of compute capability 7.x".into(),
             Needs::AtLeast(min) => {
                 format!("a GPU of compute capability {}.{}+", min / 10, min % 10)
             }

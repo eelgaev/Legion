@@ -4,6 +4,7 @@ use super::Needs;
 fn only_the_gpus_with_a_kernel_body_pass() {
     for (needs, ok, not) in [
         (Needs::V100, &[70][..], &[75, 80, 89, 90, 121][..]),
+        (Needs::Cc7, &[70, 75], &[80, 89, 121]),
         (Needs::AtLeast(80), &[80, 89, 121], &[70, 75]),
         (Needs::AtLeast(90), &[90, 100, 121], &[70, 89]),
         (Needs::Cc12, &[120, 121], &[70, 89, 90, 100]),
