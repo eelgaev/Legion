@@ -134,6 +134,92 @@ async fn settings_never_share_a_cached_prefix() {
     assert_eq!(text, plain);
 }
 
+/// `POST /v1/control_vector` through the server: requests that don't say get the default of the
+/// moment they arrived, running and queued ones included, and no default reads another's cache.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_default_is_for_later_requests() {
+    use axum::body::{Body, to_bytes};
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("m.gguf");
+    tiny::write(&model, 5, 4096).unwrap();
+    let mut cfg = config(&model, Some(vector(dir.path(), 1)));
+    cfg.control_vector.as_mut().unwrap().default_on = false;
+    cfg.max_seqs = 1; // the second request waits for the first
+    let server = crate::server::ServerConfig {
+        admin_keys: vec!["sk-admin".into()],
+        ..Default::default()
+    };
+    let engine = std::sync::Arc::new(LmEngine::load(cfg).unwrap());
+    let app = crate::server::router(crate::server::AppState::with_config(engine, server));
+    let post = |path: &str, body: Json| {
+        let req = Request::post(path)
+            .header("content-type", "application/json")
+            .header("authorization", "Bearer sk-admin")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let app = app.clone();
+        async move {
+            let r = app.oneshot(req).await.unwrap();
+            assert!(r.status().is_success(), "{}", r.status());
+            r.into_body()
+        }
+    };
+    // A streamed reply's head comes once the engine has the request; its body as it is made.
+    let start = |p: &str, own: Option<Json>| {
+        let mut body = json!({
+            "model": "tiny", "prompt": p, "max_tokens": 96, "temperature": 0, "ignore_eos": true,
+            "stream": true, "stream_options": {"include_usage": true},
+        });
+        if let Some(own) = own {
+            body["control_vector"] = own;
+        }
+        post("/v1/completions", body)
+    };
+    let finish = async |body: Body| {
+        let bytes = to_bytes(body, usize::MAX).await.unwrap();
+        let (mut text, mut cached) = (String::new(), 0);
+        for line in std::str::from_utf8(&bytes).unwrap().lines() {
+            let Some(data) = line.strip_prefix("data: ").filter(|d| *d != "[DONE]") else {
+                continue;
+            };
+            let v: Json = serde_json::from_str(data).unwrap();
+            assert!(v.get("error").is_none(), "{v}");
+            text += v["choices"][0]["text"].as_str().unwrap_or_default();
+            let c = &v["usage"]["prompt_tokens_details"]["cached_tokens"];
+            cached = c.as_u64().unwrap_or(cached);
+        }
+        (text, cached)
+    };
+    let set = |to: Json| post("/v1/control_vector", json!({ "control_vector": to }));
+    let (a, b) = (format!("A{}", prompt()), format!("B{}", prompt()));
+
+    let (first, queued) = (start(&a, None).await, start(&b, None).await);
+    drop(set(json!(true)).await);
+    let (off_a, _) = finish(first).await;
+    let (off_b, _) = finish(queued).await;
+    // Off was their setting: asked for by name it gives the same texts.
+    for (p, want) in [(&b, &off_b), (&a, &off_a)] {
+        assert_eq!(&finish(start(p, Some(json!(false))).await).await.0, want);
+    }
+    let (_, cached) = finish(start(&a, Some(json!(false))).await).await;
+    assert!(cached > 0);
+    // The new default: another text, nothing of that cache, then its own.
+    let (on, cached) = finish(start(&a, None).await).await;
+    assert_ne!(on, off_a);
+    assert_eq!(cached, 0);
+    let (text, cached) = finish(start(&a, Some(json!(true))).await).await;
+    assert_eq!(text, on);
+    assert!(cached > 0);
+    // Another factor is another cache again.
+    drop(set(json!(0.5)).await);
+    assert_eq!(finish(start(&a, None).await).await.1, 0);
+    drop(set(json!(false)).await);
+    assert_eq!(finish(start(&a, None).await).await.0, off_a);
+}
+
 /// `--control-vector-override`: the text of the same vector per request, requests that would
 /// change it are refused, prefixes are cached, and the files stay as they are.
 #[tokio::test(flavor = "multi_thread")]

@@ -101,6 +101,39 @@ fn keys_differ_by_vector_and_factor_and_off_is_plain() {
     assert_eq!(Steering::default().keyed(&prompt), prompt);
 }
 
+/// `POST /v1/control_vector` changes the default by sending it with each request that doesn't say
+/// (`server/steering.rs`): two defaults never share a key or a chain on disk, and each has the
+/// key of a request that asks for it itself, however the server was started.
+#[test]
+fn each_default_has_its_own_keys() {
+    use crate::api::ControlVector as Ask;
+    let prompt: Vec<u32> = (0..10).collect();
+    let asks = [
+        Ask::On(false),
+        Ask::On(true),
+        Ask::Scale(0.5),
+        Ask::Scale(-1.0),
+    ];
+    let keys = |default_on| {
+        let v = vector(1, 0.8, default_on);
+        asks.map(|a| resolve(Some(&v), Some(&json!(a))).unwrap().keyed(&prompt))
+    };
+    let (off, on) = (keys(false), keys(true));
+    assert_eq!(off, on);
+    let own = |default_on| {
+        let v = vector(1, 0.8, default_on);
+        resolve(Some(&v), None).unwrap().keyed(&prompt)
+    };
+    assert_eq!((own(false), own(true)), (off[0].clone(), off[1].clone()));
+    let chains = |k: &[u32]| crate::engine::lm::conv_tier::block_chains_salted(&[], k, 5);
+    for (i, k) in off.iter().enumerate() {
+        for other in &off[..i] {
+            assert_ne!(k[0], other[0]);
+            assert!(chains(k).iter().all(|c| !chains(other).contains(c)));
+        }
+    }
+}
+
 /// Prompts that differ in one of their first tokens only keep different keys, and different
 /// chains on disk, under one setting.
 #[test]
