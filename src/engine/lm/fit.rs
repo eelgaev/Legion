@@ -21,9 +21,9 @@ pub struct Sched {
 
 /// The steps measured for context `ctx`, each as its groups in the scheduler's order (the
 /// decode or verify group first, then one group per prompt chunk). No step gathers more keys
-/// than one sequence at the full context (the executor's gather budget splits the others),
-/// so these are the corners of that budget: one long sequence, or all of them sharing it; a
-/// gather step's buffer grows with sequences × span and with tokens.
+/// than the executor's gather budget (it splits the others), so these are the corners of that
+/// budget: one long sequence, or all of them sharing it; a gather step's buffer grows with
+/// sequences × span and with tokens.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Corners {
     /// Steps with more than one token per sequence (prompt chunks, verify batches): one kept
@@ -35,19 +35,39 @@ pub struct Corners {
     pub drafts: Vec<(usize, usize)>,
 }
 
-/// The gather budget for context `ctx`: one sequence's span at the end of it, the verify
+/// The least gather budget for context `ctx`: one sequence's span at the end of it, the verify
 /// step's drafts included.
 pub fn budget(ctx: usize, spec_k: usize) -> usize {
     Executor::gather_span(ctx + spec_k)
 }
 
-/// [`Corners`] of the steps `s` allows at context `ctx`.
+/// The gather budgets to try for a cache of `n_blocks` blocks, widest first, all above
+/// [`budget`]: what a step of every sequence gathers with the cache full (each span padded, none
+/// past the context), then half as much each time. A step over the budget runs as several, and
+/// each of them reads all of the model's weights.
+pub fn wide_budgets(s: &Sched, ctx: usize, n_blocks: usize) -> Vec<usize> {
+    let (one, pad) = (budget(ctx, s.spec_k), Executor::gather_span(1));
+    let n = s.max_seqs.max(1);
+    let all = (n * one).min(Executor::gather_span(n_blocks * KV_BLOCK) + n * pad);
+    std::iter::successors(Some(all), |b| Some(b / 2 / pad * pad))
+        .take_while(|&b| b > one)
+        .collect()
+}
+
+/// [`Corners`] of the steps `s` allows at context `ctx` under the least gather budget.
 pub fn corners(s: &Sched, ctx: usize) -> Corners {
-    let budget = budget(ctx, s.spec_k);
+    corners_within(s, ctx, budget(ctx, s.spec_k))
+}
+
+/// [`Corners`] of the steps `s` allows at context `ctx` under the gather budget `budget`, at
+/// least [`budget()`]'s: no sequence's span is longer than the context.
+pub fn corners_within(s: &Sched, ctx: usize, budget: usize) -> Corners {
+    let one = self::budget(ctx, s.spec_k);
+    let budget = budget.max(one);
     let pad = Executor::gather_span(1);
     let max_seqs = s.max_seqs.max(1);
     // The span each of `n` sequences has when they share `keys`.
-    let share = |keys: usize, n: usize| (keys / n.max(1) / pad * pad).max(pad);
+    let share = |keys: usize, n: usize| (keys / n.max(1) / pad * pad).clamp(pad, one);
     let part = |n_seqs, n_tok: usize, span: usize, verify| StepPart {
         n_seqs,
         n_tok,
@@ -60,13 +80,13 @@ pub fn corners(s: &Sched, ctx: usize) -> Corners {
     let chunk = s.chunk.min(s.max_batch).max(1);
     let mut c = Corners::default();
     // A prompt chunk alone at the end of the context.
-    c.mixed.push(vec![part(1, chunk, budget, false)]);
+    c.mixed.push(vec![part(1, chunk, one, false)]);
     c.decode
         .push(vec![part(max_seqs, 1, share(budget, max_seqs), false)]);
-    c.decode.push(vec![part(1, 1, budget, false)]);
+    c.decode.push(vec![part(1, 1, one, false)]);
     if verify {
         c.mixed.push(vec![batch(max_seqs, share(budget, max_seqs))]);
-        c.mixed.push(vec![batch(1, budget)]);
+        c.mixed.push(vec![batch(1, one)]);
     }
     // Prompt chunks: one, or as many as the batch and the prefill slots take, beside the
     // other sequences' verify (or decode) group.
@@ -90,7 +110,14 @@ pub fn corners(s: &Sched, ctx: usize) -> Corners {
         // The chunks at the end of the budget (sharing it) beside short sequences, or at
         // their start beside sequences sharing the rest.
         let rest = budget.saturating_sub(others * pad);
-        c.mixed.push(with(pad, prompts(share(rest, n_prompts))));
+        let span = share(rest, n_prompts);
+        // Past what the chunks can take (they end at the context), the others share the rest.
+        let left = if budget > one {
+            share(budget.saturating_sub(n_prompts * span), others)
+        } else {
+            pad
+        };
+        c.mixed.push(with(left, prompts(span)));
         if others > 0 {
             let rest = budget.saturating_sub(n_prompts * first);
             c.mixed.push(with(share(rest, others), prompts(chunk)));
@@ -98,7 +125,7 @@ pub fn corners(s: &Sched, ctx: usize) -> Corners {
     }
     c.mixed.dedup();
     c.drafts.push((max_seqs, share(budget, max_seqs)));
-    c.drafts.push((1, budget));
+    c.drafts.push((1, one));
     c
 }
 
