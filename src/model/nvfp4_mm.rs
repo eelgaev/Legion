@@ -2508,8 +2508,13 @@ mod cuda {
         let (sg, su) = unsafe { swiglu_scales(dst, 3) };
         let ptr =
             |s: Option<&ffi::ggml_tensor>| s.map_or(std::ptr::null(), |s| s.data as *const f32);
-        // Decode batches: the mv kernel; more: the GEMM, 128 output rows per CTA.
-        let max = if ada() { MV_MAX_N } else { dense_mv_max_n() };
+        // Decode batches: the mv kernel; more: the GEMM, 128 output rows per CTA. Ada: the
+        // streaming GEMM is the faster one on the big matrices, as in `mul_mat`.
+        let max = if ada() && m >= STREAM_MIN_M {
+            MV_MAX_N
+        } else {
+            dense_mv_max_n()
+        };
         let (mv, nt) = if n <= max {
             (true, tokens_tile(n, 8))
         } else {
