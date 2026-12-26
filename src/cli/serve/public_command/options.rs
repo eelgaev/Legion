@@ -466,6 +466,7 @@ pub const PLAIN: &[&str] = &[
     "no-mvf-ab",
     "no-router-join",
     "no-router-bf16",
+    "bf16-pack",
     "legion-router",
     "no-verify-invariant",
     "no-router-tf32",

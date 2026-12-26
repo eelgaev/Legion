@@ -534,6 +534,13 @@ pub(in crate::cli) struct SwitchArgs {
     /// comparisons, or to save that memory.
     #[arg(long, help_heading = HEADING)]
     no_router_bf16: bool,
+    /// Keep a losslessly packed copy (12 bits a value) of every BF16 weight over 2 MiB beside the
+    /// plain one, and read the copy in one-token steps: the same bits from 3/4 of the bytes, for
+    /// GPUs whose one-user decode waits on memory (#1422). Steps of two or more tokens (prompts,
+    /// verify steps, several users) keep reading the plain weights, so the copies cost 3/4 of
+    /// those weights' memory on top. CUDA, compute capability 9.0+. Off by default.
+    #[arg(long, help_heading = HEADING)]
+    bf16_pack: bool,
     /// Compute the MoE routers' logits in steps of 17 or more tokens (prompt steps, verify steps
     /// of 5+ sequences) in Legion's own kernel instead of ggml-cuda's cuBLAS F32 GEMM (#1183).
     /// cuBLAS picks its algorithm from the step's token count, so a token's router logits
@@ -2197,6 +2204,7 @@ impl SwitchArgs {
             mvf_ab: self.no_mvf_ab.then_some(false),
             router_join: self.no_router_join.then_some(false),
             router_bf16: self.no_router_bf16.then_some(false),
+            bf16_pack: self.bf16_pack.then_some(true),
             legion_router: self.legion_router.then_some(true),
             verify_invariant: self.no_verify_invariant.then_some(false),
             router_tf32: self.no_router_tf32.then_some(false),

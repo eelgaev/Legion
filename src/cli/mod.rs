@@ -4,6 +4,7 @@
 mod activations;
 mod bench;
 mod bench_gpu;
+mod bf16_pack_bench;
 mod chat;
 mod comm_bench;
 mod completions;
@@ -178,6 +179,9 @@ enum Command {
     /// Time the decode BF16 matmul op's variants against ggml's (development).
     #[command(hide = true)]
     DenseMvBench(dense_mv_bench::DenseMvBenchArgs),
+    /// Check and time one-token matvecs over packed BF16 weights against ggml's (development).
+    #[command(hide = true)]
+    Bf16PackBench(bf16_pack_bench::Bf16PackBenchArgs),
     /// Check and time the Q8_0 draft LM head op against ggml's MMQ (development).
     #[command(hide = true)]
     Q8MvBench(q8_mv_bench::Q8MvBenchArgs),
@@ -375,6 +379,7 @@ async fn run(cli: Cli, numa: Option<legion::hw::numa_bind::Placement>) -> anyhow
         Command::Nvfp4A4Bench(args) => nvfp4_a4_bench::run(args),
         Command::GdnBench(args) => gdn_bench::run(args),
         Command::DenseMvBench(args) => dense_mv_bench::run(args),
+        Command::Bf16PackBench(args) => bf16_pack_bench::run(args),
         Command::Q8MvBench(args) => q8_mv_bench::run(args),
         Command::QSmallMBench(args) => q_small_m_bench::run(args),
         Command::Q8HeadBench(args) => q8_head_bench::run(args),

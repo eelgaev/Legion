@@ -1,0 +1,118 @@
+//! The packed layout gives every value back, and its matvec is ggml's: on the CPU with values
+//! whose sums are exact in any order; on CUDA (an ignored test) bit for bit.
+
+use super::*;
+use crate::ggml::{Backend, ComputeAllocator};
+
+/// `n` BF16 values shaped like a trained row: a bell of magnitudes, with zeros, subnormals and
+/// outliers among them.
+fn values(n: usize, seed: u64) -> Vec<u16> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut next = || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 40) as f32 / (1u64 << 23) as f32 - 1.0
+    };
+    (0..n)
+        .map(|i| match i % 997 {
+            5 => 0,
+            6 => 0x8000,
+            7 => 0x0003,
+            8 => 0x807f,
+            9 => 0x4640,
+            _ => ((next() * next() * next() * 0.1).to_bits() >> 16) as u16,
+        })
+        .collect()
+}
+
+#[test]
+fn unpack_gives_the_packed_bits() {
+    for k in ROW_LENGTHS {
+        for rows in [1, 3, 40] {
+            let w = values(k * rows, (k + rows) as u64);
+            let p = pack(k, &w).unwrap();
+            assert_eq!(unpack(&p, k, rows), w, "k {k}, {rows} rows");
+        }
+    }
+    // Rows of zeros only, and of the largest exponents.
+    for v in [0u16, 0x8000, 0x7f7f, 0xff80] {
+        let w = vec![v; 512];
+        assert_eq!(unpack(&pack(256, &w).unwrap(), 256, 2), w);
+    }
+}
+
+#[test]
+fn places_are_a_permutation() {
+    for k in ROW_LENGTHS {
+        let mut p: Vec<usize> = (0..k).map(|c| place(k, c)).collect();
+        p.sort_unstable();
+        assert!(p.into_iter().eq(0..k), "k {k}");
+    }
+}
+
+#[test]
+fn what_does_not_fit_is_not_packed() {
+    assert!(pack(300, &[0; 600]).is_none());
+    assert!(pack(256, &[0; 300]).is_none());
+    assert!(pack(256, &[]).is_none());
+    // Exponents spread evenly over the whole range: most of a row would be exceptions.
+    let w: Vec<u16> = (0..2048).map(|i| (i % 255) << 7).collect();
+    assert!(pack(2048, &w).is_none());
+}
+
+/// The op's results for `w` and `x` and ggml's `mul_mat`'s, as bits.
+fn case(backend: &mut Backend, k: usize, w: &[u16], x: &[f32], rpc: i32) -> [Vec<u32>; 2] {
+    let rows = w.len() / k;
+    let p = pack(k, w).unwrap();
+    let ctx = Context::new(16, 16);
+    let raw = ctx
+        .new_tensor(types::BF16, &[k as i64, rows as i64])
+        .as_input();
+    let packed = ctx.new_tensor(types::I32, &[p.len() as i64 / 4]).as_input();
+    let xt = ctx.new_tensor(types::F32, &[k as i64, 1]).as_input();
+    let got = mul_mat(&ctx, packed, rows, xt, rpc).as_output();
+    let want = ctx.mul_mat(raw, xt).as_output();
+    let mut graph = ctx.new_graph(16);
+    graph.expand(got);
+    graph.expand(want);
+    ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+    raw.set_bytes(&w.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+    packed.set_bytes(&p);
+    xt.set_f32(x);
+    backend.compute(&graph).unwrap();
+    [got, want].map(|t| t.to_f32().into_iter().map(f32::to_bits).collect())
+}
+
+#[test]
+fn cpu_matvec_is_ggmls() {
+    let mut backend = Backend::cpu().unwrap();
+    backend.set_threads(2);
+    for k in [256, 2048] {
+        let w: Vec<u16> = (0..k * 8)
+            .map(|i| ((((i * 7) % 17) as f32 - 8.0).to_bits() >> 16) as u16)
+            .collect();
+        let x: Vec<f32> = (0..k).map(|i| ((i * 5) % 9) as f32 - 4.0).collect();
+        let [got, want] = case(&mut backend, k, &w, &x, 1);
+        assert_eq!(got, want, "k {k}");
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU (compute capability 9.0+)"]
+fn cuda_matvec_has_ggmls_bits() {
+    let mut gpu = crate::ggml::backend_by_name("CUDA0").unwrap();
+    for k in ROW_LENGTHS {
+        let w = values(k * 64, k as u64);
+        let x: Vec<f32> = values(k, 77)
+            .iter()
+            .map(|v| f32::from_bits(u32::from(*v) << 16) * 3.7)
+            .collect();
+        for rpc in [1, 2] {
+            let [got, want] = case(&mut gpu, k, &w, &x, rpc);
+            assert_eq!(got, want, "k {k}, {rpc} rows a CTA");
+        }
+    }
+}

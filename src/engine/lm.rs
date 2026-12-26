@@ -6894,6 +6894,8 @@ impl LmEngine {
         };
         // The MoE routers' BF16 copies (#836) before the caches take the memory left.
         model.prepare_router_bf16(&mut backends);
+        // And `--bf16-pack`'s packed copies (#1422).
+        model.prepare_bf16_pack();
         model.prepare_nc_hc(&mut backends);
         // What the load read out of the way of the KV cache and the step buffers.
         if drop_cache {
