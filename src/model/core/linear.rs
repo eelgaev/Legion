@@ -558,9 +558,8 @@ impl Linear {
             crate::model::wgmma_gemm::mul_mat_bf16(ctx, w, x)
         } else {
             let x = bf16_cast_joined(ctx, w, x).unwrap_or(x);
-            let res = ctx.mul_mat(w, x);
-            self.hint(ctx, name, w, res);
-            res
+            // An output head on a V100 by parts of its rows from 64 columns on (#1478).
+            super::head_parts::mul_mat(ctx, w, x, |res| self.hint(ctx, name, w, res))
         };
         Ok(match scale {
             Some(s) => ctx.mul(res, s),

@@ -3065,8 +3065,7 @@ fn tp_margin(max_batch_tokens: usize) -> usize {
 /// allocates while serving except within those buffers. A context that does not fit is an
 /// error naming what it needs and the largest one whose own buffers leave room for its cache
 /// ([`fit::fit_context`]); `native`: the context is the model's own (no --ctx-size).
-/// `head_pool`: ggml's pool copy of the mirrored LM head that steps of 64+ rows on a V100 take
-/// (`vram::head_pool_bytes`), kept free with the margin. Returns the KV blocks.
+/// Returns the KV blocks.
 #[allow(clippy::too_many_arguments)]
 fn fit_tp_cache(
     exec: &mut Executor,
@@ -3076,20 +3075,12 @@ fn fit_tp_cache(
     mtp: bool,
     native: bool,
     tier: TpTier,
-    head_pool: usize,
     vision_scratch: usize,
 ) -> Result<(usize, usize), LoadError> {
-    if head_pool > 0 {
-        tracing::info!(
-            head_pool_mib = head_pool >> 20,
-            "ggml's F16 copy of the LM head (cuBLAS at 64+ rows), kept free beside the compute \
-             buffers on each GPU"
-        );
-    }
     // The GPU tower's largest image (#1217) runs on the first GPU beside the steps: its scratch
     // stays free (on every GPU, as the cache splits evenly; 0 without a GPU tower).
     // `--keep-vram-free` stays free on every GPU beside them.
-    let margin = tp_margin(sched.max_batch) + head_pool + vision_scratch + cfg.keep_vram_free;
+    let margin = tp_margin(sched.max_batch) + vision_scratch + cfg.keep_vram_free;
     let spec_k = sched.spec_k;
     let err = |what: String| {
         move |e: crate::model::core::ModelError| {
@@ -7013,23 +7004,6 @@ impl LmEngine {
         if let (false, Some(n)) = (k_given, drafting.block_drafts()) {
             cfg.spec.k = n;
         }
-        // A rank of `--tp 2` on V100s with a split DFlash drafter: its sequences' blocks stay below the
-        // rows at which each GPU needs an F16 copy of the whole head (#1437).
-        if let Some(n) = rank_max_rows(
-            cfg.tp_pair.is_some()
-                && tp_node::splits_drafter(&cfg)
-                && any_volta(&crate::ggml::devices()),
-            drafting.block_drafts(),
-            &cfg.spec,
-            max_seqs,
-        ) {
-            cfg.spec.max_rows = n;
-            tracing::info!(
-                max_rows = n,
-                "verify steps stay below the rows a V100 runs over an F16 copy of the output \
-                 head, whose room goes to the KV cache (--spec-max-rows N sets it)"
-            );
-        }
         // `--spec-gate-cost-model` not given: a qwen4exp target's block drafter's cost model,
         // not the gate, decides its depth at many users on one integrated GPU (#1373), and
         // Muse Glimmer's with `--tp 2` without peer access.
@@ -7267,53 +7241,6 @@ impl LmEngine {
         } else {
             cfg.compute_headroom
         };
-        // `--tp-per-gpu` (#1131) and `--tp` over a meta device (the head mirrored, #1159): each
-        // GPU holds the whole LM head, which a step of 64+ rows on a V100 runs as cuBLAS over
-        // ggml's F16 copy of it (`vram::head_pool_bytes`, 2.6 GiB for Gemma 4's). A spilled
-        // decode state leaves that room beside the reserve (`--tp-per-gpu`) or beside the
-        // measured compute buffers (`fit_tp_cache`).
-        let head_pool = if cfg.tp_pair.is_some() || cfg.tp > 1 {
-            // A fixed depth (`--deterministic`) drafts at every batch size too.
-            let ungated = cfg.spec.fixed
-                || (crate::spec::adaptive::cost_model_ungated_large(max_seqs, &cfg.spec)
-                    && matches!(drafting, Drafting::Mtp(_) | Drafting::Model(_)));
-            let rows = vram::max_head_rows(
-                max_seqs,
-                spec_k,
-                ungated,
-                cfg.spec.max_batch,
-                depth_policy_max_rows(&cfg.spec, &drafting),
-            )
-            // `--spec-gated-depth`: every sequence may draft that deep past the gate (#1377).
-            .max(gated_depth_rows(&cfg.spec, &drafting, max_seqs, spec_k));
-            let head = ["output.weight", "token_embd.weight"]
-                .into_iter()
-                .find_map(|n| model.w(n).ok());
-            match head {
-                // A meta tensor's shape is each device's: the head is mirrored (`tp::split_of`),
-                // and the meta device's GPUs are what runs it.
-                Some(w) if !w.is_host() => vram::head_pool_bytes(
-                    volta || any_volta(&layout.tp_devices),
-                    // SAFETY: a type query.
-                    unsafe { crate::ggml::ffi::ggml_is_quantized(w.ty()) },
-                    w.elements(),
-                    w.ne()[0] as usize,
-                    rows,
-                ),
-                _ => 0,
-            }
-        } else {
-            0
-        };
-        let pair_head_pool = if cfg.tp_pair.is_some() { head_pool } else { 0 };
-        // The KV pool leaves that room too on a pair that splits its DFlash drafter: at a fixed
-        // depth (`--deterministic`) 4 sequences' blocks reach 64 rows, and the first such step ran
-        // out of memory (#1437).
-        let split_head_pool = if tp_node::splits_drafter(&cfg) {
-            pair_head_pool
-        } else {
-            0
-        };
         // `buffers`: the prompt graphs' compute buffers each stage is charged for, one per kept
         // graph ([`lean_prompt_graphs`]) or the shared ones (`charged`).
         let fit_with = |ring: Option<KvRing>, log: bool, buffers: usize| {
@@ -7333,8 +7260,7 @@ impl LmEngine {
                         chunked,
                     ) + ctx_step_reserve(dev.kind(), buffers, ctx_step())
                         + tower_kv_reserve(mode, dev.kind(), si, early_scratch)
-                        + reserve_on(dev.kind(), cfg.keep_vram_free)
-                        + split_head_pool;
+                        + reserve_on(dev.kind(), cfg.keep_vram_free);
                     let free = layout.free_for_split(si, 0);
                     let room = layout
                         .free_for_split(si, reserve)
@@ -7645,7 +7571,6 @@ impl LmEngine {
                     charged(prompt_graphs),
                     chunked,
                 ) + ctx_step_reserve(dev.kind(), charged(prompt_graphs), ctx_step())
-                    + pair_head_pool
                     + reserve_on(dev.kind(), cfg.keep_vram_free);
                 let spill = state_spill(
                     &layout,
@@ -7956,7 +7881,6 @@ impl LmEngine {
                         mtp,
                         native_ctx,
                         tier,
-                        head_pool,
                         early_scratch,
                     )?;
                     host_tokens = host * KV_BLOCK;
@@ -8359,9 +8283,11 @@ impl LmEngine {
                 }
                 None => 0,
             };
-            // ggml-cuda's pool copy of the LM head at the most rows a step asks it for, on the
-            // last stage (`vram::head_pool_bytes`): kept free of the cache, and not counted as
-            // room a long prompt's lend finds free.
+            // Room for the LM head at the most rows a step asks it for, on the last stage
+            // (`vram::head_pool_bytes`): kept free of the cache, and not counted as room a long
+            // prompt's lend finds free. The head's F16 copy is made in parts since #1478, but
+            // the cache fills all it is given: without this room NemoChonk at 16 users and 3
+            // fixed drafts could not allocate a step's buffer on the last GPU.
             let head_pool = if gpu {
                 // A fixed depth drafts at every batch size: with `--spec-fixed --spec-k 3` at 16
                 // sequences a verify step asks for 64 rows (NemoChonk's head, 1.5 GiB in F16,
@@ -8395,8 +8321,8 @@ impl LmEngine {
             if head_pool > 0 {
                 tracing::info!(
                     head_pool_mib = head_pool >> 20,
-                    "ggml's F16 copy of the LM head (cuBLAS at 64+ rows), kept free of the \
-                     expert cache on the last GPU"
+                    "room for steps of 64+ LM head rows, kept free of the expert cache on the last \
+                     GPU"
                 );
             }
             // `--expert-cache-fill-prompt-room`: the prompt steps' room goes to the cache where
@@ -14976,30 +14902,6 @@ struct StepPlan {
     fold: usize,
 }
 
-/// The rows each decoding sequence feeds in a verify step whose longest draft is `longest`
-/// (at least 1). By default one verify shape whatever was drafted, so the step's graph is
-/// built once and reused (padding rows cost little next to rebuilding a graph): `1 + spec_k`,
-/// or with the depth policy (`depth`: the depth it chose, which changes rarely) `1 +` that
-/// depth or the longest draft if deeper. With `pad_longest` (`--spec-pad-longest`) the step
-/// pads only to its longest draft: fewer rows of attention, DeltaNet, dense and LM-head work
-/// when every draft stopped early, at the price of a verify graph per row count.
-/// The `--spec-max-rows` of a `--tp` rank on V100s (`volta_rank`) that was given none, with a
-/// block drafter of `block` drafts under the depth policy: one below the rows from which ggml
-/// runs the head as cuBLAS over an F16 copy ([`vram::head_pool_bytes`]), where `max_seqs`
-/// sequences' blocks reach them. The room for that copy (2.5 GiB for Muse Glimmer's head) was
-/// kept free on both GPUs, and put its sliding-window rings in host memory: an 8K-class prompt
-/// ran at 726 tok/s against 1,435 on the layer split, over 4 sequences.
-fn rank_max_rows(
-    volta_rank: bool,
-    block: Option<usize>,
-    spec: &crate::spec::SpecConfig,
-    max_seqs: usize,
-) -> Option<usize> {
-    let rows = max_seqs * (1 + spec.k.min(block?));
-    (volta_rank && !spec.fixed && !spec.max_rows_given && rows >= vram::CUBLAS_MIN_ROWS)
-        .then_some(vram::CUBLAS_MIN_ROWS - 1)
-}
-
 /// `--spec-max-rows` where it holds: the depth policy's (an MTP head or block drafter without a
 /// fixed depth, as `depth` in the loader), 0 (no cap) otherwise.
 fn depth_policy_max_rows(spec: &crate::spec::SpecConfig, drafting: &Drafting) -> usize {
@@ -15047,6 +14949,13 @@ fn gated_pad_k(spec_k: usize, batch: usize, cfg: &SpecConfig, depth_policy: bool
     }
 }
 
+/// The rows each decoding sequence feeds in a verify step whose longest draft is `longest`
+/// (at least 1). By default one verify shape whatever was drafted, so the step's graph is
+/// built once and reused (padding rows cost little next to rebuilding a graph): `1 + spec_k`,
+/// or with the depth policy (`depth`: the depth it chose, which changes rarely) `1 +` that
+/// depth or the longest draft if deeper. With `pad_longest` (`--spec-pad-longest`) the step
+/// pads only to its longest draft: fewer rows of attention, DeltaNet, dense and LM-head work
+/// when every draft stopped early, at the price of a verify graph per row count.
 fn verify_rows(longest: usize, depth: Option<usize>, spec_k: usize, pad_longest: bool) -> usize {
     1 + if pad_longest {
         longest
