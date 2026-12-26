@@ -210,3 +210,65 @@ async fn micro_chunks_keep_their_sequence_ring() {
         assert_eq!(got, want, "pipeline_prompt {pipeline_prompt}");
     }
 }
+
+/// The tiny model with two rings.
+fn two_rings(path: &std::path::Path) -> LmEngine {
+    LmEngine::load(LmConfig {
+        model_name: Some("tiny".into()),
+        ctx_size: 512,
+        threads: 1,
+        max_seqs: 2,
+        max_batch_tokens: 40,
+        prefill_chunk: 16,
+        ring_step: Some(16),
+        prefix_cache_states: 8,
+        attention: Attention::Paged,
+        use_ref: true,
+        ..LmConfig::new(path, DeviceChoice::Cpu)
+    })
+    .unwrap()
+}
+
+/// The reply to `prompt` (8 tokens) and the prompt tokens it found cached.
+async fn ask(engine: &LmEngine, prompt: &str) -> (String, usize) {
+    let mut r = request(prompt);
+    r.max_tokens = 8;
+    let mut s = engine.generate(r).unwrap();
+    let mut text = String::new();
+    loop {
+        match s.next().await.expect("stream ended without Finished") {
+            TokenEvent::Text(t) => text += &t,
+            TokenEvent::Finished { usage, .. } => return (text, usage.cached_tokens as usize),
+            TokenEvent::Error(e) => panic!("engine error: {e}"),
+            _ => {}
+        }
+    }
+}
+
+/// Two rings, both held by finished chats: a new chat that shares only its first characters with
+/// the newer one takes the older one's ring, so the newer chat's next turn still resumes from its
+/// cache (#1471; it took the newer one's and cut that chat to those characters), with the reply
+/// it has without the chat in between.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_chat_takes_the_oldest_ring_not_one_it_shares_little_with() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tiny.gguf");
+    tiny::write(&path, 3).unwrap();
+    // Short enough for its ring (128 positions) to hold all of it: only then could the new chat
+    // cut it to the characters they share.
+    let chat = "Ring buffers keep the last few positions only; ".repeat(2);
+    let next = format!("{chat}and then");
+    let mut last = Vec::new();
+    for between in [false, true] {
+        let engine = two_rings(&path);
+        ask(&engine, &"0123456789".repeat(12)).await;
+        ask(&engine, &chat).await;
+        if between {
+            let other = "Ring roads lead around a city, not through it.";
+            ask(&engine, other).await;
+        }
+        last.push(ask(&engine, &next).await);
+    }
+    assert!(last[0].1 > chat.len() / 2, "{last:?}");
+    assert_eq!(last[0], last[1]);
+}
