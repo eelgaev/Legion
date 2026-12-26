@@ -53,22 +53,37 @@ const SPAN: usize = 15;
 /// Exceptions a row can have (their index is a byte).
 const MAX_ROW_EXCEPTIONS: usize = 256;
 
-/// The row lengths the kernel is built for.
-pub const ROW_LENGTHS: [usize; 6] = [256, 512, 1024, 2048, 4096, 8192];
+/// The row lengths the kernel is built for: powers of two (Qwen4-35B-A3B), and those of
+/// Qwen3.8-Flash-Next (320, 640, 2560, 6144, 10240) and Gemma 4 31B (5376, 8192, 16384).
+pub const ROW_LENGTHS: [usize; 13] = [
+    256, 320, 512, 640, 1024, 2048, 2560, 4096, 5376, 6144, 8192, 10240, 16384,
+];
 
-/// The block size of ggml-cuda's `mul_mat_vec_f` for rows of `k` values ([`ROW_LENGTHS`]).
+/// The block size of ggml-cuda's `mul_mat_vec_f` for rows of `k` values: the smallest multiple
+/// of 32 up to 256 with the fewest pairs of values a thread.
 fn block_size(k: usize) -> usize {
-    (k / 2).min(256)
+    (1..=8)
+        .map(|w| w * 32)
+        .min_by_key(|bs| (k / 2).div_ceil(*bs))
+        .expect("not empty")
 }
 
 /// Where value `c` of a row of `k` is stored: its position among the row's bytes and among its
-/// codes. A thread reads pairs of values `block_size` pairs apart, up to four of them at once.
+/// codes. A thread reads pairs of values `block_size` pairs apart: four of them at once while it
+/// has as many, then two, then one; the pairs of a last round that not every thread has a part
+/// in come one by one.
 fn place(k: usize, c: usize) -> usize {
     let bs = block_size(k);
-    let g = (k / 2 / bs).min(4);
+    let full = k / 2 / bs;
     let pair = c / 2;
     let (tid, iter) = (pair % bs, pair / bs);
-    ((iter / g * bs + tid) * g + iter % g) * 2 + c % 2
+    // The first round of the group `iter` is read in, and the group's rounds.
+    let (first, g) = match iter {
+        i if i < full / 4 * 4 => (i / 4 * 4, 4),
+        i if i < full / 2 * 2 => (full / 4 * 4, 2),
+        i => (i, 1),
+    };
+    ((first * bs + tid * g) + iter - first) * 2 + c % 2
 }
 
 /// Bytes of the row headers before the rows.
@@ -222,17 +237,24 @@ pub fn on() -> bool {
     ON.load(Ordering::Relaxed)
 }
 
-/// Weights of this size or less keep ggml's matvec: a 512-row one ran no faster packed on a
-/// GB10, and ggml fuses a shared expert's gate and up with their SwiGLU.
-const MIN_BYTES: usize = 2 << 20;
+/// Smaller weights keep ggml's matvec: one of 2-3 MiB ran 0-10% faster packed on a GB10 by
+/// itself, and in a step ggml fuses a shared expert's gate and up with their SwiGLU and the
+/// routers have a kernel of their own.
+const MIN_BYTES: usize = 4 << 20;
 
-/// The longest rows steps of 2 to 16 tokens read packed. A hyper-connection mixer's way down (256
-/// rows of 8,192) is 16 CTAs there, which wait on each load: no faster packed when it runs alone,
-/// and slower in a step.
-const MM_MAX_K: usize = 4096;
+/// Row lengths steps of 2 to 16 tokens read packed; the others' copies serve one-token steps. A
+/// hyper-connection mixer's way down (256 rows of 8,192) is 16 CTAs there, which wait on each
+/// load: no faster packed when it runs alone, and slower in a step.
+const MM_ROW_LENGTHS: [usize; 5] = [256, 512, 1024, 2048, 4096];
+
+/// Row lengths the kernel for 2 to 16 tokens is built for: [`MM_ROW_LENGTHS`], and 8,192 for
+/// tests and the bench.
+fn mm_built_for(k: usize) -> bool {
+    k == 8192 || MM_ROW_LENGTHS.contains(&k)
+}
 
 /// Whether the weight `w` may get a packed copy: a contiguous BF16 matrix in a GPU's memory
-/// with rows the kernel takes, larger than [`MIN_BYTES`].
+/// with rows the kernel takes, of at least [`MIN_BYTES`].
 fn candidate(w: Tensor<'_>) -> bool {
     let [k, rows, w2, w3] = w.ne();
     w.ty() == types::BF16
@@ -240,7 +262,7 @@ fn candidate(w: Tensor<'_>) -> bool {
         && rows % 2 == 0
         && w2 == 1
         && w3 == 1
-        && w.nbytes() > MIN_BYTES
+        && w.nbytes() >= MIN_BYTES
         && w.is_contiguous()
         && !w.is_host()
         && !w.is_meta()
@@ -251,7 +273,7 @@ fn candidate(w: Tensor<'_>) -> bool {
 
 /// The rows a CTA computes for rows of `k` values: the faster of 1 and 2 on a GB10.
 fn rows_per_cta(k: usize) -> i32 {
-    if k <= 512 { 2 } else { 1 }
+    if k <= 512 || k == 10240 { 2 } else { 1 }
 }
 
 /// The address of `t`'s bytes.
@@ -340,8 +362,8 @@ impl Packs {
     /// `w @ x` for each of `ws` in a step of 2 to 16 tokens, with the bits of ggml's `mul_mat_f`
     /// ([`dense_mv::mul_mat`]'s): those with a packed copy from it, in one launch, the rest
     /// together from the plain weights. `None` where none has a copy, one is no weight
-    /// [`dense_mv::fits`] takes with `x`, or the rows are longer than [`MM_MAX_K`]: run the
-    /// plain weights.
+    /// [`dense_mv::fits`] takes with `x`, or the rows are none of [`MM_ROW_LENGTHS`]:
+    /// run the plain weights.
     pub(super) fn mul_mats<'a>(
         &'a self,
         ctx: &'a Context,
@@ -349,7 +371,7 @@ impl Packs {
         x: Tensor<'a>,
     ) -> Option<Vec<Tensor<'a>>> {
         let fits = |w: Tensor<'_>| w.ty() == types::BF16 && dense_mv::fits(w, x);
-        if x.ne()[0] as usize > MM_MAX_K
+        if !MM_ROW_LENGTHS.contains(&(x.ne()[0] as usize))
             || ws.len() > dense_mv::MAX_WEIGHTS
             || !ws.iter().all(|&w| fits(w))
         {
@@ -384,9 +406,10 @@ impl Packs {
             .collect()
     }
 
-    /// Whether every weight of `ws` has a packed copy.
+    /// Whether every weight of `ws` has a packed copy that steps of 2 to 16 tokens read.
     pub(super) fn has_copies(&self, ws: &[Tensor<'_>]) -> bool {
-        ws.iter().all(|&w| self.copy(w).is_some())
+        (ws.iter())
+            .all(|&w| MM_ROW_LENGTHS.contains(&(w.ne()[0] as usize)) && self.copy(w).is_some())
     }
 
     /// The packed copy of the weight `w`.
@@ -478,7 +501,7 @@ fn mm_node<'a>(
     let k = x.ne()[0] as usize;
     assert!(
         (1..=dense_mv::MAX_WEIGHTS).contains(&ps.len())
-            && ROW_LENGTHS.contains(&k)
+            && mm_built_for(k)
             && (2..=dense_mv::MAX_TOKENS).contains(&x.ne()[1])
             && x.ne()[2..] == [1, 1]
             && x.ty() == types::F32

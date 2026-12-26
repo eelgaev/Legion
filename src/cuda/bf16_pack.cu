@@ -7,7 +7,8 @@
 // MIT: one FMA per value in the thread's order, the warp sums and then the CTA's warp sums with
 // ggml's warp_reduce_sum) from the same 16 bits per weight, so every output has its bits. A row's
 // bytes are laid out by thread: one load gives a thread the sign and mantissa bytes of up to eight
-// weights, a second one their exponent codes.
+// weights, a second one their exponent codes. Every load is aligned to its size (PTX requires it): a
+// block has a multiple of 32 threads, and a row's bytes start at a multiple of 8.
 //
 // Steps of 2 to 16 tokens read the same bytes with mul_mat_f's bits: sm80/bf16_pack_mm.cuh.
 
@@ -63,31 +64,94 @@ __device__ __forceinline__ uint32_t pack_byte(const uint2 v, const int i) {
     return ((i < 4 ? v.x : v.y) >> (8 * (i & 3))) & 0xffu;
 }
 
-// NG groups of G pairs per thread and row, RPC rows per CTA.
-template <int NG, int G, int RPC>
+// One group of G pairs for each of RPC rows: what a thread loads of it.
+template <int G, int RPC> struct pack_group {
+    typename pack_words<G>::sm sm[RPC];
+    uint32_t ex[RPC];
+
+    // `first`: the group's first round (a round is one pair for each thread of the block).
+    __device__ __forceinline__ void load(const legion_bf16_pack & p, const int first, const int tid, const int bs) {
+#pragma unroll
+        for (int r = 0; r < RPC; r++) {
+            const uint8_t * b = p.body + (int64_t) (blockIdx.x * RPC + r) * (p.k + p.k / 2);
+            sm[r] = __ldg((const typename pack_words<G>::sm *) (b + 2 * first * bs) + tid);
+            ex[r] = __ldg((const typename pack_words<G>::ex *) (b + p.k + first * bs) + tid);
+        }
+    }
+
+    // Adds the group's products to the rows' sums, in ggml's order.
+    __device__ __forceinline__ void add(
+            const legion_bf16_pack & p, const uint32_t * hdr, const int first, const int tid, const int bs, float * sumf) const {
+        float w[RPC][2 * G];
+#pragma unroll
+        for (int r = 0; r < RPC; r++) {
+            const uint32_t base = hdr[r] << 23;  // the lowest exponent at bits 23-30 (bit 8 is dropped below)
+            const uint32_t lo = base & 0x7f800000u;
+#pragma unroll
+            for (int j = 0; j < 2 * G; j++) {
+                const uint32_t b = pack_byte(sm[r], j);
+                const uint32_t e = (ex[r] >> (4 * j)) & 15u;
+                w[r][j] = __uint_as_float(((b & 0x80u) << 24) | (((b & 0x7fu) << 16) + (e << 23) + lo));
+            }
+            // Code 15: the byte is the value's index in the row's exceptions.
+            const uint32_t e = ex[r];
+            const uint32_t hit = e & (e >> 1) & (e >> 2) & (e >> 3) & 0x11111111u;
+            if (hit != 0) {
+#pragma unroll
+                for (int j = 0; j < 2 * G; j++) {
+                    if ((hit >> (4 * j)) & 1u) {
+                        w[r][j] = __uint_as_float(uint32_t(p.exc[(hdr[r] >> 8) + pack_byte(sm[r], j)]) << 16);
+                    }
+                }
+            }
+        }
+        const float2 * y2 = (const float2 *) p.x;
+#pragma unroll
+        for (int i = 0; i < G; i++) {
+            const float2 y = y2[tid + (first + i) * bs];
+#pragma unroll
+            for (int r = 0; r < RPC; r++) {
+                ggml_cuda_mad(sumf[r], w[r][2 * i], y.x);
+                ggml_cuda_mad(sumf[r], w[r][2 * i + 1], y.y);
+            }
+        }
+    }
+};
+
+// FULL rounds that every thread has a pair in, read four at once, then two, then one; with PART
+// one more that only the block's first threads have one in (rows no multiple of the block size).
+// RPC rows per CTA.
+template <int FULL, bool PART, int RPC>
 __global__ void __launch_bounds__(256) bf16_pack_kernel(const legion_bf16_pack p) {
-    using W = pack_words<G>;
+    constexpr int N4 = FULL / 4;
+    constexpr bool HAS2 = (FULL & 2) != 0;
+    constexpr bool HAS1 = (FULL & 1) != 0;
     const int tid = threadIdx.x;
     const int bs = blockDim.x;
 
     uint32_t hdr[RPC];
-    typename W::sm sm[RPC][NG];
-    uint32_t ex[RPC][NG];
+    pack_group<4, RPC> g4[N4 > 0 ? N4 : 1];
+    pack_group<2, RPC> g2;
+    pack_group<1, RPC> g1, gp;
+    const bool part = PART && tid < p.k / 2 - FULL * bs;
+#pragma unroll
+    for (int g = 0; g < N4; g++) {
+        g4[g].load(p, 4 * g, tid, bs);
+    }
+    if constexpr (HAS2) {
+        g2.load(p, 4 * N4, tid, bs);
+    }
+    if constexpr (HAS1) {
+        g1.load(p, FULL - 1, tid, bs);
+    }
+    if (part) {
+        gp.load(p, FULL, tid, bs);
+    }
 #pragma unroll
     for (int r = 0; r < RPC; r++) {
-        const int row = blockIdx.x * RPC + r;
-        const uint8_t * b = p.body + (int64_t) row * (p.k + p.k / 2);
-        const auto * bs_ = (const typename W::sm *) b;
-        const auto * be = (const typename W::ex *) (b + p.k);
-#pragma unroll
-        for (int g = 0; g < NG; g++) {
-            sm[r][g] = __ldg(bs_ + tid + g * bs);
-            ex[r][g] = __ldg(be + tid + g * bs);
-        }
-        hdr[r] = __ldg(p.hdr + row);
+        hdr[r] = __ldg(p.hdr + blockIdx.x * RPC + r);
     }
 
-    const float2 * y2 = (const float2 *) p.x;
     __shared__ float buf[RPC * 32];
     if (bs > 32) {
         if (tid < RPC * 32) {
@@ -102,39 +166,17 @@ __global__ void __launch_bounds__(256) bf16_pack_kernel(const legion_bf16_pack p
         sumf[r] = 0.0f;
     }
 #pragma unroll
-    for (int g = 0; g < NG; g++) {
-        float w[RPC][2 * G];
-#pragma unroll
-        for (int r = 0; r < RPC; r++) {
-            const uint32_t base = hdr[r] << 23;  // the lowest exponent at bits 23-30 (bit 8 is dropped below)
-            const uint32_t lo = base & 0x7f800000u;
-#pragma unroll
-            for (int j = 0; j < 2 * G; j++) {
-                const uint32_t b = pack_byte(sm[r][g], j);
-                const uint32_t e = (ex[r][g] >> (4 * j)) & 15u;
-                w[r][j] = __uint_as_float(((b & 0x80u) << 24) | (((b & 0x7fu) << 16) + (e << 23) + lo));
-            }
-            // Code 15: the byte is the value's index in the row's exceptions.
-            const uint32_t e = ex[r][g];
-            const uint32_t hit = e & (e >> 1) & (e >> 2) & (e >> 3) & 0x11111111u;
-            if (hit != 0) {
-#pragma unroll
-                for (int j = 0; j < 2 * G; j++) {
-                    if ((hit >> (4 * j)) & 1u) {
-                        w[r][j] = __uint_as_float(uint32_t(p.exc[(hdr[r] >> 8) + pack_byte(sm[r][g], j)]) << 16);
-                    }
-                }
-            }
-        }
-#pragma unroll
-        for (int i = 0; i < G; i++) {
-            const float2 y = y2[tid + (g * G + i) * bs];
-#pragma unroll
-            for (int r = 0; r < RPC; r++) {
-                ggml_cuda_mad(sumf[r], w[r][2 * i], y.x);
-                ggml_cuda_mad(sumf[r], w[r][2 * i + 1], y.y);
-            }
-        }
+    for (int g = 0; g < N4; g++) {
+        g4[g].add(p, hdr, 4 * g, tid, bs, sumf);
+    }
+    if constexpr (HAS2) {
+        g2.add(p, hdr, 4 * N4, tid, bs, sumf);
+    }
+    if constexpr (HAS1) {
+        g1.add(p, hdr, FULL - 1, tid, bs, sumf);
+    }
+    if (part) {
+        gp.add(p, hdr, FULL, tid, bs, sumf);
     }
 
 #pragma unroll
@@ -182,11 +224,13 @@ int pack_mm_go(const legion_bf16_pack_mm & p, cudaStream_t s) {
     return (int) cudaGetLastError();
 }
 
-template <int NG, int G>
-int pack_go(const legion_bf16_pack * p, int bs, cudaStream_t s) {
+template <int K, int BS>
+int pack_go(const legion_bf16_pack * p, cudaStream_t s) {
+    constexpr int FULL = K / 2 / BS;
+    constexpr bool PART = K / 2 % BS != 0;
     switch (p->rows_per_cta) {
-        case 1: bf16_pack_kernel<NG, G, 1><<<p->rows, bs, 0, s>>>(*p); break;
-        case 2: bf16_pack_kernel<NG, G, 2><<<p->rows / 2, bs, 0, s>>>(*p); break;
+        case 1: bf16_pack_kernel<FULL, PART, 1><<<p->rows, BS, 0, s>>>(*p); break;
+        case 2: bf16_pack_kernel<FULL, PART, 2><<<p->rows / 2, BS, 0, s>>>(*p); break;
         default: return -1;
     }
     return (int) cudaGetLastError();
@@ -205,12 +249,19 @@ int legion_bf16_pack_launch(const legion_bf16_pack * p, void * stream) {
     const cudaStream_t s = (cudaStream_t) stream;
     // The block sizes of ggml's mul_mat_vec_f for these row lengths (`block_size` in bf16_pack.rs).
     switch (p->k) {
-        case 256:  return pack_go<1, 1>(p, 128, s);
-        case 512:  return pack_go<1, 1>(p, 256, s);
-        case 1024: return pack_go<1, 2>(p, 256, s);
-        case 2048: return pack_go<1, 4>(p, 256, s);
-        case 4096: return pack_go<2, 4>(p, 256, s);
-        case 8192: return pack_go<4, 4>(p, 256, s);
+        case 256:   return pack_go<256, 128>(p, s);
+        case 320:   return pack_go<320, 160>(p, s);
+        case 512:   return pack_go<512, 256>(p, s);
+        case 640:   return pack_go<640, 160>(p, s);
+        case 1024:  return pack_go<1024, 256>(p, s);
+        case 2048:  return pack_go<2048, 256>(p, s);
+        case 2560:  return pack_go<2560, 256>(p, s);
+        case 4096:  return pack_go<4096, 256>(p, s);
+        case 5376:  return pack_go<5376, 256>(p, s);
+        case 6144:  return pack_go<6144, 256>(p, s);
+        case 8192:  return pack_go<8192, 256>(p, s);
+        case 10240: return pack_go<10240, 256>(p, s);
+        case 16384: return pack_go<16384, 256>(p, s);
         default: return -1;
     }
 }

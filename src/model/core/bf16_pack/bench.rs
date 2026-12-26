@@ -3,7 +3,7 @@
 //! GPU: every output's bits compared, and all timed per matrix. Used by `legion
 //! bf16-pack-bench` (a build tree's binary on the GPU box).
 
-use super::{ROW_LENGTHS, mul_mat, mul_mats, pack, unpack};
+use super::{ROW_LENGTHS, mm_built_for, mul_mat, mul_mats, pack, unpack};
 use crate::ggml::{Backend, ComputeAllocator, Context, Tensor, types};
 use crate::model::dense_mv;
 use crate::safetensors::Checkpoint;
@@ -134,7 +134,9 @@ fn run_tokens(
             let y = match (vi, nt) {
                 (0, _) => ctx.mul_mat(w, x),
                 (1, 2..) if dense_mv::fits(w, x) => dense_mv::mul_mat(ctx, &[w], x)[0],
-                (_, 2..) if dense_mv::fits(w, x) => mul_mats(ctx, &[(p, rows)], x)[0],
+                (_, 2..) if dense_mv::fits(w, x) && mm_built_for(k) => {
+                    mul_mats(ctx, &[(p, rows)], x)[0]
+                }
                 (_, 2..) => return Err(format!("{nt} tokens: shapes")),
                 _ => mul_mat(ctx, p, rows, x, [1, 1, 2][vi]),
             };

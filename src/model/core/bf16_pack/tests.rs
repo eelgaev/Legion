@@ -52,6 +52,30 @@ fn places_are_a_permutation() {
     }
 }
 
+/// The threads of a CTA are ggml's: the fewest pairs of values each, from as few as that takes.
+#[test]
+fn block_sizes_are_ggmls() {
+    let want = [
+        128, 160, 256, 160, 256, 256, 256, 256, 256, 256, 256, 256, 256,
+    ];
+    assert_eq!(ROW_LENGTHS.map(block_size), want);
+}
+
+/// A thread's pairs lie where its loads read them: 5376 values are 10 rounds of 256 pairs, read
+/// as 4, 4 and 2, and half a round.
+#[test]
+fn a_threads_pairs_are_together() {
+    let at = |round: usize, tid: usize| place(5376, (round * 256 + tid) * 2) / 2;
+    for tid in [0, 1, 127] {
+        for round in 0..4 {
+            assert_eq!(at(round, tid), tid * 4 + round);
+            assert_eq!(at(4 + round, tid), 1024 + tid * 4 + round);
+        }
+        assert_eq!([at(8, tid), at(9, tid)], [0, 1].map(|i| 2048 + tid * 2 + i));
+        assert_eq!(at(10, tid), 2560 + tid);
+    }
+}
+
 #[test]
 fn what_does_not_fit_is_not_packed() {
     assert!(pack(300, &[0; 600]).is_none());
@@ -90,9 +114,9 @@ fn case(backend: &mut Backend, k: usize, w: &[u16], x: &[f32], rpc: i32) -> [Vec
 fn cpu_matvec_is_ggmls() {
     let mut backend = Backend::cpu().unwrap();
     backend.set_threads(2);
-    for k in [256, 2048] {
+    for k in [256, 2048, 5376] {
         let w: Vec<u16> = (0..k * 8)
-            .map(|i| ((((i * 7) % 17) as f32 - 8.0).to_bits() >> 16) as u16)
+            .map(|i| ((((i * 7) % 16) as f32 - 7.5).to_bits() >> 16) as u16)
             .collect();
         let x: Vec<f32> = (0..k).map(|i| ((i * 5) % 9) as f32 - 4.0).collect();
         let [got, want] = case(&mut backend, k, &w, &x, 1);
@@ -184,7 +208,7 @@ fn cpu_matmul_of_several_tokens_is_ggmls() {
 #[ignore = "needs a GPU (compute capability 9.0+)"]
 fn cuda_matmul_of_several_tokens_has_ggmls_bits() {
     let mut gpu = crate::ggml::backend_by_name("CUDA0").unwrap();
-    for k in ROW_LENGTHS {
+    for k in ROW_LENGTHS.into_iter().filter(|&k| mm_built_for(k)) {
         for n in 2..=dense_mv::MAX_TOKENS as usize {
             for rows in [&[64][..], &[96, 32, 64], &[32, 64, 32, 96]] {
                 let [got, want] = case_mm(&mut gpu, k, rows, n, true);

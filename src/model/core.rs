@@ -2878,9 +2878,11 @@ impl Model {
         if !bf16_pack::on() || self.bf16_packs.get().is_some() {
             return;
         }
+        // The embeddings are looked up, not multiplied, unless they are the head too.
+        let tied = self.w("output.weight").is_err();
         let ws = (self.weights.tensors())
             .chain(self.mtp.iter().flat_map(|m| m.tensors()))
-            .filter(|t| t.name() != "token_embd.weight");
+            .filter(|t| tied || t.name() != "token_embd.weight");
         match bf16_pack::device_supported().then(|| bf16_pack::Packs::build(ws)) {
             Some(Some(p)) => {
                 let _ = self.bf16_packs.set(p);
@@ -3827,6 +3829,11 @@ impl Model {
         let input_scale = name
             .strip_suffix(".weight")
             .and_then(|b| self.w(&format!("{b}.input_scale")).ok());
+        if scale.is_none()
+            && let Some(r) = self.packed_mv(ctx, w, x)
+        {
+            return Ok(ctx.add(r, res));
+        }
         self.linear
             .mul_mat_add(ctx, &name, w, scale, input_scale, x, res)
     }

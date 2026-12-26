@@ -28,7 +28,7 @@ __device__ __forceinline__ uint32_t pack_pair(const uint2 v, const int i) { retu
 template <int K> constexpr int pack_warps = K >= 1024 ? 8 : K / 128;
 
 // The pairs a thread reads at once in the packed layout (`place` in bf16_pack.rs).
-template <int K> constexpr int pack_group = K >= 2048 ? 4 : K == 1024 ? 2 : 1;
+template <int K> constexpr int pack_pairs = K >= 2048 ? 4 : K == 1024 ? 2 : 1;
 
 // The row stride of the staging area in 4-byte words (ggml's 32 + padding 4).
 constexpr int PACK_PAD = 36;
@@ -39,7 +39,7 @@ __global__ void __launch_bounds__(256) bf16_pack_mm_kernel(const legion_bf16_pac
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int R = 16;
     constexpr int NW = pack_warps<K>;
-    constexpr int G = pack_group<K>;          // chunks per load
+    constexpr int G = pack_pairs<K>;          // chunks per load
     constexpr int NG = K / 2 / (NW * 32) / G;  // loads per row and lane
     constexpr int FL = NG < 2 ? NG : 2;       // of them in flight
     using W = pack_words<G>;
