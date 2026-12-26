@@ -122,6 +122,19 @@ pub use take_in_later::set_take_in_later as set_mtp_take_in_later;
 /// Default [`LmConfig::pipeline_prompt`]: eight 512-token micro-chunks per step.
 pub const PIPELINE_PROMPT: usize = 4096;
 
+/// With no ring and KV slot free, a prompt that shares this many tokens with a warm sequence
+/// takes it over however long that one is: reading them again costs more than a template's
+/// first tokens do ([`Worker::warm_match`]).
+const SHARED_WORTH_TAKING: usize = 2048;
+
+/// Whether a prompt that shares less than half of a warm sequence, and would resume `resumed`
+/// tokens from it, leaves it alone ([`Worker::warm_match`]): with a ring and KV slot to `spare`
+/// always, else unless the sequence is the `oldest`, which goes anyway, or the prompt would have
+/// [`SHARED_WORTH_TAKING`] tokens to read again.
+fn leaves_alone(resumed: usize, spare: bool, oldest: bool) -> bool {
+    spare || !oldest && resumed < SHARED_WORTH_TAKING
+}
+
 /// Prompt tokens per prefill graph. Bounds the attention scores buffer
 /// (`n_kv × chunk × n_head` floats) for long prompts.
 pub const PREFILL_CHUNK: usize = 512;
@@ -11740,14 +11753,20 @@ impl Worker {
     /// (the longest common prefix, leaving one prompt token to compute) and, when its ring
     /// comes back from a checkpoint ([`RingCheckpoints`]), that copy's slot and length.
     ///
-    /// A warm sequence that would keep less than half its tokens is left alone while a ring
-    /// and KV slot are free: a request that shares only a template's first tokens with a chat
-    /// (a title or follow-up request, another chat) would otherwise take the chat's cache over
-    /// and cut it down to those tokens. Not with checkpoints off (`--ring-checkpoints 0`).
+    /// A warm sequence that would keep less than half its tokens is left alone: a request that
+    /// shares only a template's first tokens with a chat (a title or follow-up request, another
+    /// chat) would otherwise take the chat's cache over and cut it down to those tokens. It gets
+    /// a free ring and KV slot. Without one, a prompt that shares less than
+    /// [`SHARED_WORTH_TAKING`] gets those of the least recently finished sequence, the only one
+    /// it may cut: that one goes anyway (#1471). One that shares more (a long chat with an early
+    /// message edited) resumes there. Not with checkpoints off (`--ring-checkpoints 0`).
     fn warm_match(&self, prompt: &[u32]) -> Option<WarmMatch> {
         let ring = self.exec.kv_ring();
         let holds = |m: usize, end: usize| self.ring_holds(m, end);
-        let spare = !self.ring_ckpts.is_single() && self.spare_ring_and_slot();
+        let guard = !self.ring_ckpts.is_single();
+        let spare = self.spare_ring_and_slot();
+        // The one a new sequence would evict without a spare ring and slot.
+        let goes = self.oldest_warm();
         let mut best: Option<WarmMatch> = None;
         for (i, w) in self.warm.iter().enumerate() {
             let common = (w.tokens.iter().zip(prompt))
@@ -11762,13 +11781,14 @@ impl Worker {
                 None
             };
             // A prompt sharing little of a warm sequence (a side request sharing the chat
-            // template or a system prompt) takes a spare ring and slot rather than this
+            // template or a system prompt) takes another ring and slot rather than this
             // sequence's cache; one that covers its whole last prompt (the same question again)
             // resumes it.
-            let steals = spare && 2 * m < w.tokens.len() && m + 1 < w.prompt;
+            let little = 2 * m < w.tokens.len() && m + 1 < w.prompt;
+            let steals = |resumed| guard && little && leaves_alone(resumed, spare, goes == Some(i));
             if let Some((m, restore)) = got
                 && m > 0
-                && !steals
+                && !steals(m)
                 && best.is_none_or(|b| m > b.1)
             {
                 best = Some((i, m, restore));
@@ -11889,10 +11909,15 @@ impl Worker {
         self.board.publish(&entries);
     }
 
+    /// The least recently finished warm sequence's index.
+    fn oldest_warm(&self) -> Option<usize> {
+        (0..self.warm.len()).min_by_key(|&i| self.warm[i].stamp)
+    }
+
     /// Drops the least recently finished warm sequence: its blocks, ring and slot are free
     /// again. False when there is none.
     fn evict_warm(&mut self) -> bool {
-        let Some(i) = (0..self.warm.len()).min_by_key(|&i| self.warm[i].stamp) else {
+        let Some(i) = self.oldest_warm() else {
             return false;
         };
         let w = self.warm.swap_remove(i);

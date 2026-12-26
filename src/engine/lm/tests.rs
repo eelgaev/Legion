@@ -2359,3 +2359,18 @@ fn a_v100_ranks_verify_steps_stay_below_the_heads_f16_copy() {
     };
     assert_eq!(rank_max_rows(true, Some(15), &fixed, 4), None);
 }
+
+/// A new chat that shares a template's first tokens with a warm one leaves it alone (#1471); an
+/// early message edited in a long chat, under half of which stays, resumes before the edit
+/// instead of reading thousands of tokens again.
+#[test]
+fn a_warm_chat_is_left_alone_only_when_little_is_shared() {
+    // No ring and slot free, the usual state: `(resumed, oldest)`.
+    assert!(leaves_alone(5, false, false));
+    assert!(!leaves_alone(5, false, true));
+    assert!(!leaves_alone(4804, false, false));
+    assert!(!leaves_alone(24_000, false, false));
+    // With one free the chat keeps its cache whatever is shared.
+    assert!(leaves_alone(5, true, true));
+    assert!(leaves_alone(24_000, true, false));
+}
