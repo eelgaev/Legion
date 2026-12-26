@@ -6,6 +6,8 @@
 use clap::Args;
 use legion::model::core::nvfp4_once::bench::{self, Config};
 
+use super::bench_gpu::{Needs, require};
+
 #[derive(Args)]
 pub struct Nvfp4OnceBenchArgs {
     /// Tokens per step, comma separated (1-8; 1: the one-token kernels, #1241, labelled with the
@@ -52,6 +54,7 @@ pub struct Nvfp4OnceBenchArgs {
 pub fn run(args: Nvfp4OnceBenchArgs) -> anyhow::Result<()> {
     check(&args)?;
     let (k, m) = (args.k, args.m);
+    require("nvfp4-once-bench", Needs::AtLeast(90))?;
     let mut gpu = legion::ggml::backend_by_name("CUDA0")?;
     let mut cfg = Config {
         k: args.k,
