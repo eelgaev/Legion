@@ -256,11 +256,13 @@ HTTP clients ──► src/server ──► src/engine (trait Engine) ──► 
 | `src/server/middleware/cors.rs` | CORS for browser frontends on another origin. |
 | `src/server/middleware/in_flight.rs` | Counts requests that are still being served. |
 | `src/server/middleware/metrics.rs` | Counts every HTTP request by matched route and status class, for `/metrics`; names the request's API for the dashboard. |
+| `src/server/steering.rs` | The control vector's default for requests that don't say, set over `/v1/control_vector` (#1442) and filled in when a request is converted. |
 | `src/server/stats.rs` | The dashboard's hub: requests in flight, latency windows, the on-demand NVML sampler (started by the first stats request, stopped 60 s after the last), and the snapshot. |
 | `src/server/middleware/request_id.rs` | Per-request id and tracing span. |
 | `src/server/routes/` | HTTP route handlers. |
 | `src/server/routes/chat.rs` | `POST /v1/chat/completions` |
 | `src/server/routes/completions.rs` | `POST /v1/completions` (legacy text completions) |
+| `src/server/routes/control_vector.rs` | `GET` and `POST /v1/control_vector` (admin route) |
 | `src/server/routes/count_tokens.rs` | `POST /v1/messages/count_tokens` |
 | `src/server/routes/health.rs` | `GET /health` for load balancer probes. |
 | `src/server/routes/messages.rs` | `POST /v1/messages` |

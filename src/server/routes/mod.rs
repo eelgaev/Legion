@@ -1,5 +1,6 @@
 pub mod chat;
 pub mod completions;
+pub mod control_vector;
 pub mod count_tokens;
 pub mod health;
 pub mod messages;
@@ -21,11 +22,12 @@ use super::AppState;
 /// The admin routes (#1406): the live dashboard's data and logs. They take an `--admin-key`
 /// (a chat `--api-key` gets 403), or without one answer loopback callers only
 /// (`middleware/auth.rs`). A new operator route (stats, logs, controls) goes in this list.
-pub const ADMIN_PATHS: [&str; 4] = [
+pub const ADMIN_PATHS: [&str; 5] = [
     "/v1/stats",
     "/v1/stats/stream",
     "/v1/logs/stream",
     "/v1/setup",
+    "/v1/control_vector",
 ];
 
 /// True for an [`ADMIN_PATHS`] path.
@@ -58,7 +60,12 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .route("/v1/stats/stream", get(stats::stats_stream))
         .route("/v1/logs/stream", get(stats::logs_stream))
         // What `legion bench --submit` writes about this server (#1470): an admin route.
-        .route("/v1/setup", get(setup::setup));
+        .route("/v1/setup", get(setup::setup))
+        // The control vector's default for requests that don't say (#1442): an admin route.
+        .route(
+            "/v1/control_vector",
+            get(control_vector::get).post(control_vector::set),
+        );
     // Optional route groups, mounted by config.
     if state.config.webui {
         router.merge(webui::router())

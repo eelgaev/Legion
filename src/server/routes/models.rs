@@ -8,7 +8,7 @@ use crate::server::error::{ApiError, OpenAiError};
 /// The models to advertise: the engine's, or with `--served-model-name`, one entry per alias
 /// (sharing the engine model's metadata).
 pub(super) fn served_models(state: &AppState) -> Vec<Model> {
-    let models: Vec<Model> = state.engine.models().into_iter().map(Model::from).collect();
+    let models: Vec<Model> = state.models().into_iter().map(Model::from).collect();
     let names = &state.config.served_model_names;
     match models.first() {
         Some(first) if !names.is_empty() => names.iter().map(|name| first.renamed(name)).collect(),
