@@ -157,9 +157,19 @@ fn expert_swaps_device_flag() {
         residency(&[]).device_swaps,
         ResidencyConfig::default().device_swaps
     );
-    let c = residency(&["--expert-swaps-device", "48,24"]);
+    // The ratio given: another test sets its environment variable meanwhile.
+    let c = residency(&[
+        "--expert-swaps-device",
+        "48,24",
+        "--expert-swap-ratio",
+        "0.5",
+    ]);
     assert_eq!(c.device_swaps, vec![48, 24]);
-    assert_eq!(c.swaps.budget, SwapRule::default().budget);
+    let rule = SwapRule {
+        ratio: 0.5,
+        ..SwapRule::default()
+    };
+    assert_eq!(c.swaps, rule);
     for bad in ["-1", "x", "1.5"] {
         let argv = ["legion", "serve", "--expert-swaps-device", bad];
         assert!(crate::cli::try_parse(argv).is_err(), "{bad}");

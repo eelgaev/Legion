@@ -3,9 +3,10 @@
 //! measures the corners of the pool (`fit::corners`): a full batch sharing it, and one sequence
 //! alone at its end. The larger of the two bounds every batch within the pool, however the
 //! context is split among its sequences. (One long sequence can need more than the full batch:
-//! a GB10 measures 1,222,272 bytes against 945,024 for the one-token decode step.) Fails on a
-//! GB10 for now: one sequence at half the pool beside 7 short ones needs 1,251,712 bytes, above
-//! both corners (#1381).
+//! a GB10 measures 1,222,272 bytes against 945,024 for the one-token decode step.) Known to fail
+//! for now (#1381): one long sequence beside short ones needs more than both corners, on a GB10
+//! 1,251,712 bytes at half the pool, on an L40S 1,249,664 there and 1,709,952 with the other 7 at
+//! their first block.
 //!
 //! `cargo test --release --features cuda --test step_buffers_cuda -- --ignored --nocapture`
 
@@ -16,7 +17,7 @@ use legion::gguf::GgufFile;
 use legion::model::core::{Executor, Model, StepPart};
 
 #[test]
-#[ignore = "needs a GPU"]
+#[ignore = "needs a GPU; known failure (one long sequence beside short ones needs more than both corners, see #1381)"]
 fn a_batch_sharing_the_pool_bounds_every_split() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tiny-qwen4exp.gguf");

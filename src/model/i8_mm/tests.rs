@@ -202,8 +202,7 @@ fn one_quantization_per_activation() {
 }
 
 /// The GPU's W8A8 GEMMs (skinny, 128 x 128 and 256 x 128 tiles, the TMA ones) give the CPU's
-/// bits; the GEMV
-/// matches the CPU to F32 rounding.
+/// bits; the GEMV matches the exact sums to F32 rounding.
 /// The GPU tests that force a GEMM or the register-fed GEMM's split (process-wide), one at a
 /// time; both go back to the automatic pick when the guard drops, also on a panic.
 #[cfg(feature = "cuda")]
@@ -279,8 +278,9 @@ fn cuda_matches_the_cpu() {
             b.compute(&graph).unwrap();
             y.to_f32()
         };
-        let (g, c) = (run(&mut gpu), run(&mut cpu));
+        let g = run(&mut gpu);
         if n > GEMV_MAX_N {
+            let c = run(&mut cpu);
             assert!(
                 g.iter().zip(&c).all(|(a, b)| a.to_bits() == b.to_bits()),
                 "{k} x {m} x {n}: the GEMM's bits"
@@ -296,10 +296,26 @@ fn cuda_matches_the_cpu() {
                 );
             }
         } else {
-            for (a, b) in g.iter().zip(&c) {
+            // Against the exact sums, within one F32 rounding of the terms' magnitudes. Not
+            // against the CPU's op or relative to the value: the CPU adds a row in order, ten
+            // times further off than the GPU's 32 lanes, and terms of both signs leave a sum
+            // far smaller than what was added up.
+            for (i, &a) in g.iter().enumerate() {
+                let (t, j, k) = (i / m as usize, i % m as usize, k as usize);
+                let (mut sum, mut terms) = (0f64, 0f64);
+                for (&w, &x) in codes[j * k..(j + 1) * k]
+                    .iter()
+                    .zip(&xs[t * k..(t + 1) * k])
+                {
+                    let v = f64::from(w as i8) * f64::from(x);
+                    sum += v;
+                    terms += v.abs();
+                }
+                let s = f64::from(scales[j]);
                 assert!(
-                    (a - b).abs() <= 1e-4 * b.abs().max(1e-2),
-                    "{k} x {m} x {n}: {a} vs {b}"
+                    (f64::from(a) - sum * s).abs() <= f64::from(f32::EPSILON) * terms * s,
+                    "{k} x {m} x {n}: row {j}, token {t}: {a} vs {}",
+                    sum * s
                 );
             }
             // One, 2 and 4 rows a warp, plain and with the activations in shared memory

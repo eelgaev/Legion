@@ -4,7 +4,10 @@
 //! runs on; pick the GPU with `CUDA_VISIBLE_DEVICES`).
 
 use clap::Args;
-use legion::model::i8_mm::bench::{self, Config};
+use legion::model::i8_mm::{
+    TMA_MIN_N,
+    bench::{self, Config},
+};
 
 use super::bench_gpu::{Needs, require};
 
@@ -37,12 +40,11 @@ pub struct I8MmBenchArgs {
 
 pub fn run(args: I8MmBenchArgs) -> anyhow::Result<()> {
     // The F32 GEMV runs everywhere, the GEMMs on int8 tensor cores; the default mode forces the
-    // TMA GEMMs too.
+    // TMA GEMMs too in steps they take (4,096 tokens without --tokens).
     if !args.gemv {
-        require(
-            "i8-mm-bench",
-            Needs::AtLeast(if args.few { 80 } else { 90 }),
-        )?;
+        let tma = args.tokens.is_empty() || args.tokens.iter().any(|&n| n >= TMA_MIN_N);
+        let min = if tma && !args.few { 90 } else { 80 };
+        require("i8-mm-bench", Needs::AtLeast(min))?;
     }
     let mut gpu = legion::ggml::backend_by_name("CUDA0")?;
     let mut cfg = Config {

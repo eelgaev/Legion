@@ -3,6 +3,8 @@
 //! cache's values as F16 (dequantized, then rounded, as the gather path reads them) and against
 //! the gather path over the same selection.
 
+#[cfg(feature = "cuda")]
+use super::tests::DENSE_TOLERANCE;
 use super::tests::{Case, GATHER_TOLERANCE, cpu, run_typed};
 use super::*;
 use crate::model::core::KvType::{self, F16, Q4_0, Q5_1, Q8_0};
@@ -139,7 +141,11 @@ fn cuda_reads_quantized_caches() {
                 );
                 assert!(r.op_exact < 3e-5, "|op - exact| {}", r.op_exact);
                 assert!(r.op_bias.abs() < 1e-6, "relative bias {}", r.op_bias);
-                assert!(r.op_gather < 2e-3, "|op - dense| {}", r.op_gather);
+                assert!(
+                    r.op_gather < DENSE_TOLERANCE,
+                    "|op - dense| {}",
+                    r.op_gather
+                );
             }
         }
     }

@@ -50,9 +50,10 @@ fn q8_0_values(bytes: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-/// Max |a - b| over max |b|.
+/// Max |a - b| over max |b|. Panics on a NaN or infinity, which `f32::max` would skip.
 fn rel(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len());
+    assert!(a.iter().chain(b).all(|v| v.is_finite()), "not finite");
     let scale = b.iter().fold(0f32, |m, v| m.max(v.abs()));
     a.iter()
         .zip(b)
@@ -203,6 +204,10 @@ fn hc_post_norm_matches_the_chain_on_the_cpu() {
 /// greedy output, so the default takes that ulp on sm_7x and `--hc-norm-fma`
 /// ([`set_norm_fma`]) rounds `hc_norm` as `hc_post_norm`: then exact on every GPU, with the
 /// register kernels and with the generic one (#409, #376).
+///
+/// Compute capability 8.x and 9.x have the same ulp, and no switch for it: nvcc contracts
+/// `hc_norm` as for sm_7x, the generic `hc_post_norm` to FFMA only, and the register kernels are
+/// pinned to FMUL + FADD, its choice for 12.x. Only there are the three the same.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs a GPU"]
@@ -213,7 +218,7 @@ fn cuda_hc_post_norm_is_bit_identical_to_the_chain() {
         .expect("no GPU device")
         .init()
         .unwrap();
-    let sm7x = crate::residency::cuda::caps(0).is_some_and(|c| c.cc_major == 7);
+    let major = crate::residency::cuda::caps(0).map_or(0, |c| c.cc_major);
     for (fma, generic) in [(false, false), (true, false), (true, true)] {
         super::force_norm_fma(fma);
         super::force_generic_post_norm(generic);
@@ -237,15 +242,16 @@ fn cuda_hc_post_norm_is_bit_identical_to_the_chain() {
                     .iter()
                     .zip(b.iter())
                     .all(|(x, y)| x.to_bits() == y.to_bits());
-                // sm_7x without the FMA form: the streams stay exact, xn and inject within
-                // the inconsistent rounding.
+                // sm_7x without the FMA form, 8.x and 9.x: the streams stay exact, xn and inject
+                // within the inconsistent rounding.
+                let ulp = major == 7 && !fma || matches!(major, 8 | 9);
                 let bound = match name {
                     "xn" => 3e-7,
                     "inject" => 1e-6,
                     _ => 0.0,
                 };
                 assert!(
-                    same || (sm7x && !fma && rel(a, b) <= bound),
+                    same || (ulp && rel(a, b) <= bound),
                     "{name} {e}x{hc}x{n} (fma {fma}, generic {generic}): differs (rel {:e})",
                     rel(a, b)
                 );
@@ -294,7 +300,9 @@ fn cuda_hc_norm_fma_matches_cpu() {
 
 /// On CUDA the register kernel (qwen4exp's 2560 x 4 streams; on sm_70 its own variant, #439)
 /// and the default one (sm_80+: the sm_70 variant's layout with sm_80 rounding, #483) give the
-/// generic kernel's bits; and the time of each at a 4K chunk.
+/// generic kernel's bits; and the time of each at a 4K chunk. On compute capability 8.x and 9.x
+/// those two give each other's bits, an ulp in the scales from the generic one's
+/// ([`cuda_hc_post_norm_is_bit_identical_to_the_chain`]).
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs a GPU"]
@@ -353,22 +361,24 @@ fn cuda_hc_post_norm_register_kernel_matches_the_generic_one() {
         "hc_post_norm {e}x{hc}x{n}: generic {g_ms:.3} ms, registers {r_ms:.3} ms, \
          default {d_ms:.3} ms"
     );
-    for (kernel, (sr, sxn, sij)) in [("register", (rr, rxn, rij)), ("default", (dr, dxn, dij))] {
-        for (name, a, b) in [
-            ("streams", &sr, &gr),
-            ("xn", &sxn, &gxn),
-            ("inject", &sij, &gij),
-        ] {
-            let same = a
-                .iter()
-                .zip(b.iter())
-                .all(|(x, y)| x.to_bits() == y.to_bits());
-            assert!(
-                same,
-                "{name}: {kernel} kernel differs (rel {:e})",
-                rel(a, b)
-            );
-        }
+    let major = crate::residency::cuda::caps(0).map_or(0, |c| c.cc_major);
+    let ulp = matches!(major, 8 | 9);
+    let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits());
+    for (name, r, d, g, bound) in [
+        ("streams", &rr, &dr, &gr, 0.0),
+        ("xn", &rxn, &dxn, &gxn, 3e-7),
+        ("inject", &rij, &dij, &gij, 1e-6),
+    ] {
+        assert!(
+            same(r, d),
+            "{name}: the register and the default kernel differ (rel {:e})",
+            rel(r, d)
+        );
+        assert!(
+            same(r, g) || (ulp && rel(r, g) <= bound),
+            "{name}: they differ from the generic kernel (rel {:e})",
+            rel(r, g)
+        );
     }
 }
 
