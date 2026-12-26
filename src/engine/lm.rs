@@ -316,6 +316,19 @@ fn warn_nvfp4_a4(layout: &layout::Layout, a4: crate::model::core::Nvfp4A4) {
     }
 }
 
+/// What the log says when the expert cache leaves out `layers` MoE layers of an NVFP4 checkpoint
+/// (experts with a scale each) because `--nvfp4-cache` is not given (#1486); `None`: it leaves
+/// none out.
+fn nvfp4_uncached(layers: usize, slots: usize) -> Option<String> {
+    (layers > 0).then(|| {
+        format!(
+            "expert cache: {layers} layers of NVFP4 experts stay out of it ({slots} slots in all), \
+             so every step reads them from host memory. --nvfp4-cache caches them in VRAM; add \
+             --nvfp4-stage for faster long prompts"
+        )
+    })
+}
+
 /// Whether any of `devs` (a meta device's GPUs) is a V100 (compute capability 7.0).
 #[cfg(feature = "cuda")]
 fn any_volta(devs: &[crate::ggml::Device]) -> bool {
@@ -4870,6 +4883,21 @@ fn build_expert_cache(
         profile = ?cfg.profile,
         "expert cache"
     );
+    if gpu && !cfg.nvfp4_cache {
+        let scaled = |il: &usize| {
+            let scale = |kind| format!("blk.{il}.ffn_{kind}_exps.scale");
+            ["gate", "up", "down"]
+                .iter()
+                .any(|k| model.tensor(&scale(k)).is_some())
+        };
+        // Once: both ranks of `--tp 2` load, and the warmup's refit builds the cache again.
+        static SAID: std::sync::Once = std::sync::Once::new();
+        // Expert parallelism lists a layer once per GPU.
+        let layers: std::collections::BTreeSet<_> = real.iter().filter(|il| scaled(il)).collect();
+        if let Some(what) = nvfp4_uncached(layers.len(), s.slots) {
+            SAID.call_once(|| tracing::warn!("{what}"));
+        }
+    }
     #[cfg(feature = "cuda")]
     if gpu {
         use crate::model::core::expert_mv::{self, peer};

@@ -2374,3 +2374,14 @@ fn a_warm_chat_is_left_alone_only_when_little_is_shared() {
     assert!(leaves_alone(5, true, true));
     assert!(leaves_alone(24_000, true, false));
 }
+
+/// An NVFP4 checkpoint's experts outside the cache are said, with the flag that lets them in
+/// (#1486).
+#[test]
+fn nvfp4_experts_outside_the_cache_name_the_flag() {
+    assert_eq!(nvfp4_uncached(0, 900), None);
+    let what = nvfp4_uncached(48, 0).unwrap();
+    for part in ["48 layers", "(0 slots", "--nvfp4-cache", "--nvfp4-stage"] {
+        assert!(what.contains(part), "{what}");
+    }
+}
