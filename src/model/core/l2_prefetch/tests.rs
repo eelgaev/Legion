@@ -191,7 +191,7 @@ fn every_planned_capture_joins_what_it_forks() {
         write(&path);
         let gguf = GgufFile::open(&path).unwrap();
         let mut b = Backend::cpu().unwrap();
-        b.set_threads(2);
+        b.set_threads(1);
         let model = Model::load(&gguf, |_| b.buffer_type()).unwrap();
         let mut st = model.new_state(b.buffer_type(), 256).unwrap();
         let prompt: Vec<u32> = (0..13).map(|i| 32 + i * 5).collect();

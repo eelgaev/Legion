@@ -439,7 +439,11 @@ impl Rng {
 
 /// Random NVFP4 blocks: sub-block scales of moderate size, codes uniform.
 pub(super) fn weights(bytes: usize, seed: u64) -> Vec<u8> {
-    let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    weights_from(Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1), bytes)
+}
+
+/// [`weights`] from `rng` on, 5 draws a block of 36 bytes.
+pub(super) fn weights_from(mut rng: Rng, bytes: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes);
     while out.len() < bytes {
         let r = rng.next();

@@ -73,7 +73,7 @@ fn exec(dir: &tempfile::TempDir, stages: usize) -> Executor {
     tiny::write(&path, 5, 4096).unwrap();
     let cpu = || {
         let mut b = Backend::cpu().unwrap();
-        b.set_threads(2);
+        b.set_threads(1);
         b
     };
     let b = cpu();

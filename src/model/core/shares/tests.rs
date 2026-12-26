@@ -17,7 +17,7 @@ type Step = [usize; 2];
 /// prompts.
 fn chats(m: Model, attention: Attention, steps: &[Step], steer: [f32; 2]) -> Vec<Vec<f32>> {
     let mut cpu = Backend::cpu().unwrap();
-    cpu.set_threads(2);
+    cpu.set_threads(1);
     let stages = vec![(cpu, 0..m.hp.n_layer)];
     let mut e = Executor::new_staged_ring(m, stages, 16, 2, 0, None, Default::default()).unwrap();
     e.set_attention(attention);

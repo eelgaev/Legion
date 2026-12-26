@@ -188,8 +188,8 @@ jobs:
         run: bash .github/ci/check-no-power10.sh target/release/legion
       # #1433: the first two fail on ppc64le only, load_io's failed there once; the other two
       # assert wall-clock times that a busy 4-CPU runner misses. Skipped until #1433 is fixed.
-      # Two tests at a time: ggml's CPU threads spin while they wait, and three Gemma tests
-      # took 8 of 13 minutes with four at once on 4 CPUs.
+      # Two tests at a time: three or four at once were no faster on these 4 CPUs (all about 5
+      # minutes), and tests that start ranks or several ggml threads have the other two.
       - name: CPU unit tests
         env:
           RUST_TEST_THREADS: 2
@@ -261,9 +261,21 @@ jobs:
       - name: build the tests
         id: build
         run: cargo test --release --bin legion --test '*' --no-run
-      # The binary's own: the flags, `legion serve`'s settings and warmup, what a benchmark file may say.
-      - name: the binary's unit tests
-        run: timeout -k 10 5m cargo test --release --bin legion
+      # First the binary's own tests (the flags, `legion serve`'s settings and warmup), what a benchmark
+      # file may say, and TLS: a slow file below can't take their time. When some other file doesn't
+      # compile they still run: this builds what they need, nothing after a build that went well.
+      - name: the binary's unit tests, benchmark files, TLS
+        if: ${{ !cancelled() }}
+        env:
+          RUST_TEST_THREADS: 1
+        run: |
+          cargo test --release --bin legion --test bench_submit --test tls --no-run
+          # Each with its own time limit; one that fails or stalls doesn't keep the others from running.
+          rc=0
+          for t in "--bin legion" "--test bench_submit" "--test tls"; do
+            timeout -k 10 5m cargo test --release $t || { echo "::error::cargo test $t failed"; rc=1; }
+          done
+          exit $rc
       # Every file by itself, so that one that stalls is named and the others still run. One test at a
       # time: the ranks of a tensor parallel test spin while they wait for each other.
       - name: CPU integration tests
@@ -274,6 +286,7 @@ jobs:
           failed=()
           for f in tests/*.rs; do
             t=$(basename "$f" .rs)
+            case $t in bench_submit|tls) continue ;; esac  # ran above
             s0=$SECONDS; rc=0
             timeout -k 10 15m cargo test --release --test "$t" || rc=$?
             echo "tests/$t.rs: $((SECONDS - s0)) s"

@@ -92,7 +92,7 @@ fn a_returning_chat_mixes_with_others() {
     let g = GgufFile::open(&path).unwrap();
     let cpu = || {
         let mut b = Backend::cpu().unwrap();
-        b.set_threads(2);
+        b.set_threads(1);
         b
     };
     let toks: [Vec<u32>; 2] = [3, 11].map(|m| (0..90).map(|i| (i * m + 5) % 50).collect());

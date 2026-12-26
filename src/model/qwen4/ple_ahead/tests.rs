@@ -57,7 +57,7 @@ fn rows_gathered_ahead_change_no_bit() {
     let run = |ahead: bool| -> (Vec<f32>, u64) {
         let cpu = || {
             let mut b = Backend::cpu().unwrap();
-            b.set_threads(2);
+            b.set_threads(1);
             b.set_use_ref(true);
             b
         };
@@ -126,7 +126,7 @@ fn a_stopped_prompt_step_resumes_with_the_same_bits() {
     let run = |stop: Option<Result<bool, u64>>| -> (Vec<f32>, Vec<usize>) {
         let cpu = || {
             let mut b = Backend::cpu().unwrap();
-            b.set_threads(2);
+            b.set_threads(1);
             b.set_use_ref(true);
             b
         };

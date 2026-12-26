@@ -40,7 +40,7 @@ impl Fixture {
             model: self.target.clone(),
             draft: Some(draft.to_path_buf()),
             gpu: false,
-            threads: 2,
+            threads: 1,
             ctx_size: 4096,
             max_seqs: 2,
             use_ref: false,

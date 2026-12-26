@@ -262,7 +262,7 @@ fn engram_hash_wraps_like_int64() {
 
 fn backend() -> Backend {
     let mut b = Backend::cpu().unwrap();
-    b.set_threads(2);
+    b.set_threads(1);
     b
 }
 
