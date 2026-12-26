@@ -6,6 +6,8 @@
 use clap::Args;
 use legion::model::i8_mm::bench::{self, Config};
 
+use super::bench_gpu::{Needs, require};
+
 #[derive(Args)]
 pub struct I8MmBenchArgs {
     /// Token counts of the step, comma separated (default 4096; with --gemv 1,2,4,8; with --few
@@ -34,6 +36,14 @@ pub struct I8MmBenchArgs {
 }
 
 pub fn run(args: I8MmBenchArgs) -> anyhow::Result<()> {
+    // The F32 GEMV runs everywhere, the GEMMs on int8 tensor cores; the default mode forces the
+    // TMA GEMMs too.
+    if !args.gemv {
+        require(
+            "i8-mm-bench",
+            Needs::AtLeast(if args.few { 80 } else { 90 }),
+        )?;
+    }
     let mut gpu = legion::ggml::backend_by_name("CUDA0")?;
     let mut cfg = Config {
         copies: args.copies,
