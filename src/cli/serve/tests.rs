@@ -507,6 +507,33 @@ fn serve_args(argv: &[&str]) -> Box<ServeArgs> {
 }
 
 #[test]
+fn stop_on_reasoning_close_is_the_default() {
+    assert!(serve_args(&[]).engine.stop_on_reasoning_close());
+    assert!(
+        serve_args(&["--stop-on-reasoning-close"])
+            .engine
+            .stop_on_reasoning_close()
+    );
+    assert!(
+        !serve_args(&["--no-stop-on-reasoning-close"])
+            .engine
+            .stop_on_reasoning_close()
+    );
+    let argv = [
+        "legion",
+        "serve",
+        "--stop-on-reasoning-close",
+        "--no-stop-on-reasoning-close",
+    ];
+    assert!(crate::cli::try_parse(argv).is_err());
+    // Only `legion serve` turns it on: the engine's defaults (`legion run`) keep it off.
+    assert!(
+        !legion::engine::lm::LmConfig::new("m", legion::engine::lm::DeviceChoice::Cpu)
+            .stop_on_reasoning_close
+    );
+}
+
+#[test]
 fn keep_load_cache_flag() {
     assert!(!serve_args(&[]).engine.model.keep_load_cache);
     assert!(
