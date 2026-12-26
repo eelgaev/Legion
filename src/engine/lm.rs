@@ -53,6 +53,7 @@ pub mod pipe_split;
 mod plan;
 mod preempt;
 mod prompt_lp;
+pub mod rank_settings;
 mod reasoning_stop;
 pub mod report;
 mod response_format;
@@ -8804,7 +8805,14 @@ impl LmEngine {
             (p.halves.tell(&exec, p.rank, peer))
                 .map_err(|e| LoadError::Device(format!("--tp-prefill experts: {e}")))?;
         }
-        if let Some(start) = tp_start.take() {
+        if let Some(mut start) = tp_start.take() {
+            if cfg.tp_net.is_some() {
+                start.compare(rank_settings::of(&rank_settings::Rank {
+                    cfg: &cfg,
+                    model: exec.model(),
+                    paged: exec.steps_paged(),
+                }));
+            }
             // `--tp-per-gpu`'s ranks keep host tiers of their own (#1131): each reads its own
             // blocks past the device's in its steps, as one GPU alone does.
             tp_node::check_exec(&exec, cfg.tp_pair.is_none() && n_blocks > hbm_blocks)?;

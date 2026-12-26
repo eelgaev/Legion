@@ -1310,3 +1310,101 @@ fn head_and_mixer_copies_do_not_need_the_dense_ones() {
         assert_eq!(serve_args(flags).engine.model.fp8_copies(), copies);
     }
 }
+
+/// What a flag's text says when it moves the output, in lower case.
+const MOVES_OUTPUT: [&str; 34] = [
+    "moves the generated text",
+    "moves the decoded text",
+    "moves the greedy",
+    "moves the output",
+    "moves the logits",
+    "moves output",
+    "moves greedy",
+    "move the output",
+    "move the greedy",
+    "move the text",
+    "move output",
+    "move greedy",
+    "output moves",
+    "outputs move",
+    "text moves",
+    "output can move",
+    "outputs can move",
+    "output may move",
+    "text can move",
+    "text may move",
+    "text can differ",
+    "text differs",
+    "output can differ",
+    "outputs can differ",
+    "changes the output",
+    "changes output",
+    "changes greedy",
+    "change the output",
+    "change greedy",
+    "changes the rounding",
+    "changes the attention output",
+    "not byte-identical",
+    "can shift",
+    "may shift",
+];
+
+/// Every flag that `docs/serving.md` or `--help` says moves the output is compared between the
+/// ranks of a model over machines, or listed with the reason it need not be (#1484).
+#[test]
+fn output_moving_flags_are_compared_between_ranks_or_say_why_not() {
+    use legion::engine::lm::rank_settings::{COMPARED, FREE};
+
+    let moves = |text: &str| {
+        let text = text.replace("**", "").to_lowercase();
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        MOVES_OUTPUT.iter().any(|p| text.contains(p))
+    };
+    let mut flags = Vec::new();
+    let mut moving = std::collections::BTreeSet::new();
+    crate::cli::on_big_stack(|| {
+        let cli = crate::cli::command();
+        for arg in cli.find_subcommand("serve").unwrap().get_arguments() {
+            let Some(long) = arg.get_long() else { continue };
+            let help = arg.get_long_help().or(arg.get_help());
+            if help.is_some_and(|h| moves(&h.to_string())) {
+                moving.insert(format!("--{long}"));
+            }
+            flags.push(format!("--{long}"));
+        }
+    });
+    let docs = include_str!("../../../docs/serving.md");
+    let rows = docs.lines().filter_map(|l| l.strip_prefix("| `--"));
+    for row in rows.filter(|r| moves(r)) {
+        let end = row.find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'));
+        moving.insert(format!("--{}", &row[..end.unwrap()]));
+    }
+    // The texts are found at all, in both places.
+    for flag in ["--hc-fp8-mma", "--legion-router", "--qsa-attn-chain"] {
+        assert!(moving.contains(flag), "{flag}");
+    }
+
+    let compared: Vec<&str> = COMPARED
+        .iter()
+        .flat_map(|l| l.iter())
+        .map(|c| c.0)
+        .collect();
+    let free: Vec<&str> = FREE.iter().map(|f| f.0).collect();
+    let missing: Vec<_> = (moving.iter())
+        .filter(|f| !compared.contains(&f.as_str()) && !free.contains(&f.as_str()))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "{missing:?} move the output: add each to COMPARED in src/engine/lm/rank_settings.rs, or \
+         to FREE with the reason why two ranks may differ in it"
+    );
+    let listed = || compared.iter().chain(&free);
+    for flag in listed() {
+        assert!(
+            flags.iter().any(|f| f == flag),
+            "{flag} is no flag of serve"
+        );
+        assert_eq!(listed().filter(|f| *f == flag).count(), 1, "{flag} twice");
+    }
+    assert!(FREE.iter().all(|f| !f.1.is_empty()));
+}

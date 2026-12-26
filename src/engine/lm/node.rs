@@ -664,7 +664,8 @@ impl Follower {
             | Request::TpExperts(_)
             | Request::TpKvGrow { .. }
             | Request::TpKvShrink { .. }
-            | Request::TpKvCopy { .. } => {
+            | Request::TpKvCopy { .. }
+            | Request::TpSettings(_) => {
                 return Err(
                     "a request of tensor parallelism over machines (--tp-rank): this rank \
                         runs a model split by layers (--node-rank)"

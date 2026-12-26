@@ -2391,6 +2391,11 @@ impl Model {
         self.moe_kernel = k;
     }
 
+    /// [`Self::set_moe_kernel`]'s.
+    pub fn moe_kernel(&self) -> MoeKernel {
+        self.moe_kernel
+    }
+
     /// Whether a batch of `n` tokens takes the fused expert op ([`moe_ffn`]) where it supports
     /// the weights: `Some(Fused)` when forced, `Some(Auto)` for big batches on CUDA, `None`
     /// for ggml's `mul_mat_id` path. In auto mode experts in host memory take it only when
