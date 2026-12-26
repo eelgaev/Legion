@@ -5886,14 +5886,12 @@ impl LmEngine {
             return Err(LoadError::Device(why));
         }
         // Tensor parallel ranks get every sequence's factor with the step
-        // ([`crate::node::WireSeq::steer`]); a GPU pair's meta device, the nodes of a model
-        // split by layers and GLM's shared experts of a decode step do not steer.
-        if cfg.control_vector.is_some()
-            && ((cfg.tp > 1 && !cfg.tp_per_gpu) || cfg.node.is_some() || cfg.glm_parallel_decode)
-        {
+        // ([`crate::node::WireSeq::steer`]); the nodes of a model split by layers and GLM's shared
+        // experts of a decode step do not steer.
+        if cfg.control_vector.is_some() && (cfg.node.is_some() || cfg.glm_parallel_decode) {
             return Err(LoadError::Device(
-                "--control-vector does not run with this architecture's --tp (one executor over \
-                 the GPUs), --glm-parallel-decode or a model split over machines by layers yet"
+                "--control-vector does not run with --glm-parallel-decode or a model split over \
+                 machines by layers yet"
                     .into(),
             ));
         }
@@ -5960,6 +5958,18 @@ impl LmEngine {
             );
         }
         let mut gguf = GgufFile::open_with(&cfg.model_path, &hf_options(&cfg))?;
+        // A GPU pair's meta device: Gemma 4 steers in its one graph.
+        if cfg.control_vector.is_some()
+            && cfg.tp > 1
+            && !cfg.tp_per_gpu
+            && gguf.architecture().as_deref() != Some("gemma4")
+        {
+            return Err(LoadError::Device(
+                "--control-vector does not run with this architecture's --tp (one executor over \
+                 the GPUs) yet"
+                    .into(),
+            ));
+        }
         if cfg.control_vector.is_some()
             && cfg.tp_net.is_some()
             && gguf.architecture().as_deref() == Some("glm5-next")
@@ -6138,6 +6148,10 @@ impl LmEngine {
             cfg.switches.meta_argmax,
             cfg.switches.meta_norm_add,
         );
+        // So does a control vector's.
+        if cfg.control_vector.is_some() {
+            crate::ggml::meta_ext::set_enabled(true);
+        }
         // Q4_0 matvecs of one input as one launch on a meta device unless told otherwise
         // (#1359): set before the meta backend is made, too.
         crate::model::core::q8_group::meta::apply_default(
