@@ -132,6 +132,10 @@ pub(crate) const PURE: &[&str] = &[
     // the shapes and by settings fixed at startup, an expert op's plan kept in its own node
     // (#836). Left out, each one cut a decode step's capture in two (~2 us a cut on a GB10).
     "dense_mv",
+    // The same matmuls, and one-token ones, on packed copies of the BF16 weights (`--bf16-pack`,
+    // #1422): one kernel picked by the row length and the token count.
+    "bf16_pack",
+    "bf16_pack_mm",
     // The same on BF16 values stored as FP8 (a Basalt pack's mixers, #1392).
     "dense_mv_w8",
     // Q8_0 matvecs of one input quantized once (#819): the quantization and the matvec (with

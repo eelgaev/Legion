@@ -1,5 +1,6 @@
 //! The packed layout gives every value back, and its matvec is ggml's: on the CPU with values
-//! whose sums are exact in any order; on CUDA (an ignored test) bit for bit.
+//! whose sums are exact in any order; on CUDA (ignored tests) bit for bit. The same for the
+//! matmul of several tokens, alone and grouped.
 
 use super::*;
 use crate::ggml::{Backend, ComputeAllocator};
@@ -113,6 +114,82 @@ fn cuda_matvec_has_ggmls_bits() {
         for rpc in [1, 2] {
             let [got, want] = case(&mut gpu, k, &w, &x, rpc);
             assert_eq!(got, want, "k {k}, {rpc} rows a CTA");
+        }
+    }
+}
+
+/// Weights of these rows in one [`mul_mats`] launch for `n` tokens, and ggml's matmuls. As bits.
+fn case_mm(backend: &mut Backend, k: usize, rows: &[usize], n: usize, gpu: bool) -> [Vec<u32>; 2] {
+    let ws: Vec<Vec<u16>> = (rows.iter())
+        .map(|&r| match gpu {
+            true => values(k * r, (k + r) as u64),
+            false => (0..k * r)
+                .map(|i| ((((i * 7) % 17) as f32 - 8.0).to_bits() >> 16) as u16)
+                .collect(),
+        })
+        .collect();
+    let x: Vec<f32> = match gpu {
+        true => (values(k * n, 77).iter())
+            .map(|v| f32::from_bits(u32::from(*v) << 16) * 3.7)
+            .collect(),
+        false => (0..k * n).map(|i| ((i * 5) % 9) as f32 - 4.0).collect(),
+    };
+    let ctx = Context::new(64, 64);
+    let xt = ctx.new_tensor(types::F32, &[k as i64, n as i64]).as_input();
+    let mut graph = ctx.new_graph(64);
+    let (mut raws, mut packs) = (vec![], vec![]);
+    for (w, &r) in ws.iter().zip(rows) {
+        let p = pack(k, w).unwrap();
+        let raw = ctx.new_tensor(types::BF16, &[k as i64, r as i64]);
+        raws.push(raw.as_input());
+        let t = ctx.new_tensor(types::I32, &[p.len() as i64 / 4]).as_input();
+        packs.push((t, r, p));
+    }
+    let ps: Vec<_> = packs.iter().map(|(t, r, _)| (*t, *r)).collect();
+    let got = mul_mats(&ctx, &ps, xt);
+    let want: Vec<_> = raws.iter().map(|&w| ctx.mul_mat(w, xt)).collect();
+    for t in got.iter().chain(&want) {
+        graph.expand(t.as_output());
+    }
+    ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+    for (raw, w) in raws.iter().zip(&ws) {
+        raw.set_bytes(&w.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+    }
+    for (t, _, p) in &packs {
+        t.set_bytes(p);
+    }
+    xt.set_f32(&x);
+    backend.compute(&graph).unwrap();
+    let bits = |ts: &[Tensor<'_>]| {
+        (ts.iter().flat_map(|t| t.to_f32()))
+            .map(f32::to_bits)
+            .collect()
+    };
+    [bits(&got), bits(&want)]
+}
+
+#[test]
+fn cpu_matmul_of_several_tokens_is_ggmls() {
+    let mut backend = Backend::cpu().unwrap();
+    backend.set_threads(2);
+    for n in [2, 5] {
+        let [got, want] = case_mm(&mut backend, 256, &[32, 64], n, false);
+        assert_eq!(got, want, "{n} tokens");
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU (compute capability 9.0+)"]
+fn cuda_matmul_of_several_tokens_has_ggmls_bits() {
+    let mut gpu = crate::ggml::backend_by_name("CUDA0").unwrap();
+    for k in ROW_LENGTHS {
+        for n in 2..=dense_mv::MAX_TOKENS as usize {
+            for rows in [&[64][..], &[96, 32, 64], &[32, 64, 32, 96]] {
+                let [got, want] = case_mm(&mut gpu, k, rows, n, true);
+                assert_eq!(got, want, "k {k}, {n} tokens, rows {rows:?}");
+            }
         }
     }
 }

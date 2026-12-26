@@ -71,6 +71,8 @@ fn host_bound_ops_are_not_listed() {
 fn decode_matmuls_are_listed() {
     for name in [
         "dense_mv",
+        "bf16_pack",
+        "bf16_pack_mm",
         "nvfp4_mm",
         "nvfp4_mm_id",
         "nvfp4_swiglu",
