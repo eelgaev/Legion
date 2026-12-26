@@ -419,8 +419,9 @@ fn cuda_gdn_mma_matches_ggml() {
     }
 }
 
-/// The GPU the codes tests run on, with the switches they need: `--gdn-mma` on and the engine's
-/// GPU device 0.
+/// The GPU the codes tests run on, with the switches they need: `--gdn-mma` on, and
+/// `--ada-prompt-kernels`, without which an RTX 40 / L40S leaves whole heads to ggml-cuda; the
+/// engine's GPU device 0.
 #[cfg(feature = "cuda")]
 fn codes_gpu() -> Backend {
     use crate::ggml::{DeviceKind, device_by_kind};
@@ -429,9 +430,22 @@ fn codes_gpu() -> Backend {
         .expect("no GPU device")
         .init()
         .unwrap();
+    crate::hw::per_device::set_ada_prompt(true);
     set_gpu(crate::hw::per_device::cc(0));
     set_gdn_mma(true);
     gpu
+}
+
+/// Whether [`gdn_mma_gn`] takes `n_k` key and `n_v` value heads on device 0: ggml-cuda keeps its
+/// own head counts on compute capability 8.0, 8.6 and 9.0 (see [`takes`]), where a case of those
+/// has no node to compare.
+#[cfg(feature = "cuda")]
+fn taken((n_k, n_v, _): (i64, i64, i64)) -> bool {
+    let yes = takes(n_k, n_v, Some(0));
+    if !yes {
+        println!("{n_k} key and {n_v} value heads: ggml-cuda's own on this GPU, not compared");
+    }
+    yes
 }
 
 /// [`force_schedule`]`(None)` when dropped: the schedule rule again, also after a failed case.
@@ -545,7 +559,9 @@ fn cuda_codes_match_norm_then_fp8_act() {
         (8, 24, 300),
         (16, 48, 64),
     ] {
-        codes_case(&mut gpu, c);
+        if taken(c) {
+            codes_case(&mut gpu, c);
+        }
     }
 }
 
@@ -674,11 +690,15 @@ fn cuda_f32_norm_matches_ggml_chain() {
     let mut gpu = codes_gpu();
     let _unforce = Unforce;
     for c in [(16, 32, 777), (16, 32, 4096 + 5), (8, 24, 300)] {
-        f32_case(&mut gpu, c);
+        if taken(c) {
+            f32_case(&mut gpu, c);
+        }
     }
     force_schedule(Some(Schedule::Heads));
     for c in [(16, 32, 777), (8, 24, 300)] {
-        f32_case(&mut gpu, c);
+        if taken(c) {
+            f32_case(&mut gpu, c);
+        }
     }
 }
 

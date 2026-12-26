@@ -66,17 +66,26 @@ fn two_ranks_match_one() {
         // Both ranks hold the same sums, so the same logits.
         assert_eq!(a, b, "{attention:?}");
         assert_eq!(want.len(), a.len());
+        // The order of the sums alone moves a row by at most some 1e-5 of its scale, but
+        // attention reads every key and value back from the F16 cache, a chunk's own ones too,
+        // where such a difference can round the other way: that moves the row and the later ones
+        // that read it by some 1e-4 (the bound of the paged and gather paths' comparison). Which
+        // row it first happens to depends on the CPU's sums, so no row is promised the tight
+        // bound, but most of the first chunk's are: a wrong share would move them all.
+        let mut tight = 0;
         for (i, (w, r)) in want.iter().zip(&a).enumerate() {
             let (diff, scale) = max_diff(w, r);
-            // The first chunk differs by the order of the sums alone. Later steps read the
-            // earlier ones' keys and values from the F16 cache, where such a difference can
-            // round the other way: the bound of the paged and gather paths' comparison.
-            let tol = if i < 16 { 2e-5 } else { 2e-3 };
             assert!(
-                diff <= tol * scale.max(1.0),
+                diff <= 2e-3 * scale.max(1.0),
                 "{attention:?} cache {cache:?} whole {by_expert} row {i}: max |diff| {diff} of {scale}"
             );
+            tight += usize::from(i < 16 && diff <= 2e-5 * scale.max(1.0));
         }
+        assert!(
+            tight > 8,
+            "{attention:?} cache {cache:?} whole {by_expert}: only {tight} of the first 16 rows \
+             within the sums' rounding"
+        );
     }
 }
 
