@@ -1247,13 +1247,8 @@ impl ModelArgs {
     /// Whether the model is Qwen3.8-Flash-Next, as a GGUF or a checkpoint: `qwen4exp` like
     /// Qwen4-35B-A3B, but several times its size.
     fn is_flash_next(&self) -> bool {
-        let Ok(p) = self.resolve_model() else {
-            return false;
-        };
-        if !p.is_file() {
-            return legion::engine::lm::tp_pair::flash_next_checkpoint(&p);
-        }
-        (legion::gguf::GgufFile::open(p).ok())
+        (self.resolve_model().ok())
+            .and_then(|p| legion::gguf::GgufFile::open(p).ok())
             .filter(|g| g.architecture().as_deref() == Some("qwen4exp"))
             .and_then(|g| legion::model::core::Hparams::from_gguf(&g).ok())
             .is_some_and(|hp| legion::model::qwen4::is_flash_next(&hp))
