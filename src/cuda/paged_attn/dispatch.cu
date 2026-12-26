@@ -164,6 +164,10 @@ int64_t legion_paged_attn_decode_f16_launches(void) {
     return t_decode_f16_launches;
 }
 
+int legion_paged_attn_fill_splits(int slots, int units, int room, int blocks) {
+    return fill_splits(slots, units, room, blocks);
+}
+
 int64_t legion_paged_attn_vsplit_launches(void) {
     return t_vsplit_launches;
 }
