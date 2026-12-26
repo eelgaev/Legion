@@ -71,6 +71,11 @@ pub fn set_router_mv(on: bool) {
     ON.store(on, Ordering::Relaxed);
 }
 
+/// Whether graphs built now may take the op ([`set_router_mv`]).
+pub(crate) fn on() -> bool {
+    ON.load(Ordering::Relaxed)
+}
+
 /// Whether the op's kernel runs on a side stream beside the shared expert ([`set_side`]):
 /// [`SIDE_AUTO`], or forced on or off (`legion serve --router-side` / `--no-router-side`).
 static SIDE: AtomicU8 = AtomicU8::new(SIDE_AUTO);

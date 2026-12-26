@@ -2062,7 +2062,7 @@ impl Model {
             let mut ra = None;
             if ra_on {
                 let next = (il + 1 < layers_end).then_some(il + 1);
-                let ws = self.read_ahead_weights(il, next);
+                let ws = self.read_ahead_weights(il, next, n);
                 ra = ra_dev
                     .and_then(|dev| crate::model::core::read_ahead::fork(ctx, h, &ws, dev, il));
                 if let Some(node) = ra {
@@ -2213,21 +2213,39 @@ impl Model {
     /// The weights a decode step's read-ahead at layer `il` reads, in the order its kernels come
     /// to them (#1427, after NInfer-all's `read_ahead_spans`): the layer's remaining ones
     /// ([`Self::read_ahead_rest`]), then layer `next`'s first ones ([`Self::read_ahead_first`]).
-    fn read_ahead_weights(&self, il: usize, next: Option<usize>) -> Vec<Tensor<'_>> {
-        let mut out = self.read_ahead_rest(il);
+    /// `n`: the step's tokens.
+    fn read_ahead_weights(&self, il: usize, next: Option<usize>, n: i64) -> Vec<Tensor<'_>> {
+        let mut out = self.read_ahead_rest(il, n);
         if let Some(j) = next {
-            out.extend(self.read_ahead_first(j));
+            out.extend(self.read_ahead_first(j, n));
         }
         out
     }
 
-    /// Layer `il`'s weights of `names` that the checkpoint has.
-    fn read_ahead_named(&self, il: usize, names: &[&str]) -> Vec<Tensor<'_>> {
-        names.iter().filter_map(|n| self.lw(il, n).ok()).collect()
+    /// Layer `il`'s weights of `names` that the checkpoint has, each as the kernels of a step of
+    /// `n` tokens read it: a mixer's FP8 copy (`--hc-fp8`, unless the fused BF16 mixer runs) and
+    /// the router's BF16 one in place of the weight, which nothing reads then (#1467).
+    fn read_ahead_named(&self, il: usize, names: &[&str], n: i64) -> Vec<Tensor<'_>> {
+        use crate::model::core::router_mv;
+        let (mixer_copy, router_copy) = (
+            !hc::mix_bf16(),
+            n > router_mv::MAX_TOKENS || router_mv::on(),
+        );
+        let read = |name: &&str| {
+            let w = self.lw(il, name).ok()?;
+            if mixer_copy && let Some((codes, _)) = self.mixer_twin(&format!("blk.{il}.{name}")) {
+                return Some(codes);
+            }
+            if router_copy && *name == "ffn_gate_inp.weight" {
+                return Some(self.router_bf16(il, w).unwrap_or(w));
+            }
+            Some(w)
+        };
+        names.iter().filter_map(read).collect()
     }
 
     /// Layer `il`'s attention mixer and input projections (the read-ahead's next-layer part).
-    fn read_ahead_first(&self, il: usize) -> Vec<Tensor<'_>> {
+    fn read_ahead_first(&self, il: usize, n: i64) -> Vec<Tensor<'_>> {
         let mut out = self.read_ahead_named(
             il,
             &[
@@ -2235,6 +2253,7 @@ impl Model {
                 "hc_attn_down.weight",
                 "hc_attn_up.weight",
             ],
+            n,
         );
         out.extend(if self.hp.is_recurrent(il) {
             self.read_ahead_named(
@@ -2247,6 +2266,7 @@ impl Model {
                     "ssm_alpha.weight",
                     "ssm_beta.weight",
                 ],
+                n,
             )
         } else {
             self.read_ahead_named(
@@ -2258,6 +2278,7 @@ impl Model {
                     "indexer.q_proj.weight",
                     "indexer.k_proj.weight",
                 ],
+                n,
             )
         });
         out
@@ -2265,7 +2286,7 @@ impl Model {
 
     /// Layer `il`'s output projection, FFN mixer, router and shared expert (the read-ahead's
     /// part after the layer's input projections).
-    fn read_ahead_rest(&self, il: usize) -> Vec<Tensor<'_>> {
+    fn read_ahead_rest(&self, il: usize, n: i64) -> Vec<Tensor<'_>> {
         let out = if self.hp.is_recurrent(il) {
             "ssm_out.weight"
         } else {
@@ -2283,6 +2304,7 @@ impl Model {
                 "ffn_up_shexp.weight",
                 "ffn_down_shexp.weight",
             ],
+            n,
         )
     }
 

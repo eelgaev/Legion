@@ -105,6 +105,21 @@ pub fn smem_optin(dev: usize) -> i32 {
     SMEM.get(dev, cuda::smem_optin)
 }
 
+/// CUDA device `dev`'s peak memory bandwidth in GB/s as its driver reports it, asked once
+/// ([`peak_gb_s`]: 1008 on an RTX 4090, 864 on an L40S); 0 when unknown.
+pub fn memory_gb_s(dev: usize) -> i32 {
+    static GB_S: PerDevice = PerDevice::new();
+    GB_S.get(dev, cuda::memory_gb_s)
+}
+
+/// The peak bandwidth in GB/s of a memory clock in kHz and a bus width in bits, two transfers a
+/// clock (as the driver counts GDDR6's and GDDR6X's clock).
+#[cfg(any(test, feature = "cuda"))]
+fn peak_gb_s(clock_khz: i32, bus_bits: i32) -> i32 {
+    let bytes_s = i64::from(clock_khz.max(0)) * 1000 * 2 * i64::from(bus_bits.max(0)) / 8;
+    (bytes_s / 1_000_000_000) as i32
+}
+
 /// `--ada-prompt-kernels` (#1467): whether the prompt kernels written for a GB10 whose code also
 /// runs on Ada (8.9) are chosen there too.
 static ADA_PROMPT: AtomicBool = AtomicBool::new(false);
@@ -267,6 +282,20 @@ mod cuda {
         attribute(dev, DEV_ATTR_SM_COUNT).unwrap_or(0).max(0)
     }
 
+    /// `cudaDevAttrMemoryClockRate`, `cudaDevAttrGlobalMemoryBusWidth`.
+    const DEV_ATTR_MEM_CLOCK: c_int = 36;
+    const DEV_ATTR_BUS_WIDTH: c_int = 37;
+
+    pub(super) fn memory_gb_s(dev: usize) -> i32 {
+        match (
+            attribute(dev, DEV_ATTR_MEM_CLOCK),
+            attribute(dev, DEV_ATTR_BUS_WIDTH),
+        ) {
+            (Some(khz), Some(bits)) => super::peak_gb_s(khz, bits),
+            _ => 0,
+        }
+    }
+
     /// `cudaDevAttrMaxSharedMemoryPerBlockOptin`.
     const DEV_ATTR_SMEM_OPTIN: c_int = 97;
 
@@ -294,6 +323,10 @@ mod cuda {
     }
 
     pub(super) fn smem_optin(_: usize) -> i32 {
+        0
+    }
+
+    pub(super) fn memory_gb_s(_: usize) -> i32 {
         0
     }
 }
