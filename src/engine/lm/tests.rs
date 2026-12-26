@@ -2359,3 +2359,14 @@ fn a_v100_ranks_verify_steps_stay_below_the_heads_f16_copy() {
     };
     assert_eq!(rank_max_rows(true, Some(15), &fixed, 4), None);
 }
+
+/// An NVFP4 checkpoint's experts outside the cache are said, with the flag that lets them in
+/// (#1486).
+#[test]
+fn nvfp4_experts_outside_the_cache_name_the_flag() {
+    assert_eq!(nvfp4_uncached(0, 900), None);
+    let what = nvfp4_uncached(48, 0).unwrap();
+    for part in ["48 layers", "(0 slots", "--nvfp4-cache", "--nvfp4-stage"] {
+        assert!(what.contains(part), "{what}");
+    }
+}
