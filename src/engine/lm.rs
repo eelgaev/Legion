@@ -3091,10 +3091,12 @@ fn tp_margin(max_batch_tokens: usize) -> usize {
 /// buffers of the steps the engine keeps graphs of (on a meta backend the graphs of a kind
 /// share one buffer: the mixed steps, i.e. prompt chunks, verify batches or both batched
 /// together; the decode batches; with `mtp`, the MTP head's passes), all on each GPU at once,
-/// and give the KV cache what is left on the fullest GPU, minus a margin ([`tp_margin`]). No
-/// step gathers more keys than one sequence at the full context (the executor's gather budget
-/// splits the others), so the steps measured are the corners of that budget. Nothing then
-/// allocates while serving except within those buffers. A context that does not fit is an
+/// and give the KV cache what is left on the fullest GPU, minus a margin ([`tp_margin`]). The
+/// cache is sized for steps that gather no more keys than one sequence at the full context (the
+/// executor's gather budget splits the others), so the steps measured are the corners of that
+/// budget; what the cache then leaves free widens the budget ([`fit::wide_budgets`], measured
+/// too), up to every sequence in one step. Nothing then allocates while serving except within
+/// those buffers. A context that does not fit is an
 /// error naming what it needs and the largest one whose own buffers leave room for its cache
 /// ([`fit::fit_context`]); `native`: the context is the model's own (no --ctx-size).
 /// Returns the KV blocks.
@@ -3127,7 +3129,11 @@ fn fit_tp_cache(
     let mut at_asked = 0;
     // Free bytes per GPU now, with the probe cache allocated.
     let free = layout.free_for_split(0, 0) / layout.tp_devices.len().max(1);
-    let measure_raw = |exec: &mut Executor, ctx: usize| -> Result<[usize; 4], LoadError> {
+    // `keys`: the gather budget of the steps measured (sequence slots gather nothing).
+    let measure_keys = |exec: &mut Executor,
+                        ctx: usize,
+                        keys: usize|
+     -> Result<[usize; 4], LoadError> {
         // A meta buffer keeps the per-device views that graphs make of its tensors (the
         // cache's) until a compute rotates them out; allocating graph after graph without
         // computing would fill its room for them (a ggml abort). Each measurement starts on
@@ -3153,7 +3159,7 @@ fn fit_tp_cache(
         let c = if slots {
             fit::slot_corners(&sched, ctx)
         } else {
-            fit::corners(&sched, ctx)
+            fit::corners_within(&sched, ctx, keys)
         };
         let mut most = |steps: &[Vec<crate::model::core::StepPart>]| -> Result<usize, LoadError> {
             let mut most = 0;
@@ -3209,10 +3215,13 @@ fn fit_tp_cache(
             decode_mib = decode >> 20,
             mtp_decode_mib = mtp_decode >> 20,
             mtp_mixed_mib = mtp_mixed >> 20,
+            keys,
             "tensor-parallel compute buffers measured"
         );
         Ok([mixed, decode, mtp_decode, mtp_mixed])
     };
+    let measure_raw =
+        |exec: &mut Executor, ctx: usize| measure_keys(exec, ctx, fit::budget(ctx, spec_k));
     // The buffers grow about linearly with the context: from two small measurements, a
     // context whose buffers alone would not fit is never measured (allocating them would abort
     // in ggml's meta backend).
@@ -3353,11 +3362,37 @@ fn fit_tp_cache(
     }
     let n_blocks = fitted.n_blocks;
     cfg.ctx_size = fitted.ctx;
+    // One sequence's span per step is what the cache was sized beside. Several long sequences
+    // over it run as several steps, each reading all the weights: where the cache leaves room,
+    // steps gather more, up to all sequences' spans. The cache and the context stay as fitted.
+    let mut keys = fit::budget(cfg.ctx_size, spec_k);
+    let mut compute = fitted.compute;
+    if host == 0 {
+        for wide in fit::wide_budgets(&sched, cfg.ctx_size, n_blocks) {
+            // Too big to allocate even without the cache: never measured (see above).
+            if estimate(wide) + margin > free {
+                continue;
+            }
+            // Only a wider step is lost where one can't be measured: the cache is fitted already.
+            let m = match measure_keys(exec, cfg.ctx_size, wide) {
+                Ok(m) => m,
+                Err(e) => {
+                    tracing::warn!(keys = wide, "steps that gather more not measured: {e}");
+                    continue;
+                }
+            };
+            let with = m.iter().sum::<usize>() + margin;
+            if layout.free_for_split(0, with) / per.max(1) >= n_blocks {
+                (keys, compute, last) = (wide, with, m);
+                break;
+            }
+        }
+    }
     exec.resize_kv(n_blocks)
         .map_err(|e| LoadError::Device(format!("cannot allocate {n_blocks} KV blocks: {e}")))?;
     exec.set_max_seq_tokens(cfg.ctx_size + spec_k);
-    // What the buffers were measured for: no step gathers more than one full sequence.
-    exec.set_gather_budget(fit::budget(cfg.ctx_size, spec_k));
+    // What the buffers were measured for.
+    exec.set_gather_budget(keys);
     let least_free = layout
         .tp_devices
         .iter()
@@ -3373,7 +3408,8 @@ fn fit_tp_cache(
         decode_mib = decode >> 20,
         mtp_decode_mib = mtp_decode >> 20,
         mtp_mixed_mib = mtp_mixed >> 20,
-        headroom_mib = least_free.saturating_sub(fitted.compute - margin) >> 20,
+        headroom_mib = least_free.saturating_sub(compute - margin) >> 20,
+        step_gathers_tokens = keys,
         gpus = layout.tp_devices.len().max(1),
         host_tier_tokens = host * KV_BLOCK,
         "tensor-parallel cache fitted"

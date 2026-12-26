@@ -290,3 +290,68 @@ fn beside_fills_the_pool_with_one_long_sequence() {
     // A pool too small for a block each.
     assert_eq!(spans(8, 256, 8192), Some([4, 64]));
 }
+
+/// 16 sequences of a 4,096-token prompt and 256 written tokens at a 16K context (Gemma 4 31B on
+/// two L40S): the least budget holds three of them, so a token for all took six steps. The widest
+/// budget holds them all, and every budget tried is wider than the least.
+#[test]
+fn wide_budgets_hold_every_sequence() {
+    let s = Sched {
+        max_seqs: 16,
+        spec_k: 8,
+        chunk: 512,
+        max_batch: 2048,
+        prefill_slots: 4,
+    };
+    let (ctx, one) = (16384, budget(16384, 8));
+    let span = Executor::gather_span(4096 + 256);
+    assert_eq!(one / span, 3);
+    let full = 16 * (ctx + 8usize).div_ceil(KV_BLOCK);
+    let wide = wide_budgets(&s, ctx, full);
+    assert_eq!(wide[0], 16 * one);
+    assert!(wide.windows(2).all(|w| w[1] < w[0]) && wide.iter().all(|&b| b > one));
+    // A smaller cache: never more than it holds and each span's padding.
+    let wide = wide_budgets(&s, ctx, 1200);
+    assert_eq!(wide[0], 1200 * KV_BLOCK + 16 * 256);
+    assert!(wide[0] >= 16 * span);
+    // One sequence, or a cache of one context: nothing to widen.
+    assert!(wide_budgets(&Sched { max_seqs: 1, ..s }, ctx, full).is_empty());
+}
+
+/// Under a wider budget the corners stay within it, no sequence reads past the context, and with
+/// room for all, every kind of step is measured with every sequence at the full context.
+#[test]
+fn wide_corners_stay_within_budget_and_context() {
+    let s = Sched {
+        max_seqs: 16,
+        spec_k: 3,
+        chunk: 512,
+        max_batch: 2048,
+        prefill_slots: 4,
+    };
+    let ctx = 16384;
+    let one = budget(ctx, 3);
+    assert_eq!(corners_within(&s, ctx, one), corners(&s, ctx));
+    for b in [2 * one, 5 * one, 16 * one] {
+        let c = corners_within(&s, ctx, b);
+        for step in c.mixed.iter().chain(&c.decode) {
+            assert!(gathered(step) <= b, "{step:?} over {b}");
+            assert!(step.iter().all(|p| p.n_past + p.n_tok <= one), "{step:?}");
+        }
+        assert!(
+            c.drafts
+                .iter()
+                .all(|&(n, span)| n * span <= b && span <= one)
+        );
+    }
+    let c = corners_within(&s, ctx, 16 * one);
+    let all = |steps: &[Vec<StepPart>]| steps.iter().any(|st| gathered(st) == 16 * one);
+    assert!(all(&c.mixed) && all(&c.decode));
+    assert!(c.drafts.contains(&(16, one)));
+    // Four prompt chunks at the end of the context beside twelve full verify sequences.
+    assert!(
+        c.mixed
+            .iter()
+            .any(|st| st.len() == 5 && gathered(st) == 16 * one)
+    );
+}
