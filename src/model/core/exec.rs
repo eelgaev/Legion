@@ -194,7 +194,7 @@ impl Stage {
             piped: Vec::new(),
             piped_shared: None,
             shared: [None, None],
-            commits: Vec::new(),
+            commits: Default::default(),
             kv: KvPool::new_ring(hp, kv_spill.unwrap_or(buft), kv_blocks, &attn, ring, types)?,
             kv_spill,
             rec: StatePool::new_layers(hp, buft, slots, layers.clone())?,
@@ -640,13 +640,13 @@ fn forced_spill(stage: &Stage) -> Option<BufferType> {
 
 /// [`spill_type`] of a stage's backend.
 #[cfg(feature = "cuda")]
-fn backend_spill_type(backend: &Backend) -> Option<BufferType> {
+pub(super) fn backend_spill_type(backend: &Backend) -> Option<BufferType> {
     let index = backend.name().strip_prefix("CUDA")?.parse().ok()?;
     crate::residency::cuda::spill_type(index)
 }
 
 #[cfg(not(feature = "cuda"))]
-fn backend_spill_type(_: &Backend) -> Option<BufferType> {
+pub(super) fn backend_spill_type(_: &Backend) -> Option<BufferType> {
     None
 }
 
@@ -2568,9 +2568,19 @@ impl Executor {
             if shard.is_some() {
                 pool.set_shard(d);
             }
+            pool.reserve_commits(&s.backend, &mut s.commits, &s.rec, &self.model)?;
             s.spec = Some(pool);
         }
         Ok(())
+    }
+
+    /// Bytes of each stage's buffer that its commit graphs share ([`SpecPool::reserve_commits`]).
+    #[cfg(test)]
+    pub(crate) fn commit_buffer_bytes(&self) -> Vec<usize> {
+        self.stages
+            .iter()
+            .map(|s| s.commits.shared_bytes())
+            .collect()
     }
 
     /// Makes every step return the outputs of `layers` for all its tokens
