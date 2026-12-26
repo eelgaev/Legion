@@ -419,8 +419,9 @@ fn cuda_gdn_mma_matches_ggml() {
     }
 }
 
-/// The GPU the codes tests run on, with the switches they need: `--gdn-mma` on and the engine's
-/// GPU device 0.
+/// The GPU the codes tests run on, with the switches they need: `--gdn-mma` on, the engine's GPU
+/// device 0, and `--ada-prompt-kernels` on, without which an 8.9 GPU leaves ggml's head counts to
+/// ggml ([`takes`]).
 #[cfg(feature = "cuda")]
 fn codes_gpu() -> Backend {
     use crate::ggml::{DeviceKind, device_by_kind};
@@ -429,9 +430,22 @@ fn codes_gpu() -> Backend {
         .expect("no GPU device")
         .init()
         .unwrap();
+    crate::hw::per_device::set_ada_prompt(true);
     set_gpu(crate::hw::per_device::cc(0));
     set_gdn_mma(true);
     gpu
+}
+
+/// Whether device 0 takes the groups ggml has a chunked kernel for ([`staged_for`]: an 8.9, a 12.0
+/// or a 12.1 under [`codes_gpu`]'s switches); says so where not. The model asks before it builds
+/// such a node ([`gn_fits`], [`conv_fits`]), and so must a test.
+#[cfg(feature = "cuda")]
+fn staged() -> bool {
+    let yes = staged_for(Some(0));
+    if !yes {
+        eprintln!("skipped: ggml keeps its own head counts on this GPU");
+    }
+    yes
 }
 
 /// [`force_schedule`]`(None)` when dropped: the schedule rule again, also after a failed case.
@@ -539,6 +553,9 @@ fn codes_case(gpu: &mut Backend, (n_k, n_v, nt): (i64, i64, i64)) -> i8 {
 fn cuda_codes_match_norm_then_fp8_act() {
     let _lock = lock();
     let mut gpu = codes_gpu();
+    if !staged() {
+        return;
+    }
     for c in [
         (16, 48, 777),
         (16, 48, 4096 + 5),
@@ -672,6 +689,9 @@ fn f32_case(gpu: &mut Backend, (n_k, n_v, nt): (i64, i64, i64)) {
 fn cuda_f32_norm_matches_ggml_chain() {
     let _lock = lock();
     let mut gpu = codes_gpu();
+    if !staged() {
+        return;
+    }
     let _unforce = Unforce;
     for c in [(16, 32, 777), (16, 32, 4096 + 5), (8, 24, 300)] {
         f32_case(&mut gpu, c);
@@ -1108,10 +1128,13 @@ fn conv_case(gpu: &mut Backend, (n_k, n_v, nt): (i64, i64, i64), norm: ConvNorm,
 /// Next's (16 key, 48 value; #1375) and fewer, token counts on and off the chunk, each norm form.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU (compute capability 12.x)"]
+#[ignore = "needs a GPU (compute capability 8.9+)"]
 fn cuda_conv_fold_matches_conv_then_delta_rule() {
     let _lock = lock();
     let mut gpu = codes_gpu();
+    if !staged() {
+        return;
+    }
     for c in [
         (16, 32, 4096),
         (16, 32, 777),
@@ -1149,10 +1172,13 @@ impl Drop for KeepPipe {
 /// must run it.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU (compute capability 12.x)"]
+#[ignore = "needs a GPU (compute capability 8.9+)"]
 fn cuda_pipe_matches_conv_then_delta_rule() {
     let _lock = lock();
     let mut gpu = codes_gpu();
+    if !staged() {
+        return;
+    }
     for c in [
         (16, 32, 4096),
         (16, 32, 777),
@@ -1285,10 +1311,13 @@ fn pipe_bench_case(gpu: &mut Backend, nt: i64, rounds: usize, reps: usize) {
 /// [`pipe_bench_case`] at a GB10 prompt step (4096 tokens) and its tail (2048).
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU (compute capability 12.x); timing"]
+#[ignore = "needs a GPU (compute capability 8.9+); timing"]
 fn cuda_pipe_bench() {
     let _lock = lock();
     let mut gpu = codes_gpu();
+    if !staged() {
+        return;
+    }
     for nt in [4096, 2048] {
         pipe_bench_case(&mut gpu, nt, 9, 20);
     }

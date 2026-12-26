@@ -2157,7 +2157,7 @@ int mvs(const legion_nvfp4_mm & p, cudaStream_t st) {
         return -1;  // more than an sm_120 / sm_121 CTA may have
     } else {
     const bool a16 = p.w_ld % 16 == 0 && (uintptr_t) p.w % 16 == 0 && (!p.plan || p.w_e % 16 == 0) &&
-                     (!IGLU || (uintptr_t) p.w2 % 16 == 0);
+                     (!(GLU || IGLU) || (uintptr_t) p.w2 % 16 == 0);
     auto go = [&](auto kernel) {
         if (SMEM > 48 * 1024) {
             cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM);
