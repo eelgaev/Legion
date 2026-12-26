@@ -30,8 +30,9 @@ use std::time::{Duration, Instant};
 /// Frames before this version are refused: both ranks must run the same build. 18: a step's
 /// sequences carry their control-vector factors ([`WireSeq::steer`], #1435). 19: a lend for whole
 /// experts is agreed on ([`ExpertsOp::Whole`], #1465). 20: KV blocks copied on every rank
-/// ([`Request::TpKvCopy`], #1472).
-const VERSION: u32 = 20;
+/// ([`Request::TpKvCopy`], #1472). 21: the ranks' kernel flags are compared
+/// ([`Request::TpSettings`], #1484).
+const VERSION: u32 = 21;
 
 /// The node settings of a `legion serve` (`--node-rank`, `--node-peer`, `--node-split`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -271,6 +272,21 @@ pub enum Request {
     TpKvCopy {
         pairs: Vec<(u32, u32)>,
     },
+    /// Rank 0's settings that every rank must share, sent once every rank has taken the hello
+    /// (so the hello keeps its layout and an older build can still say which version it is).
+    /// Answered with an error by a rank whose own differ.
+    TpSettings(Vec<Setting>),
+}
+
+/// One setting the ranks of tensor parallelism over machines compare ([`Request::TpSettings`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Setting {
+    /// The flag's name.
+    pub name: String,
+    /// Its value after defaults.
+    pub value: String,
+    /// Asked for on the command line, not the default.
+    pub given: bool,
 }
 
 /// A change of an expert cache's state that every rank makes ([`Request::TpExperts`]; the
@@ -438,6 +454,7 @@ const K_TP_EXPERTS: u32 = 21;
 const K_TP_KV_GROW: u32 = 22;
 const K_TP_KV_SHRINK: u32 = 23;
 const K_TP_KV_COPY: u32 = 24;
+const K_TP_SETTINGS: u32 = 25;
 const R_HELLO: u32 = 101;
 const R_DONE: u32 = 102;
 const R_STEP: u32 = 103;
@@ -460,6 +477,11 @@ fn put_u32s(b: &mut Vec<u8>, v: &[u32]) {
     for &x in v {
         put_u32(b, x);
     }
+}
+
+fn put_str(b: &mut Vec<u8>, s: &str) {
+    put_u32(b, s.len() as u32);
+    b.extend_from_slice(s.as_bytes());
 }
 
 fn put_drafts(head: &mut Vec<u8>, reqs: &[WireDraft]) {
@@ -767,6 +789,15 @@ impl Request {
                 }
                 K_TP_KV_COPY
             }
+            Request::TpSettings(settings) => {
+                put_u32(&mut head, settings.len() as u32);
+                for s in settings {
+                    put_str(&mut head, &s.name);
+                    put_str(&mut head, &s.value);
+                    head.push(s.given.into());
+                }
+                K_TP_SETTINGS
+            }
             Request::TpPrefetch { before, tokens } => {
                 put_u32s(&mut head, &before);
                 put_u32s(&mut head, &tokens);
@@ -921,6 +952,18 @@ impl Request {
                     pairs.push((r.u32()?, r.u32()?));
                 }
                 Request::TpKvCopy { pairs }
+            }
+            K_TP_SETTINGS => {
+                let n = r.u32()? as usize;
+                let mut settings = Vec::with_capacity(n.min(1 << 10));
+                for _ in 0..n {
+                    settings.push(Setting {
+                        name: r.str()?,
+                        value: r.str()?,
+                        given: r.u8()? != 0,
+                    });
+                }
+                Request::TpSettings(settings)
             }
             K_TP_PREFETCH => Request::TpPrefetch {
                 before: r.u32s()?,
@@ -1115,6 +1158,10 @@ impl Cursor<'_> {
             .iter()
             .map(|c| u32::from_le_bytes(*c))
             .collect())
+    }
+    fn str(&mut self) -> Result<String, String> {
+        let n = self.u32()? as usize;
+        String::from_utf8(self.take(n)?.to_vec()).map_err(|_| "text that is not UTF-8".into())
     }
     fn end(&self) -> Result<(), String> {
         if self.at == self.b.len() {
