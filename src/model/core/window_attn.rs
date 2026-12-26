@@ -133,7 +133,7 @@ impl Model {
             if !sh.kv_slots.is_empty() && !pass.kv.is_ring(il) {
                 // Sequence slots (`KvPool::slot_span`): each sequence's span read in place,
                 // wherever it lives, by its own flash attention (split by heads as below).
-                let mask = ctx.cast(mask, crate::ggml::types::F16);
+                let mask = ctx.flash_mask(mask, 1);
                 let (qnb, mnb) = (q.nb(), mask.nb());
                 let copy_out = slot_output_copied(pass.kv.types());
                 for (si, &slot) in sh.kv_slots.iter().enumerate() {
@@ -175,7 +175,7 @@ impl Model {
                     ctx.permute(q, [0, 2, 1, 3]),
                     ctx.permute(k, [0, 2, 1, 3]),
                     ctx.permute(v, [0, 2, 1, 3]),
-                    ctx.cast(mask, crate::ggml::types::F16),
+                    ctx.flash_mask(mask, sh.n_seqs),
                     scale,
                 );
                 outs.push(ctx.reshape_2d(o, d * n_head, nt * ns));
