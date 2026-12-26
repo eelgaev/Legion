@@ -44,10 +44,14 @@ struct Case {
     glm: bool,
     /// ... and their int8 prompt GEMMs ([`glm_q8`]).
     q8: bool,
+    /// A step's distinct tokens, repeated over it (0: all differ), so that the f64 oracle of a
+    /// big step stays affordable while every output row is compared. Their routing is uneven:
+    /// every token picks expert 0, and expert 1 only a period's first.
+    distinct: usize,
 }
 
 /// Random blocks of the low-bit formats (whose quantizers want an importance matrix), every
-/// F16 scale set to 0.01: any codes are valid, and the oracle reads the dequantized values.
+/// F16 scale set to about 0.01: any codes are valid, and the oracle reads the dequantized values.
 fn random_blocks(ty: ffi::ggml_type, n: usize, seed: u64) -> Option<Vec<u8>> {
     // (values per block, bytes per block, byte offsets of F16 scales)
     let (qk, bytes): (usize, usize) = match ty {
@@ -57,6 +61,7 @@ fn random_blocks(ty: ffi::ggml_type, n: usize, seed: u64) -> Option<Vec<u8>> {
         types::IQ1_M => (256, 56),
         types::IQ1_S => (256, 50),
         types::Q2_0 => (64, 18),
+        types::IQ4_NL => (32, 18),
         // Project Maya's GLM-5.3-Flash formats (#559).
         types::IQ3_XXS => (256, 98),
         types::IQ3_S => (256, 110),
@@ -74,7 +79,13 @@ fn random_blocks(ty: ffi::ggml_type, n: usize, seed: u64) -> Option<Vec<u8>> {
             (x >> 32) as u8
         })
         .collect();
-    let d = 0x211Fu16; // 0.01 in F16
+    // 0.01 in F16; 0.01 / 32 for IQ4_XS, whose block scales of up to 32 would make weights of 40
+    // and gate * up products past F16's 65,504, which the kernels' SwiGLU rows are.
+    let d = if ty == types::IQ4_XS {
+        0x0D1Fu16
+    } else {
+        0x211Fu16
+    };
     for b in out.chunks_mut(bytes) {
         if ty == types::IQ1_M {
             // The block scale lives in the top nibbles of the four u16 scale words.
@@ -151,11 +162,29 @@ fn run(
     gate.set_bytes(&gq);
     down.set_bytes(&dq);
 
-    let x: Vec<f32> = noise(c.n_embd * c.n_tok, 4);
+    let period = if c.distinct > 0 {
+        c.distinct.min(c.n_tok)
+    } else {
+        c.n_tok
+    };
+    let over_step = |v: Vec<f32>, per_token: usize| -> Vec<f32> {
+        v.iter()
+            .cycle()
+            .take(per_token * c.n_tok)
+            .copied()
+            .collect()
+    };
+    let x = over_step(noise(c.n_embd * period, 4), c.n_embd);
     let mut ids = Vec::new();
-    for t in 0..c.n_tok {
-        // distinct experts per token, skewed toward the low ids
+    for t in 0..period {
+        // distinct experts per token, skewed toward the high ids
         let mut picked = Vec::new();
+        if c.distinct > 0 {
+            picked.push(0);
+            if t == 0 {
+                picked.push(1);
+            }
+        }
         let mut h = t as u64 * 7 + 3;
         while picked.len() < c.n_used {
             h = h
@@ -163,16 +192,23 @@ fn run(
                 .wrapping_add(1442695040888963407);
             let r = (h >> 33) as usize % (c.n_expert * c.n_expert);
             let ex = ((r as f64).sqrt() as usize).min(c.n_expert - 1);
-            if !picked.contains(&(ex as i32)) {
+            if !picked.contains(&(ex as i32)) && (c.distinct == 0 || ex != 1) {
                 picked.push(ex as i32);
             }
         }
         ids.extend(picked);
     }
-    let w: Vec<f32> = noise(c.n_used * c.n_tok, 5)
+    let ids: Vec<i32> = ids
+        .iter()
+        .cycle()
+        .take(c.n_used * c.n_tok)
+        .copied()
+        .collect();
+    let w: Vec<f32> = noise(c.n_used * period, 5)
         .iter()
         .map(|v| v.abs() + 0.1)
         .collect();
+    let w = over_step(w, c.n_used);
 
     let ctx = Context::new(64, 64);
     let (nt, nu) = (c.n_tok as i64, c.n_used as i64);
@@ -230,7 +266,7 @@ fn run(
     }
     // f64 oracle on the dequantized weights
     let (ue, de) = (c.n_embd * c.n_ff, c.n_ff * c.n_embd);
-    let want = crate::test_threads::rows(c.n_tok, |t| {
+    let want = crate::test_threads::rows(period, |t| {
         let mut want = vec![0f64; c.n_embd];
         let xr = &x[t * c.n_embd..(t + 1) * c.n_embd];
         for j in 0..c.n_used {
@@ -256,6 +292,12 @@ fn run(
         }
         want
     });
+    let want = want
+        .iter()
+        .cycle()
+        .take(c.n_embd * c.n_tok)
+        .copied()
+        .collect();
     (op.to_f32(), graph_path.to_f32(), want)
 }
 
@@ -282,6 +324,7 @@ fn cases() -> Vec<Case> {
         pair: PairOut::F32,
         glm: false,
         q8: false,
+        distinct: 0,
     };
     vec![
         Case { ..base },
@@ -343,6 +386,24 @@ fn cases() -> Vec<Case> {
             gu: types::IQ3_S,
             down: types::IQ4_XS,
             n_ff: 256,
+            ..base
+        },
+        // The IQ3 GGUFs of Qwen3.8-Flash-Next (#1431): IQ4_NL down (its rows of 640 values hold no
+        // whole 256-value blocks), full tiles and a few tokens, and IQ4_NL gate/up.
+        Case {
+            gu: types::IQ3_S,
+            down: types::IQ4_NL,
+            ..base
+        },
+        Case {
+            gu: types::IQ3_XXS,
+            down: types::IQ4_NL,
+            n_tok: 5,
+            ..base
+        },
+        Case {
+            gu: types::IQ4_NL,
+            down: types::Q2_0,
             ..base
         },
         // DeepSeek-V4.1-Flash GSQ-RCO's IQ2_XS among its IQ2_XXS / IQ1_M experts (#584).
@@ -1276,8 +1337,9 @@ fn maya_types_are_glm_only() {
     ] {
         assert_eq!(check(gu, down), (false, true), "{gu}/{down}");
     }
+    assert_eq!(check(types::IQ4_NL, types::IQ2_S), (false, true));
     // Still not a format the kernels read.
-    assert_eq!(check(types::IQ4_NL, types::IQ2_S), (false, false));
+    assert_eq!(check(types::Q4_0, types::IQ2_S), (false, false));
 }
 
 /// #1430: the layers whose prompt steps run on ggml's `mul_mat_id` are the stacks the fused op
@@ -1333,9 +1395,9 @@ fn gateless_layers_run_on_ggml() {
     let path = dir.path().join("nc.gguf");
     crate::model::nemochonk::tiny::write(&path, 3, 4096).unwrap();
     let g = crate::gguf::GgufFile::open(&path).unwrap();
-    assert_eq!(ggml_layers(&g, false, false), vec![2, 3, 5]);
-    assert_eq!(ggml_layers(&g, false, true), vec![2, 3, 5]);
-    assert!(ggml_layers(&g, true, false).is_empty());
+    assert_eq!(ggml_layers(&g, false, false, &[]), vec![2, 3, 5]);
+    assert_eq!(ggml_layers(&g, false, true, &[]), vec![2, 3, 5]);
+    assert!(ggml_layers(&g, true, false, &[]).is_empty());
 }
 
 /// #1430: GLM-5.3-Flash, GLM-5, DeepSeek-V4.1 and Kimi K3 dispatch their experts themselves,
@@ -1724,4 +1786,410 @@ fn big_steps_sum_in_a_node_of_their_own() {
             assert_eq!(raw(out.srcs()[1..].to_vec()), raw(vec![ids, table, sh, g]));
         }
     }
+}
+
+/// The low-bit types `--moe-low-bit` opens to every model (#1431), each as gate/up and as down
+/// where the rows hold whole blocks, at the experts' real sizes: Qwen3.8-Flash-Next's 2560 x 640
+/// (10 a token) and Qwen4-35B-A3B's 2048 x 512 (8 a token). Steps from one token to the GB10's
+/// 16,384-token prompt step, unevenly routed ([`Case::distinct`]).
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_low_bit_types_match_oracle() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let mut backend = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    let flash_next = [
+        (types::IQ1_S, types::IQ4_NL),
+        (types::IQ2_S, types::IQ4_NL),
+        (types::IQ2_XS, types::IQ4_NL),
+        (types::IQ3_XXS, types::IQ4_NL),
+        (types::IQ3_S, types::IQ4_NL),
+        (types::IQ4_XS, types::IQ4_NL),
+        (types::IQ3_XXS, types::Q2_0),
+        (types::IQ4_NL, types::Q2_0),
+    ];
+    let a3b = [
+        (types::IQ2_XS, types::IQ3_S),
+        (types::IQ1_S, types::IQ3_XXS),
+        (types::IQ3_XXS, types::IQ2_XS),
+        (types::IQ3_S, types::IQ4_XS),
+        (types::IQ4_XS, types::IQ1_S),
+        (types::Q2_K, types::Q3_K),
+        (types::Q3_K, types::Q2_K),
+    ];
+    let mut worst = 0f64;
+    for (n_embd, n_ff, n_used, pairs) in
+        [(2560, 640, 10, &flash_next[..]), (2048, 512, 8, &a3b[..])]
+    {
+        for &(gu, down) in pairs {
+            for n_tok in [1usize, 16, 100, 16384] {
+                let c = Case {
+                    gu,
+                    down,
+                    n_embd,
+                    n_ff,
+                    n_expert: 24,
+                    n_used,
+                    n_tok,
+                    spare: 2,
+                    distinct: 100,
+                    ..cases().remove(0)
+                };
+                let buft = backend.buffer_type();
+                let (op, graph, want) = run(&c, &mut backend, buft);
+                let (r, g) = (rel(&op, &want), rel(&graph, &want));
+                println!(
+                    "{n_embd} x {n_ff}, types {gu}/{down}, {n_tok} tokens: op {r:.1e}, ggml {g:.1e}"
+                );
+                assert!(op.iter().all(|v| v.is_finite()) && r < 2e-3, "{r:e}");
+                worst = worst.max(r);
+            }
+        }
+    }
+    println!("worst {worst:.1e}");
+}
+
+/// Gate and up of the 9 to 64 token steps [`few_tokens`] takes (#1431) against ggml's
+/// `mul_mat_id`s of the same weights, for its types at both models' experts. Not the same bits:
+/// both round the activations to 8 bits, but ggml's MMQ keeps their scales in F32 for the IQ2 and
+/// IQ3 types, where the matvec's Q8_1 blocks hold them in F16 (a rounding of up to 2^-11).
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_low_bit_types_few_tokens_match_ggml() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    use crate::model::core::expert_mv;
+    expert_mv::set_enabled(true);
+    let mut backend = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    for (n_embd, n_ff, n_used) in [(2560usize, 640usize, 10usize), (2048, 512, 8)] {
+        for ty in [
+            types::IQ1_S,
+            types::IQ2_XXS,
+            types::IQ2_XS,
+            types::IQ2_S,
+            types::IQ3_XXS,
+            types::IQ3_S,
+        ] {
+            let (e, f) = (n_embd as i64, n_ff as i64);
+            let wctx = Context::new(4, 0);
+            let up = wctx.new_tensor(ty, &[e, f, 24]);
+            let gate = wctx.new_tensor(ty, &[e, f, 24]);
+            wctx.alloc_tensors(backend.buffer_type()).unwrap();
+            up.set_bytes(&weights(ty, n_embd, n_ff, 24, 1).0);
+            gate.set_bytes(&weights(ty, n_embd, n_ff, 24, 2).0);
+            for n_tok in [9usize, 16, 32, FEW_MAX_TOKENS as usize] {
+                let ctx = Context::new(64, 64);
+                let input = |t, ne: &[i64]| ctx.new_tensor(t, ne).as_input().as_output();
+                let x = input(types::F32, &[e, 1, n_tok as i64]);
+                let ids = input(types::I32, &[n_used as i64, n_tok as i64]);
+                assert!(expert_mv::glu_fits_ds41_up_to(
+                    gate,
+                    up,
+                    x,
+                    ids,
+                    FEW_MAX_TOKENS
+                ));
+                let few = expert_mv::glu_tiered(&ctx, gate, up, x, ids, 0).as_output();
+                let g = ctx.silu(ctx.mul_mat_id(gate, x, ids));
+                let ggml = ctx.mul(g, ctx.mul_mat_id(up, x, ids)).as_output();
+                let mut graph = ctx.new_graph(64);
+                graph.expand(few);
+                graph.expand(ggml);
+                ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+                    .unwrap();
+                x.set_f32(&noise(n_embd * n_tok, 4));
+                // Every token picks expert 0, the rest go round.
+                let picks: Vec<i32> = (0..n_tok)
+                    .flat_map(|t| {
+                        (0..n_used).map(move |j| {
+                            if j == 0 {
+                                0
+                            } else {
+                                1 + ((t * 5 + j) % 23) as i32
+                            }
+                        })
+                    })
+                    .collect();
+                ids.set_i32(&picks);
+                backend.compute(&graph).unwrap();
+                let (a, b) = (few.to_f32(), ggml.to_f32());
+                let same = a
+                    .iter()
+                    .zip(&b)
+                    .filter(|(a, b)| a.to_bits() == b.to_bits())
+                    .count();
+                let want: Vec<f64> = b.iter().map(|&v| v as f64).collect();
+                let r = rel(&a, &want);
+                println!(
+                    "few {n_embd} type {ty}, {n_tok} tokens: {same} of {} bits equal, {r:.1e}",
+                    a.len()
+                );
+                assert!(a.iter().all(|v| v.is_finite()) && r < 2e-3, "{r:e}");
+            }
+        }
+    }
+}
+
+/// Where `--moe-low-bit`'s types leave ggml (#1431): the later limit of gate/up and down decides, and the
+/// types the op always took have no floor of their own.
+#[test]
+fn low_bit_stacks_have_their_own_floor() {
+    let floor = |gu, down| {
+        let ctx = Context::new(4, 0);
+        let up = ctx.new_tensor(gu, &[2560, 512, 4]);
+        let gate = ctx.new_tensor(gu, &[2560, 512, 4]);
+        let down = ctx.new_tensor(down, &[512, 2560, 4]);
+        let e = ExpertRefs {
+            up,
+            gate,
+            down,
+            table: None,
+            scale: None,
+        };
+        // Off, no stack takes the few-token matmul.
+        assert!(!few_tokens(&e, 16));
+        min_tokens(&e)
+    };
+    assert_eq!(floor(types::Q4_K, types::Q5_1), 0);
+    assert_eq!(floor(types::IQ2_S, types::IQ4_NL), 0);
+    assert_eq!(floor(types::IQ3_S, types::IQ4_NL), 128);
+    assert_eq!(floor(types::IQ2_S, types::IQ3_XXS), 128);
+    assert_eq!(floor(types::IQ3_S, types::IQ4_XS), 128);
+    assert_eq!(floor(types::IQ4_XS, types::IQ4_NL), 1024);
+    assert_eq!(floor(types::IQ4_NL, types::IQ4_NL), 1024);
+    assert_eq!(floor(types::Q2_K, types::Q3_K), 128);
+    assert_eq!(floor(types::Q3_K, types::Q3_K), 4096);
+}
+
+/// The limits go by the compute capability of the GPU that holds the experts (#1431): an L40S's
+/// (8.9) are its own, every other GPU has the GB10's.
+#[test]
+fn low_bit_limits_go_by_compute_capability() {
+    let ada = |gu, down| min_tokens_on(Some((8, 9)), gu, down);
+    let gb10 = |gu, down| min_tokens_on(Some((12, 1)), gu, down);
+    for (gu, down, on_ada, on_gb10) in [
+        (types::Q4_K, types::Q5_1, 0, 0),
+        (types::IQ2_S, types::IQ4_NL, 0, 0),
+        (types::IQ2_S, types::IQ3_XXS, 0, 128),
+        (types::IQ2_XS, types::IQ2_S, 96, 0),
+        (types::IQ1_S, types::IQ2_XXS, 192, 128),
+        (types::IQ3_XXS, types::IQ3_S, 256, 128),
+        (types::IQ3_S, types::IQ4_NL, 256, 128),
+        (types::IQ4_XS, types::Q4_K, 1536, 1024),
+        (types::IQ4_NL, types::IQ4_NL, 4096, 1024),
+        (types::Q2_K, types::Q3_K, 192, 128),
+        (types::Q2_K, types::Q2_K, 0, 128),
+        (types::Q3_K, types::Q3_K, i64::MAX, 4096),
+    ] {
+        assert_eq!(ada(gu, down), on_ada, "types {gu}/{down} on 8.9");
+        assert_eq!(gb10(gu, down), on_gb10, "types {gu}/{down} on 12.1");
+        for cc in [
+            None,
+            Some((7, 0)),
+            Some((8, 0)),
+            Some((8, 6)),
+            Some((9, 0)),
+            Some((12, 0)),
+        ] {
+            assert_eq!(
+                min_tokens_on(cc, gu, down),
+                on_gb10,
+                "{gu}/{down} on {cc:?}"
+            );
+        }
+    }
+    // What keeps the cap on ggml's steps (#1430): Q3_K gate and up where one of the GPUs is an 8.9.
+    let (ada, gb10) = (Some((8, 9)), Some((12, 1)));
+    assert!(never_fused(&[ada], types::Q3_K, types::Q3_K));
+    assert!(never_fused(&[gb10, ada], types::Q3_K, types::Q4_K));
+    assert!(!never_fused(&[gb10, None], types::Q3_K, types::Q3_K));
+    assert!(!never_fused(&[ada], types::Q2_K, types::Q3_K));
+    assert!(!never_fused(&[ada], types::IQ4_NL, types::IQ4_NL));
+    assert!(!never_fused(&[], types::Q3_K, types::Q3_K));
+    for (cc, max) in [
+        (Some((8, 9)), 64),
+        (Some((12, 0)), 32),
+        (Some((12, 1)), 32),
+        (Some((8, 0)), 0),
+        (Some((7, 0)), 0),
+        (None, 0),
+    ] {
+        assert_eq!(few_max_on(cc), max, "{cc:?}");
+    }
+}
+
+/// Times a step's routed experts in GPU memory for the low-bit types of real GGUFs: ggml's three
+/// `mul_mat_id`s, gate and up on Legion's few-token matmul ([`crate::model::core::expert_mv`])
+/// with ggml's down, and the fused op. Every graph holds `REPS` steps with their own routing, so
+/// that the experts come from memory, not from the cache; the kernels take turns and the median
+/// round counts.
+#[cfg(feature = "cuda")]
+fn low_bit_sweep(shape: [usize; 4], pairs: &[(ffi::ggml_type, ffi::ggml_type)]) {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    use crate::model::core::expert_mv;
+    const REPS: usize = 8;
+    const ROUNDS: usize = 5;
+    expert_mv::set_enabled(true);
+    let mut backend = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    let [n_embd, n_ff, n_expert, n_used] = shape;
+    let (e, f, s) = (n_embd as i64, n_ff as i64, n_expert as i64);
+    println!("gate/up down routing tokens: us of ggml, few-token gate+up with ggml down, fused op");
+    for &(gu_ty, down_ty) in pairs {
+        let wctx = Context::new(8, 0);
+        let up = wctx.new_tensor(gu_ty, &[e, f, s]);
+        let gate = wctx.new_tensor(gu_ty, &[e, f, s]);
+        let down = wctx.new_tensor(down_ty, &[f, e, s]);
+        wctx.alloc_tensors(backend.buffer_type()).unwrap();
+        for (i, (t, k)) in [(up, n_embd), (gate, n_embd), (down, n_ff)]
+            .into_iter()
+            .enumerate()
+        {
+            // Four experts over and over: the timing does not depend on the values.
+            let (q, _) = weights(t.ty(), k, n_embd * n_ff / k, 4, 11 + i as u64);
+            t.set_bytes(&q.repeat(n_expert / 4));
+        }
+        let refs = ExpertRefs {
+            up,
+            gate,
+            down,
+            table: None,
+            scale: None,
+        };
+        for skewed in [false, true] {
+            for n_tok in [8usize, 12, 16, 24, 32, 64, 128, 256, 512, 1024, 4096] {
+                let n = n_tok as i64;
+                let ctx = Context::new(64 * REPS, 4 * 32 * REPS);
+                let (mut fill, mut ggml, mut few, mut fused) = (vec![], vec![], vec![], vec![]);
+                let input = |ty, ne: &[i64]| ctx.new_tensor(ty, ne).as_input().as_output();
+                for _ in 0..REPS {
+                    let x = input(types::F32, &[e, n]);
+                    let ids = input(types::I32, &[n_used as i64, n]);
+                    let wt = input(types::F32, &[n_used as i64, n]);
+                    fill.push((x, ids, wt));
+                    let x3 = ctx.reshape_3d(x, e, 1, n);
+                    let u = ctx.mul_mat_id(up, x3, ids);
+                    let g = ctx.silu(ctx.mul_mat_id(gate, x3, ids));
+                    ggml.push(ctx.mul_mat_id(down, ctx.mul(g, u), ids).as_output());
+                    if expert_mv::glu_fits_ds41_up_to(gate, up, x3, ids, 64) {
+                        let act = expert_mv::glu_tiered(&ctx, gate, up, x3, ids, 0);
+                        few.push(ctx.mul_mat_id(down, act, ids).as_output());
+                    }
+                    fused.push(moe_ffn(&ctx, x, ids, wt, refs, PairOut::F32).as_output());
+                }
+                fn graph_of<'a>(ctx: &'a Context, nodes: &[Tensor<'a>]) -> crate::ggml::Graph<'a> {
+                    let mut g = ctx.new_graph(32 * REPS);
+                    for n in nodes {
+                        g.expand(*n);
+                    }
+                    g
+                }
+                let every: Vec<_> = [&ggml[..], &few, &fused].concat();
+                let all = graph_of(&ctx, &every);
+                ctx.alloc_graph(&all, ComputeAllocator::new(backend.buffer_type()))
+                    .unwrap();
+                for (r, (x, ids, wt)) in fill.iter().enumerate() {
+                    x.set_f32(&noise(n_embd * n_tok, 4 + r as u64));
+                    wt.set_f32(&vec![0.1; n_used * n_tok]);
+                    let u = noise(n_used * n_tok, 77 + r as u64);
+                    let mut picks: Vec<i32> = Vec::with_capacity(u.len());
+                    for t in 0..n_tok {
+                        for j in 0..n_used {
+                            let v = (u[t * n_used + j] + 1.0) * 0.5;
+                            let v = if skewed { v * v * v } else { v };
+                            let mut ex = (v * n_expert as f32) as i32;
+                            while ex >= n_expert as i32 || picks[t * n_used..].contains(&ex) {
+                                ex = (ex + 1) % n_expert as i32;
+                            }
+                            picks.push(ex);
+                        }
+                    }
+                    ids.set_i32(&picks);
+                }
+                // (A graph's nodes live in the context: each is made once.)
+                let sets =
+                    [&ggml, &few, &fused].map(|n| (!n.is_empty()).then(|| graph_of(&ctx, n)));
+                let mut us = [const { Vec::new() }; 3];
+                for round in 0..=ROUNDS {
+                    for (graph, us) in sets.iter().zip(&mut us) {
+                        let Some(g) = graph else {
+                            continue;
+                        };
+                        let t0 = std::time::Instant::now();
+                        backend.compute(g).unwrap();
+                        // The first round warms up. Idle as long as it ran: a sweep would
+                        // otherwise heat a small box up for minutes.
+                        let ran = t0.elapsed();
+                        std::thread::sleep(ran);
+                        if round > 0 {
+                            us.push(ran.as_secs_f64() * 1e6 / REPS as f64);
+                        }
+                    }
+                }
+                let us = us.map(|mut v| {
+                    v.sort_by(f64::total_cmp);
+                    v.get(ROUNDS / 2)
+                        .map_or("-".to_string(), |v| format!("{v:.0}"))
+                });
+                let routing = if skewed { "skewed" } else { "uniform" };
+                println!(
+                    "{gu_ty} {down_ty} {routing} {n_tok}: {} {} {}",
+                    us[0], us[1], us[2]
+                );
+            }
+        }
+    }
+}
+
+/// [`low_bit_sweep`] at Qwen3.8-Flash-Next's experts.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU; timing"]
+fn cuda_low_bit_speed_flash_next() {
+    low_bit_sweep(
+        [2560, 640, 512, 10],
+        &[
+            (types::IQ2_S, types::IQ4_NL),
+            (types::IQ3_XXS, types::IQ4_NL),
+            (types::IQ3_S, types::IQ4_NL),
+            (types::IQ4_XS, types::IQ4_NL),
+            (types::IQ3_XXS, types::Q2_0),
+            (types::IQ3_S, types::Q2_0),
+            (types::IQ2_S, types::Q2_0),
+            (types::IQ2_XXS, types::Q2_0),
+        ],
+    );
+}
+
+/// [`low_bit_sweep`] at Qwen4-35B-A3B's.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU; timing"]
+fn cuda_low_bit_speed_a3b() {
+    low_bit_sweep(
+        [2048, 512, 256, 8],
+        &[
+            (types::IQ1_S, types::IQ3_XXS),
+            (types::IQ2_XS, types::IQ3_S),
+            (types::IQ2_XS, types::IQ2_XS),
+            (types::IQ3_XXS, types::IQ3_S),
+            (types::IQ3_S, types::IQ4_XS),
+            (types::IQ4_XS, types::IQ4_XS),
+            (types::IQ4_NL, types::IQ4_NL),
+            (types::Q4_K, types::IQ4_XS),
+            (types::Q2_K, types::Q3_K),
+            (types::Q3_K, types::Q3_K),
+        ],
+    );
 }

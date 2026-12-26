@@ -912,6 +912,17 @@ pub(in crate::cli) struct SwitchArgs {
     /// within noise (8K -0.2%, 32K +2.2% in one session).
     #[arg(long, help_heading = HEADING)]
     moe_down_sum: bool,
+    /// CUDA fused MoE op (--moe-kernel): also take routed experts of the types IQ1_S, IQ2_XS,
+    /// IQ3_XXS, IQ3_S, IQ4_XS, IQ4_NL, Q2_K and Q3_K in prompt steps (from 64 to 4,096
+    /// tokens on, by type), as GLM-5.3-Flash and DeepSeek-V4.1-Flash always do, instead of ggml's
+    /// mul_mat_id (#1431). For GGUFs that mix these types in (IQ and GSQ-RCO quants; load prints
+    /// how many layers are on ggml). On compute capability 12.x and 8.9 GPUs also gate and up of
+    /// IQ1_S, IQ2 and IQ3 stacks on Legion's few-token matmul in steps of 9 to 32 tokens (8.9: to
+    /// 64). Q3_K gate and up stay on ggml on 8.9, where the op is slower. The op keeps
+    /// activations at 16 bits where ggml rounds them to 8, so the output bits change: off by
+    /// default. No effect on other types.
+    #[arg(long, help_heading = HEADING)]
+    moe_low_bit: bool,
     /// Decode expert matvec (--expert-mv legion): how experts in VRAM cache slots are read: 0
     /// (default) through tiles as host experts are, 1 by a kernel reading them in place as
     /// ggml's mmvq does, 2 that kernel for gate/up only. 1 and 2 are not byte-identical to 0,
@@ -2232,6 +2243,7 @@ impl SwitchArgs {
             moe_pair_out: self.moe_pair_out,
             moe_raw_staging: self.no_moe_raw_staging.then_some(false),
             moe_down_sum: self.moe_down_sum.then_some(true),
+            moe_low_bit: self.moe_low_bit.then_some(true),
             expert_mv_vram: self.expert_mv_vram.map(usize::from),
             expert_mv_prefetch: self.expert_mv_prefetch.then_some(true),
             expert_mv_link_ctas: self.expert_mv_link_ctas.map(usize::from),
