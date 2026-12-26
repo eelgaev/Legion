@@ -2330,36 +2330,6 @@ fn the_largest_fitting_context_counts_its_own_step_buffers() {
     assert!(room / kv > most);
 }
 
-/// #1437: a `--tp` rank on V100s keeps a block drafter's verify steps below the head's F16 copy,
-/// only where the sequences' blocks reach it and no `--spec-max-rows` or fixed depth was given.
-#[test]
-fn a_v100_ranks_verify_steps_stay_below_the_heads_f16_copy() {
-    let spec = |k: usize| crate::spec::SpecConfig {
-        k,
-        ..Default::default()
-    };
-    // Muse Glimmer's DFlash 2: 4 sequences of 16 rows.
-    assert_eq!(rank_max_rows(true, Some(15), &spec(15), 4), Some(63));
-    assert_eq!(rank_max_rows(true, Some(15), &spec(15), 3), None);
-    assert_eq!(rank_max_rows(true, Some(15), &spec(7), 4), None);
-    assert_eq!(rank_max_rows(false, Some(15), &spec(15), 4), None);
-    assert_eq!(rank_max_rows(true, None, &spec(15), 16), None);
-    // Given, also as 0 (no cap).
-    for max_rows in [0, 100] {
-        let given = crate::spec::SpecConfig {
-            max_rows,
-            max_rows_given: true,
-            ..spec(15)
-        };
-        assert_eq!(rank_max_rows(true, Some(15), &given, 4), None);
-    }
-    let fixed = crate::spec::SpecConfig {
-        fixed: true,
-        ..spec(15)
-    };
-    assert_eq!(rank_max_rows(true, Some(15), &fixed, 4), None);
-}
-
 /// A new chat that shares a template's first tokens with a warm one leaves it alone (#1471); an
 /// early message edited in a long chat, under half of which stays, resumes before the edit
 /// instead of reading thousands of tokens again.

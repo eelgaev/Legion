@@ -2288,7 +2288,6 @@ impl EngineArgs {
             fast_climb: self.adaptive_settings.spec_fast_climb,
             block_window: self.adaptive_settings.spec_block_window,
             max_rows: self.adaptive_settings.spec_max_rows.unwrap_or(0),
-            max_rows_given: self.adaptive_settings.spec_max_rows.is_some(),
             p_floor: self.adaptive_settings.spec_p_floor,
             draft: spec_draft,
             draft_temperature: self.draft_settings.spec_draft_temperature,

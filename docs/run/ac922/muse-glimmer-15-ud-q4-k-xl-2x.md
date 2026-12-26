@@ -40,9 +40,6 @@ runs had `--max-seqs 16`. The ~10K-token chat is three prompts behind one docume
 - `--paged-verify-split-wmma` spreads a verify step's attention over the whole GPU. Without it each of a few blocks
   walks the whole context, and at ~5K tokens a 2-row step took 52 ms under `--tp 2`; with it 23 ms at ~10K. The
   attention's bits are the same. On the layer split it costs a few percent with 4 short chats.
-- With 4 sequences the server caps a verify step at 63 rows (`--spec-max-rows`, in the startup log): from 64 a V100
-  runs the output head over an F16 copy of it, and the 2.5 GiB for that copy would push the sliding-window caches
-  into host memory.
 - Prefill is about the layer split's: each GPU does half the work, but every layer's sums cross NVLink twice.
 - `--spec dspark`, `eagle3` and `draft` are refused under `--tp`; so are `--gpus` and `--layer-split`.
 - A [control vector](../../serving.md#control-vectors) works with `--tp 2`, with or without the drafter.
