@@ -208,6 +208,16 @@ fn corners_cover_several_prompt_chunks() {
             n_past: b - 1,
             verify: false
         }]));
+    // One long sequence decoding or verifying beside the others at their shortest (#1381).
+    for (steps, n_tok, verify) in [(&c.decode, 1, false), (&c.mixed, 4, true)] {
+        let part = |n_seqs, span: usize| StepPart {
+            n_seqs,
+            n_tok,
+            n_past: span - n_tok,
+            verify,
+        };
+        assert!(steps.contains(&vec![part(1, b - 3 * 256), part(3, 256)]));
+    }
     // Two prompt chunks with two sequences verifying beside them.
     let two = Sched {
         max_batch: 1024,
@@ -259,4 +269,24 @@ fn slot_corners_put_every_decoding_sequence_at_the_full_context() {
         // 1024-token window plus a step.
         assert!(corners(&s, ctx).decode[0][0].n_past < b / 8);
     }
+}
+
+/// One sequence as long as the pool and the context allow, the others sharing the rest in whole
+/// blocks, at least one each (#1381).
+#[test]
+fn beside_fills_the_pool_with_one_long_sequence() {
+    let spans = |n_seqs, pool, ctx| {
+        beside(n_seqs, 4, pool, ctx, true).map(|parts| {
+            assert!(parts.iter().all(|p| p.n_tok == 4 && p.verify));
+            assert_eq!([parts[0].n_seqs, parts[1].n_seqs], [1, n_seqs - 1]);
+            [parts[0].n_past + 4, parts[1].n_past + 4]
+        })
+    };
+    assert_eq!(spans(1, 8192, 8192), None);
+    assert_eq!(spans(8, 8192, 8192), Some([8192 - 7 * 64, 64]));
+    // The context stops the long one: the others have the rest.
+    assert_eq!(spans(8, 65536, 33280), Some([33280, 4608]));
+    assert_eq!(spans(3, 65536, 16384), Some([16384, 16384]));
+    // A pool too small for a block each.
+    assert_eq!(spans(8, 256, 8192), Some([4, 64]));
 }
