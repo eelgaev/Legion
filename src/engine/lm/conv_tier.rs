@@ -35,7 +35,7 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -726,6 +726,8 @@ struct Inner {
     _lock: fs::File,
     /// [`ConvTier::close`]: the engine's pools are going away, so queue nothing else.
     closed: AtomicBool,
+    /// [`ConvTier::stop_by`]: from then on the writer drops what is queued instead of writing it.
+    stop_by: OnceLock<Instant>,
     /// Shards a repair retired an entry from, or a [`ConvTier::touch`] refreshed: the writer
     /// merges these into its own dirty set, so a hydrate-side change reaches the manifest without a second thread renaming a
     /// shard file the writer may be writing at the same moment.
@@ -826,6 +828,7 @@ impl ConvTier {
             pending: AtomicU64::new(0),
             _lock: lock,
             closed: AtomicBool::new(false),
+            stop_by: OnceLock::new(),
             extra_dirty: Mutex::new(HashSet::new()),
             join: Mutex::new(None),
             stats: ConvStats::default(),
@@ -936,14 +939,17 @@ impl ConvTier {
             .flat_map(|j| j.slices.iter().map(|s| s.len as u64))
             .sum();
         let cap = self.inner.cfg.pending_max();
-        if cap > 0 && self.inner.pending.fetch_add(n, Ordering::Relaxed) + n > cap {
+        let pending = self.inner.pending.fetch_add(n, Ordering::Relaxed) + n;
+        if cap > 0 && pending > cap {
             self.inner.pending.fetch_sub(n, Ordering::Relaxed);
             self.inner
                 .stats
                 .dumps_backpressured
                 .fetch_add(jobs.len() as u64, Ordering::Relaxed);
+            let mut chains = self.inner.chains.lock().unwrap();
             let mut acks = self.inner.acks.lock().unwrap();
             for j in &jobs {
+                chains.remove(&j.chain);
                 acks.push(j.id);
             }
             return;
@@ -967,7 +973,8 @@ impl ConvTier {
         }
         let n = job.bytes.len() as u64;
         let cap = self.inner.cfg.pending_max();
-        if cap > 0 && self.inner.pending.fetch_add(n, Ordering::Relaxed) + n > cap {
+        let pending = self.inner.pending.fetch_add(n, Ordering::Relaxed) + n;
+        if cap > 0 && pending > cap {
             self.inner.pending.fetch_sub(n, Ordering::Relaxed);
             self.inner.state_chains.lock().unwrap().remove(&job.chain);
             self.inner
@@ -986,17 +993,41 @@ impl ConvTier {
         std::mem::take(&mut *self.inner.acks.lock().unwrap())
     }
 
+    /// The process is stopping: at `by` the writer drops what it has not written yet, so that
+    /// [`ConvTier::close`] does not wait for a long queue on a slow disk. The file it is writing
+    /// then is finished and the index saved, so a stuck disk can hold the exit longer: a second
+    /// stop signal ends it. The first call counts.
+    pub fn stop_by(&self, by: Instant) {
+        let _ = self.inner.stop_by.set(by);
+    }
+
     /// End the writer thread and wait for it: what is already queued is gathered and
-    /// flushed first, so every read of pool memory happens while the engine still owns it.
+    /// flushed first (until [`ConvTier::stop_by`], if set), so every read of pool memory
+    /// happens while the engine still owns it.
     /// Call this before the pools drop - `impl Drop for Worker` does, ahead of the field
     /// drops - and not from the writer itself. Idempotent.
     pub fn close(&self) {
         if self.inner.closed.swap(true, Ordering::SeqCst) {
             return;
         }
+        let pending = self.inner.pending.load(Ordering::Relaxed);
+        if pending > 0 && !self.inner.late() {
+            let limit = self.inner.stop_by.get().map_or(String::new(), |by| {
+                let left = by.saturating_duration_since(Instant::now());
+                format!(
+                    " for at most {} s (--shutdown-timeout-secs), another stop signal ends it at once",
+                    left.as_secs_f64().ceil()
+                )
+            });
+            tracing::info!(
+                "conv tier: writing the last {} MiB of conversations to disk{limit}",
+                pending >> 20
+            );
+        }
         let _ = self.inner.tx.send(Job::Quit);
         if let Some(handle) = self.inner.join.lock().unwrap().take() {
-            // Bounded by the pending cap: the writer only has the queue it holds left.
+            // Bounded by `stop_by` (but for one file and the index), without one by the pending
+            // cap: only the queue is left.
             let _ = handle.join();
         }
     }
@@ -1362,10 +1393,36 @@ fn sync_dir(dir: &Path) {
     }
 }
 
+/// What the writer had queued and did not write ([`ConvTier::stop_by`]).
+#[derive(Default)]
+struct Dropped {
+    blocks: usize,
+    states: usize,
+    bytes: u64,
+}
+
+impl Inner {
+    /// Whether [`ConvTier::stop_by`]'s time has come.
+    fn late(&self) -> bool {
+        self.stop_by.get().is_some_and(|by| Instant::now() >= *by)
+    }
+}
+
 fn writer(inner: Arc<Inner>, rx: mpsc::Receiver<Job>) {
     let mut streams: HashMap<u32, *mut std::ffi::c_void> = HashMap::new();
     let mut dirty: HashSet<String> = HashSet::new();
     let mut last_flush = Instant::now();
+    let mut last_said = Instant::now();
+    let mut dropped = Dropped::default();
+    let mut done = |n: u64| {
+        let left = inner.pending.fetch_sub(n, Ordering::Relaxed) - n;
+        if !inner.closed.load(Ordering::Relaxed) {
+            last_said = Instant::now();
+        } else if last_said.elapsed() >= Duration::from_secs(5) && !inner.late() {
+            last_said = Instant::now();
+            tracing::info!("conv tier: {} MiB left to write", left >> 20);
+        }
+    };
     loop {
         let retired = std::mem::take(&mut *inner.extra_dirty.lock().unwrap());
         if !retired.is_empty() {
@@ -1390,15 +1447,28 @@ fn writer(inner: Arc<Inner>, rx: mpsc::Receiver<Job>) {
                 Job::Blocks(jobs) => {
                     for j in jobs {
                         let n: u64 = j.slices.iter().map(|s| s.len as u64).sum();
-                        dump_block(&inner, &mut streams, j, &mut dirty);
-                        inner.pending.fetch_sub(n, Ordering::Relaxed);
+                        if inner.late() {
+                            dropped.blocks += 1;
+                            dropped.bytes += n;
+                            inner.chains.lock().unwrap().remove(&j.chain);
+                            inner.acks.lock().unwrap().push(j.id);
+                        } else {
+                            dump_block(&inner, &mut streams, j, &mut dirty);
+                        }
+                        done(n);
                     }
                 }
                 Job::States(jobs) => {
                     for j in jobs {
                         let n = j.bytes.len() as u64;
-                        dump_state(&inner, j, &mut dirty);
-                        inner.pending.fetch_sub(n, Ordering::Relaxed);
+                        if inner.late() {
+                            dropped.states += 1;
+                            dropped.bytes += n;
+                            inner.state_chains.lock().unwrap().remove(&j.chain);
+                        } else {
+                            dump_state(&inner, j, &mut dirty);
+                        }
+                        done(n);
                     }
                 }
                 // Nothing is queued behind it: `closed` is set before `Quit` is sent.
@@ -1418,6 +1488,15 @@ fn writer(inner: Arc<Inner>, rx: mpsc::Receiver<Job>) {
     // only one left to carry them.
     dirty.extend(std::mem::take(&mut *inner.extra_dirty.lock().unwrap()));
     flush(&inner, &mut dirty);
+    if dropped.bytes > 0 {
+        tracing::warn!(
+            "conv tier: out of time, {} MiB not written ({} blocks, {} states); what is on disk \
+             stays usable, the rest is computed again when its conversation returns",
+            dropped.bytes >> 20,
+            dropped.blocks,
+            dropped.states
+        );
+    }
     #[cfg(feature = "cuda")]
     for (_, s) in streams {
         unsafe {
@@ -1892,8 +1971,13 @@ fn trim(inner: &Inner, dirty: &mut HashSet<String>) {
     }
 }
 
-/// Rewrite each dirty shard atomically (tmp + rename), grouping both entry kinds by chain.
+/// Rewrite each dirty shard atomically (tmp + rename), grouping both entry kinds by chain. The
+/// directory is synced once, after the last rename: a crash before that leaves some shards in
+/// their previous version, and up to 256 syncs are seconds of a stop on a slow disk.
 fn flush(inner: &Inner, dirty: &mut HashSet<String>) {
+    if dirty.is_empty() {
+        return;
+    }
     let shards = dirty.clone();
     dirty.clear();
     for shard in shards {
@@ -1949,15 +2033,14 @@ fn flush(inner: &Inner, dirty: &mut HashSet<String>) {
                 let f = fs::File::open(&tmp)?;
                 f.sync_all()?;
                 drop(f);
-                fs::rename(&tmp, &to)?;
-                sync_dir(&inner.cfg.dir);
-                Ok(())
+                fs::rename(&tmp, &to)
             })
             .is_err()
         {
             tracing::warn!("conv tier: manifest write failed");
         }
     }
+    sync_dir(&inner.cfg.dir);
 }
 
 /// Chain addresses: `sha256` of the little-endian token ids through each whole block's end,

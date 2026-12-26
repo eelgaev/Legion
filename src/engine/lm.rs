@@ -10069,6 +10069,12 @@ impl Engine for LmEngine {
         }
     }
 
+    fn stop_by(&self, by: Instant) {
+        if let Some(t) = &self.conv_tier {
+            t.stop_by(by);
+        }
+    }
+
     fn conv_disk_desc(&self) -> Option<String> {
         self.conv_tier.as_ref().and_then(|t| t.disk_desc())
     }

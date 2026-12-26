@@ -319,6 +319,10 @@ impl<R: Replica> Engine for ReplicaEngine<R> {
         self.replicas.iter().find_map(|r| r.stopped())
     }
 
+    fn stop_by(&self, by: std::time::Instant) {
+        self.replicas.iter().for_each(|r| r.stop_by(by));
+    }
+
     fn replica_stats(&self) -> Vec<ReplicaStats> {
         (self.replicas.iter().zip(&self.assigned))
             .map(|(r, a)| ReplicaStats {
