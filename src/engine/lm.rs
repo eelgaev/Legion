@@ -3061,7 +3061,15 @@ fn mmid_cap(cfg: &LmConfig, gguf: &GgufFile, layout: &layout::Layout) -> Option<
     let arch = gguf.architecture().unwrap_or_default();
     let own = crate::model::moe_ffn::own_expert_dispatch(&arch);
     let graph = cfg.moe_kernel == crate::model::core::MoeKernel::Graph;
-    let layers = crate::model::moe_ffn::ggml_layers(gguf, own, graph).len();
+    // (`--moe-low-bit`'s types which the fused op never takes on one of the GPUs stay there too.)
+    let gpus: Vec<_> = match cfg.moe_kernel {
+        crate::model::core::MoeKernel::Fused => Vec::new(),
+        _ => layout_gpus(layout)
+            .filter_map(cuda_index)
+            .map(crate::hw::per_device::cc)
+            .collect(),
+    };
+    let layers = crate::model::moe_ffn::ggml_layers(gguf, own, graph, &gpus).len();
     let cap = mmid_token_cap(smem as usize);
     (layers > 0 && cap > 0).then_some((cap, layers))
 }

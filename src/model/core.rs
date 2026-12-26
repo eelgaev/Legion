@@ -6765,8 +6765,14 @@ impl Model {
                     .then(|| t.scale_fused())
                     .flatten(),
             };
+            // The GPU that runs the layer: the experts may be in host memory, the router isn't.
+            let gpu = (self.lw(il, "ffn_gate_inp.weight").ok()).and_then(|w| w.cuda_device());
             let ok = |w: [Tensor<'a>; 3]| {
-                let on = fused.is_some() && moe_ffn::supported(&refs(w));
+                let on = fused.is_some()
+                    && moe_ffn::supported(&refs(w))
+                    // (`--moe-low-bit`'s types, as for experts in GPU memory below.)
+                    && (fused == Some(MoeKernel::Fused)
+                        || n >= moe_ffn::min_tokens_at(&refs(w), gpu));
                 // One line per process that a scaled stack really reached the op: with
                 // `--nvfp4-fused` the A/B of the fused arm is only readable if the log says
                 // the arm ran (an off lane and a lane where `supported` turned it away look the
@@ -7026,7 +7032,11 @@ impl Model {
                 && (fused.is_some() || ep_fused)
                 && !scaled
                 && place_ok
-                && moe_ffn::supported(&refs);
+                && moe_ffn::supported(&refs)
+                // (`--moe-low-bit`'s types: from where the op beats ggml, unless it is forced.)
+                && (ep_fused
+                    || fused == Some(MoeKernel::Fused)
+                    || n >= moe_ffn::min_tokens(&refs));
             // Per-expert scales (an NVFP4 checkpoint's experts, #1150) keep the remap below,
             // where every expert matmul of the step takes each (token, slot) pair on its own.
             let ep_pairs = ep_fused
@@ -7103,6 +7113,22 @@ impl Model {
                     shexp,
                 ));
                 None
+            } else if ep.is_none()
+                && !scaled
+                && self.moe_kernel == MoeKernel::Auto
+                && moe_ffn::few_tokens(&refs, n)
+                && expert_mv::glu_fits_ds41_up_to(
+                    refs.gate,
+                    refs.up,
+                    x,
+                    selected,
+                    moe_ffn::FEW_MAX_TOKENS,
+                )
+            {
+                // Many users' decode steps over low-bit experts (`--moe-low-bit`, #1431): gate and
+                // up in Legion's SwiGLU expert matvec, down on ggml.
+                let act = expert_mv::glu_tiered(ctx, refs.gate, refs.up, x, selected, 0);
+                Some(self.lmm_id(ctx, il, "ffn_down_exps.weight", act, selected)?)
             } else if !scaled
                 && !refs.up.is_host()
                 && expert_mv::on_device()

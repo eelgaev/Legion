@@ -330,6 +330,9 @@ pub struct Switches {
     /// The fused MoE op's down GEMM making the per-token sums itself on the GB10
     /// ([`crate::model::moe_ffn::set_down_sum`]; off by default).
     pub moe_down_sum: Option<bool>,
+    /// The fused MoE op taking the low-bit expert types of every model
+    /// ([`crate::model::moe_ffn::set_low_bit`]; off by default).
+    pub moe_low_bit: Option<bool>,
     /// How the decode expert matvec reads VRAM experts
     /// ([`crate::model::core::expert_mv::set_vram_kernel`]).
     pub expert_mv_vram: Option<usize>,
@@ -1029,6 +1032,7 @@ impl Switches {
         }
         set(self.moe_raw_staging, crate::model::moe_ffn::set_raw_staging);
         set(self.moe_down_sum, crate::model::moe_ffn::set_down_sum);
+        set(self.moe_low_bit, crate::model::moe_ffn::set_low_bit);
         if let Some(n) = self.mtp_moe_fused_rows {
             core::mtp_moe::set_rows(n);
         }

@@ -70,6 +70,7 @@ macro_rules! switches {
 const OFF_BY_DEFAULT: &[Compared] = switches!(off_by_default:
     "--gated-norm" gated_norm,
     "--moe-combine" moe_combine,
+    "--moe-low-bit" moe_low_bit,
     "--gdn-mma" gdn_mma,
     "--ada-prompt-kernels" ada_prompt,
     "--q-small-m-wide" q_small_m_wide,
