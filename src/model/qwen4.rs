@@ -1399,7 +1399,7 @@ impl Model {
             }
             None => hc_chain::lo_act(
                 ctx,
-                ctx.mul_mat(w("down")?, xn),
+                self.plain_mv(ctx, w("down")?, xn),
                 scale,
                 hc_chain::on_gpu(w("up")?),
             ),
@@ -1455,7 +1455,7 @@ impl Model {
         let gate = if q8_mmq::takes(w("up")?, lo) {
             q8_mmq::mul_mat(ctx, w("up")?, lo)
         } else {
-            ctx.mul_mat(w("up")?, lo)
+            self.plain_mv(ctx, w("up")?, lo)
         };
         Ok(self.hc_mix_gated(ctx, xn, gate, fused, n, !w("up")?.is_host()))
     }
@@ -2300,7 +2300,7 @@ impl Model {
         self.share_bf16(ctx, tap.on, il, &names, emb);
         let mm = |w: Tensor<'a>| match crate::model::core::bf16_cast_joined(ctx, w, emb) {
             Some(b) => ctx.mul_mat(w, b),
-            None => ctx.mul_mat(w, emb),
+            None => self.plain_mv(ctx, w, emb),
         };
         let key = mm(self.lw(il, names[0])?);
         let value = mm(self.lw(il, names[1])?);

@@ -103,6 +103,7 @@ pub use q8_head::set_q8_head;
 pub use q8_mv::set_q8_mv;
 pub mod q_small_m;
 pub use q_small_m::set_q_small_m;
+pub mod bf16_pack;
 pub(crate) mod mtp;
 pub mod mtp_moe;
 pub mod mvf_bf16;
@@ -122,6 +123,7 @@ pub mod route_rec;
 pub use legion_router::{on as legion_router_on, set_legion_router};
 pub use verify_inv::set_verify_invariant;
 pub(crate) mod router_bf16;
+pub use bf16_pack::set_bf16_pack;
 pub use router_bf16::set_router_bf16;
 pub mod router_cells;
 pub mod router_tf32;
@@ -488,6 +490,9 @@ pub struct Model {
     /// small steps' router ops; made at load ([`Self::prepare_router_bf16`]) or by the first
     /// graph that asks. Each copy is checked against the router it was made from on use.
     router_bf16: std::cell::OnceCell<Option<router_bf16::RouterBf16>>,
+    /// `--bf16-pack`: packed copies of the large BF16 weights ([`bf16_pack`]), read by one-token
+    /// steps; made at load ([`Self::prepare_bf16_pack`]).
+    bf16_packs: std::cell::OnceCell<bf16_pack::Packs>,
     /// Host memory of the weights pinned for GPUs that cannot read pageable memory
     /// ([`Self::keep_host_pins`]). Before the weights, so it is released while they are mapped.
     host_pins: Option<Box<dyn std::any::Any + Send + Sync>>,
@@ -1934,6 +1939,7 @@ impl Model {
             build_fold: Default::default(),
             dense_runs: Default::default(),
             router_bf16: Default::default(),
+            bf16_packs: Default::default(),
             host_pins: None,
             hp,
             weights,
@@ -1996,6 +2002,7 @@ impl Model {
             build_fold: Default::default(),
             dense_runs: Default::default(),
             router_bf16: Default::default(),
+            bf16_packs: Default::default(),
             host_pins: None,
             hp,
             weights,
@@ -2828,6 +2835,7 @@ impl Model {
                     .into_iter()
                     .flat_map(|r| r.tensors()),
             )
+            .chain(self.bf16_packs.get().into_iter().flat_map(|p| p.tensors()))
             .map(|t| t.raw() as usize)
             .collect()
     }
@@ -2861,6 +2869,46 @@ impl Model {
             let ctx = Context::new(64, 64);
             router_tf32::check_cublas(&ctx, gpus, b, |x| self.lmm(&ctx, il, name, x));
         }
+    }
+
+    /// Makes the packed copies of the large BF16 weights ([`bf16_pack`]) where `--bf16-pack`
+    /// asks for them and the GPU runs their matvec, before the caches are sized to the memory
+    /// left. The embedding table is left out: steps read rows of it.
+    pub fn prepare_bf16_pack(&self) {
+        if !bf16_pack::on() || self.bf16_packs.get().is_some() {
+            return;
+        }
+        let ws = (self.weights.tensors())
+            .chain(self.mtp.iter().flat_map(|m| m.tensors()))
+            .filter(|t| t.name() != "token_embd.weight");
+        match bf16_pack::device_supported().then(|| bf16_pack::Packs::build(ws)) {
+            Some(Some(p)) => {
+                let _ = self.bf16_packs.set(p);
+            }
+            _ => tracing::warn!("--bf16-pack ignored: no BF16 weights to pack on this GPU"),
+        }
+    }
+
+    /// `w @ x` from the packed copy of the plain BF16 weight `w` (`--bf16-pack`), ggml's bits;
+    /// `None` where `w` has none or `x` is not one token's.
+    pub(crate) fn packed_mv<'a>(
+        &'a self,
+        ctx: &'a Context,
+        w: Tensor<'a>,
+        x: Tensor<'a>,
+    ) -> Option<Tensor<'a>> {
+        self.bf16_packs.get()?.mul_mat(ctx, w, x)
+    }
+
+    /// ggml's `mul_mat(w, x)`, from `w`'s packed copy where there is one ([`Self::packed_mv`]).
+    pub(crate) fn plain_mv<'a>(
+        &'a self,
+        ctx: &'a Context,
+        w: Tensor<'a>,
+        x: Tensor<'a>,
+    ) -> Tensor<'a> {
+        self.packed_mv(ctx, w, x)
+            .unwrap_or_else(|| ctx.mul_mat(w, x))
     }
 
     /// Whether every MoE router of the main pass ([`Hparams::n_layer`]) gets its logits in steps
@@ -3577,6 +3625,11 @@ impl Model {
         let input_scale = name
             .strip_suffix(".weight")
             .and_then(|b| self.w(&format!("{b}.input_scale")).ok());
+        if scale.is_none()
+            && let Some(r) = self.packed_mv(ctx, w, x)
+        {
+            return Ok(r);
+        }
         self.linear.mul_mat(ctx, name, w, scale, input_scale, x)
     }
 
