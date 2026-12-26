@@ -145,6 +145,7 @@ async fn listen(addr: SocketAddr, state: AppState) -> anyhow::Result<()> {
     if let Some(config) = state.config.tls.clone() {
         return tls::serve(addr, state, config).await;
     }
+    let mut stop = StopSignals::install()?;
     let listener = listener::bind(addr).await?;
     let local = axum::serve::Listener::local_addr(&listener)?;
     tracing::info!("listening on http://{}", local);
@@ -156,7 +157,7 @@ async fn listen(addr: SocketAddr, state: AppState) -> anyhow::Result<()> {
     // The peer's address, for the admin routes' loopback rule (`middleware/auth.rs`).
     let app = router(state).into_make_service_with_connect_info::<SocketAddr>();
     let server = axum::serve(listener, app).with_graceful_shutdown(async move {
-        shutdown_signal().await;
+        stop.recv().await;
         tracing::info!("shutting down, {} requests in flight", in_flight.count());
         let _ = signalled_tx.send(());
     });
@@ -177,12 +178,28 @@ async fn listen(addr: SocketAddr, state: AppState) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Resolves on SIGINT or SIGTERM.
-pub(super) async fn shutdown_signal() {
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = term.recv() => {}
+/// SIGINT and SIGTERM, caught from [`Self::install`] on. Installed before the port opens: axum
+/// waits for the signal in a task of its own, which can start after the first replies, and a signal
+/// that nothing catches yet ends the process with those replies cut.
+pub(super) struct StopSignals {
+    int: tokio::signal::unix::Signal,
+    term: tokio::signal::unix::Signal,
+}
+
+impl StopSignals {
+    pub(super) fn install() -> std::io::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            int: signal(SignalKind::interrupt())?,
+            term: signal(SignalKind::terminate())?,
+        })
+    }
+
+    /// Resolves on the first of them, also when it came before this call.
+    pub(super) async fn recv(&mut self) {
+        tokio::select! {
+            _ = self.int.recv() => {}
+            _ = self.term.recv() => {}
+        }
     }
 }
