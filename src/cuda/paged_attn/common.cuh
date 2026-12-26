@@ -18,7 +18,9 @@
 //   run of whole blocks, a sequence uses min(max_split, its block count) splits, so short and
 //   long sequences of one batch both spread over the GPU. The GQA query heads of a kv head share
 //   every K/V load. F32 math throughout (F16 K/V converted on load), online softmax per split,
-//   then a combine kernel merges the splits' (max, sum, output) in F32.
+//   then a combine kernel merges the splits' (max, sum, output) in F32. F16 caches on
+//   compute capability 12.x and 8.9 take paged_decode_f16, the same kernel with its loads
+//   batched (#1482, decode_batched).
 // - prefill (n_tok > 1) on sm_80+: flash attention on mma.sync, one pass with an online
 //   softmax (paged_prefill_mma, described where it is defined). Given a split scratch
 //   (max_split > 1, --paged-verify-split: small groups such as speculative verify steps), the
@@ -204,6 +206,11 @@ int64_t legion_paged_attn_m884_launches(void);
 // Prefill launches of the FP32 FMA kernel from the calling thread so far (tests).
 int64_t legion_paged_attn_ffma_launches(void);
 
+// One-token launches over F16 caches from the calling thread: 1 paged_decode_f16, 0 paged_decode,
+// -1 the device's default; and paged_decode_f16's launches from it so far (tests).
+void legion_paged_attn_set_decode_f16(int on);
+int64_t legion_paged_attn_decode_f16_launches(void);
+
 // Launches of the WMMA kernel's all-row split (vsplit, #1211) from the calling thread so far.
 int64_t legion_paged_attn_vsplit_launches(void);
 
@@ -289,6 +296,8 @@ extern thread_local int64_t t_wq_launches;
 extern int g_qm;
 extern thread_local int t_qm;
 extern thread_local int64_t t_qm_launches;
+extern thread_local int t_decode_f16;
+extern thread_local int64_t t_decode_f16_launches;
 extern thread_local int64_t t_oq_launches;
 extern thread_local int64_t t_part_launches;
 extern thread_local int32_t t_part_info[3];
@@ -306,6 +315,8 @@ using legion_paged::t_ffma_launches;
 using legion_paged::t_vsplit_launches;
 using legion_paged::t_wq_launches;
 using legion_paged::t_qm_launches;
+using legion_paged::t_decode_f16;
+using legion_paged::t_decode_f16_launches;
 using legion_paged::t_oq_launches;
 using legion_paged::t_part_launches;
 using legion_paged::t_part_info;
@@ -330,6 +341,16 @@ int qm_variant() {
 // Whether the current device is sm_70 (cached per device).
 bool device_is_sm70() {
     return legion_device::compute_capability() == 70;
+}
+
+// Whether one-token launches over F16 caches of head size d take paged_decode_f16: where it was
+// measured faster, 12.x (a GB10) and 8.9 (an L40S, heads of 128 and 256 only).
+bool decode_batched(int d) {
+    if (t_decode_f16 >= 0) {
+        return t_decode_f16 == 1;
+    }
+    const int cc = legion_device::compute_capability();
+    return cc / 10 == 12 || (cc == 89 && d <= 256);
 }
 
 // The all-threads prefill choice as the calling thread reads it (see
@@ -809,6 +830,205 @@ __global__ void __launch_bounds__(128) paged_decode(const legion_paged_attn p) {
 #pragma unroll
                 for (int e = 0; e < VE; e++) {
                     acc[g][e] += w * vf[e];
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int g = 0; g < GH; g++) {
+        const int h = h0 + g;
+        if (ns == 1) {
+            const float inv = 1.0f / stat_l[g];
+            float * o = p.dst + ((int64_t) seq * p.n_head + h) * D + threadIdx.x * VE;
+#pragma unroll
+            for (int e = 0; e < VE; e++) {
+                o[e] = acc[g][e] * inv;
+            }
+        } else {
+            float * part = p.scratch + (((int64_t) seq * p.n_head + h) * p.max_split + split) * (D + 2);
+            if (threadIdx.x == 0) {
+                part[0] = stat_m[g];
+                part[1] = stat_l[g];
+            }
+#pragma unroll
+            for (int e = 0; e < VE; e++) {
+                part[2 + threadIdx.x * VE + e] = acc[g][e];
+            }
+        }
+    }
+}
+
+// N (2, 4, 8, 16) consecutive halves as they are.
+template <int N>
+__device__ __forceinline__ void raw_halves(const half * src, half2 * out) {
+    if constexpr (N == 2) {
+        out[0] = *(const half2 *) src;
+    } else if constexpr (N == 4) {
+        *(uint2 *) out = *(const uint2 *) src;
+    } else {
+#pragma unroll
+        for (int i = 0; i < N / 8; i++) {
+            *(uint4 *) (out + 4 * i) = *(const uint4 *) (src + 8 * i);
+        }
+    }
+}
+
+// paged_decode for F16 caches, the same bits for the same splits: a warp loads the K rows of KB
+// positions, then multiplies; a thread loads its elements of VB V rows, then adds them, so a CTA waits for
+// memory once a batch and not at every row. Rows past the last position load that one again and
+// are left out of the sums. Every load has the address and the width it has in paged_decode.
+template <int D, int G, bool C = false, int HS = 1>
+__global__ void __launch_bounds__(128) paged_decode_f16(const legion_paged_attn p) {
+    static_assert(G % HS == 0, "the heads split evenly");
+    constexpr int GH = G / HS;          // query heads per CTA
+    constexpr int NW = 4;               // warps
+    constexpr int E  = D / 32;          // K elements per lane
+    constexpr int VE = D / (32 * NW);   // V elements (output dims) per thread
+    constexpr int KB = 4, VB = 16;      // K rows per warp and V rows in flight
+    const int kvh = blockIdx.x / HS, seq = blockIdx.y, split = blockIdx.z;
+    const int h0 = kvh * G + (blockIdx.x % HS) * GH;  // this CTA's first query head
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+
+    const int len   = p.n_past[seq] + 1;
+    const int first = first_key(len - 1, p.window);
+    int bf, be;
+    decode_blocks(len, p.window, &bf, &be);
+    const int nblk = be - bf;
+    const int ns   = n_splits(p.max_split, nblk);
+    if (split >= ns) {
+        return;
+    }
+    const int b0 = bf + split * nblk / ns, b1 = bf + (split + 1) * nblk / ns;
+
+    __shared__ float s[GH][BLK];
+    __shared__ float alpha[GH], stat_m[GH], stat_l[GH];
+
+    float qr[GH][E];
+#pragma unroll
+    for (int g = 0; g < GH; g++) {
+        const float * qh = (const float *) ((const char *) p.q + seq * p.q_nb3 + (h0 + g) * p.q_nb1);
+#pragma unroll
+        for (int e = 0; e < E; e++) {
+            qr[g][e] = qh[lane * E + e] * p.scale;
+        }
+    }
+    if (threadIdx.x < GH) {
+        stat_m[threadIdx.x] = -INFINITY;
+        stat_l[threadIdx.x] = 0.0f;
+    }
+    float acc[GH][VE];
+#pragma unroll
+    for (int g = 0; g < GH; g++) {
+#pragma unroll
+        for (int e = 0; e < VE; e++) {
+            acc[g][e] = 0.0f;
+        }
+    }
+    const int32_t * tab = p.table + (int64_t) seq * p.table_width;
+    __syncthreads();
+
+    for (int b = b0; b < b1; b++) {
+        const int64_t cell0 = block_cell(tab, b, p.ring);
+        const int npos = min(BLK, len - b * BLK);
+        // Positions before the window's first key (in its first block) weigh nothing.
+        const int skip = max(0, first - b * BLK);
+
+        // Scores: warp w takes positions w, w + NW, ..., KB of them in flight at once.
+        for (int j0 = warp; j0 < BLK; j0 += NW * KB) {
+            __align__(16) half2 kr[KB][E / 2];
+#pragma unroll
+            for (int u = 0; u < KB; u++) {
+                const int j = min(j0 + u * NW, npos - 1);
+                raw_halves<E>((const half *) ((const char *) p.k + (cell0 + j) * p.k_cell) + head_at<D, C>(p, kvh) + lane * E, kr[u]);
+            }
+#pragma unroll
+            for (int u = 0; u < KB; u++) {
+                const int j = j0 + u * NW;
+                float dot[GH];
+#pragma unroll
+                for (int g = 0; g < GH; g++) {
+                    dot[g] = 0.0f;
+                }
+#pragma unroll
+                for (int e = 0; e < E / 2; e++) {
+                    const float2 f = __half22float2(kr[u][e]);
+#pragma unroll
+                    for (int g = 0; g < GH; g++) {
+                        dot[g] += qr[g][2 * e] * f.x;
+                    }
+#pragma unroll
+                    for (int g = 0; g < GH; g++) {
+                        dot[g] += qr[g][2 * e + 1] * f.y;
+                    }
+                }
+#pragma unroll
+                for (int g = 0; g < GH; g++) {
+                    dot[g] = warp_sum(dot[g]);
+                }
+                if (lane == 0) {
+#pragma unroll
+                    for (int g = 0; g < GH; g++) {
+                        s[g][j] = j < npos && j >= skip ? dot[g] : -INFINITY;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+
+        // Online softmax: new max, rescale factor, running sum; scores become weights.
+        for (int g = warp; g < GH; g += NW) {
+            const float a = s[g][lane], c = s[g][lane + 32];
+            const float m_old = stat_m[g];
+            const float m_new = fmaxf(m_old, warp_max(fmaxf(a, c)));
+            const float ea = expf(a - m_new), ec = expf(c - m_new);
+            s[g][lane]      = ea;
+            s[g][lane + 32] = ec;
+            const float sum = warp_sum(ea + ec);
+            if (lane == 0) {
+                const float al = expf(m_old - m_new);
+                alpha[g]  = al;
+                stat_l[g] = stat_l[g] * al + sum;
+                stat_m[g] = m_new;
+            }
+        }
+        __syncthreads();
+
+        float al[GH];
+#pragma unroll
+        for (int g = 0; g < GH; g++) {
+            al[g] = alpha[g];
+#pragma unroll
+            for (int e = 0; e < VE; e++) {
+                acc[g][e] *= al[g];
+            }
+        }
+        const half * vb = (const half *) ((const char *) p.v + cell0 * p.v_cell) + head_at<D, C>(p, kvh) + threadIdx.x * VE;
+        // VB rows in flight at once; the sums keep their order.
+        for (int j0 = skip; j0 < npos; j0 += VB) {
+            __align__(8) half vr[VB][VE];
+#pragma unroll
+            for (int u = 0; u < VB; u++) {
+                const half * src = (const half *) ((const char *) vb + min(j0 + u, npos - 1) * p.v_cell);
+                if constexpr (VE == 1) {
+                    vr[u][0] = *src;
+                } else {
+                    raw_halves<VE>(src, (half2 *) vr[u]);
+                }
+            }
+#pragma unroll
+            for (int u = 0; u < VB; u++) {
+                const int j = j0 + u;
+                if (j < npos) {
+#pragma unroll
+                    for (int g = 0; g < GH; g++) {
+                        const float w = s[g][j];
+#pragma unroll
+                        for (int e = 0; e < VE; e++) {
+                            acc[g][e] += w * __half2float(vr[u][e]);
+                        }
+                    }
                 }
             }
         }
@@ -1353,18 +1573,28 @@ int launch_staged(const legion_paged_attn & p, cudaStream_t st) {
                                                                    : launch_staged_q<D, G, C, 1>(p, st);
 }
 
+// The one-token kernel over HS CTAs a kv head: with batched loads for F16 caches where
+// decode_batched says so, the same bits either way.
+template <int D, int G, bool C, int HS>
+void launch_decode(const legion_paged_attn & p, cudaStream_t st) {
+    const dim3 grid(p.n_head_kv * HS, p.n_seqs, p.max_split);
+    if (p.k_type == LEGION_KV_F16 && p.v_type == LEGION_KV_F16 && decode_batched(D)) {
+        t_decode_f16_launches++;
+        paged_decode_f16<D, G, C, HS><<<grid, 128, 0, st>>>(p);
+    } else {
+        paged_decode<D, G, C, HS><<<grid, 128, 0, st>>>(p);
+    }
+}
+
 template <int D, int G, bool C = false>
 int launch(const legion_paged_attn & p, cudaStream_t st) {
     if (p.n_tok == 1) {
         // Few CTAs (one kv head of 16+ query heads, a few sequences): 4 CTAs per kv head.
-        if constexpr (G >= 16 && G % 4 == 0) {
-            if (p.n_head_kv * p.n_seqs <= DECODE_HEAD_SPLIT_MAX) {
-                paged_decode<D, G, C, 4><<<dim3(p.n_head_kv * 4, p.n_seqs, p.max_split), 128, 0, st>>>(p);
-            } else {
-                paged_decode<D, G, C><<<dim3(p.n_head_kv, p.n_seqs, p.max_split), 128, 0, st>>>(p);
-            }
+        constexpr int HS = G >= 16 && G % 4 == 0 ? 4 : 1;
+        if (HS > 1 && p.n_head_kv * p.n_seqs <= DECODE_HEAD_SPLIT_MAX) {
+            launch_decode<D, G, C, HS>(p, st);
         } else {
-            paged_decode<D, G, C><<<dim3(p.n_head_kv, p.n_seqs, p.max_split), 128, 0, st>>>(p);
+            launch_decode<D, G, C, 1>(p, st);
         }
         if (p.max_split > 1) {
             paged_combine<D><<<dim3(p.n_head, p.n_seqs), D, 0, st>>>(p);

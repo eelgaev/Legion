@@ -14,6 +14,8 @@ thread_local int64_t t_wq_launches = 0;
 int g_qm = 1;
 thread_local int t_qm = -1;
 thread_local int64_t t_qm_launches = 0;
+thread_local int t_decode_f16 = -1;
+thread_local int64_t t_decode_f16_launches = 0;
 thread_local int64_t t_oq_launches = 0;
 thread_local int64_t t_part_launches = 0;
 thread_local int32_t t_part_info[3] = { 0, 0, 0 };
@@ -152,6 +154,14 @@ int64_t legion_paged_attn_m884_launches(void) {
 
 int64_t legion_paged_attn_ffma_launches(void) {
     return t_ffma_launches;
+}
+
+void legion_paged_attn_set_decode_f16(int on) {
+    t_decode_f16 = on;
+}
+
+int64_t legion_paged_attn_decode_f16_launches(void) {
+    return t_decode_f16_launches;
 }
 
 int64_t legion_paged_attn_vsplit_launches(void) {

@@ -1276,6 +1276,10 @@ unsafe extern "C" {
     fn legion_paged_attn_m884_launches() -> i64;
     #[cfg(test)]
     fn legion_paged_attn_ffma_launches() -> i64;
+    #[cfg(test)]
+    fn legion_paged_attn_set_decode_f16(on: i32);
+    #[cfg(test)]
+    fn legion_paged_attn_decode_f16_launches() -> i64;
     fn legion_paged_attn_vsplit_launches() -> i64;
     fn legion_paged_attn_set_qm(on: i32, this_thread: i32);
     fn legion_paged_attn_qm_launches() -> i64;
@@ -1924,6 +1928,8 @@ pub mod cold_bench;
 pub mod d512_bench;
 #[cfg(test)]
 mod d512_tests;
+#[cfg(all(test, feature = "cuda"))]
+mod decode_f16_tests;
 #[cfg(all(test, feature = "cuda"))]
 mod ffma_tests;
 #[cfg(test)]
