@@ -19,8 +19,8 @@
 //   long sequences of one batch both spread over the GPU. The GQA query heads of a kv head share
 //   every K/V load. F32 math throughout (F16 K/V converted on load), online softmax per split,
 //   then a combine kernel merges the splits' (max, sum, output) in F32. F16 caches on
-//   compute capability 12.x and 8.9 take paged_decode_f16, the same kernel with its loads
-//   batched (#1482, decode_batched).
+//   compute capability 12.x, 8.9 and 7.0 take paged_decode_f16, the same kernel with its loads
+//   batched (#1482, decode_batched), on 7.0 with paged_combine_batched.
 // - prefill (n_tok > 1) on sm_80+: flash attention on mma.sync, one pass with an online
 //   softmax (paged_prefill_mma, described where it is defined). Given a split scratch
 //   (max_split > 1, --paged-verify-split: small groups such as speculative verify steps), the
@@ -344,13 +344,13 @@ bool device_is_sm70() {
 }
 
 // Whether one-token launches over F16 caches of head size d take paged_decode_f16: where it was
-// measured faster, 12.x (a GB10) and 8.9 (an L40S, heads of 128 and 256 only).
+// measured faster, 12.x (a GB10), 7.0 (a V100) and 8.9 (an L40S, heads of 128 and 256 only).
 bool decode_batched(int d) {
     if (t_decode_f16 >= 0) {
         return t_decode_f16 == 1;
     }
     const int cc = legion_device::compute_capability();
-    return cc / 10 == 12 || (cc == 89 && d <= 256);
+    return cc / 10 == 12 || cc == 70 || (cc == 89 && d <= 256);
 }
 
 // The all-threads prefill choice as the calling thread reads it (see
@@ -819,7 +819,8 @@ __global__ void __launch_bounds__(128) paged_decode(const legion_paged_attn p) {
         }
         const char * vb = (const char *) p.v + cell0 * p.v_cell;
         const int ve0 = head_at<D, C>(p, kvh) + threadIdx.x * VE;
-        // Unrolled so that several rows' loads are in flight at once; the sums keep their order.
+        // load_row branches on the cache type for every row, so nvcc keeps the loads of the
+        // unrolled rows apart: one row in flight at a time (paged_decode_f16 batches them).
 #pragma unroll 8
         for (int j = skip; j < npos; j++) {
             float vf[VE];
@@ -1084,6 +1085,54 @@ __global__ void __launch_bounds__(D) paged_combine(const legion_paged_attn p) {
         const float w = expf(part[s * (D + 2)] - m);
         l += w * part[s * (D + 2) + 1];
         o += w * part[s * (D + 2) + 2 + threadIdx.x];
+    }
+    p.dst[((int64_t) seq * p.n_head + h) * D + threadIdx.x] = o / l;
+}
+
+// paged_combine with the loads of 16 splits in flight at once, for launches with many splits. The
+// same sums in the same order.
+template <int D>
+__global__ void __launch_bounds__(D) paged_combine_batched(const legion_paged_attn p) {
+    constexpr int U = 16;  // splits in flight
+    const int h = blockIdx.x, seq = blockIdx.y;
+    const int len  = p.n_past[seq] + 1;
+    int bf, be;
+    decode_blocks(len, p.window, &bf, &be);
+    const int ns   = n_splits(p.max_split, be - bf);
+    if (ns == 1) {
+        return;  // written by the decode kernel
+    }
+    const float * part = p.scratch + ((int64_t) seq * p.n_head + h) * p.max_split * (D + 2);
+    float m = -INFINITY;
+    for (int s0 = 0; s0 < ns; s0 += U) {
+        float a[U];
+#pragma unroll
+        for (int u = 0; u < U; u++) {
+            a[u] = part[(int64_t) min(s0 + u, ns - 1) * (D + 2)];
+        }
+#pragma unroll
+        for (int u = 0; u < U; u++) {
+            m = fmaxf(m, a[u]);
+        }
+    }
+    float l = 0.0f, o = 0.0f;
+    for (int s0 = 0; s0 < ns; s0 += U) {
+        float2 a[U];
+        float x[U];
+#pragma unroll
+        for (int u = 0; u < U; u++) {
+            const float * q = part + (int64_t) min(s0 + u, ns - 1) * (D + 2);
+            a[u] = *(const float2 *) q;
+            x[u] = q[2 + threadIdx.x];
+        }
+#pragma unroll
+        for (int u = 0; u < U; u++) {
+            if (s0 + u < ns) {
+                const float w = expf(a[u].x - m);
+                l += w * a[u].y;
+                o += w * x[u];
+            }
+        }
     }
     p.dst[((int64_t) seq * p.n_head + h) * D + threadIdx.x] = o / l;
 }
@@ -1597,7 +1646,12 @@ int launch(const legion_paged_attn & p, cudaStream_t st) {
             launch_decode<D, G, C, 1>(p, st);
         }
         if (p.max_split > 1) {
-            paged_combine<D><<<dim3(p.n_head, p.n_seqs), D, 0, st>>>(p);
+            // Measured on a V100 only.
+            if (device_is_sm70() && p.k_type == LEGION_KV_F16 && p.v_type == LEGION_KV_F16 && decode_batched(D)) {
+                paged_combine_batched<D><<<dim3(p.n_head, p.n_seqs), D, 0, st>>>(p);
+            } else {
+                paged_combine<D><<<dim3(p.n_head, p.n_seqs), D, 0, st>>>(p);
+            }
         }
     } else if (const int rc = use_m884() && !p.span
                                   ? (p.k_type == LEGION_KV_F16 && p.v_type == LEGION_KV_F16 ? v70::launch<D, G, C>(p, st)
