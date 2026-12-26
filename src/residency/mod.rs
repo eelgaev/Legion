@@ -409,9 +409,10 @@ pub struct ResidencyConfig {
     /// only the uncached experts their tokens route to. The engine sets it (one GPU with every
     /// routed expert in host memory); 0: every staged step copies every uncached expert.
     pub route_gate: usize,
-    /// Layers from this one read their experts in place during a long prompt and lend all
-    /// their slots (an MTP head's; see [`experts::ExpertResidency::stage_below`]); `None`:
-    /// every layer stages.
+    /// Layers from this one read their experts in place during a long prompt (an MTP head's;
+    /// see [`experts::ExpertResidency::stage_below`]) and lend all their slots, or with the
+    /// automatic keep ([`Self::lend_need`]) none where there is room
+    /// ([`policy::auto_keep_holding`]); `None`: every layer stages.
     pub stage_below: Option<usize>,
     /// NVFP4 checkpoints (expert stacks with per-expert `.scale` companions) enter the cache
     /// with a scale pool the remapped ids read (`--nvfp4-cache`); without it such stacks stay
