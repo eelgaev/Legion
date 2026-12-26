@@ -470,7 +470,10 @@ impl Vision {
                         was_alone = alone();
                         tower.encode(&p.pixels, was_alone)
                     })
-                    .map_err(|e| EngineError::Internal(format!("vision encoder: {e}")))?;
+                    .map_err(|e| {
+                        tracing::error!(tokens = p.nx * p.ny, error = %e, "vision: image not encoded");
+                        EngineError::Internal(format!("vision encoder: {e}"))
+                    })?;
                     assert_eq!((e.nx, e.ny), (p.nx, p.ny), "the tower's grid");
                     let ms = t.elapsed().as_millis() as u64;
                     if reencode {
