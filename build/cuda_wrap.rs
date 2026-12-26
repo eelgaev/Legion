@@ -10,8 +10,19 @@ pub const DEQUANT_SYMBOLS: [&str; 3] = [
     "_Z21ggml_get_to_fp32_cuda9ggml_type",
 ];
 
+/// The CUDA runtime's graph calls ggml-cuda makes: `--wrap` sends them through
+/// `src/ggml/graph_oom/cuda.rs`, where a graph that cannot be instantiated for lack of VRAM
+/// runs without a CUDA graph rather than aborting.
+pub const GRAPH_SYMBOLS: [&str; 4] = [
+    "cudaGraphInstantiate",
+    "cudaGraphLaunch",
+    "cudaGraphExecUpdate",
+    "cudaGraphExecDestroy",
+];
+
 pub fn link_args() -> impl Iterator<Item = String> {
     DEQUANT_SYMBOLS
         .into_iter()
+        .chain(GRAPH_SYMBOLS)
         .map(|symbol| format!("-Wl,--wrap={symbol}"))
 }
