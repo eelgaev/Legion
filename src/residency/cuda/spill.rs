@@ -13,9 +13,23 @@ use crate::ggml::Device;
 use crate::residency::ring_plan;
 use crate::residency::step_copy::{Mapped, forced_host};
 
+mod twice;
+pub use twice::ring_twice_devices;
+
 /// VRAM a spill buffer leaves free: what the backend allocates while graphs compute (cuBLAS
 /// workspaces, ggml-cuda's pool), as the lent expert cache's steps keep free (`LENT_SCRATCH`).
 pub(super) const SPILL_KEEPS_FREE: usize = 512 << 20;
+
+/// What a [`SpillType`]'s buffers are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// VRAM as far as it is free, then host memory ([`spill_type_keeping`]).
+    Spill,
+    /// A lent step's ([`lent_type`]): the lent slots' VRAM, then new VRAM.
+    Lent,
+    /// A decode state in VRAM, its rings mapped twice ([`ring_twice_devices`]).
+    Twice,
+}
 
 struct SpillType {
     device: usize,
@@ -23,8 +37,7 @@ struct SpillType {
     gran: usize,
     /// VRAM its buffers leave free.
     keep: usize,
-    /// A lent step's buffers instead ([`lent_type`]): the lent slots' VRAM, then new VRAM.
-    lent: bool,
+    kind: Kind,
     /// GPUs a tensor-parallel decode state is split over ([`spill_devices`]; 1 otherwise): a
     /// [`ring_plan`]'s caches split by heads over them ([`ring_plan::on_device`]).
     share: usize,
@@ -50,7 +63,8 @@ struct SpillBuffer {
     lent: Vec<(CUmemGenericAllocationHandle, usize)>,
     lent_mapped: usize,
     /// A decode state mapped by its [`ring_plan`]: `(allocation, offset, bytes)`, VRAM and
-    /// host runs in turn (`vram` and `host` stay unset).
+    /// host runs in turn (`vram` and `host` stay unset); or by [`twice`], a ring's second lap
+    /// without a handle (0: the first lap's).
     parts: Vec<(CUmemGenericAllocationHandle, usize, usize)>,
 }
 
@@ -68,7 +82,9 @@ impl SpillBuffer {
             }
             for &(h, off, n) in &self.parts {
                 cuMemUnmap(self.va + off as u64, n);
-                cuMemRelease(h);
+                if h != 0 {
+                    cuMemRelease(h);
+                }
             }
             if self.mapped.0 {
                 cuMemUnmap(self.va, self.vram_bytes);
@@ -278,8 +294,10 @@ fn lent_map(t: &SpillType, size: usize) -> Result<Box<SpillBuffer>, String> {
 }
 
 fn spill_map(t: &SpillType, size: usize) -> Result<Box<SpillBuffer>, String> {
-    if t.lent {
-        return lent_map(t, size);
+    match t.kind {
+        Kind::Spill => {}
+        Kind::Lent => return lent_map(t, size),
+        Kind::Twice => return twice::map(t, size),
     }
     let free = free_vram(t.device)?;
     let total = round_up(size.max(1), t.gran);
@@ -662,7 +680,12 @@ pub fn spill_devices(devices: &[usize], keep: usize) -> Result<Vec<Device>, Stri
     devices
         .iter()
         .map(|&device| {
-            let t = registered_as(device, keep.max(SPILL_KEEPS_FREE), false, devices.len());
+            let t = registered_as(
+                device,
+                keep.max(SPILL_KEEPS_FREE),
+                Kind::Spill,
+                devices.len(),
+            );
             let t = t.ok_or_else(|| {
                 format!("CUDA{device}'s driver cannot map host NUMA memory (cuMemCreate)")
             })?;
@@ -684,7 +707,7 @@ unsafe extern "C" fn spill_dev_buffer_type(
 
 /// The registered spill type of `device` keeping `keep` free, made on first use.
 fn registered(device: usize, keep: usize) -> Option<&'static mut SpillType> {
-    registered_as(device, keep, false, 1)
+    registered_as(device, keep, Kind::Spill, 1)
 }
 
 /// A buffer type for `device`'s step compute buffers while the expert cache is lent (#37):
@@ -696,14 +719,15 @@ pub fn lent_type(device: usize) -> Option<BufferType> {
     if !super::lent_pool::is_open(device) {
         return None;
     }
-    registered_as(device, SPILL_KEEPS_FREE, true, 1).map(|t| BufferType(NonNull::from(&mut t.buft)))
+    registered_as(device, SPILL_KEEPS_FREE, Kind::Lent, 1)
+        .map(|t| BufferType(NonNull::from(&mut t.buft)))
 }
 
 /// Whether `buft` is a [`lent_type`].
 pub fn is_lent_type(buft: BufferType) -> bool {
     let list = SPILLS.0.lock().unwrap();
     list.iter()
-        .any(|t| t.lent && std::ptr::eq(&t.buft, buft.0.as_ptr()))
+        .any(|t| t.kind == Kind::Lent && std::ptr::eq(&t.buft, buft.0.as_ptr()))
 }
 
 /// Whether `buft` is a [`spill_type`] (any `keep`), not a [`lent_type`]: buffers that may hold
@@ -711,21 +735,21 @@ pub fn is_lent_type(buft: BufferType) -> bool {
 pub fn is_spill_type(buft: BufferType) -> bool {
     let list = SPILLS.0.lock().unwrap();
     list.iter()
-        .any(|t| !t.lent && std::ptr::eq(&t.buft, buft.0.as_ptr()))
+        .any(|t| t.kind == Kind::Spill && std::ptr::eq(&t.buft, buft.0.as_ptr()))
 }
 
-/// [`registered`], or the lent step buffers' type of the device (`lent`); `share`: see
+/// [`registered`], or the device's type of another `kind`; `share`: see
 /// [`SpillType::share`].
 fn registered_as(
     device: usize,
     keep: usize,
-    lent: bool,
+    kind: Kind,
     share: usize,
 ) -> Option<&'static mut SpillType> {
     let mut list = SPILLS.0.lock().unwrap();
     if let Some(t) = list
         .iter_mut()
-        .find(|t| t.device == device && t.keep == keep && t.lent == lent && t.share == share)
+        .find(|t| t.device == device && t.keep == keep && t.kind == kind && t.share == share)
     {
         // SAFETY: registered for the process, never freed; ggml reaches it through raw
         // pointers as before.
@@ -749,12 +773,14 @@ fn registered_as(
         node,
         gran: dg.max(hg),
         keep,
-        lent,
+        kind,
         share,
         // A lent step's graphs are CUDA graphs as in ggml-cuda's own buffers
         // (`post_alloc`'s passes go by the name).
-        name: CString::new(if lent {
+        name: CString::new(if kind == Kind::Lent {
             format!("CUDA{device}")
+        } else if kind == Kind::Twice {
+            format!("CUDA{device}_RingTwice")
         } else if keep == SPILL_KEEPS_FREE {
             format!("CUDA{device}_Spill")
         } else {

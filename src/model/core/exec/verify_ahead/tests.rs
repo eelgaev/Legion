@@ -31,6 +31,7 @@ fn shape(n_pool: usize, n_new: usize) -> GroupShape {
         n_kv: 0,
         table: 2048,
         ring: 0,
+        ring_laps: 0,
         logits: vec![9; 16],
         last_only: false,
         verify: true,

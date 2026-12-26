@@ -165,6 +165,7 @@ pub use state::{
     set_gdn_state_bf16, ssm_state_type,
 };
 
+use crate::ggml::meta_ext::span;
 use crate::ggml::{
     Backend, BufferType, ComputeAllocator, Context, GgmlError, Graph, Tensor, types,
 };
@@ -749,6 +750,8 @@ pub struct GroupShape {
     pub(crate) table: usize,
     /// Paged attention over a pool with rings: blocks per ring ([`KvRing`]), 0 without.
     pub(crate) ring: usize,
+    /// With `ring`: laps of cells per ring ([`KvRing::laps`]); 0 without rings.
+    pub(crate) ring_laps: usize,
     /// Logits rows per sequence.
     logits: Vec<usize>,
     /// No sequence reads an output row other than its last token's (logits none, the last
@@ -805,6 +808,25 @@ pub struct GroupShape {
 }
 
 impl GroupShape {
+    /// Whether the sliding-window layers read their sequence's span of its ring where it lies
+    /// ([`KvRing::twice`]), not a gathered copy: gather attention of one sequence. Several
+    /// sequences gather. Their windows start at different cells, so each would need a call of
+    /// its own, and ggml's flash attention picks by the size of the call how many partial sums
+    /// it adds a row up from: other rounding than one call for all, and no faster with MTP.
+    pub(crate) fn ring_spans(&self) -> bool {
+        self.ring_laps > 1 && self.table == 0 && self.n_seqs == 1
+    }
+
+    /// Entry `i`'s block of ring `r` of the group's pool ([`KvRing::block`]).
+    fn ring_block(&self, r: usize, i: usize) -> usize {
+        state::ring_block(self.ring, self.ring_laps, r, i)
+    }
+
+    /// The cell of position `p` in ring `r` of the group's pool ([`KvRing::cell`]).
+    fn ring_cell(&self, r: usize, p: usize) -> usize {
+        state::ring_cell(self.ring, self.ring_laps, r, p)
+    }
+
     /// `table`: the block-table width for paged attention, `None` for gather attention.
     /// `arch`: the architecture whose sparse-attention pools the group needs, if any.
     fn of(g: &Group<'_>, table: Option<usize>, arch: Option<&dyn Arch>) -> Self {
@@ -838,6 +860,7 @@ impl GroupShape {
             },
             table: table.unwrap_or(0),
             ring: 0,
+            ring_laps: 0,
             logits: g.seqs.iter().map(|s| s.logits.rows(n_tok)).collect(),
             last_only: g.seqs.iter().all(|s| s.logits.last_only()),
             verify: g.verify,
@@ -953,6 +976,7 @@ pub(crate) fn with_kv(
     if let Some(r) = kv.ring() {
         for g in shape.iter_mut() {
             g.ring = r.blocks;
+            g.ring_laps = r.laps();
         }
     }
     let per = kv.slot_blocks() as u32;
@@ -987,10 +1011,15 @@ pub(crate) enum AttnInputs<'a> {
     /// any other one is masked by the window. With `blocks` per cell, only the last `n_swa`
     /// positions of each sequence's span ([`swa_span`]: the window before its tokens), one
     /// entry per cell: a sliding layer gathers its window, not the whole context.
+    ///
+    /// With rings mapped twice ([`GroupShape::ring_spans`]) those layers gather nothing:
+    /// `start` holds the span's first cell instead of `ring`, on the host
+    /// ([`crate::ggml::meta_ext::span`]), and `swa` is the same mask.
     Gather {
         mask: Tensor<'a>,
         blocks: Tensor<'a>,
         ring: Option<Tensor<'a>>,
+        start: Option<Tensor<'a>>,
         swa: Option<Tensor<'a>>,
     },
     /// Block tables `[table, n_seqs]`, each sequence's first position `[n_seqs]`, the decode
@@ -1007,14 +1036,39 @@ pub(crate) enum AttnInputs<'a> {
 }
 
 impl<'a> AttnInputs<'a> {
+    /// [`Self::list`] without the ring span's `start`, whose value stays on the host: what a
+    /// graph gives memory.
+    fn filled(self) -> Vec<Tensor<'a>> {
+        match self {
+            AttnInputs::Gather {
+                mask,
+                blocks,
+                ring,
+                start: Some(_),
+                swa,
+            } => AttnInputs::Gather {
+                mask,
+                blocks,
+                ring,
+                start: None,
+                swa,
+            }
+            .list(),
+            a => a.list(),
+        }
+    }
+
     pub(crate) fn list(self) -> Vec<Tensor<'a>> {
         match self {
             AttnInputs::Gather {
                 mask,
                 blocks,
                 ring,
+                start,
                 swa,
-            } => [mask, blocks].into_iter().chain(ring).chain(swa).collect(),
+            } => (([mask, blocks].into_iter()).chain(ring).chain(start))
+                .chain(swa)
+                .collect(),
             AttnInputs::Paged {
                 table,
                 n_past,
@@ -1164,7 +1218,7 @@ impl<'a> Inputs<'a> {
         let mut all = vec![self.tokens, self.pos, self.cells];
         all.extend(self.out_rows);
         all.extend(self.ring_cells);
-        all.extend(self.attn.iter().flat_map(|a| a.list()));
+        all.extend(self.attn.iter().flat_map(|a| a.filled()));
         all.extend(self.ple);
         for g in &self.group {
             all.extend(g);
@@ -1251,7 +1305,8 @@ impl<'a> Inputs<'a> {
                     AttnInputs::Gather {
                         mask: next(),
                         blocks: next(),
-                        ring: (g.ring > 0).then(&mut next),
+                        ring: (g.ring > 0 && !g.ring_spans()).then(&mut next),
+                        start: g.ring_spans().then(&mut next),
                         swa: (g.ring > 0).then(&mut next),
                     }
                 }
@@ -1465,10 +1520,6 @@ impl<'a> Inputs<'a> {
         let mut ring_cells = Vec::new();
         let mut out = Vec::new();
         for (g, sh) in groups.iter().zip(shape) {
-            let ring = KvRing {
-                blocks: sh.ring,
-                sets: 1,
-            };
             for s in &g.seqs {
                 for (i, &t) in s.tokens.iter().enumerate() {
                     let p = s.n_past + i;
@@ -1484,7 +1535,7 @@ impl<'a> Inputs<'a> {
                     let b = s.blocks[p / KV_BLOCK] as usize;
                     cells.push((b * KV_BLOCK + p % KV_BLOCK) as i32);
                     if sh.ring > 0 {
-                        ring_cells.push(ring.cell(s.ring, p) as i32);
+                        ring_cells.push(sh.ring_cell(s.ring, p) as i32);
                     }
                 }
                 let k = s.logits.rows(sh.n_tok);
@@ -1520,13 +1571,14 @@ impl<'a> Inputs<'a> {
             sink.i32(t, &out);
         }
         for ((g, sh), attn) in groups.iter().zip(shape).zip(&self.attn) {
-            let (mask, gather, ring, swa_mask) = match *attn {
+            let (mask, gather, ring, start, swa_mask) = match *attn {
                 AttnInputs::Gather {
                     mask,
                     blocks,
                     ring,
+                    start,
                     swa,
-                } => (mask, blocks, ring, swa),
+                } => (mask, blocks, ring, start, swa),
                 AttnInputs::Paged {
                     table,
                     n_past,
@@ -1534,12 +1586,8 @@ impl<'a> Inputs<'a> {
                     ..
                 } => {
                     if let Some(rt) = ring {
-                        let r = KvRing {
-                            blocks: sh.ring,
-                            sets: 1,
-                        };
                         let t: Vec<i32> = (g.seqs.iter())
-                            .flat_map(|s| (0..sh.ring).map(move |i| r.block(s.ring, i) as i32))
+                            .flat_map(|s| (0..sh.ring).map(|i| sh.ring_block(s.ring, i) as i32))
                             .collect();
                         sink.i32(rt, &t);
                     }
@@ -1631,17 +1679,13 @@ impl<'a> Inputs<'a> {
             if !slots {
                 sink.i32(gather, &blk);
             }
-            if let (Some(rt), Some(sm)) = (ring, swa_mask) {
+            if let Some(sm) = swa_mask {
                 // The sliding layers' keys through each sequence's ring: the same blocks as the
                 // gather (one entry per block), or per cell the last `n_swa` positions of the
-                // sequence's span (`swa_span`).
-                let r = KvRing {
-                    blocks: sh.ring,
-                    sets: 1,
-                };
+                // sequence's span (`swa_span`); in place, that span's first cell alone.
                 let n_swa = sm.ne()[0] as usize;
-                let per_seq = rt.ne()[0] as usize / sh.n_seqs;
-                let per_cell = per_seq == n_swa;
+                let per_seq = ring.map_or(0, |t| t.ne()[0] as usize / sh.n_seqs);
+                let per_cell = per_seq == n_swa || start.is_some();
                 let mut list = Vec::with_capacity(per_seq * sh.n_seqs);
                 let mut sm_rows = vec![f32::NEG_INFINITY; n_swa * sh.n_tok * sh.n_seqs];
                 let end = |p: usize| if self.exclusive { p.max(1) } else { p + 1 };
@@ -1652,11 +1696,14 @@ impl<'a> Inputs<'a> {
                     } else {
                         0
                     };
+                    if let Some(t) = start {
+                        span::set_start(t, sh.ring_cell(s.ring, first));
+                    }
                     for j in 0..per_seq {
                         list.push(if per_cell {
-                            r.cell(s.ring, first + j) as i32
+                            sh.ring_cell(s.ring, first + j) as i32
                         } else {
-                            r.block(s.ring, j) as i32
+                            sh.ring_block(s.ring, j) as i32
                         });
                     }
                     for q in 0..sh.n_tok {
@@ -1671,7 +1718,9 @@ impl<'a> Inputs<'a> {
                         }
                     }
                 }
-                sink.i32(rt, &list);
+                if let Some(rt) = ring {
+                    sink.i32(rt, &list);
+                }
                 sink.f32(sm, &sm_rows);
             }
         }
@@ -4284,8 +4333,13 @@ impl Model {
                                 &format!("kq_mask-{i}"),
                             ),
                             blocks: input(types::I32, &[blocks], &format!("kv_blocks-{i}")),
-                            ring: (g.ring > 0).then(|| {
+                            ring: (g.ring > 0 && !g.ring_spans()).then(|| {
                                 input(types::I32, &[ring_entries], &format!("kv_ring_blocks-{i}"))
+                            }),
+                            // A value the host keeps: no op reads the tensor's memory.
+                            start: g.ring_spans().then(|| {
+                                assert!(self.cell_gather, "ring spans without the cell gather");
+                                input(types::I32, &[1], &format!("kv_ring_start-{i}"))
                             }),
                             swa: (g.ring > 0).then(|| {
                                 input(

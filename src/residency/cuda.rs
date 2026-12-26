@@ -235,8 +235,8 @@ pub use swap_pace::{
 mod spill;
 mod step_maps;
 pub use spill::{
-    is_lent_type, is_spill_type, lent_type, share_lent_steps, spill_devices, spill_type,
-    spill_type_keeping,
+    is_lent_type, is_spill_type, lent_type, ring_twice_devices, share_lent_steps, spill_devices,
+    spill_type, spill_type_keeping,
 };
 mod lent_pool;
 pub use lent_pool::close_all as lent_pool_close;

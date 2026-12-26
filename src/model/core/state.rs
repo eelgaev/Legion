@@ -41,6 +41,13 @@ pub struct KvRing {
     pub blocks: usize,
     /// Rings (sequences at once).
     pub sets: usize,
+    /// The buffer type that maps each ring's memory twice, back to back (#1485,
+    /// `crate::residency::cuda::ring_twice_devices`): any run of at most [`Self::positions`]
+    /// positions is then one span of cells, across the ring's end too, and attention reads a
+    /// window where it lies ([`KvPool::ring_span`]) instead of a gathered copy. The ring
+    /// tensors have two laps of cells per ring; every write goes to the first. `None`: rings
+    /// mapped once.
+    pub twice: Option<BufferType>,
 }
 
 impl KvRing {
@@ -50,17 +57,47 @@ impl KvRing {
         Self {
             blocks: (window + step).div_ceil(KV_BLOCK) + 1,
             sets: sets.max(1),
+            twice: None,
         }
     }
 
-    /// Ring entry `i`'s block of ring `r`.
+    /// Rings of memory mapped twice ([`Self::twice`]) in buffer type `buft`, which maps whole
+    /// runs of `quantum` cells: the shortest such ring that holds the window and a step. (Read
+    /// by the cell, a ring needs no block more, as [`Self::for_window`]'s whole blocks do.)
+    /// `None` where that is longer than the ring mapped once: the VRAM is worth more than the
+    /// copy.
+    pub fn mapped_twice(
+        window: usize,
+        step: usize,
+        sets: usize,
+        quantum: usize,
+        buft: BufferType,
+    ) -> Option<Self> {
+        let once = Self::for_window(window, step, sets);
+        if quantum == 0 || quantum % KV_BLOCK != 0 {
+            return None;
+        }
+        let blocks = (window + step).next_multiple_of(quantum) / KV_BLOCK;
+        (blocks <= once.blocks).then_some(Self {
+            blocks,
+            sets: once.sets,
+            twice: Some(buft),
+        })
+    }
+
+    /// Times each ring's cells follow each other in the ring tensors: 2 with [`Self::twice`].
+    pub fn laps(&self) -> usize {
+        1 + usize::from(self.twice.is_some())
+    }
+
+    /// Ring entry `i`'s block of ring `r` (in its first lap).
     pub fn block(&self, r: usize, i: usize) -> usize {
-        r * self.blocks + i % self.blocks
+        ring_block(self.blocks, self.laps(), r, i)
     }
 
     /// The cell of position `p` in ring `r`.
     pub fn cell(&self, r: usize, p: usize) -> usize {
-        self.block(r, p / KV_BLOCK) * KV_BLOCK + p % KV_BLOCK
+        ring_cell(self.blocks, self.laps(), r, p)
     }
 
     /// Positions per ring.
@@ -71,8 +108,22 @@ impl KvRing {
     /// Whether these rings, for a sliding window of `window` positions, hold steps of `step`
     /// tokens (as [`Self::for_window`] sizes them).
     pub fn holds(&self, window: usize, step: usize) -> bool {
-        Self::for_window(window, step, self.sets).blocks <= self.blocks
+        match self.twice {
+            Some(_) => window + step <= self.positions(),
+            None => Self::for_window(window, step, self.sets).blocks <= self.blocks,
+        }
     }
+}
+
+/// Entry `i`'s block of ring `r`, of rings of `blocks` blocks with `laps` laps of cells each
+/// ([`KvRing::laps`]).
+pub(crate) fn ring_block(blocks: usize, laps: usize, r: usize, i: usize) -> usize {
+    r * laps * blocks + i % blocks
+}
+
+/// The cell of position `p` in ring `r` ([`ring_block`]).
+pub(crate) fn ring_cell(blocks: usize, laps: usize, r: usize, p: usize) -> usize {
+    ring_block(blocks, laps, r, p / KV_BLOCK) * KV_BLOCK + p % KV_BLOCK
 }
 
 /// K and V of every attention layer, `n_blocks × KV_BLOCK` cells.
@@ -398,6 +449,15 @@ impl KvPool {
         let idx_dim = hp.arch.index_dim();
         let pkey = Self::pkey_pool(hp);
         let top = layers.iter().copied().max().unwrap_or(0).max(hp.n_layer) + 1;
+        // Rings mapped twice: their own buffer type, which takes the ring tensors first (each
+        // is whole mapping granules, so all of them stay aligned).
+        let twice = ring.and_then(|r| r.twice);
+        let buft = twice.unwrap_or(buft);
+        let mut layers = layers.to_vec();
+        if twice.is_some() {
+            layers.sort_by_key(|&il| !hp.sliding_layer(il));
+        }
+        let layers = &layers[..];
         let mut dims = vec![None; top];
         let mut ring_layers = vec![false; top];
         let mut compact = vec![0; top];
@@ -412,7 +472,7 @@ impl KvPool {
             let cells = match ring {
                 Some(r) if hp.sliding_layer(il) => {
                     ring_layers[il] = true;
-                    (r.sets * r.positions()) as i64
+                    (r.sets * r.laps() * r.positions()) as i64
                 }
                 _ => cells,
             };
@@ -839,7 +899,8 @@ impl KvPool {
         for t in self.ring_tensors() {
             let c = copies.tensor(&t.name()).expect("a copy per ring tensor");
             let row = t.nb()[1];
-            let (at, to, len) = (r * positions * row, slot * positions * row, cells * row);
+            let at = r * ring.laps() * positions * row;
+            let (to, len) = (slot * positions * row, cells * row);
             if save {
                 t.copy_bytes_to(at, c, to, len);
             } else {
@@ -1705,6 +1766,32 @@ impl KvPool {
             ctx.reshape_4d(rows, [d, row / d, n_kv, n_seqs])
         };
         (get("k", self.types.k), get("v", self.types.v))
+    }
+
+    /// The `n_kv` cells of the ring cache layer `il` reads from a step's own start on (see
+    /// [`crate::ggml::meta_ext::span`]), K and V both `[head_dim, n_head_kv, n_kv]`
+    /// F16 with a cell's stride, read where they lie: rings mapped twice only
+    /// ([`KvRing::twice`]). The views start at the pool's first cell; the attention over them
+    /// is moved to the sequence's span as the step runs ([`crate::ggml::meta_ext::span::mark`]).
+    pub fn ring_span<'a>(
+        &'a self,
+        ctx: &'a Context,
+        il: usize,
+        n_kv: i64,
+    ) -> (Tensor<'a>, Tensor<'a>) {
+        let (d, row) = self.dims(il);
+        let h = row / d;
+        let ring = self.ring.expect("a ring layer's pool has rings");
+        assert!(
+            ring.twice.is_some() && self.types.is_f16() && n_kv as usize <= ring.positions(),
+            "layer {il}: no span of {n_kv} keys in {ring:?}"
+        );
+        let view = |kind| {
+            let t = self.tensor(kind, self.source(il));
+            let cell = t.nb()[1];
+            ctx.view_3d(t, [d, h, n_kv], [cell / h as usize, cell], 0)
+        };
+        (view("k"), view("v"))
     }
 
     /// [`Self::read`] for a compact layer: the granules gathered once, then K and V

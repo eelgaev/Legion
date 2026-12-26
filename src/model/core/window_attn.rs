@@ -5,6 +5,7 @@
 
 use super::{AttnInputs, Model, ModelError, Pass, concat_cols, gather_mask, paged};
 use crate::ggml::Tensor;
+use crate::ggml::meta_ext::span;
 
 impl Model {
     /// Causal attention of every group's queries `q` (`[d, n_head, n]`) over the cache layer
@@ -33,6 +34,27 @@ impl Model {
                 off as usize * qnb[2],
             );
             let q = ctx.reshape_4d(q, [d, n_head, nt, ns]);
+            // The sequence's span of a ring mapped twice, read where it lies (#1485): the keys the
+            // gather below would copy, in its order (split by heads as there).
+            if let AttnInputs::Gather {
+                start: Some(start),
+                swa: Some(mask),
+                ..
+            } = pass.attn[gi]
+                && pass.kv.is_ring(il)
+            {
+                let (k, v) = pass.kv.ring_span(ctx, il, mask.ne()[0]);
+                let o = ctx.flash_attn_ext(
+                    ctx.permute(q, [0, 2, 1, 3]),
+                    ctx.permute(k, [0, 2, 1, 3]),
+                    ctx.permute(v, [0, 2, 1, 3]),
+                    ctx.cast(mask, crate::ggml::types::F16),
+                    scale,
+                );
+                span::mark(o, start);
+                outs.push(ctx.reshape_2d(o, d * n_head, nt));
+                continue;
+            }
             // The mask, the keys' entries, and the keys per sequence.
             let (mask, blocks, n_kv) = match pass.attn[gi] {
                 // A ring layer gathers its positions through the rings, with its own mask:
@@ -42,6 +64,7 @@ impl Model {
                     blocks,
                     ring,
                     swa: swa_mask,
+                    ..
                 } => match (ring, swa_mask) {
                     (Some(r), Some(m)) if pass.kv.is_ring(il) => (m, r, m.ne()[0]),
                     _ => (gather_mask(ctx, mask, ns, swa), blocks, sh.n_kv as i64),

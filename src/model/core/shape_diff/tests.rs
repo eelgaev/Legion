@@ -8,6 +8,7 @@ fn group(n_tok: usize, n_pool: usize, n_new: usize) -> GroupShape {
         n_kv: 0,
         table: 1280,
         ring: 0,
+        ring_laps: 0,
         logits: vec![n_tok; 16],
         last_only: false,
         verify: n_tok > 1,

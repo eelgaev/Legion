@@ -49,6 +49,7 @@ fn a_pass_counts_the_rows_its_experts_run_on() {
         n_kv: 0,
         table: 4,
         ring: 0,
+        ring_laps: 0,
         logits: logits.to_vec(),
         last_only: false,
         verify: false,

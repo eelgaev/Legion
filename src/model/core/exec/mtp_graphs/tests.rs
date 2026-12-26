@@ -10,6 +10,7 @@ fn shape(n_tok: usize) -> Vec<GroupShape> {
         n_kv: 0,
         table: 4,
         ring: 0,
+        ring_laps: 0,
         logits: vec![1],
         last_only: true,
         verify: false,

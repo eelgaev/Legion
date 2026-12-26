@@ -12,6 +12,9 @@
 //!
 //! An external op right after an all-reduce (the first node of a piece) adds one plain kernel
 //! launch per GPU and no graph launch; elsewhere it splits ggml-cuda's capture in two.
+//!
+//! ggml's own flash attention over a span of keys that moves every step runs through here too,
+//! each run of such nodes as a segment that is never captured ([`span`]).
 
 #[cfg(feature = "cuda")]
 use std::sync::OnceLock;
@@ -19,6 +22,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(feature = "cuda")]
 use super::ffi;
+
+pub(crate) mod span;
 
 /// Whether meta backends made from now on take external ops ([`set_enabled`]).
 static ON: AtomicBool = AtomicBool::new(false);
@@ -98,14 +103,25 @@ unsafe extern "C" fn compute(
             // `group::run_at` reads the current device's compute capability.
             cuda::legion_cuda_set_device(backend);
         }
-        // Node `i` starts an external op (`Some(0)`) or a run of `len` matvecs of one input
-        // that one launch computes (`Some(len)`, #1359).
-        let unit = |i: i32| -> Option<i32> {
+        let spanned = |i: i32| span::start_of(ffi::ggml_graph_node(g, i)).is_some();
+        let unit = |i: i32| -> Option<Unit> {
             if op_of(ffi::ggml_graph_node(g, i)).is_some() {
-                return Some(0);
+                return Some(Unit::External);
+            }
+            if spanned(i) {
+                // The step's other groups' too, with only views in between.
+                let mut end = i + 1;
+                for j in i + 1..n {
+                    if spanned(j) {
+                        end = j + 1;
+                    } else if !no_op(ffi::ggml_graph_node(g, j)) {
+                        break;
+                    }
+                }
+                return Some(Unit::Spans(end - i));
             }
             let len = if grouping { group::run_at(g, i, n) } else { 0 };
-            (len > 0).then_some(len)
+            (len > 0).then_some(Unit::Matvecs(len))
         };
         let first = (0..n).find(|&i| unit(i).is_some());
         let Some(first) = first else {
@@ -126,7 +142,7 @@ unsafe extern "C" fn compute(
         let mut start = 0;
         let mut i = first;
         while i < n {
-            let Some(len) = unit(i) else {
+            let Some(unit) = unit(i) else {
                 i += 1;
                 continue;
             };
@@ -134,7 +150,26 @@ unsafe extern "C" fn compute(
             if s != ffi::ggml_status_GGML_STATUS_SUCCESS {
                 return s;
             }
-            if len > 0 {
+            if let Unit::Spans(len) = unit {
+                for j in i..i + len {
+                    let node = ffi::ggml_graph_node(g, j);
+                    if let Some(start) = span::start_of(node) {
+                        span::place(node, start);
+                    }
+                }
+                // Without the graph's id ggml-cuda compares the nodes, finds them changed
+                // (`span::place`) and launches them as they are now.
+                let mut v = super::graph_uid::View::of(g, i, i + len);
+                super::graph_uid::set_uid(v.raw(), 0);
+                let s = orig(backend, v.raw());
+                if s != ffi::ggml_status_GGML_STATUS_SUCCESS {
+                    return s;
+                }
+                start = i + len;
+                i += len;
+                continue;
+            }
+            if let Unit::Matvecs(len) = unit {
                 match group::run(g, i, len, stream) {
                     Ok(true) => {
                         start = i + len;
@@ -170,6 +205,16 @@ unsafe extern "C" fn compute(
         }
         segment(start, n)
     }
+}
+
+/// What node `i` of a piece starts that does not run with the nodes around it.
+#[cfg(feature = "cuda")]
+enum Unit {
+    External,
+    /// So many matvecs of one input that one launch computes (#1359).
+    Matvecs(i32),
+    /// So many nodes from the first to the last flash attention over moving spans ([`span`]).
+    Spans(i32),
 }
 
 /// Whether ggml-cuda computes nothing for `node` (as its graph compute skips it): no compute

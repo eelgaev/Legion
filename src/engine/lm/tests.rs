@@ -609,6 +609,33 @@ fn rings_hold_the_largest_image() {
     assert!(!positions(512, 0).holds(1024, 1120));
 }
 
+/// #1485: rings mapped twice. Gemma 4 31B over two GPUs keeps 4 KiB of K (and of V) per cell on
+/// each, so a 2 MiB mapping granule is 512 cells: text rings get 64 positions shorter than those
+/// mapped once; an image tower's would get 320 longer, so they stay mapped once. The second lap is not written: positions a ring
+/// length apart share a cell, and the next ring starts two laps on.
+#[test]
+fn rings_mapped_twice_are_whole_granules() {
+    let gran = 2 << 20;
+    let quantum = ring_quantum(gran, [4096, 4096].into_iter()).unwrap();
+    assert_eq!(quantum, 512);
+    assert_eq!(ring_quantum(gran, [4096, 2048].into_iter()), Some(1024));
+    assert_eq!(ring_quantum(gran, [8 << 20].into_iter()), Some(KV_BLOCK));
+    assert_eq!(ring_quantum(gran, std::iter::empty()), None);
+    let buft = crate::ggml::Backend::cpu().unwrap().buffer_type();
+    let twice = |step| KvRing::mapped_twice(1024, step, 4, quantum, buft);
+    let text = twice(512).unwrap();
+    assert_eq!((text.positions(), text.laps()), (1536, 2));
+    assert!(text.holds(1024, 512) && !text.holds(1024, 513));
+    assert_eq!(twice(1120), None);
+    assert_eq!(KvRing::mapped_twice(8, 8, 4, quantum, buft), None);
+    for p in [0, 63, 1535] {
+        assert_eq!(text.cell(0, p), p);
+        assert_eq!(text.cell(0, p + 1536), p);
+        assert_eq!(text.cell(1, p + 1536), 2 * 1536 + p);
+    }
+    assert_eq!(text.block(3, 25), 3 * 2 * 24 + 1);
+}
+
 /// `--tp` plans dense Gemma 4 here, and sizes the cache itself: other architectures, Gemma 4
 /// with experts, drafter models and `--kv-cache-tokens` are load errors (before any GPU is
 /// looked for).

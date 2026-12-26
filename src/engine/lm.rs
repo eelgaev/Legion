@@ -419,6 +419,64 @@ fn state_spill(
     Ok(None)
 }
 
+/// The buffer type that maps the sliding-window rings of a tensor-parallel decode state twice
+/// ([`KvRing::twice`]), and the cells a ring must be a multiple of for it: on GPUs of one
+/// machine whose backends run Legion's meta ops (they move each attention to its span,
+/// [`crate::ggml::meta_ext`]). `None` elsewhere: attention gathers the windows.
+#[cfg(feature = "cuda")]
+fn ring_twice(
+    layout: &layout::Layout,
+    hp: &crate::model::core::Hparams,
+) -> Option<(crate::ggml::BufferType, usize)> {
+    if layout.tp_devices.is_empty() || !crate::ggml::meta_ext::enabled() {
+        return None;
+    }
+    let gpus: Option<Vec<usize>> = (layout.tp_devices.iter().map(|&d| cuda_index(d))).collect();
+    let gpus = gpus?;
+    let (wrapped, gran) = match crate::residency::cuda::ring_twice_devices(&gpus) {
+        Ok(w) => w,
+        Err(e) => {
+            tracing::info!("sliding windows are copied out of their rings: {e}");
+            return None;
+        }
+    };
+    let rows = (0..hp.n_layer)
+        .filter(|&il| hp.sliding_layer(il))
+        .map(|il| {
+            let (d, heads) = hp.kv_dims(il);
+            // As the tensor-parallel split keeps them: a GPU's heads, or all of them.
+            let n = gpus.len() as i64;
+            let share = if heads % n == 0 { heads / n } else { heads };
+            (2 * d * share) as usize
+        });
+    let cells = ring_quantum(gran, rows)?;
+    let device = crate::ggml::meta::meta_device(
+        &wrapped,
+        crate::model::core::tp::megatron_rule(hp, gpus.len()),
+    )?;
+    Some((device.buffer_type(), cells))
+}
+
+#[cfg(not(feature = "cuda"))]
+fn ring_twice(
+    _: &layout::Layout,
+    _: &crate::model::core::Hparams,
+) -> Option<(crate::ggml::BufferType, usize)> {
+    None
+}
+
+/// The fewest cells that are whole mapping granules of `gran` bytes and whole KV blocks for
+/// every cache whose cells take `rows` bytes. `None` without such caches.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn ring_quantum(gran: usize, rows: impl Iterator<Item = usize>) -> Option<usize> {
+    fn gcd(a: usize, b: usize) -> usize {
+        if b == 0 { a } else { gcd(b, a % b) }
+    }
+    rows.map(|row| gran / gcd(gran, row))
+        .reduce(|a, b| a / gcd(a, b) * b)
+        .map(|q| q / gcd(q, KV_BLOCK) * KV_BLOCK)
+}
+
 /// Whether a decode state of `state.0` bytes (`state.1` of them rings) over `n_dev` GPUs with
 /// `free` bytes free between them spills ([`state_spill`]): only rings spill, so not without
 /// them; under tensor parallelism (`tp`) once it leaves less than `reserve` per GPU, else once
@@ -7096,9 +7154,19 @@ impl LmEngine {
             device.is_some_and(|d| d.kind() == crate::ggml::DeviceKind::IntegratedGpu),
         );
         let rings_on = use_rings(&hp, &cfg, paged);
+        // One attention over a window where it lies in a ring mapped twice, where that works,
+        // instead of a copy of it (#1485). (Paged attention copies nothing.)
+        let gathered = !hp.arch.always_paged() && types.is_f16();
+        let ring_twice = (rings_on && gathered && cfg.tp_pair.is_none())
+            .then(|| ring_twice(&layout, &hp))
+            .flatten();
         let ring_for = |step: usize| {
-            rings_on
-                .then(|| KvRing::for_window(window, ring_hold(step, spec_k, image_step), max_seqs))
+            let hold = ring_hold(step, spec_k, image_step);
+            rings_on.then(|| {
+                ring_twice
+                    .and_then(|(b, q)| KvRing::mapped_twice(window, hold, max_seqs, q, b))
+                    .unwrap_or_else(|| KvRing::for_window(window, hold, max_seqs))
+            })
         };
         let mut ring = ring_for(ring_step);
         if rings_on && image_step > ring_hold(ring_step, spec_k, 0) {
@@ -7358,8 +7426,6 @@ impl LmEngine {
                 ring = Some(shorter);
             }
         }
-        let stage_state_bytes = |layers: &std::ops::Range<usize>| state_bytes_with(layers, ring);
-        let stage_ring_bytes = |layers: &std::ops::Range<usize>| ring_bytes_with(layers, ring);
         // Prompt steps over 4,096 tokens on a GPU sharing the host's memory (#1183): when the
         // pool (as given, else a context) does not fit beside three kept prompt graphs' buffers,
         // the stage keeps fewer, down to one; smaller steps keep three as before. With the
@@ -7590,40 +7656,54 @@ impl LmEngine {
             }
         }
         // Per stage: where its decode state goes when it does not fit beside the weights (#1131).
-        let kv_spill: Vec<Option<crate::ggml::BufferType>> = layout
-            .stages
-            .iter()
-            .enumerate()
-            .map(|(si, (d, layers))| {
-                let dev = (*d)?;
-                let reserve = kv_headroom_step(
-                    fit_headroom,
-                    dev.kind(),
-                    cfg.max_batch_tokens,
-                    cfg.uma_free,
-                    charged(prompt_graphs),
-                    chunked,
-                ) + ctx_step_reserve(dev.kind(), charged(prompt_graphs), ctx_step())
-                    + pair_head_pool
-                    + reserve_on(dev.kind(), cfg.keep_vram_free);
-                let spill = state_spill(
-                    &layout,
-                    &hp,
-                    si,
-                    dev,
-                    (stage_state_bytes(layers), stage_ring_bytes(layers)),
-                    reserve,
-                    !layout.tp_devices.is_empty() || cfg.tp_pair.is_some(),
-                );
-                match spill {
-                    Ok(s) => s,
-                    Err(e) => {
-                        tracing::warn!("the decode state cannot spill into host memory: {e}");
-                        None
+        let spill_for = |ring: Option<KvRing>| -> Vec<Option<crate::ggml::BufferType>> {
+            (layout.stages.iter().enumerate())
+                .map(|(si, (d, layers))| {
+                    let dev = (*d)?;
+                    let reserve =
+                        kv_headroom_step(
+                            fit_headroom,
+                            dev.kind(),
+                            cfg.max_batch_tokens,
+                            cfg.uma_free,
+                            charged(prompt_graphs),
+                            chunked,
+                        ) + ctx_step_reserve(dev.kind(), charged(prompt_graphs), ctx_step())
+                            + pair_head_pool
+                            + reserve_on(dev.kind(), cfg.keep_vram_free);
+                    let spill = state_spill(
+                        &layout,
+                        &hp,
+                        si,
+                        dev,
+                        (
+                            state_bytes_with(layers, ring),
+                            ring_bytes_with(layers, ring),
+                        ),
+                        reserve,
+                        !layout.tp_devices.is_empty() || cfg.tp_pair.is_some(),
+                    );
+                    match spill {
+                        Ok(s) => s,
+                        Err(e) => {
+                            tracing::warn!("the decode state cannot spill into host memory: {e}");
+                            None
+                        }
                     }
-                }
-            })
-            .collect();
+                })
+                .collect()
+        };
+        // A decode state that spills is mapped once: its buffer type places the rings' memory.
+        let kv_spill = spill_for(ring);
+        let (ring, kv_spill) = match ring {
+            Some(r) if r.twice.is_some() && kv_spill.iter().any(Option::is_some) => {
+                let hold = ring_hold(ring_step, spec_k, image_step);
+                let once = Some(KvRing::for_window(window, hold, max_seqs));
+                (once, spill_for(once))
+            }
+            _ => (ring, kv_spill),
+        };
+        let stage_state_bytes = |layers: &std::ops::Range<usize>| state_bytes_with(layers, ring);
         // Saved states bound for pinned host memory are put there after (`saved_states_to_host`)
         // and never take VRAM beside the KV pool sized without them (#1263).
         let vram_saved_slots = if saved_host { 0 } else { saved_slots };
@@ -8715,6 +8795,7 @@ impl LmEngine {
                 kv_bytes_per_token_sliding_layers = sliding,
                 ring_positions = r.positions(),
                 rings = r.sets,
+                mapped_twice = r.twice.is_some(),
                 rings_gib = (r.sets * r.positions() * sliding) as f64 / (1u64 << 30) as f64,
                 context_tokens_total = n_blocks * KV_BLOCK,
                 context_tokens_per_sequence = (n_blocks * KV_BLOCK).min(cfg.ctx_size),

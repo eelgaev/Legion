@@ -42,6 +42,11 @@ pub(crate) fn diff(a: &[GroupShape], b: &[GroupShape]) -> Vec<String> {
         f("n_kv", x.n_kv.to_string(), y.n_kv.to_string());
         f("table", x.table.to_string(), y.table.to_string());
         f("ring", x.ring.to_string(), y.ring.to_string());
+        f(
+            "ring_laps",
+            x.ring_laps.to_string(),
+            y.ring_laps.to_string(),
+        );
         // The logits rows: their totals, or each sequence's when only their split moved.
         let (p, q) = if x.out_rows() == y.out_rows() {
             (format!("{:?}", x.logits), format!("{:?}", y.logits))
