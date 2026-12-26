@@ -415,31 +415,23 @@ async fn tiny_engine_greedy_matches_alone_batched_cached_and_speculative() {
 /// The tiny model on the CUDA backend (`--features cuda`; ignored: needs a GPU): paged
 /// attention (the kernels, at this model's head sizes, sliding window, unit scale and shared
 /// caches) against the gather path on the same GPU, and both against the CPU.
+///
+/// Two paths round the router's logits up to 4e-4 apart. A position whose second and third best
+/// experts are closer than that may run another expert on each, and its logits are then off by
+/// 0.3 to 2.2 with nothing wrong. Seed 5 has one 1.3e-4 apart; these seeds' closest are 1.9e-3
+/// apart or more, so a larger difference is the attention's.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs a GPU"]
 fn cuda_tiny_matches_cpu() {
     use legion::ggml::{DeviceKind, device_by_kind};
     use legion::model::core::{Attention, Placement};
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("tiny.gguf");
-    tiny::write(&path, 5).unwrap();
-    let gguf = GgufFile::open(&path).unwrap();
     let mut cpu = cpu();
     let mut gpu = device_by_kind(DeviceKind::Gpu)
         .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
         .expect("no GPU")
         .init()
         .unwrap();
-    let on_cpu = Model::load(&gguf, |_| cpu.buffer_type()).unwrap();
-    let mut on_gpu = Model::load(&gguf, |i| {
-        if Model::placement(&i.name, false) == Placement::Host {
-            cpu.buffer_type()
-        } else {
-            gpu.buffer_type()
-        }
-    })
-    .unwrap();
     // Past the window, in two chunks then decode steps, so prefill and decode kernels both run.
     let ids: Vec<u32> = "Sliding windows, shared caches and experts, paged in place."
         .bytes()
@@ -473,13 +465,33 @@ fn cuda_tiny_matches_cpu() {
             .map(|(p, q)| (p - q).abs())
             .fold(0f32, f32::max)
     };
-    let reference = run(&on_cpu, &mut cpu);
-    on_gpu.set_attention(Attention::Paged);
-    let paged = run(&on_gpu, &mut gpu);
-    on_gpu.set_attention(Attention::Gather);
-    let gathered = run(&on_gpu, &mut gpu);
-    let (pg, pc) = (max_diff(&paged, &gathered), max_diff(&paged, &reference));
-    println!("paged vs gather (CUDA): max |diff| {pg:.2e}; paged CUDA vs CPU: {pc:.2e}");
-    assert!(pg < 0.05, "paged and gather attention differ by {pg}");
-    assert!(pc < 0.5, "CUDA and the CPU differ by {pc}");
+    for seed in [1, 6, 19] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tiny.gguf");
+        tiny::write(&path, seed).unwrap();
+        let gguf = GgufFile::open(&path).unwrap();
+        let on_cpu = Model::load(&gguf, |_| cpu.buffer_type()).unwrap();
+        let mut on_gpu = Model::load(&gguf, |i| {
+            if Model::placement(&i.name, false) == Placement::Host {
+                cpu.buffer_type()
+            } else {
+                gpu.buffer_type()
+            }
+        })
+        .unwrap();
+        let reference = run(&on_cpu, &mut cpu);
+        on_gpu.set_attention(Attention::Paged);
+        let paged = run(&on_gpu, &mut gpu);
+        on_gpu.set_attention(Attention::Gather);
+        let gathered = run(&on_gpu, &mut gpu);
+        let (pg, pc) = (max_diff(&paged, &gathered), max_diff(&paged, &reference));
+        println!(
+            "seed {seed}: paged vs gather (CUDA): max |diff| {pg:.2e}; paged CUDA vs CPU: {pc:.2e}"
+        );
+        assert!(
+            pg < 0.05,
+            "seed {seed}: paged and gather attention differ by {pg}"
+        );
+        assert!(pc < 0.5, "seed {seed}: CUDA and the CPU differ by {pc}");
+    }
 }
