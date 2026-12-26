@@ -870,14 +870,33 @@ pub fn tier_scratch_len(
     2 * n_head * n_tok * n_seqs + 2 * table_width * n_seqs + n_seqs + 1 + stage_blocks
 }
 
+/// CTAs a V100's one-token launch has scratch for at least (it holds 160 to 800 at once), and the
+/// splits per sequence it has room for at least and at most.
+const V100_SPLIT_CTAS: usize = 1024;
+const V100_SPLITS: (usize, usize) = (8, 512);
+
+/// The one-token scratch: `[d + 2, splits, n_head, n_seqs]` with [`decode_splits`] splits. On a
+/// V100 (`v100`) `n_seqs` times as many as it takes for the split counts of its own kernel, which
+/// fills the GPU (`launch_decode_filled`, #1482); a launch that keeps to `splits` leaves the rest.
+fn decode_scratch(d: i64, n_head: i64, n_head_kv: usize, n_seqs: usize, v100: bool) -> [i64; 4] {
+    let splits = decode_splits(n_seqs, n_head_kv);
+    let times = if v100 {
+        let room = V100_SPLIT_CTAS / (n_seqs * n_head_kv).max(1);
+        room.clamp(V100_SPLITS.0, V100_SPLITS.1).div_ceil(splits)
+    } else {
+        1
+    };
+    [d + 2, splits as i64, n_head, (n_seqs * times) as i64]
+}
+
 /// Shape of the scratch input for a group: `[d + 2, splits, n_head, n_seqs]` for one-token
-/// groups (per split: max, sum, unnormalized output); with [`set_verify_split`] on a device that
+/// groups (per split: max, sum, unnormalized output; a multiple of it on a V100); with [`set_verify_split`] on a device that
 /// takes it, [`split_scratch_shape`] for groups of up to [`VERIFY_SPLIT_TOKENS`] tokens; a
 /// minimal placeholder otherwise.
 pub fn scratch_shape(d: i64, n_head: i64, n_head_kv: i64, n_tok: usize, n_seqs: usize) -> [i64; 4] {
     if n_tok == 1 {
-        let splits = decode_splits(n_seqs, n_head_kv as usize) as i64;
-        [d + 2, splits, n_head, n_seqs as i64]
+        let v100 = crate::model::dense_mv::compute_capability() == Some(70);
+        decode_scratch(d, n_head, n_head_kv as usize, n_seqs, v100)
     } else if verify_split(n_tok) {
         split_scratch_shape(d, n_head, n_head_kv, n_tok, n_seqs)
     } else {
@@ -1236,6 +1255,7 @@ struct LaunchParams {
     od: *mut f32,
     /// Its padded columns ([`crate::model::q40_mm::n_padded`]).
     oq_npad: i32,
+    split_room: i32,
 }
 
 /// The kernels' code for a cache type (`LEGION_KV_*` in paged_attn.cu), if they read it.
@@ -1280,6 +1300,8 @@ unsafe extern "C" {
     fn legion_paged_attn_set_decode_f16(on: i32);
     #[cfg(test)]
     fn legion_paged_attn_decode_f16_launches() -> i64;
+    #[cfg(test)]
+    fn legion_paged_attn_fill_splits(slots: i32, units: i32, room: i32, blocks: i32) -> i32;
     fn legion_paged_attn_vsplit_launches() -> i64;
     fn legion_paged_attn_set_qm(on: i32, this_thread: i32);
     fn legion_paged_attn_qm_launches() -> i64;
@@ -1632,6 +1654,8 @@ unsafe fn cuda_paged_attn_launches(
         oq: std::ptr::null_mut(),
         od: std::ptr::null_mut(),
         oq_npad: 0,
+        split_room: (o.scratch_len / ((o.d + 2) * o.n_head * o.n_tok * o.n_seqs).max(1))
+            .max(o.max_split) as i32,
     };
     if let Some(buf) = o.quant {
         // The blocks (32 bytes a block of 32 values), then the scales (4 bytes a block).
@@ -1929,7 +1953,11 @@ pub mod d512_bench;
 #[cfg(test)]
 mod d512_tests;
 #[cfg(all(test, feature = "cuda"))]
+mod decode_bits_tests;
+#[cfg(all(test, feature = "cuda"))]
 mod decode_f16_tests;
+#[cfg(test)]
+mod decode_scratch_tests;
 #[cfg(all(test, feature = "cuda"))]
 mod ffma_tests;
 #[cfg(test)]

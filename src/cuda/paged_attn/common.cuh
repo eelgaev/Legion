@@ -20,7 +20,8 @@
 //   every K/V load. F32 math throughout (F16 K/V converted on load), online softmax per split,
 //   then a combine kernel merges the splits' (max, sum, output) in F32. F16 caches on
 //   compute capability 12.x, 8.9 and 7.0 take paged_decode_f16, the same kernel with its loads
-//   batched (#1482, decode_batched), on 7.0 with paged_combine_batched.
+//   batched (#1482, decode_batched), on 7.0 with as many splits as fill the GPU
+//   (launch_decode_filled).
 // - prefill (n_tok > 1) on sm_80+: flash attention on mma.sync, one pass with an online
 //   softmax (paged_prefill_mma, described where it is defined). Given a split scratch
 //   (max_split > 1, --paged-verify-split: small groups such as speculative verify steps), the
@@ -167,6 +168,10 @@ struct legion_paged_attn {
     int32_t * oq;
     float * od;
     int32_t oq_npad;
+    // Splits per sequence `scratch` has room for (n_tok == 1), at least max_split: the V100's
+    // one-token kernel picks its own count up to it (launch_decode_filled). Everything else uses
+    // max_split.
+    int32_t split_room;
 };
 
 enum { LEGION_KV_F16 = 0, LEGION_KV_Q8_0 = 1, LEGION_KV_Q4_0 = 2 };
@@ -206,10 +211,14 @@ int64_t legion_paged_attn_m884_launches(void);
 // Prefill launches of the FP32 FMA kernel from the calling thread so far (tests).
 int64_t legion_paged_attn_ffma_launches(void);
 
-// One-token launches over F16 caches from the calling thread: 1 paged_decode_f16, 0 paged_decode,
-// -1 the device's default; and paged_decode_f16's launches from it so far (tests).
+// One-token launches over F16 caches from the calling thread: 1 paged_decode_f16 with max_split
+// splits, 0 paged_decode, -1 the device's default (a V100: launch_decode_filled); and
+// paged_decode_f16's launches from it so far (tests).
 void legion_paged_attn_set_decode_f16(int on);
 int64_t legion_paged_attn_decode_f16_launches(void);
+
+// The V100 one-token kernel's splits per sequence (fill_splits; tests).
+int legion_paged_attn_fill_splits(int slots, int units, int room, int blocks);
 
 // Launches of the WMMA kernel's all-row split (vsplit, #1211) from the calling thread so far.
 int64_t legion_paged_attn_vsplit_launches(void);
@@ -1137,6 +1146,28 @@ __global__ void __launch_bounds__(D) paged_combine_batched(const legion_paged_at
     p.dst[((int64_t) seq * p.n_head + h) * D + threadIdx.x] = o / l;
 }
 
+// The splits per sequence that fill `slots` CTAs with `units` of them a split: whole rounds of the
+// GPU, the fewest that leave at most a tenth of it idle (else the fullest of up to 8), up to
+// `room`. A last round with a few CTAs in it costs as much as a full one. Of the counts whose
+// longest split of `blocks` key blocks is the same, the smallest: a launch waits for that one.
+int fill_splits(int slots, int units, int room, int blocks) {
+    int best = 1;
+    double most = 0.0;
+    for (int rounds = 1; rounds <= 8; rounds++) {
+        const int ns = min(rounds * slots / units, room);
+        const double use = (double) ns * units / ((double) rounds * slots);
+        if (use > most) {
+            most = use;
+            best = ns;
+        }
+        if (use >= 0.9) {
+            break;
+        }
+    }
+    const int longest = (blocks + best - 1) / best;
+    return (blocks + longest - 1) / longest;
+}
+
 using namespace nvcuda;
 
 using AccFrag = wmma::fragment<wmma::accumulator, 16, 16, 16, float>;
@@ -1635,8 +1666,50 @@ void launch_decode(const legion_paged_attn & p, cudaStream_t st) {
     }
 }
 
+// CTAs of paged_decode_f16 the current V100 holds at once.
+template <int D, int G, bool C, int HS>
+int decode_slots() {
+    static const int per_sm = [] {
+        int n = 0;
+        return cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, paged_decode_f16<D, G, C, HS>, 128, 0) == cudaSuccess ? n : 1;
+    }();
+    return max(1, per_sm * legion_device::sm_count());
+}
+
+// The most key blocks a sequence of the launch can see.
+int decode_blocks_max(const legion_paged_attn & p) {
+    return p.window > 0 ? min(p.table_width, (p.window + BLK - 2) / BLK + 1) : p.table_width;
+}
+
+// A one-token launch over F16 caches on paged_decode_f16 with fill_splits' split counts, so other
+// bits than with max_split splits where the counts differ. Nothing in it needs a V100, but only a
+// V100 has been measured (`launch` takes it there alone).
+//
+// HS CTAs per kv head, or fewer when that many CTAs for every key block do not fit on the GPU at
+// once: 4 (16+ query heads a kv head), 2, 1 (at 16+: 2).
+template <int D, int G, bool C, int HS>
+int launch_decode_filled(legion_paged_attn p, cudaStream_t st) {
+    constexpr int LEAST = G >= 16 ? 2 : 1;
+    const int units = p.n_head_kv * HS * p.n_seqs, slots = decode_slots<D, G, C, HS>();
+    if constexpr (HS > LEAST) {
+        if ((int64_t) units * decode_blocks_max(p) > slots) {
+            return launch_decode_filled<D, G, C, HS / 2>(p, st);
+        }
+    }
+    p.max_split = fill_splits(slots, units, p.split_room, decode_blocks_max(p));
+    t_decode_f16_launches++;
+    paged_decode_f16<D, G, C, HS><<<dim3(p.n_head_kv * HS, p.n_seqs, p.max_split), 128, 0, st>>>(p);
+    if (p.max_split > 1) {
+        paged_combine_batched<D><<<dim3(p.n_head, p.n_seqs), D, 0, st>>>(p);
+    }
+    return cudaGetLastError() == cudaSuccess ? 0 : 2;
+}
+
 template <int D, int G, bool C = false>
 int launch(const legion_paged_attn & p, cudaStream_t st) {
+    if (p.n_tok == 1 && device_is_sm70() && t_decode_f16 < 0 && p.k_type == LEGION_KV_F16 && p.v_type == LEGION_KV_F16) {
+        return launch_decode_filled<D, G, C, G >= 16 ? 4 : G >= 4 ? 2 : 1>(p, st);
+    }
     if (p.n_tok == 1) {
         // Few CTAs (one kv head of 16+ query heads, a few sequences): 4 CTAs per kv head.
         constexpr int HS = G >= 16 && G % 4 == 0 ? 4 : 1;
