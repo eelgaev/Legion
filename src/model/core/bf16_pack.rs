@@ -74,6 +74,13 @@ fn fixed_bytes(k: usize, rows: usize) -> usize {
 /// The packed form of a `[k, rows]` BF16 matrix (`w`: its values, row by row), or `None` when it
 /// does not fit: a row length the kernel is not built for, or too many exceptions.
 pub fn pack(k: usize, w: &[u16]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    pack_into(k, w, &mut out)?;
+    Some(out)
+}
+
+/// [`pack`] into `out`, whose old contents go and whose memory is used again.
+fn pack_into(k: usize, w: &[u16], out: &mut Vec<u8>) -> Option<()> {
     if !ROW_LENGTHS.contains(&k) || w.is_empty() || !w.len().is_multiple_of(k) {
         return None;
     }
@@ -82,7 +89,8 @@ pub fn pack(k: usize, w: &[u16]) -> Option<Vec<u8>> {
     let places: Vec<usize> = (0..k).map(|c| place(k, c)).collect();
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     let per = rows.div_ceil(threads);
-    let mut out = vec![0u8; fixed_bytes(k, rows)];
+    out.clear();
+    out.resize(fixed_bytes(k, rows), 0);
     let (heads, body) = out.split_at_mut(head);
     // Each thread's rows: the lowest exponents and exception counts, and the exceptions.
     let parts: Vec<Option<(Vec<(u8, usize)>, Vec<u16>)>> = std::thread::scope(|s| {
@@ -122,7 +130,7 @@ pub fn pack(k: usize, w: &[u16]) -> Option<Vec<u8>> {
     }
     out.extend(exc.iter().flat_map(|v| v.to_le_bytes()));
     out.resize(out.len().next_multiple_of(4), 0);
-    Some(out)
+    Some(())
 }
 
 /// Packs one row into `out` (its bytes, then its codes), its exceptions appended to `exc`: the
@@ -252,14 +260,21 @@ impl Packs {
     pub(super) fn build<'w>(ws: impl Iterator<Item = Tensor<'w>>) -> Option<Self> {
         let mut copies = HashMap::new();
         let (mut plain, mut packed) = (0, 0);
-        for w in ws.filter(|w| candidate(*w)) {
-            let values: Vec<u16> = (w.bytes().chunks_exact(2))
-                .map(|v| u16::from_le_bytes([v[0], v[1]]))
-                .collect();
-            let Some(p) = pack(w.ne()[0] as usize, &values) else {
+        let ws: Vec<_> = ws.filter(|w| candidate(*w)).collect();
+        // One set of host buffers for all the weights: Linux keeps the pages of buffers freed one
+        // by one in per-CPU lists (2 GiB here) that MemAvailable, and so the KV sizing, does not
+        // count.
+        let largest = ws.iter().map(|w| w.nbytes()).max().unwrap_or(0);
+        let (mut bytes, mut p) = (Vec::with_capacity(largest), Vec::with_capacity(largest));
+        let mut values: Vec<u16> = Vec::with_capacity(largest / 2);
+        for w in ws {
+            w.bytes_into(&mut bytes);
+            values.clear();
+            values.extend((bytes.chunks_exact(2)).map(|v| u16::from_le_bytes([v[0], v[1]])));
+            if pack_into(w.ne()[0] as usize, &values, &mut p).is_none() {
                 tracing::debug!(tensor = %w.name(), "BF16 pack: too many exceptions, not packed");
                 continue;
-            };
+            }
             // SAFETY: an allocated weight's buffer; reads its type.
             let buft = unsafe {
                 std::ptr::NonNull::new(ffi::ggml_backend_buffer_get_type((*w.raw()).buffer))
