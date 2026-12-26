@@ -977,7 +977,7 @@ fn first_refusal(shape: RefusalShape) -> bool {
 }
 
 #[cfg(feature = "cuda")]
-pub(super) use run::{compute, precapture};
+pub(super) use run::{compute, precapture, release_unheld};
 
 #[cfg(feature = "cuda")]
 mod run;

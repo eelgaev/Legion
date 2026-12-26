@@ -126,3 +126,22 @@ fn has_sees_a_set_by_its_words_and_leaves_it() {
     assert_eq!(s.take_words(10, h, &w).expect("kept").val, 5);
     assert!(!s.has(10, h, &w), "taken out");
 }
+
+/// A device's sets are taken out together, the other devices' and a set taken for a graph stay.
+#[test]
+fn a_devices_sets_are_taken_out_together() {
+    let mut s = Store::default();
+    let now = Instant::now();
+    for i in 0..3u64 {
+        s.insert(10, i, kept(&[i], i as u32, now), now, 64);
+    }
+    s.insert(11, 0, kept(&[0], 9, now), now, 64);
+    let held = s.take_words(10, 2, &[2]).expect("kept");
+    let mut out: Vec<u32> = s.take_dev(10).into_iter().map(|k| k.val).collect();
+    out.sort_unstable();
+    assert_eq!(out, [0, 1]);
+    assert_eq!((s.len(10), s.len(11)), (0, 1));
+    s.put(10, 2, held, now);
+    assert!(s.has(10, 2, &[2]), "its graph puts it back");
+    assert!(s.take_dev(12).is_empty());
+}

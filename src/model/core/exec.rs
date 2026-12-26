@@ -5243,6 +5243,8 @@ impl Executor {
         // Out of memory with other graphs kept: once more without them (#430); then, where
         // there is unified memory, once more in a buffer that spills into host memory.
         let mut retry = true;
+        // Before that, once more without the captures the dropped graphs left behind.
+        let mut captures = !lent;
         let mut spilled = forced.is_some();
         let size = graph_size(shape.len());
         let (ctx, parts) = loop {
@@ -5393,6 +5395,30 @@ impl Executor {
                                     buft, padded, roomy, passes, floor,
                                 ));
                                 continue;
+                            }
+                            // A dropped kept graph's captured CUDA graphs stay in the stage
+                            // graphs' store for its next build, in VRAM (hundreds of MiB after
+                            // some minutes of mixed load, #1467): they go before a buffer
+                            // spills, which every later step would read over the link.
+                            if captures && !spilled {
+                                captures = false;
+                                let (sets, spares) = stage.backend.release_captures();
+                                if sets + spares > 0 {
+                                    tracing::debug!(
+                                        stage = s,
+                                        tokens,
+                                        need_mib = bytes >> 20,
+                                        sets,
+                                        spares,
+                                        free_mib = stage.backend.device().memory().0 >> 20,
+                                        "out of memory for a step's compute buffer: the \
+                                         captures no kept graph holds dropped, allocating again"
+                                    );
+                                    allocator = Some(headroom::step_allocator(
+                                        buft, padded, roomy, passes, floor,
+                                    ));
+                                    continue;
+                                }
                             }
                             // `--auto-recover-memory` (#1397): a step whose largest prompt
                             // chunk is past the cap fails here, before any of it ran, and the

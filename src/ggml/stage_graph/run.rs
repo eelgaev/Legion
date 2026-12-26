@@ -36,6 +36,10 @@ unsafe extern "C" {
     fn cudaGraphLaunch(exec: *mut c_void, stream: *mut c_void) -> c_int;
     fn cudaGraphDestroy(graph: *mut c_void) -> c_int;
     fn cudaGraphExecDestroy(exec: *mut c_void) -> c_int;
+    fn cudaSetDevice(device: c_int) -> c_int;
+    fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> c_int;
+    fn cudaMalloc(ptr: *mut *mut c_void, size: usize) -> c_int;
+    fn cudaFree(ptr: *mut c_void) -> c_int;
     fn cudaGetLastError() -> c_int;
     fn cudaGetDevice(device: *mut c_int) -> c_int;
     fn cudaDeviceGetAttribute(value: *mut c_int, attr: c_int, device: c_int) -> c_int;
@@ -45,6 +49,8 @@ unsafe extern "C" {
 const ATTR_CC_MAJOR: c_int = 75;
 const ATTR_CC_MINOR: c_int = 76;
 const ATTR_SMEM_OPTIN: c_int = 97;
+/// `cudaDevAttrIntegrated`.
+const ATTR_INTEGRATED: c_int = 18;
 
 /// Per device: 0 not checked yet, 1 [`mmq_ids`] holds, 2 it does not.
 static MMQ_IDS: [AtomicU8; 64] = [const { AtomicU8::new(0) }; 64];
@@ -388,6 +394,57 @@ fn put(key: (usize, usize), e: Entry, set: Option<Taken>, fresh: bool) {
         } else {
             c.sets.put(key.0, h, k, now);
         }
+    }
+}
+
+/// Destroys the captures no kept graph holds on CUDA backend `raw` of device `dev`: the store's
+/// sets and the spares. Each holds device memory (its kernels' arguments and commands, about
+/// 25 MiB for a whole step), and a dropped kept graph leaves its captures in the store. A graph
+/// whose set went plans and captures again. CUDA keeps a destroyed graph's memory for its next
+/// ones and counts it as used until an allocation needs it (60 graphs of 3,400 kernels on an
+/// L40S: 1,494 MiB, destroyed on an idle device and still not free, then given to the next
+/// `cudaMalloc`), so one past the free memory is made and dropped here: what is free reads right
+/// after. How many sets and spares went.
+pub(in crate::ggml) fn release_unheld(raw: usize, dev: c_int) -> (usize, usize) {
+    let sets = cache().sets.take_dev(raw);
+    let n = sets.len();
+    // Their big captures become spares as they drop: the spares after them.
+    drop(sets);
+    let spares = SPARES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take_dev(dev);
+    let gone = (n, spares.len());
+    drop(spares);
+    if gone != (0, 0) {
+        reclaim(dev);
+    }
+    gone
+}
+
+/// Has CUDA give device `dev` back the memory it keeps of destroyed graphs ([`release_unheld`]):
+/// an allocation of a little more than reads as free, freed at once. Not on an integrated GPU,
+/// whose free memory is the machine's: that would push everything else out of it.
+fn reclaim(dev: c_int) {
+    const PAST: usize = 64 << 20;
+    let (mut was, mut free, mut total, mut integrated) = (dev, 0, 0, 0);
+    let mut p = std::ptr::null_mut();
+    // SAFETY: queries and one allocation on `dev`, freed here; the thread's device is put back.
+    unsafe {
+        if cudaDeviceGetAttribute(&mut integrated, ATTR_INTEGRATED, dev) != 0 || integrated != 0 {
+            return;
+        }
+        cudaGetDevice(&mut was);
+        cudaSetDevice(dev);
+        if cudaMemGetInfo(&mut free, &mut total) == 0 {
+            if cudaMalloc(&mut p, free + PAST) == 0 {
+                cudaFree(p);
+            } else {
+                // One that fails gives the memory back too; its error is nobody's.
+                cudaGetLastError();
+            }
+        }
+        cudaSetDevice(was);
     }
 }
 
