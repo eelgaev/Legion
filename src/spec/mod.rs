@@ -429,8 +429,9 @@ pub struct SpecConfig {
     /// Disable load and acceptance adaptation (`--spec-fixed`).
     pub fixed: bool,
     /// Drafters whose depth follows acceptance ([`adaptive::adaptive_k`]): draft `k` every step
-    /// below `max_batch` decoding sequences, and as without it from there on (the gate). No
-    /// flag: a model's default (`lm::default_dspark_fixed_k`, #1408).
+    /// below `max_batch` decoding sequences, and as without it from there on (the gate). A MTP
+    /// head stops where not drafting is measured faster ([`depth::DepthModel::fixed_or_none`]).
+    /// No flag: a model's default (`lm::default_dspark_fixed_k`, #1408).
     pub fixed_below_gate: bool,
     /// Disable drafts at this many decoding sequences (`--spec-max-batch`).
     pub max_batch: usize,

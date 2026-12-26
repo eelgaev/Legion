@@ -3,9 +3,10 @@
 //!
 //! A step that drafts `k` tokens per sequence verifies `1 + k` rows per sequence and runs the
 //! draft head up to `k` times (a head with its own cache also takes in the positions just
-//! verified, so it runs once at `k = 0` too). Each sequence `i` would gain `G_i(k)` tokens
-//! (estimated from its own steps, [`crate::spec::adaptive::AdaptiveState::gain`]); the depth for
-//! the next step maximizes the batch's expected tokens per millisecond,
+//! verified, with its first pass, or alone at `k = 0`: [`DepthModel::record_take_in`]). Each
+//! sequence `i` would gain `G_i(k)` tokens (estimated from its own steps,
+//! [`crate::spec::adaptive::AdaptiveState::gain`]); the depth for the next step maximizes the
+//! batch's expected tokens per millisecond,
 //!
 //! `sum_i G_i(k) / (V(b (1 + k)) + D(b) k)`,
 //!
@@ -468,6 +469,41 @@ impl SoloCap {
     }
 }
 
+/// Rounds that draft in a row to judge again whether a fixed depth pays
+/// ([`DepthModel::fixed_or_none`]).
+const FIXED_PROBE: usize = 4;
+/// Chains (decayed) one sequence ran at a fixed depth before their average counts: three
+/// (decayed by [`FULL_DECAY`], 2.85), what is judged when a probe's last round is chosen.
+const FIXED_MIN_CHAINS: f32 = 2.8;
+/// Chains of its own a sequence runs at a fixed depth before it may stop, where chains accepted
+/// whole would pay.
+const FIXED_OWN_CHAINS: f32 = 3.0;
+
+/// Whether a fixed depth drafts now ([`DepthModel::fixed_or_none`]).
+#[derive(Debug, Clone)]
+struct FixedDepth {
+    /// `None`: it drafts. Else the rounds since it stopped or last probed.
+    idle: Option<usize>,
+    /// Rounds without drafts before the next probe.
+    gap: usize,
+    /// The last rounds in a row whose passes made no draft: the head was not sure of its first
+    /// one. Such a round's step is a plain one and no chain of it is judged.
+    bare: usize,
+    /// The round chosen last runs passes, and made no draft so far.
+    tried: bool,
+}
+
+impl Default for FixedDepth {
+    fn default() -> Self {
+        Self {
+            idle: None,
+            gap: PROBE_EVERY,
+            bare: 0,
+            tried: false,
+        }
+    }
+}
+
 /// The costs measured in one context bucket.
 #[derive(Debug, Clone, Default)]
 struct Costs {
@@ -489,7 +525,7 @@ struct Costs {
     /// [`DepthModel::pass_by_depth`]: the same passes by sequences and by the deepest draft asked
     /// for.
     pass_at: Vec<Vec<Mean>>,
-    /// Block drafters that take in every step's rows: a round that only takes in, by sequences
+    /// Drafters that take in every step's rows: a round that only takes in, by sequences
     /// ([`DepthModel::record_take_in`]).
     take: Vec<Mean>,
     /// How many of [`BLOCK_FIRST`] were timed here, and the rounds that tried
@@ -497,7 +533,8 @@ struct Costs {
     first: usize,
     tries: usize,
     /// By sequences, a large batch's steps without drafts after one of as many rows, and the
-    /// rounds spent on timing them ([`DepthModel::time_plain_from`]).
+    /// rounds spent on timing them ([`DepthModel::time_plain_from`],
+    /// [`DepthModel::fixed_or_none`]).
     plain: Vec<Mean>,
     plain_tries: Vec<usize>,
     /// By verify shape (rows), step time over the rows that carry drafts.
@@ -598,7 +635,7 @@ impl Mean {
 /// Measured costs and the current depth of one engine.
 #[derive(Debug)]
 pub struct DepthModel {
-    /// Whether the head runs a pass at depth 0 too (a head with its own cache takes in the
+    /// Whether a round at depth 0 costs something too (a head with its own cache takes in the
     /// verified positions every step; one reading the target's cache does not).
     take_in: bool,
     /// Whether one pass drafts any depth (a block drafter, [`Self::block`]).
@@ -704,6 +741,8 @@ pub struct DepthModel {
     host: Mean,
     /// A block drafter's drafts' acceptance by their stated chance ([`Self::block_window`]).
     chances: Chances,
+    /// Where [`Self::fixed_or_none`] stands.
+    fixed: FixedDepth,
 }
 
 impl DepthModel {
@@ -753,6 +792,7 @@ impl DepthModel {
             ticked: None,
             fast_climb: false,
             chances: Chances::default(),
+            fixed: FixedDepth::default(),
         }
     }
 
@@ -935,8 +975,9 @@ impl DepthModel {
             self.own = [0.0; MAX_GAIN_DEPTH + 1];
             self.own_hits = [0.0; MAX_GAIN_DEPTH + 1];
             self.own_reach = [0.0; MAX_GAIN_DEPTH + 1];
-            // The last sequence's back-off from its probes down ([`PROBE_BACKOFF`]) is not
-            // this one's.
+            // The last sequence's back-off from its probes ([`PROBE_BACKOFF`],
+            // [`Self::fixed_or_none`]) is not this one's.
+            self.fixed = FixedDepth::default();
             self.down_gap = PROBE_EVERY;
             self.next_down = 0;
         }
@@ -1066,6 +1107,10 @@ impl DepthModel {
         accepted: usize,
     ) {
         self.length.record(cap, drafted);
+        self.fixed.tried = false;
+        if cap > 0 && drafted > 0 {
+            self.fixed.bare = 0;
+        }
         let full = if self.batch > 1 {
             &mut self.full_batch
         } else {
@@ -1105,6 +1150,10 @@ impl DepthModel {
         let was = std::mem::replace(&mut self.active, context_bucket(span));
         if self.buckets.len() <= self.active {
             self.buckets.resize(self.active + 1, Costs::default());
+        }
+        if was != self.active {
+            // What stopped a fixed depth, and its back-off, are the other context's.
+            self.fixed = FixedDepth::default();
         }
         // A probe of the context left is not run again before this one's first depths.
         let costs = &self.buckets[self.active];
@@ -1321,10 +1370,13 @@ impl DepthModel {
         at[depth].add(ms);
     }
 
-    /// A block drafter's round over `seqs` sequences that drafted nothing (depth 0) and only took
-    /// in the step's rows took `ms`: what depth 0 pays instead of a pass ([`Self::block`]).
-    /// Charged a whole pass, not drafting looked dearer than it is, and hard prompts kept
-    /// drafting where it lost (#1436).
+    /// A round over `seqs` sequences that drafted nothing (depth 0) and only took in the step's
+    /// rows took `ms`: what depth 0 pays instead of a pass, for a block drafter
+    /// ([`Self::block`]) and for a MTP head with its own cache. Charged a whole pass, not
+    /// drafting looked dearer than it is, and hard prompts kept drafting where it lost (#1436).
+    /// A MTP head's take-in is no pass either: a dense head's pass grows with the context, its
+    /// take-in does not, and counted as passes the take-ins made the next draft look cheap
+    /// (#1479).
     pub fn record_take_in(&mut self, seqs: usize, ms: f64) {
         if seqs == 0 || !ms.is_finite() {
             return;
@@ -1417,9 +1469,9 @@ impl DepthModel {
     }
 
     /// What the last [`Self::choose`] weighed when it said `k`, for the log (`--stage-graph-stats`):
-    /// the batch's size and context bucket, the depth it holds, a draft pass's price, how often its
-    /// chains were accepted through each draft, and per depth the tokens expected, the verify step's
-    /// price (`*n`: from `n` of its own timings here; none: guessed from other shapes) and the
+    /// the batch's size and context bucket, the depth it holds, the prices of a draft pass and of a
+    /// round that only takes in, how often its chains were accepted through each draft, and per
+    /// depth the tokens expected, the verify step's price (`*n`: from `n` of its own timings here; none: guessed from other shapes) and the
     /// tokens a second these make; then the last step timed.
     pub fn explain(&self, gains: &[Vec<f32>], k: usize) -> String {
         use std::fmt::Write;
@@ -1431,11 +1483,12 @@ impl DepthModel {
             self.by_batch.get(b).copied().flatten()
         };
         let mut s = format!(
-            "k={k} seqs={b} bucket={} held={} choice={} pass={}",
+            "k={k} seqs={b} bucket={} held={} choice={} pass={} take={}",
             self.active,
             held.map_or("-".into(), |k| k.to_string()),
             self.choices,
             ms(self.pass_ms_at(b, k)),
+            ms(self.nearest(|c| predict(&c.take, b))),
         );
         let full = if b > 1 { &self.full_batch } else { &self.full };
         let depths = gains.iter().map(Vec::len).min().unwrap_or(0);
@@ -1505,16 +1558,13 @@ impl DepthModel {
         let step = self.verify_ms(b, k)?;
         // Before the first draft pass, a tenth of the step (the heads are a layer or a few).
         let pass = self.pass_ms_at(b, k).unwrap_or(step / 10.0);
-        if self.block && self.take_in && k == 0 {
+        if self.take_in && k == 0 {
             let take = self.nearest(|c| predict(&c.take, b));
-            return Some(step + take.unwrap_or(pass));
+            // A MTP head's take-in writes K/V rows and attends to nothing: free until one was
+            // timed, so not drafting is tried, and timed, where it could win.
+            return Some(step + take.unwrap_or(if self.block { pass } else { 0.0 }));
         }
-        let passes = match (self.block, self.take_in) {
-            (true, true) => 1,
-            (true, false) => usize::from(k > 0),
-            (false, true) => k.max(1),
-            (false, false) => k,
-        };
+        let passes = if self.block { k.min(1) } else { k };
         Some(step + pass * passes as f64)
     }
 
@@ -1601,15 +1651,163 @@ impl DepthModel {
         } else {
             k
         };
-        // Timed only where the step before ran the same depth: a switch step re-plans its graph
-        // (far more under `--meta-co-init`), and a depth timed only on its probes looked dear.
-        let solo = !self.block && gains.len() == 1;
-        let same = solo && self.pure && self.solo_last == Some(k);
-        self.cycle_of = same.then_some(k);
-        self.solo_last = solo.then_some(k);
+        self.arm_cycle(gains.len(), k);
         let plain = k == 0 && self.large_batch(gains.len());
         self.plain_of = plain.then_some(gains.len());
         k
+    }
+
+    /// The next step runs depth `k` for `b` sequences: arms [`Self::record_cycle`] for it.
+    fn arm_cycle(&mut self, b: usize, k: usize) {
+        // Timed only where the step before ran the same depth: a switch step re-plans its graph
+        // (far more under `--meta-co-init`), and a depth timed only on its probes looked dear.
+        let solo = !self.block && b == 1;
+        let same = solo && self.pure && self.solo_last == Some(k);
+        self.cycle_of = same.then_some(k);
+        self.solo_last = solo.then_some(k);
+    }
+
+    /// For a MTP head that drafts a fixed depth `k` ([`crate::spec::SpecConfig::fixed_below_gate`]):
+    /// `k`, or 0 while not drafting is measured faster. NemoChonk's head attends to the whole
+    /// chat where its target's attention is sparse: on two V100s a pass takes 0.1 ms in a short
+    /// chat and 51 ms at 231K tokens, where drafting wrote 14 tok/s and not drafting 50 (#1479).
+    ///
+    /// Each context bucket times [`PLAIN_STEPS`] plain steps first, then drafts. Both are
+    /// priced from there on: the tokens expected are the gain estimates' or, where higher, what
+    /// one sequence's last chains gained. While nothing is drafted no chain is judged, so
+    /// [`FIXED_PROBE`] rounds draft after [`PROBE_EVERY`], then twice as many each time up to
+    /// [`MAX_PROBE_GAP`], and none where even chains accepted whole would not pay. Passes that
+    /// make no draft at all stop it the same way ([`Self::makes_no_draft`]).
+    pub fn fixed_or_none(&mut self, gains: &[Vec<f32>], k: usize) -> usize {
+        self.fixed.bare += usize::from(self.fixed.tried);
+        let k = self.fixed_choice(gains, k);
+        self.fixed.tried = k > 0;
+        self.arm_cycle(gains.len(), k);
+        k
+    }
+
+    fn fixed_choice(&mut self, gains: &[Vec<f32>], k: usize) -> usize {
+        let b = gains.len();
+        if b == 0 || k == 0 {
+            return 0;
+        }
+        self.batch = b;
+        if !self.settled(b) {
+            let tries = &mut self.buckets[self.active].plain_tries;
+            if tries.len() <= b {
+                tries.resize(b + 1, 0);
+            }
+            if tries[b] < PLAIN_TRIES {
+                tries[b] += 1;
+                return 0;
+            }
+        }
+        if self.makes_no_draft(b, k) {
+            return self.fixed_idle(k, true);
+        }
+        // Nothing to weigh before this context timed its drafting steps.
+        if !self.settled(b) || !self.settled(b * (1 + k)) || !self.pass_settled(b) {
+            return k;
+        }
+        let (Some(deep), Some(plain)) = (self.fixed_cost(b, k), self.step_cost(b, 0)) else {
+            return k;
+        };
+        let host = if b == 1 { self.host.ms } else { 0.0 };
+        let (deep, plain) = (deep + host, plain + host);
+        let bar = b as f64 / plain * deep;
+        let expected: f64 = gains.iter().map(|g| f64::from(g[k])).sum();
+        let own = self.solo[k.min(MAX_GAIN_DEPTH)];
+        let lately = if b == 1 && own.n >= FIXED_MIN_CHAINS {
+            f64::from(own.tokens)
+        } else {
+            0.0
+        };
+        let tokens = expected.max(lately);
+        // The best case: every draft accepted. Where that pays, a sequence stops only on
+        // chains of its own: its first gain estimates are a prior.
+        let whole_pays = (b * (1 + k)) as f64 > bar * HYSTERESIS;
+        let unproven = whole_pays && b == 1 && self.own[k.min(MAX_GAIN_DEPTH)] < FIXED_OWN_CHAINS;
+        let f = &mut self.fixed;
+        if f.idle.is_none() && (unproven || tokens * HYSTERESIS >= bar) {
+            return k;
+        }
+        if f.idle.is_some() && tokens > bar * HYSTERESIS {
+            *f = FixedDepth::default();
+            return k;
+        }
+        self.fixed_idle(k, whole_pays)
+    }
+
+    /// Whether the last rounds' passes made no draft and cost more than drafts may still bring:
+    /// after `bare` such rounds in a row the next one drafts with a chance of about
+    /// `1 / (bare + 1)`, and at best saves `k` plain steps. Neither the verify step's shape nor
+    /// the gains learn from these rounds, so the prices alone would keep them going.
+    fn makes_no_draft(&self, b: usize, k: usize) -> bool {
+        let bare = self.fixed.bare;
+        if bare < FIXED_PROBE || !self.settled(b) || !self.pass_settled(b) {
+            return false;
+        }
+        let costs = self.pass_ms(b).zip(self.step_cost(b, 0));
+        costs.is_some_and(|(pass, plain)| pass * (bare + 1) as f64 > k as f64 * plain)
+    }
+
+    /// A round of a fixed depth that does not pay: 0, or `k` for a probe where chains accepted
+    /// whole would pay (`whole_pays`).
+    fn fixed_idle(&mut self, k: usize, whole_pays: bool) -> usize {
+        let f = &mut self.fixed;
+        let idle = f.idle.unwrap_or(0) + 1;
+        f.idle = Some(idle);
+        if idle <= f.gap {
+            return 0;
+        }
+        if !whole_pays {
+            f.idle = Some(0);
+            return 0;
+        }
+        if idle == f.gap + 1 {
+            // The probe is judged on its own chains.
+            self.solo[k.min(MAX_GAIN_DEPTH)].n = 0.0;
+        }
+        if idle >= f.gap + FIXED_PROBE {
+            f.idle = Some(0);
+            f.gap = (f.gap * 2).min(MAX_PROBE_GAP);
+        }
+        k
+    }
+
+    /// What a round of `b` sequences costs under a fixed depth `k`. One sequence's round ends
+    /// where the head is not confident of a draft (`--spec-p-min`): it saves the passes after
+    /// that one, and without any draft the verify step is a plain one.
+    fn fixed_cost(&self, b: usize, k: usize) -> Option<f64> {
+        if b > 1 {
+            return self.step_cost(b, k);
+        }
+        let drafts = self.length.expected(1);
+        let step = drafts * self.verify_ms(1, k)? + (1.0 - drafts) * self.verify_ms(1, 0)?;
+        Some(step + self.pass_ms(1)? * (1.0 + self.length.expected(k - 1)))
+    }
+
+    /// Whether the active bucket timed two draft passes over `seqs` sequences (the first may
+    /// have built its graph, [`Mean::add`]).
+    fn pass_settled(&self, seqs: usize) -> bool {
+        let pass = &self.buckets[self.active].pass;
+        pass.get(seqs).is_some_and(|m| m.n >= 2)
+    }
+
+    /// Whether a MTP head's batch at depth 0 may gain from a probe of one draft: where that
+    /// depth is priced on its own timings, only if it pays with every draft accepted. A dense
+    /// head's pass in a long chat costs several plain steps, every [`PROBE_EVERY`] rounds
+    /// (#1479).
+    fn first_draft_may_pay(&self, b: usize) -> bool {
+        if self.block || !self.settled(2 * b) || !self.pass_settled(b) {
+            return true;
+        }
+        let costs = if b == 1 {
+            self.solo_costs(1, 0)
+        } else {
+            self.step_cost(b, 1).zip(self.step_cost(b, 0))
+        };
+        costs.is_none_or(|(one, none)| 2.0 * none > one * HYSTERESIS)
     }
 
     /// The time since the last call, [`Self::record_cycle`]: called once per step, before the
@@ -1809,6 +2007,7 @@ impl DepthModel {
             // against 21.8 at 3 rows, #1371).
             let up = (self.choices / PROBE_EVERY) % 2 == 1;
             let probe = match (up, best) {
+                (_, 0) if !self.first_draft_may_pay(b) => 0,
                 (true, d)
                     if d < k_max
                         && (b > 1 || self.settled(2 + d))
@@ -1822,7 +2021,9 @@ impl DepthModel {
             };
             // Nor does a large batch that drafts nothing try one draft every time where it was far
             // behind ([`Self::time_plain_from`]): 16 users' two rounds at 60 ms against 32.
-            if probe < best && b == 1 || best == 0 && self.large_batch(b) {
+            // A MTP head's lone sequence backs off its probes of one draft the same way.
+            let lone = b == 1 && (probe < best || best == 0 && probe > 0 && !self.block);
+            if lone || best == 0 && self.large_batch(b) {
                 self.probe_down(b, best, probe, &scores)
             } else {
                 probe
