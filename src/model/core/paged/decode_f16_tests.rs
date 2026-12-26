@@ -112,7 +112,7 @@ fn cuda_batched_loads_keep_the_bits() {
     }
 }
 
-/// The default: batched loads on 12.x, and on 8.9 for heads of 128 and 256.
+/// The default: batched loads on 12.x and 7.0, and on 8.9 for heads of 128 and 256.
 #[test]
 #[ignore = "needs a GPU"]
 fn cuda_the_default_batches_where_measured() {
@@ -147,7 +147,7 @@ fn cuda_the_default_batches_where_measured() {
         let launches = || unsafe { legion_paged_attn_decode_f16_launches() };
         let before = launches();
         gpu.compute(&g).unwrap();
-        let batched = cc / 10 == 12 || (cc == 89 && d <= 256);
+        let batched = cc / 10 == 12 || cc == 70 || (cc == 89 && d <= 256);
         assert_eq!(
             launches() - before,
             i64::from(batched),
