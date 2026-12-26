@@ -168,8 +168,8 @@ impl<'a> Pooled<'a> {
             block_cells,
             q_idx,
             o_idx,
-            mask_full: masks_f32.0.map(|m| ctx.cast(m, types::F16)),
-            mask_swa: masks_f32.1.map(|m| ctx.cast(m, types::F16)),
+            mask_full: masks_f32.0.map(|m| ctx.flash_mask(m, n_view)),
+            mask_swa: masks_f32.1.map(|m| ctx.flash_mask(m, n_view)),
             masks_f32,
         }
     }
