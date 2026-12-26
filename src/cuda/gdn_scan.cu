@@ -45,6 +45,7 @@ struct legion_gdn_scan {
     int32_t H, n_tokens, n_seqs, n_qk, rq3;
     float scale;
     int32_t shape;      // the kernel's: 0 the one that fits, 1 to 3 one of them (tests)
+    int32_t cols;       // state columns (v rows) run, 32 to S_V in steps of 32: the first ones
 };
 
 // 0, or -1 for shapes it does not take, or a CUDA error. Heads of 128 (the caller checks).
@@ -262,18 +263,20 @@ __global__ void __launch_bounds__(32 * NW, MB) gdn_scan_kernel(const legion_gdn_
 template <int C, int NW, int T, int U, int MB>
 int launch(const legion_gdn_scan & p, cudaStream_t stream) {
     constexpr int COLS = 4 * C * NW;
-    const dim3 grid(p.H, S_V / COLS, p.n_seqs);
+    const dim3 grid(p.H, p.cols / COLS, p.n_seqs);
     gdn_scan_kernel<C, NW, T, U, MB><<<grid, dim3(32, NW), 0, stream>>>(p);
     return (int) cudaGetLastError();
 }
 
 // Blocks one wave holds at 2 a multiprocessor on the current GPU, if it is of compute capability
-// 7.x (where the shapes were timed); 0 on others.
-int wave_7x() {
-    int dev = 0, major = 0, sms = 0;
+// 7.x or 8.9 (where the shapes were timed); 0 on others.
+int one_wave() {
+    int dev = 0, major = 0, minor = 0, sms = 0;
     if (cudaGetDevice(&dev) != cudaSuccess ||
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || major != 7) {
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
+        !(major == 7 || (major == 8 && minor == 9))) {
         return 0;
     }
     return 2 * sms;
@@ -282,7 +285,8 @@ int wave_7x() {
 }  // namespace
 
 extern "C" int legion_gdn_scan_launch(const legion_gdn_scan * p, void * stream) {
-    if (p->n_tokens < 1 || p->H < 1 || p->n_seqs < 1 || p->n_qk < 1 || p->rq3 < 1) {
+    if (p->n_tokens < 1 || p->H < 1 || p->n_seqs < 1 || p->n_qk < 1 || p->rq3 < 1 || p->cols < 32 ||
+        p->cols > S_V || p->cols % 32 != 0) {
         return -1;
     }
     const cudaStream_t st = (cudaStream_t) stream;
@@ -296,12 +300,15 @@ extern "C" int legion_gdn_scan_launch(const legion_gdn_scan * p, void * stream) 
     // still run in one wave at 2 blocks an SM, the 16-token chunks, and one column per group (twice
     // the blocks), are faster (#1465, V100, the same bits): Qwen4-35B-A3B's 32 heads, 3072 tokens
     // 1.78 -> 1.67 ms; a rank's 16 heads (--tp 2), 8192 tokens 4.22 -> 3.02 ms.
-    const int room = p->shape == 0 ? wave_7x() : 0;
-    const int heads = p->H * p->n_seqs;
-    if (p->shape == 1 || heads * 8 <= room) {
+    //
+    // L40S (8.9), the 64 value columns of NemoChonk's 24 heads, 1536 delta-rule steps (512 tokens):
+    // 0.26 ms with one column per group, 0.43 with two, 0.59 with the 8-token chunks; ggml's 0.64.
+    const int room = p->shape == 0 ? one_wave() : 0;
+    const int slices = p->H * p->n_seqs * (p->cols / 32);  // blocks of 32 columns
+    if (p->shape == 1 || slices * 2 <= room) {
         return launch<1, 4, 16, 4, 2>(*p, st);
     }
-    if (p->shape == 2 || heads * 4 <= room) {
+    if (p->shape == 2 || slices <= room) {
         return launch<2, 4, 16, 4, 2>(*p, st);
     }
     return launch<2, 4, 8, 4, 3>(*p, st);

@@ -240,8 +240,9 @@ fn fits_only_a_7x_gpu_prompt_group() {
     assert!(!fits(q, v, g, state, 64, false));
 }
 
-/// On a 7.x GPU the op is ggml-cuda's kernel bit for bit; elsewhere (ggml may run its chunked
-/// kernel there) it agrees to rounding. With the time of each at qwen4exp's shape (48 value
+/// On a 7.x GPU, and for the head counts ggml-cuda runs token after token on any, the op is
+/// ggml-cuda's kernel bit for bit; elsewhere (ggml may run its chunked kernel there) it agrees to
+/// rounding. With the time of each at qwen4exp's shape (48 value
 /// heads, 16 q/k heads) and its prompt steps' 2058 and 4096 tokens.
 #[cfg(feature = "cuda")]
 #[test]
@@ -257,13 +258,14 @@ fn cuda_gdn_scan_is_ggml() {
     for c in CASES
         .into_iter()
         .chain([(48, 16, 4096, 1), (48, 16, 2058, 1), (32, 16, 1000, 2)])
+        .chain([(24, 8, 2048, 1), (24, 24, 1536, 1)])
     {
-        let reps = if c.0 == 48 { 10 } else { 0 };
+        let reps = if c.0 == 48 || c.0 == 24 { 10 } else { 0 };
         let (op, reference, op_ms, ref_ms) = case(&mut gpu, c, reps);
         if reps > 0 {
             println!("gdn_scan {c:?}: {op_ms:.3} ms, ggml gated_delta_net {ref_ms:.3} ms");
         }
-        if sm7x {
+        if sm7x || super::super::gdn_mma::ggml_per_token(c.1, c.0) {
             let differ = op
                 .iter()
                 .zip(&reference)
@@ -319,20 +321,21 @@ fn cuda_gdn_scan_shapes() {
 fn each_gpu_of_a_mixed_box_answers_for_itself() {
     use crate::hw::per_device::test_cc;
     use Takes::{All, No, PerToken};
-    // The V100 (device 2) takes every prompt group, the GB10 (0) and the RTX 5090 (4) the
-    // groups ggml-cuda runs token after token; whatever the engine's answer.
+    // The V100 (device 2) takes every prompt group, the GB10 (0), the L40S (1) and the RTX 5090
+    // (4) the groups ggml-cuda runs token after token; whatever the engine's answer.
     for engine in [No, All, PerToken] {
         let picks: Vec<Takes> = (0..6)
             .map(|d| gpu_for_by(Some(d), engine, test_cc))
             .collect();
-        assert_eq!(picks, [PerToken, No, All, No, PerToken, No]);
+        assert_eq!(picks, [PerToken, PerToken, All, No, PerToken, No]);
         // A state that names no device: the engine's answer.
         assert_eq!(gpu_for_by(None, engine, test_cc), engine);
     }
     assert_eq!(gpu_takes(Some((7, 0))), All);
     assert_eq!(gpu_takes(Some((12, 1))), PerToken);
     assert_eq!(gpu_takes(Some((12, 0))), PerToken);
-    let others = [Some((8, 0)), Some((8, 9)), Some((9, 0)), Some((10, 0))];
+    assert_eq!(gpu_takes(Some((8, 9))), PerToken);
+    let others = [Some((8, 0)), Some((8, 6)), Some((9, 0)), Some((10, 0))];
     for cc in others.into_iter().chain([None]) {
         assert_eq!(gpu_takes(cc), No, "{cc:?}");
     }
@@ -349,4 +352,207 @@ fn a_12x_gpu_takes_only_the_groups_ggml_runs_token_after_token() {
     assert!(Takes::PerToken.group(ggml_per_token(8, 24)));
     assert!(Takes::All.group(false) && Takes::All.group(true));
     assert!(!Takes::No.group(true));
+}
+
+/// A DeltaProduct layer's prompt group (NemoChonk: `h` heads of keys and values, `nt` delta-rule
+/// steps, `ns` sequences): q, k and v contiguous, the values 64 wide and zero-padded to
+/// [`HEAD`], the state's other columns zeros. [`gdn_scan_in_place`] over its 64 columns and ggml's
+/// `gated_delta_net`: (op, ggml), each the first 64 outputs of every head and step, then the
+/// states; and the milliseconds of `reps` more runs of each (0: none).
+fn padded_case(
+    backend: &mut Backend,
+    (h, nt, ns): (i64, i64, i64),
+    reps: usize,
+) -> (Vec<f32>, Vec<f32>, f64, f64) {
+    let (s, dv) = (HEAD, 64i64);
+    let ctx = Context::new(32, 32);
+    let t = |ne: &[i64]| ctx.new_tensor(types::F32, ne).as_input().as_output();
+    let [q, k, v] = [(); 3].map(|()| t(&[s, h, nt, ns]));
+    let (g, beta) = (t(&[1, h, nt, ns]), t(&[1, h, nt, ns]));
+    let (state, state_ref) = (t(&[s, s, h, ns]), t(&[s, s, h, ns]));
+    let op = gdn_scan_in_place(&ctx, [q, k, v, g, beta, state], dv).as_output();
+    let reference = ctx
+        .gated_delta_net(q, k, v, g, beta, state_ref, 1)
+        .as_output();
+    let (mut op_graph, mut ref_graph) = (ctx.new_graph(16), ctx.new_graph(16));
+    op_graph.expand(op);
+    ref_graph.expand(reference);
+    let mut graph = ctx.new_graph(32);
+    graph.expand(op);
+    graph.expand(reference);
+    ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+    let n = q.elements();
+    let unit = |seed| {
+        let mut x = noise(n, seed);
+        for row in x.chunks_mut(s as usize) {
+            let len = row.iter().map(|v| v * v).sum::<f32>().sqrt();
+            row.iter_mut().for_each(|v| *v /= len);
+        }
+        x
+    };
+    // The rows of 128 with zeros past the first 64.
+    let pad = |mut x: Vec<f32>| {
+        for row in x.chunks_mut(s as usize) {
+            row[dv as usize..].fill(0.0);
+        }
+        x
+    };
+    q.set_f32(&unit(1));
+    k.set_f32(&unit(2));
+    v.set_f32(&pad(noise(n, 3)));
+    let gb = g.elements();
+    g.set_f32(
+        &noise(gb, 4)
+            .iter()
+            .map(|v| 0.05 * (v - 1.0))
+            .collect::<Vec<_>>(),
+    );
+    beta.set_f32(
+        &noise(gb, 5)
+            .iter()
+            .map(|v| 0.5 * (v + 1.0))
+            .collect::<Vec<_>>(),
+    );
+    let mut st = noise(state.elements(), 6);
+    for head in st.chunks_mut((s * s) as usize) {
+        head[(dv * s) as usize..].fill(0.0);
+    }
+    let set = || {
+        state.set_f32(&st);
+        state_ref.set_f32(&st);
+    };
+    set();
+    backend.compute(&graph).unwrap();
+    let rows = (s * h * nt * ns) as usize;
+    let first = |x: &[f32]| -> Vec<f32> {
+        x[..rows]
+            .chunks(s as usize)
+            .flat_map(|r| r[..dv as usize].to_vec())
+            .collect()
+    };
+    let r = reference.to_f32();
+    let (mut a, mut b) = (first(&op.to_f32()), first(&r));
+    a.extend(state.to_f32());
+    b.extend(&r[rows..]);
+    let mut time = |graph: &crate::ggml::Graph<'_>| {
+        if reps == 0 {
+            return 0.0;
+        }
+        backend.compute(graph).unwrap();
+        let t0 = std::time::Instant::now();
+        for _ in 0..reps {
+            backend.compute(graph).unwrap();
+        }
+        t0.elapsed().as_secs_f64() * 1e3 / reps as f64
+    };
+    let (op_ms, ref_ms) = (time(&op_graph), time(&ref_graph));
+    set();
+    (a, b, op_ms, ref_ms)
+}
+
+/// The groups of [`padded_case`]: NemoChonk's heads and a `--tp 2` rank's, steps with chunk tails.
+const PADDED: [(i64, i64, i64); 4] = [(24, 111, 1), (12, 96, 2), (24, 1536, 1), (12, 1536, 1)];
+
+#[test]
+fn gdn_scan_of_padded_values_matches_ggml() {
+    let mut backend = Backend::cpu().unwrap();
+    backend.set_threads(4);
+    for c in &PADDED[..2] {
+        let (op, reference, _, _) = padded_case(&mut backend, *c, 0);
+        let r = rel(&op, &reference);
+        assert!(r < 1e-5, "{c:?}: {r:e}");
+    }
+}
+
+/// Every shape of the kernel over the 64 columns of a DeltaProduct layer's values: ggml-cuda's
+/// bits (its per-token kernel runs these head counts on every GPU), with the times.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_gdn_scan_of_padded_values_is_ggml() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let mut gpu = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    for c in PADDED
+        .into_iter()
+        .chain([(24, 6144, 1), (12, 6144, 1), (24, 192, 4)])
+    {
+        for shape in 0..=3 {
+            SHAPE.set(shape);
+            let (op, reference, op_ms, ref_ms) = padded_case(&mut gpu, c, 20);
+            SHAPE.set(0);
+            let differ = (op.iter().zip(&reference))
+                .filter(|(x, y)| x.to_bits() != y.to_bits())
+                .count();
+            println!(
+                "gdn_scan {c:?} shape {shape}: {op_ms:.3} ms, ggml {ref_ms:.3} ms, {differ} differ"
+            );
+            assert_eq!(differ, 0, "{c:?} shape {shape}");
+        }
+    }
+}
+
+/// Times only: all 128 columns with the state in the tail, at 24 and 12 heads, every shape, and the
+/// chunked kernel (`--gdn-mma`) beside ggml's per-token one.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU; timing"]
+fn cuda_gdn_kernels_at_delta_product_heads() {
+    use super::super::gdn_mma::{Schedule, force_schedule, gdn_mma, gpu_takes};
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let mut gpu = device_by_kind(DeviceKind::Gpu)
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    let chunked = gpu_takes(crate::hw::per_device::cc(0).map(|cc| cc.0));
+    for (h, nt) in [(24, 1536), (24, 6144), (12, 1536), (12, 6144), (24, 512)] {
+        for shape in 1..=3 {
+            SHAPE.set(shape);
+            let (_, _, a, b) = case(&mut gpu, (h, h, nt, 1), 20);
+            println!("{h} heads, {nt} steps: scan shape {shape} {a:.3} ms, ggml {b:.3} ms");
+        }
+        SHAPE.set(0);
+        // A V100 lacks the chunked kernel's tensor cores.
+        if !chunked {
+            continue;
+        }
+        let s = HEAD;
+        let ctx = Context::new(16, 16);
+        let row = 3 * s * h;
+        let conv = ctx.new_tensor(types::F32, &[row, nt, 1]).as_input();
+        let g = ctx.new_tensor(types::F32, &[1, h, nt, 1]).as_input();
+        let beta = ctx.new_tensor(types::F32, &[1, h, nt, 1]).as_input();
+        let state = ctx.new_tensor(types::F32, &[s, s, h, 1]).as_input();
+        let nb = [s as usize * 4, row as usize * 4, (row * nt) as usize * 4];
+        let part = |i: i64| ctx.view_4d(conv, [s, h, nt, 1], nb, (i * s * h) as usize * 4);
+        let out = gdn_mma(&ctx, part(0), part(1), part(2), g, beta, state).as_output();
+        let mut graph = ctx.new_graph(16);
+        graph.expand(out);
+        ctx.alloc_graph(&graph, ComputeAllocator::new(gpu.buffer_type()))
+            .unwrap();
+        fill([conv, g, beta, state], (h, h, nt, 1));
+        for sched in [
+            Schedule::Heads,
+            Schedule::Staged,
+            Schedule::Pair,
+            Schedule::Wide,
+            Schedule::WideTwo,
+            Schedule::SlicesTwo,
+            Schedule::Slices,
+        ] {
+            force_schedule(Some(sched));
+            gpu.compute(&graph).unwrap();
+            let t0 = std::time::Instant::now();
+            for _ in 0..20 {
+                gpu.compute(&graph).unwrap();
+            }
+            let ms = t0.elapsed().as_secs_f64() * 1e3 / 20.0;
+            force_schedule(None);
+            println!("{h} heads, {nt} steps: chunked {sched:?} {ms:.3} ms");
+        }
+    }
 }

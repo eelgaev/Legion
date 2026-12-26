@@ -1,8 +1,8 @@
 //! The gated delta rule of a prompt step's DeltaNet layers as an external op
 //! ([`crate::ggml::ExternalOp`]) with a CUDA kernel of Legion's (`src/cuda/gdn_scan.cu`): ggml's
 //! `gated_delta_net` token after token, with ggml-cuda's arithmetic and its bits, faster where
-//! that kernel waits on memory each token (compute capability 7.x: V100; 12.0 and 12.1 for the
-//! groups ggml-cuda runs token after token there, #1133).
+//! that kernel waits on memory each token (compute capability 7.x: V100; 8.9, 12.0 and 12.1 for
+//! the groups ggml-cuda runs token after token there, #1133).
 //!
 //! ggml-cuda runs the recurrence one token at a time per state column, eight lanes a column, and
 //! loads each token's inputs inside that token's step. `gdn_scan` keeps the lanes, the sums'
@@ -11,10 +11,15 @@
 //! current ones (as upstream Strata 0.1.41 pipelines its prompt recurrence, MIT).
 //!
 //! It takes prompt groups only: a decode step's state update in place and an MTP verify step's
-//! replay keep ggml's op. GPUs from sm_80 on keep ggml's op too: ggml runs a chunked MMA kernel
-//! on several of them, with other bits. On compute capability 12.0 and 12.1 (RTX 50, the GB10)
-//! the op takes the groups ggml-cuda keeps on its per-token kernel (a tensor parallel rank's
-//! share of Qwen3.8-27B's heads) unless `--gdn-mma` takes them: the same bits there, faster.
+//! replay keep ggml's op (NemoChonk's replay runs the nodes of its prompt steps, so a long one
+//! takes this op too: the same bits). Other GPUs from sm_80 on keep ggml's op too: ggml runs a chunked MMA
+//! kernel on several of them, with other bits. On compute capability 8.9 (RTX 40, L40S), 12.0 and
+//! 12.1 (RTX 50, the GB10) the op takes the groups ggml-cuda keeps on its per-token kernel (a
+//! tensor parallel rank's share of Qwen3.8-27B's heads, NemoChonk's 24 key heads) unless
+//! `--gdn-mma` takes them: the same bits there, faster.
+//!
+//! [`gdn_scan_in_place`] is the op for values padded with zeros to the state's columns
+//! (NemoChonk: 64 of 128): it runs the value's own columns only.
 
 #[cfg(feature = "cuda")]
 use std::os::raw::c_void;
@@ -50,8 +55,8 @@ pub(super) enum Takes {
     /// Every prompt group (compute capability 7.x).
     All = 1,
     /// The groups ggml-cuda runs token after token
-    /// ([`gdn_mma::ggml_per_token`](super::gdn_mma::ggml_per_token)): compute capability 12.0
-    /// and 12.1, where ggml-cuda gives other head counts its chunked kernel.
+    /// ([`gdn_mma::ggml_per_token`](super::gdn_mma::ggml_per_token)): compute capability 8.9,
+    /// 12.0 and 12.1, where ggml-cuda gives other head counts its chunked kernel.
     PerToken = 2,
 }
 
@@ -86,7 +91,7 @@ pub fn set_gdn_scan(on: bool) {
 }
 
 /// The engine's GPU (`cc`, major and minor): [`gdn_scan`] is used on compute capability 7.x,
-/// and on 12.0 and 12.1 for the groups ggml-cuda runs token after token, where it gives
+/// and on 8.9, 12.0 and 12.1 for the groups ggml-cuda runs token after token, where it gives
 /// ggml-cuda's bits faster; elsewhere ggml's op stays (sm_80+ GPUs may run ggml's chunked
 /// kernel, other bits).
 pub fn set_gpu(cc: Option<(i32, i32)>) {
@@ -97,7 +102,7 @@ pub fn set_gpu(cc: Option<(i32, i32)>) {
 pub(super) fn gpu_takes(cc: Option<(i32, i32)>) -> Takes {
     match cc {
         Some((7, _)) => Takes::All,
-        Some((12, 0 | 1)) => Takes::PerToken,
+        Some((8, 9) | (12, 0 | 1)) => Takes::PerToken,
         _ => Takes::No,
     }
 }
@@ -124,8 +129,8 @@ pub(super) fn gpu_for_by(
 /// Whether [`gdn_scan`] takes this group: switched on, a prompt group (at least [`MIN_TOKENS`]
 /// tokens, not a verify group: `prompt`), heads of [`HEAD`] with a scalar gate, F32, and the
 /// state in the memory of a GPU that gives the op this group ([`gpu_for`]: a 7.x GPU any group,
-/// a 12.0 or 12.1 GPU the groups ggml-cuda runs token after token).
-pub(super) fn fits(
+/// an 8.9, 12.0 or 12.1 GPU the groups ggml-cuda runs token after token).
+pub(crate) fn fits(
     q: Tensor<'_>,
     v: Tensor<'_>,
     g: Tensor<'_>,
@@ -178,6 +183,33 @@ pub(super) fn gdn_scan<'a>(
     beta: Tensor<'a>,
     state: Tensor<'a>,
 ) -> Tensor<'a> {
+    node(ctx, [q, k, v, g, beta, state], HEAD, false)
+}
+
+/// [`gdn_scan`] of the first `cols` values of every head (a multiple of 32), whose caller has
+/// zeros in the others: their state columns are zeros and stay so, and their outputs, which are
+/// zeros too, are not written (the caller does not read them). The final states go over `state`,
+/// so the result is the tokens' outputs alone (`[S_v * H, n_tokens * n_seqs]`): expand it before
+/// anything else reads or writes the state.
+pub(crate) fn gdn_scan_in_place<'a>(
+    ctx: &'a Context,
+    [q, k, v, g, beta, state]: [Tensor<'a>; 6],
+    cols: i64,
+) -> Tensor<'a> {
+    assert!(
+        cols % 32 == 0 && (32..=HEAD).contains(&cols),
+        "gdn_scan: {cols} columns"
+    );
+    node(ctx, [q, k, v, g, beta, state], cols, true)
+}
+
+/// The op's node: params `cols` and whether the final states go over `state`.
+fn node<'a>(
+    ctx: &'a Context,
+    [q, k, v, g, beta, state]: [Tensor<'a>; 6],
+    cols: i64,
+    in_place: bool,
+) -> Tensor<'a> {
     let [s_v, h, nt, ns] = v.ne();
     assert_eq!(s_v, HEAD, "gdn_scan: head size");
     assert_eq!(q.ne(), k.ne(), "gdn_scan: q and k");
@@ -199,17 +231,31 @@ pub(super) fn gdn_scan<'a>(
     for t in [g, beta, state] {
         assert!(t.is_contiguous(), "gdn_scan: g, beta, state contiguous");
     }
-    ctx.external(
+    let tail = if in_place { 0 } else { s_v * ns };
+    ctx.external_with(
         &GDN_SCAN,
         types::F32,
-        [s_v * h, nt * ns + s_v * ns, 1, 1],
+        [s_v * h, nt * ns + tail, 1, 1],
         &[q, k, v, g, beta, state],
+        &[cols as i32, i32::from(in_place)],
     )
 }
 
 /// Element strides in floats of dims 1, 2 and 3.
 pub(super) fn strides(t: &ffi::ggml_tensor) -> [i64; 3] {
     [1, 2, 3].map(|d| (t.nb[d] / 4) as i64)
+}
+
+/// The node's columns, and whether its final states go over the input states ([`node`]; the
+/// chunked kernel's nodes ([`super::gdn_mma`]), whose CPU reference this is too, set neither).
+unsafe fn params(dst: &ffi::ggml_tensor) -> (usize, bool) {
+    // SAFETY: a node of an external op.
+    if unsafe { crate::ggml::op_of(dst) }.is_some_and(|op| std::ptr::eq(op, &GDN_SCAN)) {
+        let p = crate::ggml::external_params(dst);
+        (p[0] as usize, p[1] != 0)
+    } else {
+        (HEAD as usize, false)
+    }
 }
 
 pub(super) unsafe fn cpu_gdn_scan(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
@@ -239,7 +285,12 @@ pub(super) unsafe fn cpu_gdn_scan(dst: &ffi::ggml_tensor, ith: usize, nth: usize
             s0.data as *const f32,
         );
         let out = dst.data as *mut f32;
-        let states = out.add(s_v * h_n * nt * ns);
+        let (cols, in_place) = params(dst);
+        let states = if in_place {
+            s0.data as *mut f32
+        } else {
+            out.add(s_v * h_n * nt * ns)
+        };
         let scale = 1.0 / (s_v as f32).sqrt();
         // One (sequence, head) per task: its own state and output columns.
         for task in (ith..h_n * ns).step_by(nth) {
@@ -255,7 +306,7 @@ pub(super) unsafe fn cpu_gdn_scan(dst: &ffi::ggml_tensor, ith: usize, nth: usize
                 let gb = (h as i64 * sb1 + t as i64 * sb2 + seq as i64 * sb3) as usize;
                 let (g_val, beta_val) = ((*gp.add(gb)).exp(), *bp.add(gb));
                 let o = out.add(((seq * nt + t) * h_n + h) * s_v);
-                for col in 0..s_v {
+                for col in 0..cols {
                     let s = &mut st[col * s_v..(col + 1) * s_v];
                     let mut kv = 0f32;
                     for (i, x) in s.iter().enumerate() {
@@ -300,6 +351,7 @@ struct GdnScan {
     rq3: i32,
     scale: f32,
     shape: i32,
+    cols: i32,
 }
 
 #[cfg(feature = "cuda")]
@@ -321,6 +373,7 @@ unsafe fn cuda_gdn_scan(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(
         let [q, k, v, g, beta, s0] = [0, 1, 2, 3, 4, 5].map(|i| &*dst.src[i]);
         let (s_v, h, nt, ns) = (v.ne[0], v.ne[1], v.ne[2], v.ne[3]);
         let out = dst.data as *mut f32;
+        let (cols, in_place) = params(dst);
         let p = GdnScan {
             q: q.data as *const f32,
             k: k.data as *const f32,
@@ -329,7 +382,11 @@ unsafe fn cuda_gdn_scan(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(
             beta: beta.data as *const f32,
             s0: s0.data as *const f32,
             out,
-            state: out.add((s_v * h * nt * ns) as usize),
+            state: if in_place {
+                s0.data as *mut f32
+            } else {
+                out.add((s_v * h * nt * ns) as usize)
+            },
             sq: strides(q),
             sv: strides(v),
             sb: strides(beta),
@@ -341,6 +398,7 @@ unsafe fn cuda_gdn_scan(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(
             // ggml: 1.0f / sqrtf((float) S_v)
             scale: 1.0 / (s_v as f32).sqrt(),
             shape: SHAPE.get(),
+            cols: cols as i32,
         };
         match legion_gdn_scan_launch(&p, stream) {
             0 => Ok(()),
