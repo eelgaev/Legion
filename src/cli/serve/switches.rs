@@ -501,8 +501,9 @@ pub(in crate::cli) struct SwitchArgs {
     /// the next layer's mixer and input projections, as far as L2 holds them, while the small
     /// kernels leave DRAM idle. The reads are discarded, so the same bits. Steps of up to 8
     /// tokens with stage graphs on, GPUs with 16 MiB of L2 or more, each stage by its own GPU.
-    /// The default with one GPU visible, an RTX 40 (compute capability 8.9); this turns it on
-    /// elsewhere.
+    /// The default with one GPU of compute capability 8.9 visible, for steps of one token, and of
+    /// up to 8 where its memory is as fast as an RTX 4090's (on an L40S those got slower); this
+    /// turns it on for all of them, and elsewhere.
     #[arg(long, help_heading = HEADING, conflicts_with = "no_read_ahead")]
     read_ahead: bool,
     /// Keep decode steps without the weight read-ahead (see --read-ahead). For comparisons.
