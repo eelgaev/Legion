@@ -2,7 +2,28 @@
 //! (`ne[0]` contiguous) and strides in bytes, exactly as the ggml C API documents them.
 
 use super::context::{Context, Tensor};
-use super::ffi;
+use super::{ffi, types};
+
+#[cfg(test)]
+mod tests;
+
+/// The most query rows a tile of ggml-cuda's flash attention has (`ncols1`: 64 for heads that
+/// share no keys, fewer with grouped queries; every count divides it).
+const FLASH_TILE_ROWS: usize = 64;
+
+/// The query rows from which on ggml-cuda's flash attention scans the mask of a single sequence
+/// for masked parts of the cache; over several sequences it always does.
+const FLASH_SCAN_ROWS: usize = 1024;
+
+/// Rows a flash attention mask needs behind its last one: what ggml-cuda's scan of a mask of
+/// `n_tok` rows per sequence, `n_seqs` sequences per call, can read past it.
+pub(crate) fn mask_spare_rows(n_tok: usize, n_seqs: usize) -> usize {
+    if n_seqs > 1 || n_tok >= FLASH_SCAN_ROWS {
+        n_tok.next_multiple_of(FLASH_TILE_ROWS) - n_tok
+    } else {
+        0
+    }
+}
 
 impl Context {
     pub fn reshape_2d<'a>(&'a self, a: Tensor<'a>, ne0: i64, ne1: i64) -> Tensor<'a> {
@@ -275,9 +296,32 @@ impl Context {
         })
     }
 
+    /// `mask` (F32, contiguous, `[n_kv, n_tok, 1, n]`) as the F16 mask [`Self::flash_attn_ext`]
+    /// takes, for attention over `n_seqs` sequences at a time (`n`, or 1 for a call per sequence
+    /// on views of it). ggml-cuda's scan of the mask reads whole tiles of query rows, past the
+    /// mask's end where the last tile is not full (#1483): such a mask is written at the start
+    /// of a tensor with [`mask_spare_rows`] rows more. Those repeat its last row, so the scan
+    /// finds what it finds in the rows that exist.
+    pub fn flash_mask<'a>(&'a self, mask: Tensor<'a>, n_seqs: usize) -> Tensor<'a> {
+        let ne = mask.ne();
+        let spare = mask_spare_rows(ne[1] as usize, n_seqs) as i64;
+        if spare == 0 {
+            return self.cast(mask, types::F16);
+        }
+        let rows = ne[1] * ne[2] * ne[3];
+        let nb1 = mask.nb()[1];
+        let last = self.view_2d(mask, [ne[0], 1], nb1, (rows - 1) as usize * nb1);
+        let last = self.cast(last, types::F16);
+        let all = self.repeat_4d(last, [ne[0], rows + spare, 1, 1]);
+        let nb1 = all.nb()[1];
+        let nb2 = nb1 * ne[1] as usize;
+        let nb = [nb1, nb2, nb2 * ne[2] as usize];
+        self.cpy(mask, self.view_4d(all, ne, nb, 0))
+    }
+
     /// Fused attention `softmax(q·kᵀ · scale + mask) · v`, accumulated in F32: `q` `[d, n_tok,
     /// n_head, n_seqs]`, `k` and `v` `[d, n_kv, n_head_kv, n_seqs]` (F16), `mask` F16
-    /// `[n_kv, n_tok, 1, n_seqs]`. Returns `[d_v, n_head, n_tok, n_seqs]`.
+    /// `[n_kv, n_tok, 1, n_seqs]` ([`Self::flash_mask`]). Returns `[d_v, n_head, n_tok, n_seqs]`.
     pub fn flash_attn_ext<'a>(
         &'a self,
         q: Tensor<'a>,
