@@ -8,6 +8,7 @@ attention heads and FFN rows, and they add their results after the attention and
 |---|---|
 | GPUs in one machine | `--tp 2` |
 | Two pairs of GPUs in one machine | `--tp 2 --tp-replicas 2`: one copy of the model per pair |
+| Two pairs and a Qwen3.8-Flash-Next GGUF | `--tp 2 --gpus 4`: half of the layers per pair |
 | Several machines with one GPU each | `--tp-rank` and `--tp-peers` |
 
 ## Which models
@@ -37,7 +38,13 @@ legion serve --model gemma-4-31B-it-qat-UD-Q4_K_XL.gguf --device cuda --tp 2
   (`CUDA_VISIBLE_DEVICES=2,3`).
 - **`--tp-replicas 2`** runs a second copy on the other pair, in the same server. It helps with many users; one user
   is as fast as with one copy.
-- **Not together with** `--gpus`, `--layer-split`, or a drafter model (`--spec draft`, `eagle3`, `dflash`, `dspark`).
+- **`--tp 2 --gpus 4`** (a Qwen3.8-Flash-Next GGUF) is for a model that doesn't fit one pair. GPUs 0,1 have the
+  first half of the layers, 2,3 the second, and the GPUs of a pair share every layer of theirs. Nothing is
+  summed between the pairs. It takes `--spec mtp`, prefix caching, `--control-vector`, `--tp-prefill tokens` and one
+  `--layer-split`, but not `--pipeline-groups`. On four V100 SXM2 16 GB with MTP one user gets 107 tok/s against 89
+  on the plain layer split. From about 16 users on, the layer split with `--pipeline-groups 4` writes more (254-261
+  against 147 tok/s), and it reads long prompts faster (123K: 7,900 against 6,000 tok/s).
+- **Otherwise not together with** `--gpus`, `--layer-split`, or a drafter model (`--spec draft`, `eagle3`, `dflash`, `dspark`).
   NemoChonk takes `dflash`, which then runs on the first GPU, and Muse Glimmer takes it split over both.
 - **`--tp-per-gpu`** runs each GPU as a rank of its own. Dense Qwen3.5+ models, NemoChonk,
   Qwen4-35B-A3B and Muse Glimmer always do; for Gemma 4 it's a choice.

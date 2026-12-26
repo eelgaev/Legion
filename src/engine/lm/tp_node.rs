@@ -184,8 +184,10 @@ impl Start {
         self.settings = settings;
     }
 
-    /// Makes `model` sum its layers' partial outputs over the ranks.
-    pub fn set_sums(&self, model: &mut Model) {
+    /// Makes `model` sum its layers' partial outputs over the ranks. `stages`: the first layer of
+    /// each of this rank's stages, one per GPU pair.
+    pub fn set_sums(&self, model: &mut Model, stages: Vec<usize>) {
+        model.set_tp_pair_layers(stages);
         match &self.via {
             Via::Net { comm, .. } => model.set_tp_comm(Some(comm.id())),
             Via::Pair { sum, .. } => model.set_tp_pair(Some((sum.clone(), self.rank))),
@@ -523,10 +525,11 @@ pub(super) fn draft_share(
 }
 
 /// What every rank's executor must be (checked after the load).
-pub(super) fn check_exec(exec: &Executor, host_tier: bool) -> Result<(), LoadError> {
-    if exec.n_stages() != 1 {
+/// `stages`: the GPUs of this rank, one or (over two GPU pairs) two.
+pub(super) fn check_exec(exec: &Executor, stages: usize, host_tier: bool) -> Result<(), LoadError> {
+    if exec.n_stages() != stages {
         return Err(device(format!(
-            "{} stages on this rank: one GPU per rank",
+            "{} stages on this rank, {stages} expected",
             exec.n_stages()
         )));
     }
@@ -1155,6 +1158,7 @@ fn handle(
             groups,
             micro,
             taper,
+            riders,
             gather_budget,
             head,
             rows_dev,
@@ -1163,6 +1167,7 @@ fn handle(
         } => {
             exec.set_pipeline_micro(micro as usize);
             exec.set_micro_taper(taper as usize);
+            exec.set_pipeline_riders(riders);
             exec.set_gather_budget(gather_budget as usize);
             // Rank 0 reads a long scored tail's logits itself (#1468).
             exec.set_tail_use(crate::model::core::TailUse::Unread);
@@ -1182,8 +1187,12 @@ fn handle(
             // the layers run on all rows anyway (#1176), rank 0's too: not where the last layer
             // keeps the output rows only (#1418).
             if !split && exec.captures_run_all_rows() {
-                for s in groups.iter_mut().flat_map(|g| &mut g.seqs) {
-                    s.logits = crate::model::core::Logits::None;
+                for g in &mut groups {
+                    for s in &mut g.seqs {
+                        if exec.may_skip_logits(g.verify, s.logits) {
+                            s.logits = crate::model::core::Logits::None;
+                        }
+                    }
                 }
             }
             let t0 = std::time::Instant::now();

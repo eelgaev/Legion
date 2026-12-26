@@ -2612,6 +2612,13 @@ impl Executor {
             && (self.model.draft_taps().is_empty() || self.model.draft_taps().contains(&last))
     }
 
+    /// Whether a rank that keeps no logits may ask for none where rank 0 asks for `logits` of a
+    /// sequence of `g`: over several stages a prompt is cut into micro-chunks by what it asks for
+    /// ([`taper::splits`]), and every rank must cut it alike.
+    pub fn may_skip_logits(&self, verify: bool, logits: super::Logits) -> bool {
+        self.stages.len() == 1 || verify || taper::splits(logits)
+    }
+
     /// Hands a step's captured rows ([`StepOutput::hidden`]) back once read: the next step
     /// copies its rows into one of them instead of a new vector (#363).
     pub fn recycle_rows(&mut self, rows: Vec<Vec<f32>>) {
@@ -3013,6 +3020,8 @@ impl Executor {
         h: &[&[f32]],
         ahead: Ahead<'_, '_>,
     ) -> Result<MtpOutput, ModelError> {
+        #[cfg(test)]
+        let _at = self.model.pair_at("draft pass");
         let t = std::time::Instant::now();
         let ahead = Ahead {
             pipe: false,
@@ -4043,6 +4052,8 @@ impl Executor {
             self.captures.clear();
             self.prompt_cuts.clear();
             self.prompt_fold = 0;
+            // Only this rank would see the request that ends the step early.
+            self.prompt_stop = None;
             let out = self.tp_step(groups);
             self.hidden_from = 0;
             self.hidden_on_device = None;
@@ -4185,6 +4196,8 @@ impl Executor {
     /// [`Self::step`] on this machine.
     fn step_here(&mut self, groups: &[Group<'_>]) -> Result<StepOutput, ModelError> {
         debug_assert!(self.pipe.is_empty(), "a whole step with groups in flight");
+        #[cfg(test)]
+        let _at = self.model.pair_at("step");
         let t_entry = std::time::Instant::now();
         self.step_laps = None;
         self.step_partial = false;

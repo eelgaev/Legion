@@ -161,15 +161,15 @@ fn only_big_steps_of_a_pair_that_asks() {
     let buft = Backend::cpu().unwrap().buffer_type();
     let mut m = Model::load(&g, |_| buft).unwrap();
     m.set_pair_shares(16);
-    assert!(m.shares(64).is_none());
+    assert!(m.shares(0, 64).is_none());
     let sum = Arc::new(PairSum::new([buft, buft], buft, 4096).unwrap());
     for rank in 0..2 {
         m.set_tp_pair(Some((sum.clone(), rank)));
         m.set_pair_shares(0);
-        assert!(m.shares(64).is_none());
+        assert!(m.shares(0, 64).is_none());
         m.set_pair_shares(16);
-        assert!(m.shares(15).is_none());
-        let s = m.shares(16).unwrap();
+        assert!(m.shares(0, 15).is_none());
+        let s = m.shares(0, 16).unwrap();
         assert_eq!((s.rank, s.ranks, s.net()), (rank, 2, None));
     }
 }
@@ -190,7 +190,7 @@ fn layer_sums_may_send_bf16() {
     let x = ctx.new_tensor(crate::ggml::types::F32, &[64, 8]);
     for on in [true, false] {
         sum::HALF_HERE.set(Some(on));
-        assert_eq!(sum::sends_half(m.tp_sum_shares(&ctx, x, None)), on);
+        assert_eq!(sum::sends_half(m.tp_sum_shares(&ctx, 0, x, None)), on);
         assert!(!sum::sends_half(m.tp_sum(&ctx, x)));
     }
     sum::HALF_HERE.set(None);

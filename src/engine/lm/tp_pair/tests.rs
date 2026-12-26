@@ -3,6 +3,7 @@
 use super::*;
 
 mod muse;
+mod two_pairs;
 
 fn cfg(tp: usize) -> LmConfig {
     LmConfig {

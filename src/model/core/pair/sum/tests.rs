@@ -335,3 +335,65 @@ fn two_gpus_exchange_shares() {
         }
     }
 }
+
+/// Two pairs in one (`--tp 2 --gpus 4`): each counts its own sums, and either's failure stops both.
+#[test]
+fn a_later_pair_sums_and_fails_with_the_first() {
+    let cpu = Backend::cpu().unwrap().buffer_type();
+    let one = || PairSum::new([cpu, cpu], cpu, 4096).unwrap();
+    let sum = one().with_later(vec![one()]);
+    assert_eq!((sum.pairs(), one().pairs()), (2, 1));
+    let x0 = noise((E * 3) as usize, 5);
+    std::thread::scope(|s| {
+        // The ranks run the pairs one after the other, as a decode step does.
+        for me in 0..2 {
+            let (sum, x0) = (&sum, &x0);
+            s.spawn(move || {
+                assert_eq!(rank(sum.pair(0), me, 3, x0, 1)[0], expected(x0));
+                assert_eq!(rank(sum.pair(1), me, 3, x0, 2)[1], expected(x0));
+            });
+        }
+    });
+    for me in 0..2 {
+        assert_eq!(sum.pair(0).all_reduces(me), LAYERS as u64);
+        assert_eq!(sum.pair(1).all_reduces(me), 2 * LAYERS as u64);
+    }
+    assert!(sum.error().is_none());
+    sum.pair(1).abort("the second pair");
+    assert!(sum.failed() && sum.error().unwrap().contains("the second pair"));
+    let sum = one().with_later(vec![one()]);
+    sum.abort("rank 0");
+    assert!(sum.pair(1).error().unwrap().contains("rank 0"));
+}
+
+/// Ranks that wait for each other's sums on two pairs, each at the other one, are told from slow ones,
+/// with the place each waits at.
+#[test]
+fn stuck_ranks_say_where_they_wait() {
+    let cpu = Backend::cpu().unwrap().buffer_type();
+    let one = || PairSum::new([cpu, cpu], cpu, 4096).unwrap();
+    let sum = std::sync::Arc::new(one().with_later(vec![one()]));
+    let x0 = noise((E * 3) as usize, 5);
+    let ranks: Vec<_> = (0..2)
+        .map(|me| {
+            let (sum, x0) = (sum.clone(), x0.clone());
+            std::thread::spawn(move || {
+                let _at = watch::At::new(sum.clone(), me, "step");
+                rank(sum.pair(me), me, 3, &x0, 1);
+            })
+        })
+        .collect();
+    let limit = std::time::Duration::from_millis;
+    let e = watch::limited(Some(&*sum), || false, limit(1500), limit(60_000)).unwrap_err();
+    assert!(e.starts_with("STUCK"), "{e}");
+    for want in [
+        "rank 0: in run 1, a step; stage 0: WAITS in sum 1 for message 1; stage 1: 0 sums",
+        "rank 1: in run 1, a step; stage 0: 0 sums begun, waits for none; stage 1: WAITS in sum 1",
+    ] {
+        assert!(e.contains(want), "{want}: {e}");
+    }
+    // Given up: both ranks come back.
+    ranks.into_iter().for_each(|r| r.join().unwrap());
+    let e = watch::limited(None, || false, limit(10), limit(50)).unwrap_err();
+    assert!(e.starts_with("SLOW"), "{e}");
+}

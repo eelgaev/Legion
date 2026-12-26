@@ -6,6 +6,11 @@
 //! Rank 0 serves and leads ([`crate::model::core::TpLead::pair`]), rank 1 runs its steps on a
 //! thread of its own: the ranks of tensor parallelism over machines ([`super::tp_node`]) with an
 //! in-process link instead of the network.
+//!
+//! `--tp 2 --gpus 4` (#1438) does the same over two NVLink pairs, each with half of the layers: a rank has
+//! one GPU of each pair, a layer split of two stages over its share ([`TpPairRank::gpus`]). The
+//! layers' sums stay inside a pair, each with an all-reduce of its own ([`PairSum::with_later`]);
+//! between the pairs only the residual is handed on, by each rank to its own next GPU.
 
 use std::sync::{Arc, Mutex};
 
@@ -22,10 +27,12 @@ use crate::residency::whole::HalfStacks;
 pub struct TpPairRank {
     /// 0 (serves and leads) or 1.
     pub rank: usize,
-    /// The GPU this rank loads on (its index among the GPUs).
+    /// The GPU this rank loads on (its index among the GPUs); over two pairs, its first one.
     pub cuda: usize,
-    /// The all-reduce both ranks' graphs sum through.
+    /// The all-reduce both ranks' graphs sum through, with one part per GPU pair.
     pub sum: Arc<PairSum>,
+    /// The first layer of every stage after the first, as the rank that planned first cut them.
+    cuts: Arc<Mutex<Option<Vec<usize>>>>,
     /// The pair's group in the process's KV host tier plan (both ranks size from one budget,
     /// `super::host_tier::Ledger`).
     pub group: u64,
@@ -98,7 +105,26 @@ impl std::fmt::Debug for TpPairRank {
 }
 
 impl TpPairRank {
-    /// The two ranks, over GPUs `first` and `first + 1`.
+    /// This rank's GPUs, one of each pair in the order of the layers.
+    pub fn gpus(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.sum.pairs()).map(|p| self.cuda + 2 * p)
+    }
+
+    /// The other rank's GPUs, in the same order.
+    pub fn other_gpus(&self) -> impl Iterator<Item = usize> + '_ {
+        let other = self.cuda - self.rank + (1 - self.rank);
+        (0..self.sum.pairs()).map(move |p| other + 2 * p)
+    }
+
+    /// The layer split of both ranks: `mine`, or what the other rank planned before. A layer on
+    /// different pairs would be summed with another one.
+    pub(super) fn same_cuts(&self, mine: Vec<usize>) -> Vec<usize> {
+        let mut cuts = self.cuts.lock().unwrap_or_else(|e| e.into_inner());
+        cuts.get_or_insert(mine).clone()
+    }
+
+    /// The two ranks, over GPUs `first` and `first + 1` and, with a `sum` of several pairs, the
+    /// pairs after them.
     pub fn pair(sum: Arc<PairSum>, first: usize) -> [Self; 2] {
         let (lead, serve) = local_link();
         let ends = Arc::new(Mutex::new(Ends {
@@ -110,6 +136,7 @@ impl TpPairRank {
         let pool = pool::PoolSize::default();
         let group = super::host_tier::new_group();
         let table = Arc::new(Mutex::new(None));
+        let cuts = Arc::new(Mutex::new(None));
         [0, 1].map(|rank| Self {
             rank,
             cuda: first + rank,
@@ -119,6 +146,7 @@ impl TpPairRank {
             pool: pool.clone(),
             ends: ends.clone(),
             table: table.clone(),
+            cuts: cuts.clone(),
         })
     }
 
@@ -152,8 +180,13 @@ pub(super) fn check(cfg: &LmConfig) -> Result<(), LoadError> {
     if cfg.node.is_some() {
         return Err(err("not with --node-rank"));
     }
-    if cfg.gpus > 1 || !cfg.layer_split.is_empty() {
-        return Err(err("not with --gpus or --layer-split (one GPU per rank)"));
+    if two_pairs(cfg) {
+        check_two_pairs(cfg)?;
+    } else if cfg.gpus > 1 || !cfg.layer_split.is_empty() {
+        return Err(err(
+            "not with --gpus or --layer-split (one GPU per rank), but for --gpus 4 with \
+             Qwen3.8-Flash-Next",
+        ));
     }
     if cfg.pair_tp || cfg.glm_parallel_decode {
         return Err(err("not with --pair-tp or --glm-parallel-decode"));
@@ -172,6 +205,39 @@ pub(super) fn check(cfg: &LmConfig) -> Result<(), LoadError> {
     // memory on 16 GB V100s).
     if cfg.device != DeviceChoice::Cpu && cfg.attention == Attention::Gather {
         return Err(err("not with --attention gather (the ranks page)"));
+    }
+    Ok(())
+}
+
+/// Whether `cfg` asks for two GPU pairs with half of the layers each (`--tp 2 --gpus 4`).
+pub(super) fn two_pairs(cfg: &LmConfig) -> bool {
+    cfg.tp == 2 && cfg.gpus == 4
+}
+
+/// What `--tp 2 --gpus 4` needs of `cfg`.
+fn check_two_pairs(cfg: &LmConfig) -> Result<(), LoadError> {
+    let no = |what: &str| Err(err(format!("--tp 2 --gpus 4: {what}")));
+    if !is_arch(cfg, &["qwen4exp"]) {
+        return no("for a Qwen3.8-Flash-Next GGUF only (leave --gpus out)");
+    }
+    if cfg.layer_split.len() > 1 {
+        return no("--layer-split takes one layer here, the first one of GPUs 2 and 3");
+    }
+    if cfg.first_gpu > 0 {
+        return no("not with --tp-replicas");
+    }
+    if cfg.pipeline_groups > 1 || cfg.pipeline_mtp_split {
+        return no("not with --pipeline-groups or --pipeline-mtp-split yet");
+    }
+    if cfg.spec.enabled() && !super::drafts_with_mtp_head(&cfg.spec) {
+        return no("drafts with --spec mtp only");
+    }
+    // Both take a stage's number for its GPU's, and lend a GPU that the other rank is using.
+    if cfg.residency.stage_peer {
+        return no("not with --prefill-peer-stage");
+    }
+    if crate::model::core::expert_mv::peer::forced() == Some(true) {
+        return no("not with --expert-peer-fetch");
     }
     Ok(())
 }
@@ -223,8 +289,13 @@ pub(super) fn pair_only_refused(cfg: &LmConfig) -> Option<String> {
     } else {
         return None;
     };
+    let more = if of("qwen4exp") {
+        "; for four GPUs, two NVLink pairs with half of the layers each: --tp 2 --gpus 4"
+    } else {
+        ""
+    };
     Some(format!(
-        "--tp {}: {name} runs tensor parallel over two GPUs only (--tp 2)",
+        "--tp {}: {name} runs tensor parallel over two GPUs only (--tp 2){more}",
         cfg.tp
     ))
 }
@@ -272,7 +343,7 @@ pub(super) fn is_arch(cfg: &LmConfig, archs: &[&str]) -> bool {
         })
 }
 
-/// Each rank's config: its share of `cfg`, one GPU, the pair's all-reduce. The sliding layers
+/// Each rank's config: its share of `cfg`, one GPU (of each pair), the pairs' all-reduce. The sliding layers
 /// in rings whatever the attention (the CPU gathers), as under the meta device.
 pub(super) fn rank_configs(cfg: &LmConfig, sum: Arc<PairSum>, first: usize) -> [LmConfig; 2] {
     TpPairRank::pair(sum, first)
@@ -280,6 +351,7 @@ pub(super) fn rank_configs(cfg: &LmConfig, sum: Arc<PairSum>, first: usize) -> [
             tp: 1,
             tp_per_gpu: false,
             tp_pair: Some(r),
+            gpus: if two_pairs(cfg) { 2 } else { cfg.gpus },
             // The rank's GPU is `r.cuda` (see `layout`), not a group's first.
             first_gpu: 0,
             ring_gather: true,
@@ -298,6 +370,21 @@ fn whole_prompts(mut cfg: LmConfig) -> LmConfig {
         cfg.long_prompts.short_image_tokens = Some(0);
     }
     cfg
+}
+
+/// The all-reduces of `cfg`'s GPU pairs from GPU `first` on ([`pair_sum`]), as one.
+fn pair_sums(cfg: &LmConfig, first: usize) -> Result<PairSum, LoadError> {
+    let sum = pair_sum(cfg, first)?;
+    if !two_pairs(cfg) {
+        return Ok(sum);
+    }
+    let later = pair_sum(cfg, first + 2)?;
+    if sum.over_host() || later.over_host() {
+        return Err(err(
+            "--tp 2 --gpus 4 needs peer access between GPUs 0 and 1 and between 2 and 3",
+        ));
+    }
+    Ok(sum.with_later(vec![later]))
 }
 
 /// The all-reduce of the GPUs `first` and `first + 1`: over NVLink or PCIe peer access where they
@@ -394,7 +481,7 @@ pub(super) fn load(cfg: LmConfig) -> Result<LmEngine, LoadError> {
     check(&cfg)?;
     // A `--tp-replicas` replica's pair starts at its first GPU.
     let first = cfg.first_gpu;
-    let sum = Arc::new(pair_sum(&cfg, first)?);
+    let sum = Arc::new(pair_sums(&cfg, first)?);
     if let Some(why) = shares_refused(&cfg, sum.over_host()) {
         return Err(LoadError::Device(why));
     }
@@ -404,13 +491,14 @@ pub(super) fn load(cfg: LmConfig) -> Result<LmEngine, LoadError> {
         "peer access"
     };
     let [cfg0, cfg1] = rank_configs(&cfg, sum, first);
+    let rank0 = cfg0.tp_pair.clone().expect("rank 0");
     tracing::info!(
-        gpus = ?[first, first + 1],
+        rank0 = ?rank0.gpus().collect::<Vec<_>>(),
+        rank1 = ?rank0.other_gpus().collect::<Vec<_>>(),
         slot_mib = SLOT_BYTES >> 20,
         over,
-        "--tp-per-gpu: two ranks, one per GPU"
+        "--tp-per-gpu: two ranks and their GPUs"
     );
-    let rank0 = cfg0.tp_pair.clone().expect("rank 0");
     let guard = AbortOnPanic(rank0.sum.clone());
     let _loading = rank0.pool.loading(0);
     let loading1 = rank0.pool.loading(1);
