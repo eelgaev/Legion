@@ -195,7 +195,7 @@ pub(super) fn decode_fits(
         && v.ne()[2] == 1
         && [q, k, v, g, beta, state]
             .iter()
-            .all(|t| !t.is_host() && !t.is_meta())
+            .all(|t| !t.is_host_view() && !t.is_meta())
         && shapes_fit(q, k, v, g, beta, state)
         && gpu_for(state.cuda_device())
 }
@@ -216,7 +216,7 @@ pub(super) fn fits(
         && cfg!(feature = "cuda")
         && [q, k, v, g, beta, state]
             .iter()
-            .all(|t| !t.is_host() && !t.is_meta())
+            .all(|t| !t.is_host_view() && !t.is_meta())
         && shapes_fit(q, k, v, g, beta, state)
 }
 

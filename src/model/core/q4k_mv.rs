@@ -99,7 +99,7 @@ pub fn takes(w: Tensor<'_>, x: Tensor<'_>) -> bool {
     cfg!(feature = "cuda")
         && fits(w, x)
         && (w.ne()[1] >= MIN_ROWS || x.ne()[1] <= 2)
-        && !w.is_host()
+        && !w.is_host_view()
         && !w.is_meta()
         && super::q4k_head::device_supported()
 }

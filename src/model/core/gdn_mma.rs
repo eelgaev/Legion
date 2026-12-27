@@ -477,7 +477,7 @@ pub(super) fn fits(
 ) -> bool {
     takes(q.ne()[1], v.ne()[1], state.cuda_device())
         && cfg!(feature = "cuda")
-        && !state.is_host()
+        && !state.is_host_view()
         && !state.is_meta()
         && shapes_fit(q, k, v, g, beta, state)
         && gpu_for(state.cuda_device())

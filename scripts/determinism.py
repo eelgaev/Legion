@@ -3,10 +3,13 @@
 
   determinism.py run URL OUT.json [--key KEY] [--model NAME] [--logprobs] STEP...
       sends a fixed request sequence to a running server, one request at a time, and saves
-      every reply's text (and token logprobs with --logprobs)
+      every reply's text (and token logprobs with --logprobs: thinking is then turned off, as
+      the server gives log probabilities for a reply's content only, not for its reasoning);
+      exit status 1 if a reply came without the logprobs asked for
   determinism.py compare A.json B.json [C.json ...]
       per step, "same" or the first character where each run differs from A's (and the first
-      differing logprob); exit status 1 if any text differs
+      differing logprob); exit status 1 if any text differs, or if logprobs are missing: a run
+      has none or fewer than A for a step, or none were saved for a reply that asked for them
 
 STEP: chat       three chat prompts, 384 tokens each, after a 16-token warm-up
       long:N:M   one prompt of about N words-and-numbers (~1.3 tokens per N on Qwen3.8-Flash-Next:
@@ -46,6 +49,8 @@ def stream(url, key, model, content, max_tokens, logprobs):
     if logprobs:
         body["logprobs"] = True
         body["top_logprobs"] = 2
+        # A reasoning model may spend all of its tokens thinking, and the list stays empty.
+        body["chat_template_kwargs"] = {"enable_thinking": False}
     headers = {"Content-Type": "application/json"}
     if key:
         headers["Authorization"] = "Bearer " + key
@@ -85,8 +90,15 @@ def stream(url, key, model, content, max_tokens, logprobs):
         "prefill_tok_s": n_in / ttft if n_in and ttft else None,
         "decode_tok_s": (n_out - 1) / (last - first) if first and last and last > first and n_out > 1 else None,
         "text": "".join(text),
-        "logprobs": lps,
+        "logprobs": lps if logprobs else None,
+        # Files from before this key have an empty list for a run without --logprobs too.
+        "logprobs_asked": logprobs,
     }
+
+
+def missing(r):
+    """Whether the reply `r` asked for logprobs, wrote something and got none."""
+    return bool(r.get("logprobs_asked")) and not r.get("logprobs") and bool(r.get("completion_tokens") or r["text"])
 
 
 def long_prompt(n):
@@ -138,6 +150,10 @@ def run(argv):
             sys.exit("unknown step " + s)
     with open(out, "w") as f:
         json.dump(runs, f, indent=1)
+    bad = [r["step"] for r in runs if missing(r)]
+    if bad:
+        print("no logprobs in the reply of: " + ", ".join(bad), file=sys.stderr)
+    return 1 if bad else 0
 
 
 def compare(paths):
@@ -160,10 +176,17 @@ def compare(paths):
                 k = next((j for j in range(min(len(t1), len(t2))) if t1[j] != t2[j]), min(len(t1), len(t2)))
                 row.append("@%d" % k)
         for b in runs[1:]:
-            la, lb = r.get("logprobs") or [], (b[i].get("logprobs") or []) if i < len(b) else []
+            other = b[i] if i < len(b) else {"text": ""}
+            la, lb = r.get("logprobs") or [], other.get("logprobs") or []
             k = next((j for j in range(min(len(la), len(lb))) if la[j] != lb[j]), None)
             if k is not None:
                 row.append("logprob@%d:%s|%s" % (k, la[k], lb[k]))
+            # After a text that differs the counts may differ too.
+            if missing(r) or missing(other) or (len(la) != len(lb) and r["text"] == other["text"]):
+                differ = True
+                row.append("logprobs missing: %d|%d" % (len(la), len(lb)))
+            elif any("logprobs_asked" not in x and x.get("logprobs") == [] for x in (r, other)):
+                row.append("(no logprobs; an old file does not say if any were asked for)")
         print("%-10s %s" % (r["step"], " ".join(row)))
     return 1 if differ else 0
 
@@ -172,6 +195,6 @@ if __name__ == "__main__":
     if len(sys.argv) < 2 or sys.argv[1] not in ("run", "compare"):
         sys.exit(__doc__)
     if sys.argv[1] == "run":
-        run(sys.argv[2:])
+        sys.exit(run(sys.argv[2:]))
     else:
         sys.exit(compare(sys.argv[2:]))

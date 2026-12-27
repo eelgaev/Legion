@@ -401,7 +401,7 @@ impl Linear {
         };
         batch
             && w.ty() == types::NVFP4
-            && !w.is_host()
+            && !w.is_host_view()
             && self.keeps_a8(name)
             && scale.is_none_or(|s| s.ne()[1..] == [1, 1, 1] && s.ne()[0] == w.ne()[2])
             && crate::model::nvfp4_mm::supports(w)
@@ -477,7 +477,7 @@ impl Linear {
         if self.is_fp8(name, w) {
             let n: i64 = x.ne()[1..].iter().product();
             let dynamic_ok =
-                || x.ty() == types::F32 && !w.is_host() && crate::model::fp8::fp8_mma();
+                || x.ty() == types::F32 && !w.is_host_view() && crate::model::fp8::fp8_mma();
             let route = if self.twin_prompt_reads(name, w, x) {
                 twin_codes(ctx, x);
                 Fp8Route::Dynamic

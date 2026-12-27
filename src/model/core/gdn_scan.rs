@@ -166,7 +166,7 @@ pub(super) fn fits_heads(
         && q[0] == HEAD
         && v[0] == HEAD
         && state.ty() == types::F32
-        && !state.is_host()
+        && !state.is_host_view()
         && !state.is_meta()
         && gpu_for(state.cuda_device()).group(super::gdn_mma::ggml_per_token(q[1], v[1]))
 }

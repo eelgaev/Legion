@@ -316,7 +316,7 @@ pub fn dense_mv_max_n() -> i64 {
 /// Whether `w · x` can take these ops on `w`'s device: an NVFP4 weight (one matrix, or stacked
 /// experts) with `k` a multiple of 64, on the CPU or on a GPU with BF16 tensor cores (sm_80+).
 pub fn supports(w: Tensor<'_>) -> bool {
-    supports_layout(w) && (w.is_host() || device_supported())
+    supports_layout(w) && (w.is_host_view() || device_supported())
 }
 
 /// Whether this process's GPU runs the kernels on device-resident weights (BF16 tensor cores,

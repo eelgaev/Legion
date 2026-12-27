@@ -867,6 +867,25 @@ impl<'a> Tensor<'a> {
             }
     }
 
+    /// [`Self::is_host`], and for a view the graph allocator has not placed yet (it has no
+    /// buffer of its own, so `is_host` says no) the answer of the tensor it views, whose memory
+    /// it is. A graph under construction asks this of the pools' slots, which it reads as views.
+    pub fn is_host_view(self) -> bool {
+        // SAFETY: a live tensor; its `view_src` is null or a live tensor.
+        let viewed = unsafe { (*self.raw()).view_src };
+        if self.is_allocated() || viewed.is_null() {
+            return self.is_host();
+        }
+        // SAFETY: as above; ggml keeps `view_src` at the tensor that owns the memory. A
+        // buffer that is not null is live.
+        unsafe {
+            let buf = (*viewed).buffer;
+            !buf.is_null()
+                && ffi::ggml_backend_buffer_is_host(buf)
+                && !ffi::ggml_backend_buffer_is_meta(buf)
+        }
+    }
+
     /// The CUDA device ordinal of the device whose buffer holds the tensor (ggml's `CUDA<n>`;
     /// spill buffers in host memory name the GPU they serve); `None` when it has no memory yet
     /// or its buffer's device is not a CUDA device (CPU, meta). A view the graph allocator has

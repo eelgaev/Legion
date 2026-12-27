@@ -164,11 +164,12 @@ pub fn mul_mat_small<'a>(
     let x = if x.is_contiguous() { x } else { ctx.cont(x) };
     let [_, n1, n2, n3] = x.ne();
     let n = n1 * n2 * n3;
-    let sliced = !w.is_host() && sliced_k_takes(small, n, k) && bf16_mma();
+    let on_gpu = !w.is_host_view();
+    let sliced = on_gpu && sliced_k_takes(small, n, k) && bf16_mma();
     // Large batches on the GPU, and the sliced-K GEMM's: the tensor-core GEMMs take BF16
     // activations, rounded once here (ggml's cast, round to nearest even) instead of by every
     // CTA that reads them, and once for all the matmuls of the same activations.
-    let x = if sliced || (!w.is_host() && n > GEMM_BF16_MIN_N && k % 64 == 0 && bf16_mma()) {
+    let x = if sliced || (on_gpu && n > GEMM_BF16_MIN_N && k % 64 == 0 && bf16_mma()) {
         ctx.cast_shared(x, types::BF16)
     } else {
         x

@@ -369,3 +369,92 @@ fn fp8_dense_needs_the_per_token_gemm() {
     #[cfg(not(feature = "cuda"))]
     assert!(!l.fp8_dense(name, w, false, 4096), "a CPU build");
 }
+
+/// A cut head (`--spec-draft-vocab`, Inkling-2's padded vocabulary) is a view of the weight, made
+/// in the graph under construction: it has no buffer of its own yet. In host memory it must take
+/// the route the whole weight takes there, not a GPU's (other bits on the CPU: BF16 activations,
+/// per-token FP8 or 4-bit ones). Every guard asks the current GPU too, so what this can catch
+/// depends on it: FP8 and NVFP4 weights on any sm_80+, BF16 ones and the drafter's Q4_K on a GB10.
+#[test]
+fn a_view_of_a_host_weight_takes_the_weights_route() {
+    use crate::ggml::{Backend, op_of};
+    use crate::model::{core::q4k_mv, nvfp4_a4, nvfp4_mm};
+    /// The ops from `t` down, a view as what it views (`w`'s own view: a leaf, like `w`).
+    fn route(t: *const ffi::ggml_tensor, out: &mut Vec<String>) {
+        // SAFETY: live tensors of the test's contexts.
+        unsafe {
+            let op = (*t).op;
+            if op == ffi::ggml_op_GGML_OP_NONE || op == ffi::ggml_op_GGML_OP_VIEW {
+                return;
+            }
+            out.push(op_of(t).map_or_else(|| format!("ggml op {op}"), |o| o.name.into()));
+            // (A cast names itself as a source.)
+            for &s in (*t)
+                .src
+                .iter()
+                .filter(|&&s| !s.is_null() && !std::ptr::eq(s, t))
+            {
+                route(s, out);
+            }
+        }
+    }
+    let cpu = Backend::cpu().unwrap();
+    let weights = Context::new(8, 0);
+    let fp8 = weights.new_tensor(types::I8, &[256, 64]);
+    let nvfp4 = weights.new_tensor(types::NVFP4, &[256, 64]);
+    // 16 MiB: what the BF16 op takes.
+    let bf16 = weights.new_tensor(types::BF16, &[4096, 2048]);
+    let q4k = weights.new_tensor(types::Q4_K, &[2560, 256]);
+    weights.alloc_tensors(cpu.buffer_type()).unwrap();
+
+    let name = "output.weight";
+    let mut plain = Linear::default();
+    plain.set_all_a8(true);
+    let mut fp8_a8 = Linear::default();
+    fp8_a8.fp8.insert(name.into());
+    let mut fp8_dynamic = fp8_a8.clone();
+    fp8_dynamic.set_fp8_act(Fp8Act::A8Dynamic);
+
+    let ctx = Context::new(256, 0);
+    let view = |w: Tensor<'_>| ctx.view_2d(w, [w.ne()[0], w.ne()[1]], w.nb()[1], 0).raw();
+    let mut wrong = Vec::new();
+    for (what, l, w) in [
+        ("FP8", &fp8_a8, fp8),
+        ("FP8 a8-dynamic", &fp8_dynamic, fp8),
+        ("NVFP4", &plain, nvfp4),
+        ("BF16", &plain, bf16),
+    ] {
+        for n in [1, 4, 9, 32, 33, 65] {
+            let x = ctx.new_tensor(types::F32, &[w.ne()[0], n]);
+            let of = |w: Tensor<'_>| {
+                // SAFETY: a tensor of `weights` or `ctx`, both alive to the end of the test.
+                let w = ctx.wrap(w.raw());
+                let mut ops = Vec::new();
+                route(
+                    l.mul_mat(&ctx, name, w, None, None, x).unwrap().raw(),
+                    &mut ops,
+                );
+                ops
+            };
+            let (whole, part) = (of(w), of(ctx.wrap(view(w))));
+            if whole != part {
+                wrong.push(format!(
+                    "{what}, {n} tokens: {part:?}, the weight {whole:?}"
+                ));
+            }
+        }
+    }
+    // The guards Inkling-2's head and a DFlash drafter's fused K and V ask themselves.
+    let part = |w: Tensor<'_>| ctx.wrap(view(w));
+    if nvfp4_mm::supports(part(nvfp4)) != nvfp4_mm::supports(nvfp4) {
+        wrong.push("nvfp4_mm::supports".into());
+    }
+    if nvfp4_a4::supports(part(nvfp4)) {
+        wrong.push("nvfp4_a4::supports".into());
+    }
+    let x = ctx.new_tensor(types::F32, &[2560, 1]);
+    if q4k_mv::takes(part(q4k), x) {
+        wrong.push("q4k_mv::takes".into());
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
