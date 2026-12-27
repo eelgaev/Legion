@@ -23,6 +23,7 @@ use legion::server::fair_share::FairShare;
 use legion::server::registry::{self, RegistryConfig};
 use legion::server::{self, AppState, ServerConfig, TlsConfig};
 use legion::spec::{SpecConfig, SpecKind};
+use legion::vision::hold::MmprojMode;
 use legion::weights::WeightsFp16;
 
 use super::control_vector::ControlVectorServe;
@@ -144,10 +145,22 @@ pub(super) struct ModelArgs {
     /// whose own vision tower is taken (a GGUF model with its safetensors snapshot's tower):
     /// requests may then carry images (all three APIs and the web UI), and the model advertises
     /// vision. Its tower runs on the model's first GPU (sm_70 or newer), else on the CPU (up to
-    /// 8 threads, seconds per image). Default: an HF checkpoint's own vision tower
+    /// 8 threads, seconds to minutes per image). Default: an HF checkpoint's own vision tower
     /// (`model.visual.*`, `model.vision_tower.*`) when it ships one, else none (text only).
     #[arg(long, value_name = "GGUF|DIR", conflicts_with = "no_mmproj")]
     pub mmproj: Option<PathBuf>,
+    /// Where the vision tower's weights are kept and what reads an image, for `--mmproj` and for
+    /// a checkpoint's own tower. `swap`: in pinned host memory; an image brings them to the GPU,
+    /// which computes, and the GPU memory is free again after the last image. `ram`: in pinned
+    /// host memory for good; the GPU computes and reads each weight over the link once per image,
+    /// so its speed depends on the link (NVLink or PCIe). `cpu`: in host memory, and the CPU
+    /// computes on up to 8 threads: no GPU memory at all, seconds to minutes per image. `vram`: in
+    /// GPU memory all the time, and the load counts them. `swap`, `ram` and `vram` give the same bits; with `cpu` an answer
+    /// about an image may differ slightly. A GPU that shares the host's memory has one copy, never
+    /// moved, in all three. `ram` and `vram` never fall back to the CPU: what does not fit, or
+    /// no CUDA GPU, is an error at load.
+    #[arg(long, value_enum, value_name = "MODE", default_value_t)]
+    pub mmproj_mode: MmprojMode,
     /// Text only: do not load the vision tower an HF checkpoint ships.
     #[arg(long)]
     pub no_mmproj: bool,
@@ -2789,7 +2802,7 @@ pub async fn run(
                 model_path,
                 mmproj: e.model.mmproj.clone(),
                 no_mmproj: e.model.no_mmproj,
-                vision_cpu: false,
+                mmproj_mode: e.model.mmproj_mode,
                 chat_template_file: e.model.chat_template_file.clone(),
                 model_name: e
                     .model_name

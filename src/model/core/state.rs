@@ -73,6 +73,21 @@ impl KvRing {
     pub fn holds(&self, window: usize, step: usize) -> bool {
         Self::for_window(window, step, self.sets).blocks <= self.blocks
     }
+
+    /// The step [`Self::for_window`] sizes rings for so that each token of an image of `image`
+    /// tokens in one step has a cell of its own, the window before it read ahead of its writes
+    /// ([`Self::reads_early`]).
+    pub fn early_step(window: usize, image: usize) -> usize {
+        image.saturating_sub(window)
+    }
+
+    /// Whether a step of `n_tok` tokens after `n_past` must read its window of `window`
+    /// positions before it writes its own keys (#1488): together they are more positions than a
+    /// ring has, so the step's writes land on keys its first tokens still read. False where two
+    /// of its tokens would share a cell (such a ring holds the step neither way).
+    pub fn reads_early(&self, window: usize, n_past: usize, n_tok: usize) -> bool {
+        n_past > 0 && n_past.min(window) + n_tok > self.positions() && n_tok <= self.positions()
+    }
 }
 
 /// K and V of every attention layer, `n_blocks × KV_BLOCK` cells.
@@ -132,6 +147,8 @@ pub struct KvPool {
     n_blocks: usize,
     /// The sliding-window layers' rings, if they have them.
     ring: Option<KvRing>,
+    /// The model's sliding window (0: none), for [`KvRing::reads_early`].
+    window: usize,
     /// Per layer index: whether its own cache is a ring.
     ring_layers: Vec<bool>,
     /// The K and V caches' element types.
@@ -575,6 +592,7 @@ impl KvPool {
             stage_blocks: if widest > 0 { stage_blocks } else { 0 },
             n_blocks: n_blocks.max(1),
             ring,
+            window: hp.arch.swa_window(),
             ring_layers,
             types,
             dims,
@@ -780,6 +798,11 @@ impl KvPool {
     /// The rings of the sliding-window layers, if they have them.
     pub fn ring(&self) -> Option<KvRing> {
         self.ring
+    }
+
+    /// The model's sliding window, 0 for none.
+    pub(crate) fn window(&self) -> usize {
+        self.window
     }
 
     /// The rings' layers' own K and V (K only for a K-only layer; empty without rings).

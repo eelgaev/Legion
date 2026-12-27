@@ -8,6 +8,7 @@ fn group(slot: usize, n_seqs: usize) -> GroupShape {
         n_kv: 0,
         table: 4,
         ring: 0,
+        early: 0,
         logits: vec![1; n_seqs],
         last_only: true,
         verify: false,

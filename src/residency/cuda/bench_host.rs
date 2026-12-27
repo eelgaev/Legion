@@ -1,8 +1,9 @@
-//! Pinned host memory for `legion cpu-bench pool --host-mem` (#37): the share pool's experts
-//! placed as the server places them (the expert arena's `cuMemCreate` host memory, which the
+//! Pinned host memory on a GPU's NUMA node: the vision tower's weights where they are kept in
+//! host memory (`--mmproj-mode`, #1488), and what `legion cpu-bench pool --host-mem` (#37)
+//! measures: the share pool's experts placed as the server places them (the expert arena's `cuMemCreate` host memory, which the
 //! driver maps for the CPU in 4 KiB pages) or in an anonymous mapping with transparent huge
 //! pages registered with the driver (`cuMemHostRegister`), so the two can be timed side by
-//! side. A measurement tool only: the server never allocates through here.
+//! side. The server takes the first kind only.
 
 use super::*;
 

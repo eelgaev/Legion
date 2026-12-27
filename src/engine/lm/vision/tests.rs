@@ -199,3 +199,56 @@ fn gemma_image_tokens_with_one_and_two_images() {
         assert_eq!(own, tokens.iter().map(|&t| t as usize).collect::<Vec<_>>());
     }
 }
+
+/// #1488: in the default mode a tower without a host copy keeps its weights in VRAM before the
+/// CPU gets it; a mode asked for is not swapped for another.
+#[test]
+fn a_tower_without_a_host_copy_stays_in_vram() {
+    use MmprojMode::{Ram, Swap, Vram};
+    let tried = |mode, works: &[MmprojMode]| {
+        let mut asked = Vec::new();
+        let got = first_that_loads(mode, |m| {
+            asked.push(m);
+            let ok = works.contains(&m);
+            ok.then_some(Some(m)).ok_or(format!("no {}", m.name()))
+        });
+        (got, asked)
+    };
+    assert_eq!(tried(Swap, &[Swap, Vram]), (Ok(Swap), vec![Swap]));
+    assert_eq!(tried(Swap, &[Vram]), (Ok(Vram), vec![Swap, Vram]));
+    let (got, asked) = tried(Swap, &[]);
+    assert_eq!(asked, [Swap, Vram]);
+    let why = got.unwrap_err();
+    assert!(why.contains("no swap") && why.contains("no vram"), "{why}");
+    assert_eq!(tried(Ram, &[Vram]), (Err("no ram".into()), vec![Ram]));
+    assert_eq!(tried(Vram, &[]), (Err("no vram".into()), vec![Vram]));
+    // Kernels that do not take the tower take it in no mode.
+    let mut asked = 0;
+    let got = first_that_loads(Swap, |_| {
+        asked += 1;
+        Ok::<Option<()>, String>(None)
+    });
+    assert!(got.is_err() && asked == 1);
+}
+
+/// #1488: without a CUDA GPU the CPU runs the tower in `swap` and `cpu`; `ram` and `vram` never
+/// fall back to it.
+#[test]
+fn a_mode_asked_for_needs_a_gpu() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mmproj.gguf");
+    let kind = crate::vision::tiny::GEMMA_31B;
+    crate::vision::tiny::write_gemma4v_as(&path, 24, 11, kind).unwrap();
+    for (mode, runs) in [
+        (MmprojMode::Swap, true),
+        (MmprojMode::Cpu, true),
+        (MmprojMode::Ram, false),
+        (MmprojMode::Vram, false),
+    ] {
+        let enc = Encoder::load(&path, crate::ggml::Backend::cpu().unwrap()).unwrap();
+        match Tower::place(enc, None, mode) {
+            Ok(t) => assert!(runs && t.mode() == MmprojMode::Cpu),
+            Err(e) => assert!(!runs && e.contains(mode.name()), "{e}"),
+        }
+    }
+}

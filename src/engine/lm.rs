@@ -40,6 +40,7 @@ mod fit;
 mod grid;
 mod host_tier;
 mod host_time;
+mod image_room;
 mod kv_fit;
 mod kv_vmm;
 mod layout;
@@ -111,6 +112,7 @@ use crate::spec::{
     DeviceHidden, Draft, DraftRequest, SeqId, SpecConfig, SpecCounters, TargetInfo, TokenDrafter,
 };
 use crate::tokenizer::Tokenizer;
+use crate::vision::hold::MmprojMode;
 pub use pipe::DEFAULT_MIN_GROUP as DEFAULT_PIPELINE_MIN_GROUP;
 pub use preempt::KvAdmission;
 use preempt::Waiting;
@@ -389,15 +391,23 @@ fn state_spill(
     let buft = spill_buft(layout, hp, &gpus, keep)?;
     let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
     let free = layout.free_for_split(si, 0) / n_dev;
+    let stay = free.saturating_sub(keep).min(rings / n_dev);
     tracing::warn!(
         state_gib_per_gpu = gib(state / n_dev),
         rings_gib_per_gpu = gib(rings / n_dev),
         free_gib_per_gpu = gib(free),
         reserve_gib = gib(reserve),
-        "the decode state does not fit in GPU memory beside the weights and the reserve: the \
-         sliding-window rings past {:.2} GiB per GPU go to pinned host memory, read over the \
-         link (slower decode); fewer --max-seqs keep them in VRAM",
-        gib(free.saturating_sub(keep))
+        "the decode state does not fit in GPU memory beside the weights and the reserve: {:.2} \
+         GiB per GPU of the sliding-window rings go to pinned host memory, read over the link \
+         (slower decode), {:.2} GiB stay in VRAM{}; fewer --max-seqs keep them there",
+        gib(rings / n_dev - stay),
+        gib(stay),
+        if layout.tp_devices.is_empty() {
+            ""
+        } else {
+            " (the cache fit below measures the steps, may bring them back, and says where the \
+             chats' history goes)"
+        }
     );
     Ok(Some(buft))
 }
@@ -431,6 +441,48 @@ fn spill_buft(
         .ok_or("cannot create the tensor-parallel decode state's device")?
         .buffer_type()
     })
+}
+
+/// What a tensor-parallel step that does not fit in VRAM is allocated in instead of failing
+/// (#1488, [`crate::model::core::TpSpill`]); `above`: the most tokens of a step the fit counted
+/// besides the images'. `None` where a driver cannot map host memory: such a step then fails
+/// its requests, as before.
+#[cfg(feature = "cuda")]
+fn tp_step_spill(
+    layout: &layout::Layout,
+    hp: &crate::model::core::Hparams,
+    above: usize,
+) -> Option<crate::model::core::TpSpill> {
+    let gpus = layout.tp_devices.clone();
+    let idx: Vec<usize> = gpus.iter().filter_map(|d| cuda_index(*d)).collect();
+    // Each GPU's part is reachable by the others, as ggml's own buffers are (the sums' copies).
+    let pairs: Vec<(usize, usize)> = (0..idx.len())
+        .flat_map(|j| (0..j).map(move |i| (i, j)))
+        .map(|(i, j)| (idx[i], idx[j]))
+        .collect();
+    crate::residency::cuda::share_lent_steps(&pairs);
+    match spill_buft(layout, hp, &gpus, 0) {
+        Ok(buft) => Some(crate::model::core::TpSpill {
+            buft,
+            gpus,
+            above,
+            always: (idx.iter()).any(|&i| crate::residency::step_copy::forced_host(i).is_some()),
+            looked: None,
+        }),
+        Err(e) => {
+            tracing::warn!("a step that does not fit in GPU memory fails its requests: {e}");
+            None
+        }
+    }
+}
+
+#[cfg(not(feature = "cuda"))]
+fn tp_step_spill(
+    _: &layout::Layout,
+    _: &crate::model::core::Hparams,
+    _: usize,
+) -> Option<crate::model::core::TpSpill> {
+    None
 }
 
 #[cfg(not(feature = "cuda"))]
@@ -1890,12 +1942,12 @@ pub(crate) fn tp_fit_error(e: fit::FitError<LoadError>) -> LoadError {
 
 /// Whether [`LmEngine::load`] may load `cfg` a second time with the vision tower on the CPU
 /// after the KV fit's [`LoadError::NoRoom`]: a tower that would run on the GPU (`--mmproj`, or
-/// an HF checkpoint's own), one CUDA process (no tensor-parallel ranks over GPUs or machines,
+/// an HF checkpoint's own) in the default `--mmproj-mode` (any other was asked for), one CUDA process (no tensor-parallel ranks over GPUs or machines,
 /// no node split). Local tensor parallelism (`--tp N` on the meta device) is one process: its
 /// tower takes the first GPU (#1217), and the retry puts it back on the CPU.
 pub(crate) fn vision_cpu_retry(cfg: &LmConfig) -> bool {
     matches!(cfg.device, DeviceChoice::Cuda)
-        && !cfg.vision_cpu
+        && cfg.mmproj_mode == MmprojMode::Swap
         && (cfg.mmproj.is_some() || (!cfg.no_mmproj && cfg.model_path.is_dir()))
         && cfg.node.is_none()
         && !cfg.tp_per_gpu
@@ -1919,6 +1971,7 @@ fn load_vision(
     if follower {
         return Ok(None);
     }
+    let mode = cfg.mmproj_mode;
     Ok(match &cfg.mmproj {
         Some(_) if cfg.node.is_some() => {
             return Err(LoadError::Device(
@@ -1932,6 +1985,7 @@ fn load_vision(
             tokenizer,
             cfg.threads,
             gpu,
+            mode,
         )?)),
         None if cfg.no_mmproj || !cfg.model_path.is_dir() => None,
         None if cfg.node.is_some() => {
@@ -1948,8 +2002,14 @@ fn load_vision(
             tokenizer,
             cfg.threads,
             gpu,
+            mode,
         ) {
             Ok(v) => v.map(Arc::new),
+            Err(e) if mode.insists() => {
+                return Err(LoadError::Device(format!(
+                    "the checkpoint's vision tower: {e} (--no-mmproj serves text only)"
+                )));
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "vision: the checkpoint's vision tower did not load; text only");
                 None
@@ -1987,6 +2047,27 @@ pub(crate) fn ring_hold(ring_step: usize, spec_k: usize, image: usize) -> usize 
     ring_step.max(spec_k + 1).max(image)
 }
 
+/// Whether an image's step reads its window ahead of its writes: tensor parallelism on this
+/// machine's GPUs (`local_tp`) with plain caches (not `compact` ones). It always gathers cells,
+/// so `paged`, what `--attention` gives one GPU (`auto`: paged), says nothing about it.
+pub(crate) fn reads_window_early(local_tp: bool, paged: bool, compact: bool) -> bool {
+    let gathers = local_tp || !paged;
+    local_tp && gathers && !compact
+}
+
+/// The image step the rings are sized for ([`ring_hold`]'s `image`), of images of up to `image`
+/// tokens and a sliding window of `window` positions. `early`: an image's step reads the window
+/// before it writes over it ([`crate::model::core::GroupShape::early`]), so the rings need a
+/// cell for each of the image's tokens, not for the window beside them (#1488: with the 1,600
+/// positions of 512-token steps Gemma 4 31B's rings take what they take without images).
+pub(crate) fn ring_image(window: usize, image: usize, early: bool) -> usize {
+    if early {
+        KvRing::early_step(window, image)
+    } else {
+        image
+    }
+}
+
 /// With the expert cache, the default KV pool: at least `--ctx-size`, at most this many tokens
 /// (Strata's `--kv-resident` default). Sequences wait for KV blocks when it is full; the VRAM
 /// goes to expert slots, which every step reads. `--kv-cache-tokens` overrides it.
@@ -2010,10 +2091,10 @@ pub struct LmConfig {
     pub mmproj: Option<std::path::PathBuf>,
     /// `--no-mmproj`: text only, an HF checkpoint's vision tower is not loaded.
     pub no_mmproj: bool,
-    /// The vision tower on the CPU whatever the device: [`LmEngine::load`]'s second attempt
-    /// where a GPU tower (its weights and largest image's scratch) left the context no room on
-    /// a small GPU (#1214).
-    pub vision_cpu: bool,
+    /// `--mmproj-mode`: where the tower's weights are and what computes an image (#1488).
+    /// [`LmEngine::load`]'s second attempt takes the CPU where a GPU tower in the default mode
+    /// left the context no room on a small GPU (#1214).
+    pub mmproj_mode: MmprojMode,
     /// `--chat-template-file`: a Jinja chat template used instead of the model's
     /// (`tokenizer.chat_template`), e.g. for a Basalt pack, which ships none for Qwen4.
     pub chat_template_file: Option<std::path::PathBuf>,
@@ -2699,7 +2780,7 @@ impl LmConfig {
             model_path: model_path.into(),
             mmproj: None,
             no_mmproj: false,
-            vision_cpu: false,
+            mmproj_mode: MmprojMode::default(),
             chat_template_file: None,
             model_name: None,
             device,
@@ -3108,6 +3189,8 @@ fn tp_margin(max_batch_tokens: usize) -> usize {
 /// those buffers. A context that does not fit is an
 /// error naming what it needs and the largest one whose own buffers leave room for its cache
 /// ([`fit::fit_context`]); `native`: the context is the model's own (no --ctx-size).
+/// `image_step`: the tokens of the largest image that runs whole (0: none), whose step is
+/// measured too; `step_room`: set to the step buffers' room as planned.
 /// Returns the KV blocks.
 #[allow(clippy::too_many_arguments)]
 fn fit_tp_cache(
@@ -3119,9 +3202,12 @@ fn fit_tp_cache(
     native: bool,
     tier: TpTier,
     vision_scratch: usize,
+    image_step: usize,
+    step_room: &mut Option<image_room::StepRoom>,
 ) -> Result<(usize, usize), LoadError> {
     // The GPU tower's largest image (#1217) runs on the first GPU beside the steps: its scratch
-    // stays free (on every GPU, as the cache splits evenly; 0 without a GPU tower).
+    // stays free (on every GPU, as the cache splits evenly; 0 without a GPU tower, or where it
+    // takes what is free when it comes: `image_room::scratch_held`).
     // `--keep-vram-free` stays free on every GPU beside them.
     let margin = tp_margin(sched.max_batch) + vision_scratch + cfg.keep_vram_free;
     let spec_k = sched.spec_k;
@@ -3272,10 +3358,14 @@ fn fit_tp_cache(
         // and only the masks still grow with the context (decode steps and drafts with every
         // sequence at that span, `fit::slot_corners`).
         let at = (asked.min(16384), asked.min(32768));
-        return fit_tp_slots(exec, layout, cfg, sched, tier, margin, at, |exec| {
+        let images = (image_step, step_room);
+        return fit_tp_slots(exec, layout, cfg, sched, tier, margin, at, images, |exec| {
             line(exec, at)
         });
     }
+    // The contexts measured: each one's buffers, and what of the largest image's step it leaves
+    // no room for.
+    let mut tried: Vec<(usize, [usize; 4], usize)> = Vec::new();
     let mut measure = |ctx: usize| -> Result<usize, LoadError> {
         let compute = if estimate(ctx) + margin > free {
             tracing::debug!(
@@ -3285,8 +3375,25 @@ fn fit_tp_cache(
             );
             estimate(ctx)
         } else {
-            let m = measure_raw(exec, ctx)?;
-            last = m;
+            let mut m = measure_raw(exec, ctx)?;
+            let mut short = 0;
+            // An image's step (#1488; slots plan it apart), as far as the context fits beside it.
+            if image_step > 0 {
+                let parts = fit::image_step(&sched, ctx, image_step, Executor::gather_span(1));
+                let image = (exec.plan_groups(&parts))
+                    .map_err(err(format!("an image's step at context {ctx}")))?;
+                let n_dev = layout.tp_devices.len().max(1);
+                let kv = ((ctx + spec_k).div_ceil(KV_BLOCK) * per).div_ceil(n_dev);
+                let extra = image.saturating_sub(m[0]);
+                let compute = m.iter().sum::<usize>() + margin;
+                // Free as the fit reads it next: an older figure a few MiB higher would hold
+                // more than there is and turn the context down.
+                let now = layout.free_for_split(0, 0) / n_dev;
+                let held = image_room::image_held(extra, now, compute, kv);
+                short = extra - held;
+                m[0] += held;
+            }
+            tried.push((ctx, m, short));
             m.iter().sum()
         };
         if ctx == asked {
@@ -3371,6 +3478,19 @@ fn fit_tp_cache(
     }
     let n_blocks = fitted.n_blocks;
     cfg.ctx_size = fitted.ctx;
+    // The search may have ended on a context that did not fit.
+    let mut image_short = 0;
+    if let Some(&(_, m, short)) = tried.iter().rfind(|t| t.0 == fitted.ctx) {
+        (last, image_short) = (m, short);
+    }
+    if image_short > 0 {
+        tracing::warn!(
+            ctx_size = fitted.ctx,
+            short_mib = image_short >> 20,
+            "the largest image's step does not fit in GPU memory beside this context: such a \
+             step then takes host memory too (slower)"
+        );
+    }
     // One sequence's span per step is what the cache was sized beside. Several long sequences
     // over it run as several steps, each reading all the weights: where the cache leaves room,
     // steps gather more, up to all sequences' spans. The cache and the context stay as fitted.
@@ -3384,7 +3504,8 @@ fn fit_tp_cache(
             }
             // Only a wider step is lost where one can't be measured: the cache is fitted already.
             let m = match measure_keys(exec, cfg.ctx_size, wide) {
-                Ok(m) => m,
+                // The room held for an image's step stays.
+                Ok([mixed, rest @ ..]) => [mixed.max(last[0]), rest[0], rest[1], rest[2]],
                 Err(e) => {
                     tracing::warn!(keys = wide, "steps that gather more not measured: {e}");
                     continue;
@@ -3409,6 +3530,12 @@ fn fit_tp_cache(
         .min()
         .unwrap_or(0);
     let [mixed, decode, mtp_decode, mtp_mixed] = last;
+    *step_room = Some(image_room::StepRoom {
+        compute: compute.saturating_sub(margin),
+        mixed,
+        image: None,
+        given: 0,
+    });
     tracing::info!(
         ctx_size = cfg.ctx_size,
         kv_cache_tokens = n_blocks * KV_BLOCK,
@@ -3446,6 +3573,7 @@ fn fit_tp_slots(
     tier: TpTier,
     margin: usize,
     (c0, c1): (usize, usize),
+    (image_step, step_room): (usize, &mut Option<image_room::StepRoom>),
     mut line: impl FnMut(&mut Executor) -> Result<Line, LoadError>,
 ) -> Result<(usize, usize), LoadError> {
     const ROUND: usize = 64;
@@ -3456,6 +3584,38 @@ fn fit_tp_slots(
     exec.set_kv_slot_blocks(slot_blocks);
     let (small, slope, last, slopes) = line(exec)?;
     let compute = small + (slope * asked.saturating_sub(c0) as f64) as usize;
+    // The largest image's step (#1488), at the same two contexts, the others' slots as full.
+    let image = if image_step > 0 {
+        let mut at = |ctx: usize| -> Result<(usize, usize), LoadError> {
+            let probe = (ctx + spec_k).next_multiple_of(256).div_ceil(KV_BLOCK) + 1;
+            exec.resize_kv(probe).map_err(|e| {
+                LoadError::Device(format!("cannot allocate the probe KV cache: {e}"))
+            })?;
+            let parts = fit::image_step(&sched, ctx, image_step, ctx);
+            // Planned, not allocated: a server whose text fits starts, and such a step takes
+            // host memory where VRAM is short.
+            let bytes = exec.plan_groups(&parts).map_err(|e| {
+                LoadError::Device(format!(
+                    "cannot build an image's step at context {ctx}: {e}"
+                ))
+            })?;
+            Ok((ctx, bytes))
+        };
+        let first = at(c0)?;
+        let second = if c1 > c0 { at(c1)? } else { first };
+        Some(image_room::ImageLine::through(first, second))
+    } else {
+        None
+    };
+    let mut steps = image_room::StepRoom {
+        compute,
+        mixed: last[0] + (slopes[0] * asked.saturating_sub(c1) as f64) as usize,
+        image,
+        given: 0,
+    };
+    // What an image at the end of the context takes past the buffers planned: slots that share
+    // VRAM give it up when such an image comes, any others leave it free.
+    let image_extra = steps.extra(&[asked], false);
     // Prompt steps' copies of their spans (#1153): measured again with them, they are made
     // only up to the span whose buffers with them take no more than these buffers sized for
     // the asked context, so they never take room from the cache or the rings. Switched on
@@ -3476,37 +3636,97 @@ fn fit_tp_slots(
     let most = cfg
         .kv_cache_tokens
         .map_or(usize::MAX, |t| t.div_ceil(KV_BLOCK));
-    let room = || (layout.free_for_split(0, compute + margin) / per).min(most);
-    let mut device = room();
+    let shares = lend_fits(exec, layout);
+    let room = |more: usize| (layout.free_for_split(0, compute + margin + more) / per).min(most);
+    // Every slot in VRAM, with an image's room beside them: nothing to share. Else slots that
+    // can share take that room too.
+    let tiered = !matches!(tier, TpTier::Off);
+    let device_for = |all: usize| {
+        let fits = (room(image_extra), room(0));
+        image_room::slots_beside_image(fits, all, shares, tiered)
+    };
+    let all = n_seqs * slot_blocks;
+    let (mut device, mut image_free) = device_for(all);
     // A spilled decode state (#1131) kept the load's reserve free, short of these buffers: its
     // rings take less VRAM, the buffers all they need; the slots then live in the host tier.
-    let spilled = device / n_seqs < ROUND && exec.kv_spilled(0);
-    if spilled {
-        if respill_tp(exec, layout, compute + margin).map_err(LoadError::Device)? {
-            exec.resize_kv(1).map_err(|e| {
-                LoadError::Device(format!("cannot allocate the probe KV cache: {e}"))
-            })?;
+    let was_spilled = device / n_seqs < ROUND && exec.kv_spilled(0);
+    let mut spilled = was_spilled;
+    if was_spilled {
+        let probe = |exec: &mut Executor| {
+            exec.resize_kv(1)
+                .map_err(|e| LoadError::Device(format!("cannot allocate the probe KV cache: {e}")))
+        };
+        let respill = |exec: &mut Executor, keep: usize| -> Result<(), LoadError> {
+            if respill_tp(exec, layout, keep).map_err(LoadError::Device)? {
+                probe(exec)?;
+            }
+            Ok(())
+        };
+        respill(exec, compute + margin)?;
+        // The load's reserve may be more than the buffers take: rings that fit beside these
+        // are plain VRAM again, and the slots share what they leave (#1488).
+        spilled = !(shares && image_room::rings_fit(room(0), ROUND));
+        if spilled {
+            // Nothing the slots could give up: an image's room stays free too.
+            if image_extra > 0 {
+                respill(exec, compute + margin + image_extra)?;
+            }
+            (device, image_free) = (room(image_extra), true);
+            if !image_room::rings_fit(device, ROUND) {
+                tracing::warn!(
+                    keep_mib = (compute + margin + image_extra) >> 20,
+                    "the sliding-window rings leave no GPU memory beside the step buffers: what \
+                     does not fit of them and the chats' whole history go to pinned host memory, \
+                     read over the link (slower decode); fewer --max-seqs keep them in VRAM"
+                );
+            }
+        } else {
+            exec.clear_kv_spill(0);
+            probe(exec)?;
+            (device, image_free) = device_for(all);
+            tracing::info!(
+                history_tokens = device * KV_BLOCK,
+                "the sliding-window rings fit in GPU memory beside the measured step buffers: \
+                 the chats' history takes what they leave"
+            );
         }
-        device = room();
     }
-    let fixed = (device / n_seqs / ROUND * ROUND).min(slot_blocks);
     // #1159: where the slots do not all fit, the VRAM is not split into a fixed share per slot
     // (idle slots' shares left empty while a long sequence reads most of its context over the
     // link): the slots share it in whole chunks, the running sequences' first, idle warm ones
     // giving theirs up to the host tier. Only where blocks live changes, never what is read.
-    let lend = if !spilled && fixed < slot_blocks && lend_fits(exec, layout) {
-        (device / ROUND * ROUND).min(n_seqs * slot_blocks)
-    } else {
-        0
-    };
+    let (hbm_slot, lend) =
+        image_room::slot_share(device, n_seqs, slot_blocks, ROUND, spilled, shares);
     exec.set_kv_slot_lend(lend, compute + margin);
-    let hbm_slot = if lend > 0 { 0 } else { fixed };
+    if lend == 0 {
+        // The image's room is free already, or its step takes host memory.
+        steps.image = None;
+        if image_free {
+            steps.compute += image_extra;
+        } else if image_extra > 0 {
+            tracing::warn!(
+                image_mib = image_extra >> 20,
+                "no room in GPU memory for an image at the end of the context: its step then \
+                 takes host memory too (slower); a shorter --ctx-size leaves it enough"
+            );
+        }
+    } else if lend * per / layout.tp_devices.len().max(1) < image_extra {
+        tracing::warn!(
+            image_mib = image_extra >> 20,
+            history_tokens = lend * KV_BLOCK,
+            "an image at the end of the context needs more GPU memory than the chats' history \
+             can give up: its step then takes host memory too (slower); a shorter --ctx-size \
+             leaves it enough"
+        );
+    }
+    *step_room = Some(steps);
     let n_blocks = n_seqs * slot_blocks;
     let dev = n_seqs * hbm_slot;
     let host = n_blocks - dev;
     let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
     let n_dev = layout.tp_devices.len().max(1);
-    if hbm_slot == 0 && lend == 0 && !(spilled && matches!(tier, TpTier::Auto(_))) {
+    let auto = matches!(tier, TpTier::Auto(_));
+    if hbm_slot == 0 && lend == 0 && !image_room::host_only(auto, was_spilled, image_step) {
         return Err(LoadError::NoRoom(format!(
             "--kv-slots: no room for {ROUND} blocks of KV cache per sequence on the GPUs next to \
              {:.1} GiB of compute buffers per GPU; lower --max-seqs",
@@ -3585,6 +3805,7 @@ fn fit_tp_slots(
         mtp_decode_mib = mtp_decode >> 20,
         mtp_mixed_mib = mtp_mixed >> 20,
         compute_estimate_mib = compute >> 20,
+        deepest_image_extra_mib = image_extra >> 20,
         prompt_copy_tokens = exec.kv_slot_stage().2,
         gpus = n_dev,
         host_tier_tokens = host * KV_BLOCK,
@@ -5866,8 +6087,20 @@ impl LmEngine {
     /// 12K q8_0 context fit then, #1214).
     pub fn load(cfg: LmConfig) -> Result<Self, LoadError> {
         let retry = vision_cpu_retry(&cfg).then(|| cfg.clone());
+        let mode = cfg.mmproj_mode;
         vision::clear_placed_on_gpu();
         match Self::load_once(cfg) {
+            // Asked for: no silent switch.
+            Err(LoadError::NoRoom(e)) if mode.insists() && vision::placed_on_gpu() => {
+                let less = match mode {
+                    MmprojMode::Vram => "ram or swap keep the vision tower's weights out of VRAM, ",
+                    _ => "",
+                };
+                Err(LoadError::NoRoom(format!(
+                    "{e} (with --mmproj-mode {}: {less}cpu takes no GPU memory for images)",
+                    mode.name()
+                )))
+            }
             Err(LoadError::NoRoom(e)) if retry.is_some() && vision::placed_on_gpu() => {
                 tracing::warn!(
                     error = %e,
@@ -5875,7 +6108,7 @@ impl LmEngine {
                      again with the tower on the CPU"
                 );
                 let mut cfg = retry.expect("checked above");
-                cfg.vision_cpu = true;
+                cfg.mmproj_mode = MmprojMode::Cpu;
                 Self::load_once(cfg)
             }
             r => r,
@@ -6934,10 +7167,13 @@ impl LmEngine {
         // parallelism's one stage is the meta device: the tower takes its first GPU (#1217).
         let vision_dev = (layout.tp_devices.first().copied())
             .or_else(|| layout.stages.first().and_then(|(d, _)| *d));
-        let vision_gpu = vision_dev.and_then(cuda_index).filter(|_| !cfg.vision_cpu);
+        let vision_gpu = (vision_dev.and_then(cuda_index)).filter(|_| cfg.mmproj_mode.on_gpu());
         let vision_early = tower_before_kv(vision_dev.map(|d| d.kind()));
         // Under tensor parallelism only rank 0 loads it (#1195 stage D).
         let vision_follower = tp_start.as_ref().is_some_and(|s| s.rank() > 0);
+        // An image whose tokens see each other runs whole (#1217): steps and micro-chunks of
+        // up to this many tokens for it, and rings that hold them.
+        let image_step = largest_image(&cfg, hp.arch.image_tokens_bidirectional());
         let mut vision = if vision_early {
             load_vision(
                 &cfg,
@@ -6950,11 +7186,16 @@ impl LmEngine {
         } else {
             None
         };
+        // Tensor parallelism on this machine's GPUs (one meta device): what images need there
+        // comes out of the chat history's VRAM, so they keep as little of it as they can
+        // (#1488).
+        let local_tp =
+            !layout.tp_devices.is_empty() && cfg.tp_net.is_none() && cfg.tp_pair.is_none();
+        // The mode the tower runs in: one without a host copy keeps its weights in VRAM.
+        let vision_mode = vision.as_ref().map_or(cfg.mmproj_mode, |v| v.mode());
+        let vision_lean = image_room::lean(local_tp, vision_early, image_step, vision_mode);
         // The GPU tower's scratch at the largest image (0 on the CPU, or not loaded yet).
         let early_scratch = vision.as_ref().map_or(0, |v| v.gpu_scratch_bytes());
-        // An image whose tokens see each other runs whole (#1217): steps and micro-chunks of
-        // up to this many tokens for it, and rings that hold them.
-        let image_step = largest_image(&cfg, hp.arch.image_tokens_bidirectional());
         let max_seqs = cfg.max_seqs.max(1);
         let prefill_slots = cfg.prefill_slots.max(1);
         // And slots for the ends of a long prompt's last steps (#1434).
@@ -7233,12 +7474,17 @@ impl LmEngine {
             device.is_some_and(|d| d.kind() == crate::ggml::DeviceKind::IntegratedGpu),
         );
         let rings_on = use_rings(&hp, &cfg, paged);
+        // Tensor parallelism on this machine's GPUs reads the window ahead of an image's writes
+        // (`Pass::write_kv`: gathered cells of plain caches), so its rings stay the text's.
+        // Ranks keep rings that hold both: every rank checks them (`check_tp_image_step`).
+        let early_window = reads_window_early(local_tp, paged, cfg.gemma4_compact_global_kv);
+        let ring_image = ring_image(window, image_step, early_window);
         let ring_for = |step: usize| {
             rings_on
-                .then(|| KvRing::for_window(window, ring_hold(step, spec_k, image_step), max_seqs))
+                .then(|| KvRing::for_window(window, ring_hold(step, spec_k, ring_image), max_seqs))
         };
         let mut ring = ring_for(ring_step);
-        if rings_on && image_step > ring_hold(ring_step, spec_k, 0) {
+        if rings_on && ring_image > ring_hold(ring_step, spec_k, 0) {
             tracing::info!(
                 ring_step,
                 image_tokens = image_step,
@@ -7971,6 +8217,8 @@ impl LmEngine {
             n_blocks = blocks;
             cfg.compute_headroom = headroom;
         }
+        // The step buffers' room as a tensor-parallel fit plans it.
+        let mut step_room = None;
         if tp_fit {
             let mtp = matches!(drafting, Drafting::Mtp(_));
             let sched = fit::Sched {
@@ -8003,7 +8251,9 @@ impl LmEngine {
                         mtp,
                         native_ctx,
                         tier,
-                        early_scratch,
+                        image_room::scratch_held(vision_lean, early_scratch),
+                        if local_tp { image_step } else { 0 },
+                        &mut step_room,
                     )?;
                     host_tokens = host * KV_BLOCK;
                     device
@@ -9208,8 +9458,33 @@ impl LmEngine {
                 let layers = exec.stage_layers().iter().map(|r| r.len()).collect();
                 Arc::new(Mutex::new(pipe_split::Probe::new(layers)))
             });
+        // After every measurement: from now on a step runs, in VRAM or not.
+        if local_tp
+            && image_step > 0
+            && let Some(spill) = tp_step_spill(&layout, &hp, cfg.max_batch_tokens)
+        {
+            exec.set_tp_spill(spill);
+        }
         let slot_host_budget = exec.kv_slot_host_budget();
         let slot_lend = exec.kv_slot_lend();
+        let tower_leaves = (vision.as_ref())
+            .filter(|_| vision_lean)
+            .and_then(|v| v.steps_room());
+        if let (Some(room), Some(told)) = (&step_room, &tower_leaves) {
+            let kept = room.kept(exec.compute_bytes(0), cfg.max_batch_tokens.max(1));
+            told.store(kept, Ordering::Relaxed);
+        }
+        // Anywhere else the load kept room for the step buffers still to come: a tower copied
+        // whole (`--mmproj-mode swap`) does not take it, its scratch and one matrix have
+        // their own reserve.
+        if let Some(told) = (vision.as_ref()).filter(|_| !vision_lean)
+            && let Some(told) = told.whole_leaves()
+        {
+            told.store(cfg.compute_headroom, Ordering::Relaxed);
+        }
+        let image_desk = (vision.as_ref())
+            .filter(|_| tower_leaves.is_some() && slot_lend > 0)
+            .map(|v| v.open_desk());
         let ring_ckpt_slots = exec.ring_save_slots();
         // #1216: a lend caps the long prompt's micro-chunks to what each stage's GPU has left
         // free. GLM-5.3-Flash over a layer split only (not its parallel decode). Its step
@@ -9601,6 +9876,15 @@ impl LmEngine {
             prompt_shared_cell: cfg.prompt_shared_cell,
             ring_step,
             image_step,
+            step_room,
+            before_image: None,
+            drop_failed: None,
+            step_gpus: layout.tp_devices.clone(),
+            tower_leaves,
+            image_desk,
+            image_chunks: 0,
+            image_retry: None,
+            settle_retry: None,
             max_ctx: cfg.ctx_size,
             reserved: 0,
             stats: stats.clone(),
@@ -10285,6 +10569,22 @@ struct Worker {
     /// The most tokens one image whose tokens see each other takes ([`largest_image`]; 0
     /// without): a step holds such an image whole even past its room (the rings hold it).
     image_step: usize,
+    /// The step buffers' room under tensor parallelism on this machine's GPUs, how many of
+    /// them, and where a tower that takes what is free reads what to leave (#1488).
+    step_room: Option<image_room::StepRoom>,
+    /// The step buffers' bytes before the first image's step whose prompt still runs.
+    before_image: Option<usize>,
+    /// When dropping them after it last failed, until it works.
+    drop_failed: Option<Instant>,
+    step_gpus: Vec<crate::ggml::Device>,
+    tower_leaves: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    /// Where images ask for the slots' shared VRAM, and the chunks of it they have now.
+    image_desk: Option<Arc<image_room::Desk>>,
+    image_chunks: usize,
+    /// When they were last tried.
+    image_retry: Option<Instant>,
+    /// When a slot left in two places was last put right ([`Self::settle_slots`]).
+    settle_retry: Option<Instant>,
     /// Max tokens per sequence.
     max_ctx: usize,
     /// Blocks promised to admitted sequences and not yet allocated: admission only counts free
@@ -10693,6 +10993,10 @@ impl Worker {
             if self.lent && prefilling.is_empty() {
                 self.restore_cache();
             }
+            if prefilling.iter().all(|s| s.media().is_none()) {
+                self.take_image_room_back();
+            }
+            self.serve_images();
             // Block for work only when idle; otherwise take what arrived and keep stepping.
             if decoding.is_empty()
                 && prefilling.is_empty()
@@ -11058,7 +11362,18 @@ impl Worker {
                 .and_then(|a| a.wait_left(idle_since.elapsed()));
             let refill_left =
                 refill.then(|| IDLE_REFILL_AFTER.saturating_sub(idle_since.elapsed()));
-            let Some(left) = release_left.into_iter().chain(refill_left).min() else {
+            // An image asks for the history's VRAM before its request is sent (#1488).
+            let look = self.image_desk.is_some().then_some(image_room::LOOK);
+            if self.drop_failed.is_some() {
+                self.take_image_room_back();
+            }
+            self.serve_images();
+            // Also for a tower on the CPU, which has no desk to look at.
+            let again = self.drop_failed.is_some().then_some(image_room::RETRY);
+            let waits = (release_left.into_iter().chain(refill_left))
+                .chain(look)
+                .chain(again);
+            let Some(left) = waits.min() else {
                 return rx.recv();
             };
             match rx.recv_timeout(left) {
@@ -12120,11 +12435,12 @@ impl Worker {
                 break;
             };
             let (to, _) = b.held(w);
-            self.exec
-                .back_kv_slot(w as usize, to * KV_BLOCK, keep * KV_BLOCK)?;
-            if let Some(b) = &mut self.slot_backing {
-                b.backed(w, to, keep);
+            let moved = (self.exec).back_kv_slot(w as usize, to * KV_BLOCK, keep * KV_BLOCK);
+            match &moved {
+                Ok(()) => b.backed(w, to, keep),
+                Err(_) => b.half_moved(w, keep),
             }
+            moved?;
         }
         self.exec
             .back_kv_slot(slot as usize, plan.to * KV_BLOCK, plan.lent * KV_BLOCK)?;
@@ -12132,6 +12448,263 @@ impl Worker {
             b.backed(slot, plan.to, plan.lent);
         }
         Ok(())
+    }
+
+    /// Before a step that runs images ending at `depths` tokens of their chats (longer than a
+    /// prompt step; beside other prompt chunks: `others`): the slots' shared VRAM gives up what
+    /// its buffers need past the room planned for them (#1488), warm slots' blocks first. They
+    /// go on in the host tier, the same rows. [`Self::take_image_room_back`] ends it.
+    fn make_image_room(&mut self, depths: &[usize], others: bool) -> Result<(), String> {
+        let (Some(room), Some(b)) = (self.step_room, &self.slot_backing) else {
+            return Ok(());
+        };
+        if !b.lends() {
+            return Ok(());
+        }
+        let bytes = self.shared_chunk_bytes();
+        let extra = room.extra(depths, others);
+        let chunks = room.chunks(extra, bytes);
+        if chunks == 0 {
+            return Ok(());
+        }
+        let less = chunks * LAZY_CHUNK_BLOCKS;
+        let gone = self.give_up_shared(less)?;
+        if let Some(room) = &mut self.step_room {
+            room.given += gone / LAZY_CHUNK_BLOCKS * bytes;
+        }
+        self.tell_steps_room();
+        tracing::info!(
+            image_ends_at = ?depths,
+            extra_mib = extra >> 20,
+            given_tokens = gone * KV_BLOCK,
+            shared_device_tokens = self.exec.kv_slot_lend() * KV_BLOCK,
+            "an image deep in a chat: the chats' history gave up GPU memory for its step"
+        );
+        if gone < less {
+            tracing::warn!(
+                short_tokens = (less - gone) * KV_BLOCK,
+                "the chats' history has no more GPU memory to give up for this image's step: what \
+                 is short goes to host memory (slower)"
+            );
+        }
+        Ok(())
+    }
+
+    /// Between steps, once no prompt with an image is being read: the step buffer an image grew
+    /// is dropped (the next prompt or verify step allocates its own again), and the slots'
+    /// shared VRAM has back what [`Self::make_image_room`] took (#1488).
+    fn take_image_room_back(&mut self) {
+        let given = self.step_room.map_or(0, |r| r.given);
+        let before = self.before_image;
+        if before.is_none() && given == 0 {
+            return;
+        }
+        if !image_room::drops_steps(before, self.exec.compute_bytes_all(), given) {
+            self.before_image = None;
+            return;
+        }
+        if self
+            .drop_failed
+            .is_some_and(|t| t.elapsed() < image_room::RETRY)
+        {
+            return;
+        }
+        let t = Instant::now();
+        let freed = match self.exec.drop_prompt_steps() {
+            Ok(freed) => freed,
+            // Tried again until it works: nothing of an image stays in VRAM.
+            Err(e) => {
+                if self.drop_failed.replace(t).is_none() {
+                    tracing::error!("an image's step buffer stays, tried again: {e}");
+                }
+                return;
+            }
+        };
+        self.before_image = None;
+        self.drop_failed = None;
+        let Some(room) = self.step_room.filter(|r| r.given > 0) else {
+            self.tell_steps_room();
+            return tracing::info!(
+                freed_mib = freed >> 20,
+                ms = t.elapsed().as_secs_f64() * 1e3,
+                "the image's step is over: its step buffers are freed"
+            );
+        };
+        let chunk = self.shared_chunk_bytes();
+        let free = (self.step_gpus.iter()).map(|d| d.memory().0).min();
+        let held = self.exec.compute_bytes(0);
+        let back = room.back(free.unwrap_or(0), held, self.max_batch_tokens, chunk);
+        let added = self.exec.lend_kv_slots_more(back * LAZY_CHUNK_BLOCKS);
+        if let Some(b) = &mut self.slot_backing {
+            b.grown(added);
+        }
+        // What does not fit yet is tried again every `image_room::RETRY` ([`Self::serve_images`]).
+        self.image_chunks += room.given / chunk - added / LAZY_CHUNK_BLOCKS;
+        if let Some(room) = &mut self.step_room {
+            room.given = 0;
+        }
+        self.tell_steps_room();
+        tracing::info!(
+            freed_mib = freed >> 20,
+            back_tokens = added * KV_BLOCK,
+            shared_device_tokens = self.exec.kv_slot_lend() * KV_BLOCK,
+            ms = t.elapsed().as_secs_f64() * 1e3,
+            "the image's step is over: the chats' history has its GPU memory back"
+        );
+    }
+
+    /// Bytes per GPU of one chunk of the slots' shared VRAM.
+    fn shared_chunk_bytes(&self) -> usize {
+        (LAZY_CHUNK_BLOCKS * self.exec.kv_block_bytes() / self.step_gpus.len().max(1)).max(1)
+    }
+
+    /// The slots' shared VRAM gives up to `less` blocks back to the GPUs, warm slots' first;
+    /// their rows go on in the host tier. The blocks given up.
+    fn give_up_shared(&mut self, less: usize) -> Result<usize, String> {
+        let Some(b) = &self.slot_backing else {
+            return Ok(0);
+        };
+        let mut warm: Vec<(u64, u32)> = self.warm.iter().map(|w| (w.stamp, w.kv_slot)).collect();
+        warm.sort_unstable();
+        let warm: Vec<u32> = warm.into_iter().map(|w| w.1).collect();
+        for (slot, keep) in b.shrink(less, &warm) {
+            let Some(b) = &mut self.slot_backing else {
+                break;
+            };
+            let (to, _) = b.held(slot);
+            let moved = (self.exec).back_kv_slot(slot as usize, to * KV_BLOCK, keep * KV_BLOCK);
+            // Failed part-way: every row stays readable where it is, the chunks stay the slot's,
+            // and the move is tried again ([`Self::settle_slots`], or the next image's).
+            match &moved {
+                Ok(()) => b.backed(slot, to, keep),
+                Err(_) => b.half_moved(slot, keep),
+            }
+            moved?;
+        }
+        let spare = self.slot_backing.as_ref().map_or(0, |b| b.spare());
+        let gone = self.exec.unlend_kv_slots(less.min(spare));
+        if let Some(b) = &mut self.slot_backing {
+            b.shrunk(gone);
+        }
+        Ok(gone)
+    }
+
+    /// With no image that needs their VRAM: slots whose move to the host tier failed part-way
+    /// have their shared VRAM back whole, so none reads rows over the link that it has VRAM for.
+    fn settle_slots(&mut self, idle: bool) {
+        let Some(slot) = self.slot_backing.as_ref().and_then(|b| b.half()) else {
+            return;
+        };
+        let since = self.settle_retry.map(|t| t.elapsed());
+        if !image_room::tries_again(1, idle, since) {
+            return;
+        }
+        self.settle_retry = Some(Instant::now());
+        let Some(b) = &mut self.slot_backing else {
+            return;
+        };
+        let (to, lent) = b.held(slot);
+        match (self.exec).back_kv_slot(slot as usize, to * KV_BLOCK, lent * KV_BLOCK) {
+            Ok(()) => {
+                b.backed(slot, to, lent);
+                tracing::info!(
+                    slot,
+                    "a chat's history is whole again after a move that failed"
+                );
+            }
+            Err(e) => tracing::debug!(slot, "a chat's history is still in two places: {e}"),
+        }
+    }
+
+    /// What the tower leaves the language model's steps ([`image_room::StepRoom::kept`]).
+    fn steps_kept(&self) -> usize {
+        self.step_room.map_or(0, |r| {
+            r.kept(self.exec.compute_bytes(0), self.max_batch_tokens)
+        })
+    }
+
+    /// Tells the tower what the steps may still take: an image being read leaves it free.
+    fn tell_steps_room(&self) {
+        if let Some(told) = &self.tower_leaves {
+            told.store(self.steps_kept(), Ordering::Relaxed);
+        }
+    }
+
+    /// Gives the history back what fits now of the chunks images took: the blocks given back.
+    fn image_chunks_back(&mut self) -> usize {
+        self.image_retry = Some(Instant::now());
+        let chunk = self.shared_chunk_bytes();
+        let free = (self.step_gpus.iter()).map(|d| d.memory().0).min();
+        let back = image_room::chunks_back(
+            self.image_chunks,
+            free.unwrap_or(0),
+            self.steps_kept(),
+            chunk,
+        );
+        let added = self.exec.lend_kv_slots_more(back * LAZY_CHUNK_BLOCKS);
+        if let Some(b) = &mut self.slot_backing {
+            b.grown(added);
+        }
+        self.image_chunks -= added / LAZY_CHUNK_BLOCKS;
+        added
+    }
+
+    /// Between steps: an image about to be read gets the free VRAM it asked for from the slots'
+    /// shared chunks, and they get it back after the last one (#1488). Never fails a request:
+    /// what is not given, the image does without.
+    fn serve_images(&mut self) {
+        let Some(desk) = self.image_desk.clone() else {
+            return;
+        };
+        let Some((want, n)) = desk.order() else {
+            self.settle_slots(desk.idle());
+            // What did not fit when the images were done: tried again without another image.
+            let since = self.image_retry.map(|t| t.elapsed());
+            if image_room::tries_again(self.image_chunks, desk.idle(), since) {
+                let t = Instant::now();
+                let added = self.image_chunks_back();
+                if added > 0 {
+                    tracing::info!(
+                        back_tokens = added * KV_BLOCK,
+                        shared_device_tokens = self.exec.kv_slot_lend() * KV_BLOCK,
+                        ms = t.elapsed().as_secs_f64() * 1e3,
+                        "GPU memory is free again: the chats' history has back what images took"
+                    );
+                }
+            }
+            return;
+        };
+        let t = Instant::now();
+        let chunk = self.shared_chunk_bytes();
+        let free = |d: Option<&crate::ggml::Device>| d.map_or(0, |d| d.memory().0);
+        if want > 0 {
+            // The tower is on the first GPU; every GPU gives up the same blocks.
+            let chunks = image_room::chunks_for(want, free(self.step_gpus.first()), chunk);
+            if chunks > 0 {
+                match self.give_up_shared(chunks * LAZY_CHUNK_BLOCKS) {
+                    Ok(gone) => {
+                        self.image_chunks += gone / LAZY_CHUNK_BLOCKS;
+                        tracing::info!(
+                            want_mib = want >> 20,
+                            given_tokens = gone * KV_BLOCK,
+                            shared_device_tokens = self.exec.kv_slot_lend() * KV_BLOCK,
+                            ms = t.elapsed().as_secs_f64() * 1e3,
+                            "an image is read: the chats' history lent it GPU memory"
+                        );
+                    }
+                    Err(e) => tracing::error!("no GPU memory from the history for an image: {e}"),
+                }
+            }
+        } else if self.image_chunks > 0 {
+            let added = self.image_chunks_back();
+            tracing::info!(
+                back_tokens = added * KV_BLOCK,
+                shared_device_tokens = self.exec.kv_slot_lend() * KV_BLOCK,
+                ms = t.elapsed().as_secs_f64() * 1e3,
+                "the images are read: the chats' history has its GPU memory back"
+            );
+        }
+        desk.done(n);
     }
 
     /// Grows `seq`'s block table to hold `n` tokens, from its reservation.
@@ -13337,6 +13910,7 @@ impl Worker {
         // error (a draft model's step in `finish_step`) fails the requests.
         self.last_prompt_step = auto_recover::retry_step(prompt_step, out.is_err());
         self.settle_captures(asked, out.is_ok());
+        self.tell_steps_room();
         let out = out?;
         let step_ms = t_step.elapsed().as_secs_f64() * 1e3;
         self.clock.lap(host_time::Phase::Exec, &mut at);
@@ -13878,6 +14452,20 @@ impl Worker {
                 ride = ride.saturating_sub(len);
             }
             chunks.push((i, len));
+        }
+        // Images longer than the prompt steps the cache was sized beside (#1488).
+        if self.image_step > self.ring_step {
+            let long = |&&(i, len): &&(usize, usize)| {
+                bidir && len > self.ring_step && prefilling[i].media().is_some()
+            };
+            let depths: Vec<usize> = (chunks.iter().filter(long))
+                .map(|&(i, len)| (prefilling[i].n_past + len).next_multiple_of(256))
+                .collect();
+            if !depths.is_empty() {
+                let bytes = self.exec.compute_bytes_all();
+                self.before_image.get_or_insert(bytes);
+                self.make_image_room(&depths, chunks.len() > depths.len())?;
+            }
         }
         // The lead last: its micro-chunks follow the riders' (rows in the order of groups,
         // which are the chunks').

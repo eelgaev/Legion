@@ -256,3 +256,96 @@ fn buffers_take_the_charged_room_where_it_fits() {
     // Nothing measured, nothing reserved.
     assert_eq!(size(0, room, 0, 63 * gib), 0);
 }
+
+/// #1488: after an image's step the buffers reserved at load are what the load made them: one
+/// that grew is freed and made again at its first size, one that did not stays, and those that
+/// went with a dropped graph are made again. The tokens stay the ones without a drop.
+#[test]
+fn an_image_leaves_the_reserved_buffers_as_the_load_made_them() {
+    use super::Reserved;
+    use crate::ggml::{Backend, Context};
+    use crate::model::core::{Attention, Executor, Group, Logits, Model, Placement, SeqInput};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tiny.gguf");
+    crate::model::gemma4::tiny::write(&path, 3).unwrap();
+    let gguf = crate::gguf::GgufFile::open(&path).unwrap();
+    // Buffers shared or not; `drops`: after each step; `grow`: a shared one grew by then.
+    let run = |share: bool, drops: bool, grow: bool| -> (Vec<u32>, Vec<(usize, usize)>) {
+        let mut b = Backend::cpu().unwrap();
+        b.set_threads(1);
+        let host = Backend::cpu().unwrap().buffer_type();
+        let mut m = Model::load(&gguf, |info| match Model::placement(&info.name, false) {
+            Placement::Host => host,
+            Placement::Device => b.buffer_type(),
+        })
+        .unwrap();
+        m.set_cell_gather(true);
+        let mut exec = Executor::new(m, b, 8, 2, 0).unwrap();
+        exec.set_attention(Attention::Gather);
+        let st = &mut exec.stages[0];
+        let buft = st.backend.buffer_type();
+        let r = Reserved {
+            n: PROMPT_BUFFERS,
+            bytes: 4096,
+            size: 0,
+        };
+        let ready: Vec<_> = (0..r.n).map(|_| r.buffer(buft).unwrap()).collect();
+        st.reserved = Reserved::of(&ready, r.bytes);
+        if share {
+            st.lanes = (0..r.n).map(|_| r.lane(buft).unwrap()).collect();
+        } else {
+            st.ready = ready;
+        }
+        let at_load = exec.compute_bytes_all();
+        let blocks: Vec<u32> = (0..8).collect();
+        let prompt: Vec<u32> = (0..120).map(|i| (i * 7 + 3) % 50).collect();
+        let (mut out, mut held) = (Vec::new(), Vec::new());
+        let mut n_past = 0;
+        for len in [40, 25, 20, 15, 10] {
+            let r = exec
+                .step(&[Group {
+                    slot: 0,
+                    verify: false,
+                    seqs: vec![SeqInput {
+                        tokens: &prompt[n_past..n_past + len],
+                        n_past,
+                        blocks: &blocks,
+                        ring: 0,
+                        logits: Logits::Greedy,
+                        media: None,
+                    }],
+                }])
+                .unwrap();
+            out.push(r.argmax[0]);
+            n_past += len;
+            if grow {
+                // As an image's bigger step would.
+                let ctx = Context::new(1, 1);
+                let mut graph = ctx.new_graph(1);
+                graph.expand(ctx.new_tensor(crate::ggml::types::I8, &[64 << 20]));
+                let lane = exec.stages[0].lanes[0].clone();
+                assert!(ctx.alloc_graph_shared(&graph, &lane).unwrap());
+            }
+            if drops {
+                let grown = exec.compute_bytes_all();
+                let freed = exec.drop_prompt_steps().unwrap();
+                assert_eq!(exec.compute_bytes_all(), at_load);
+                assert_eq!(freed, grown - at_load);
+                assert_eq!(exec.prompt_buffers_shared(), share);
+                held.push((grown, at_load));
+            }
+        }
+        (out, held)
+    };
+    for share in [true, false] {
+        let (plain, _) = run(share, false, false);
+        // Nothing grew: the graphs go, the buffers are there for the next.
+        let (out, held) = run(share, true, false);
+        assert_eq!(out, plain);
+        assert!(held.iter().all(|(grown, load)| grown == load), "{held:?}");
+    }
+    let (plain, _) = run(true, false, false);
+    let (out, held) = run(true, true, true);
+    assert_eq!(out, plain);
+    assert!(held.iter().all(|(grown, load)| grown > load), "{held:?}");
+}

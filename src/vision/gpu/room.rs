@@ -4,6 +4,8 @@
 
 use std::ops::Range;
 use std::os::raw::{c_int, c_void};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{
     D2H, H2D, Pinned, cudaDeviceGetAttribute, cudaFreeAsync, cudaGetLastError, cudaMallocAsync,
@@ -23,11 +25,18 @@ pub(super) struct Rooms {
     device: c_int,
     stream: *mut c_void,
     /// A GPU sharing the host's memory: its free bytes do not count what the OS can give back.
-    integrated: bool,
+    pub(super) integrated: bool,
     host: Pinned,
+    /// VRAM the language model's step buffers may still take ([`Place::first`]'s `steps`).
+    pub(super) steps: Arc<AtomicUsize>,
+    /// VRAM a whole tower leaves beside that ([`crate::vision::hold::Reach::first`]'s `beside`).
+    pub(super) beside: Arc<AtomicUsize>,
     /// Tests: the first place to try.
     #[cfg(test)]
     pub(super) force: Option<Place>,
+    /// Tests: the way to weights kept in host memory.
+    #[cfg(test)]
+    pub(super) force_reach: Option<crate::vision::hold::Reach>,
 }
 
 /// One image's scratch, by byte offset.
@@ -58,9 +67,27 @@ impl Rooms {
             stream,
             integrated: integrated != 0,
             host: Pinned(std::ptr::null_mut(), 0),
+            steps: Arc::default(),
+            beside: Arc::default(),
             #[cfg(test)]
             force: None,
+            #[cfg(test)]
+            force_reach: None,
         })
+    }
+
+    /// [`Self::free`] where it says what may be taken (not on a GPU sharing the host's memory).
+    pub(super) fn known_free(&self) -> Option<usize> {
+        self.free().filter(|_| !self.integrated)
+    }
+
+    /// VRAM the language model's step buffers may still take, now.
+    pub(super) fn steps_now(&self) -> usize {
+        self.steps.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn beside_now(&self) -> usize {
+        self.beside.load(Ordering::Relaxed)
     }
 
     /// Free VRAM on the current device, as the driver reports it.
@@ -82,7 +109,8 @@ impl Rooms {
     ) -> Result<Room, VisionError> {
         let free = self.free();
         let known = free.filter(|_| !self.integrated);
-        let mut place = Place::first(total, scores.len(), known);
+        let steps = self.steps.load(Ordering::Relaxed);
+        let mut place = Place::first(total, scores.len(), known, steps);
         #[cfg(test)]
         if let Some(p) = self.force {
             place = p;
@@ -106,7 +134,8 @@ impl Rooms {
                 // Other work took memory since the first look: the margin again.
                 Some(next) if e == OUT_OF_MEMORY => {
                     let known = self.free().filter(|_| !self.integrated);
-                    place = match Place::first(total, scores.len(), known) {
+                    let steps = self.steps.load(Ordering::Relaxed);
+                    place = match Place::first(total, scores.len(), known, steps) {
                         Place::Host => Place::Host,
                         _ => next,
                     };
@@ -154,6 +183,7 @@ impl Rooms {
             device = self.device,
             scratch_mib = total >> 20,
             free_mib,
+            steps_mib = steps >> 20,
             vram_mib = place.vram_bytes(total, scores.len()) >> 20,
             "vision: VRAM is short, the image's scratch is in pinned host memory (slower, the \
              same result)"

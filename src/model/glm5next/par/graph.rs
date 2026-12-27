@@ -85,6 +85,7 @@ impl Model {
             split: None,
             mtp: false,
             final_norm: Default::default(),
+            early: Default::default(),
             steer: None,
         };
         let e = hp.n_embd;

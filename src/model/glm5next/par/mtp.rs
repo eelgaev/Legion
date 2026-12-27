@@ -111,6 +111,7 @@ impl Model {
             split: None,
             mtp: false,
             final_norm: Default::default(),
+            early: Default::default(),
             steer: None,
         };
         let contig = |t: Tensor<'a>| if t.is_contiguous() { t } else { ctx.cont(t) };

@@ -36,8 +36,11 @@ legion serve \
 
 The README row is the MTP command.
 
-- `--mmproj mmproj-F16.gguf` (the file in the same Hugging Face repo) lets requests carry images; the tower runs
-  on the first GPU. Not measured on the AC922 yet; see [one Spark's numbers](../spark/gemma-4-31b-qat-ud-q4-k-xl-1x.md#images).
+- `--mmproj mmproj-F16.gguf --mmproj-mode ram` (the file in the same Hugging Face repo) lets requests carry images.
+  The tower's weights stay in host memory and the first GPU reads them over NVLink, so the chats' history keeps its
+  VRAM and text runs at its text-only speed. From request to answer an image of 80 tokens takes 0.6 s, the largest
+  (1,120 tokens) 3.9 s, and 0.4 s and 1.1 s when it is sent again. A large image deep in a long
+  chat, or read together with other prompts, borrows VRAM from the chats' history and gives it back after its prompt.
 
 - The greedy picks and the norms of steps of up to 64 rows (decode, verify, short prompts) run as Legion kernels
   that spread each row over many blocks, instead of ggml's one block a row: each post-norm with its residual add

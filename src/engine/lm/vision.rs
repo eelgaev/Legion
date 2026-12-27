@@ -16,25 +16,29 @@
 //! image.
 //!
 //! The tower runs one image at a time on the language model's first GPU (Legion's kernels on a
-//! stream of its own, so other sequences keep decoding; #1195), or on the CPU without one
-//! (`LEGION_DEBUG_VISION_CPU=1` keeps it there, for A/B runs). An image sent again (the same
+//! stream of its own, so other sequences keep decoding; #1195), its weights where
+//! `--mmproj-mode` keeps them (#1488), or on the CPU without one or with `--mmproj-mode cpu`
+//! (`LEGION_DEBUG_VISION_CPU=1` keeps it there too, for A/B runs). An image sent again (the same
 //! bytes, as a chat resends its images every turn) takes its rows from a small cache instead.
 
 use std::hash::{Hash, Hasher};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::ggml::Backend;
 use crate::gguf::GgufFile;
 use crate::model::core::{ImageLayout, ImageSpan, Media};
 use crate::tokenizer::Tokenizer;
+use crate::vision::hold::MmprojMode;
 use crate::vision::{
     Encoder, EncoderConfig, ImageEmbedding, Preprocessed, Projector, VisionError, VisionHparams,
 };
 
 use super::super::{EngineError, ImageInput};
 use super::LoadError;
+use super::image_room::Desk;
 
 /// The placeholder token each image's tokens repeat (Qwen-VL).
 const IMAGE_PAD: &str = "<|image_pad|>";
@@ -81,6 +85,9 @@ pub(super) struct Vision {
     hp: VisionHparams,
     marks: Marks,
     rows: Mutex<RowCache>,
+    /// Requests with images being encoded ([`Reading`]).
+    readers: AtomicUsize,
+    desk: OnceLock<Arc<Desk>>,
 }
 
 /// How a model's prompts mark images.
@@ -169,7 +176,46 @@ pub(super) fn placed_on_gpu() -> bool {
     ON_GPU.load(Ordering::Relaxed)
 }
 
+/// The GPU tower `load` makes in `mode`; in the default mode, where that fails (no pinned host
+/// memory for the weights), the one it makes with the weights in VRAM: the same rows, where the
+/// CPU would take tens of seconds an image. `Ok(None)`: the kernels do not take it in any mode.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn first_that_loads<T, E: std::fmt::Display>(
+    mode: MmprojMode,
+    mut load: impl FnMut(MmprojMode) -> Result<Option<T>, E>,
+) -> Result<T, String> {
+    let not_taken = || "the GPU kernels do not take this device or tower".to_string();
+    let why = match load(mode) {
+        Ok(t) => return t.ok_or_else(not_taken),
+        Err(e) => e.to_string(),
+    };
+    if mode != MmprojMode::Swap {
+        return Err(why);
+    }
+    match load(MmprojMode::Vram) {
+        Ok(Some(t)) => {
+            tracing::warn!(
+                error = %why,
+                "vision: no host copy of the tower's weights; they stay in GPU memory \
+                 (--mmproj-mode vram)"
+            );
+            Ok(t)
+        }
+        Ok(None) => Err(not_taken()),
+        Err(e) => Err(format!("{why}; with its weights in GPU memory: {e}")),
+    }
+}
+
 impl Tower {
+    /// The mode it runs in, which may not be the one asked for ([`Self::place`]).
+    fn mode(&self) -> MmprojMode {
+        match self {
+            Tower::Cpu(_) => MmprojMode::Cpu,
+            #[cfg(feature = "cuda")]
+            Tower::Gpu(e) => e.mode(),
+        }
+    }
+
     fn config(&self) -> &EncoderConfig {
         match self {
             Tower::Cpu(e) => e.config(),
@@ -189,33 +235,90 @@ impl Tower {
         }
     }
 
-    /// The CPU tower `enc`, or its weights on CUDA device `gpu` when the kernels take it.
-    /// Notes a GPU tower for [`placed_on_gpu`].
-    #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
-    fn place(enc: Encoder, gpu: Option<usize>) -> Self {
+    /// The CPU tower `enc`, or its GPU twin on CUDA device `gpu`, the weights where `mode`
+    /// keeps them (#1488). In the default mode a tower whose host copy cannot be made keeps its
+    /// weights in VRAM ([`first_that_loads`]), and the CPU runs one the GPU does not take; a
+    /// mode asked for is an error then. Notes a GPU tower for [`placed_on_gpu`].
+    fn place(enc: Encoder, gpu: Option<usize>, mode: MmprojMode) -> Result<Self, String> {
         #[cfg(feature = "cuda")]
         {
             let cpu_only = std::env::var_os("LEGION_DEBUG_VISION_CPU").is_some_and(|v| v == "1");
-            if let Some(dev) = gpu.filter(|_| !cpu_only) {
-                match crate::vision::GpuEncoder::new(&enc, dev) {
-                    Ok(Some(g)) => {
+            if let Some(dev) = gpu.filter(|_| mode.on_gpu() && !cpu_only) {
+                let load = |m| crate::vision::GpuEncoder::new_in(&enc, dev, m);
+                let why = match first_that_loads(mode, load) {
+                    Ok(g) => {
                         ON_GPU.store(true, Ordering::Relaxed);
-                        return Tower::Gpu(g);
+                        return Ok(Tower::Gpu(g));
                     }
-                    Ok(None) => tracing::info!(
-                        device = dev,
-                        "vision: the GPU tower does not take this device or tower; it runs on \
-                         the CPU"
-                    ),
-                    Err(e) => tracing::warn!(
-                        device = dev,
-                        error = %e,
-                        "vision: the tower did not load on the GPU; it runs on the CPU"
-                    ),
+                    Err(why) => why,
+                };
+                if mode.insists() {
+                    return Err(format!(
+                        "--mmproj-mode {}: the vision tower did not load on GPU {dev}: {why}",
+                        mode.name()
+                    ));
+                }
+                tracing::warn!(
+                    device = dev,
+                    error = %why,
+                    "vision: the tower did not load on the GPU; it runs on the CPU"
+                );
+                return Ok(Tower::Cpu(enc));
+            }
+        }
+        if gpu.is_none() && mode.insists() {
+            return Err(format!(
+                "--mmproj-mode {}: the model runs on no CUDA GPU (swap and cpu run the vision \
+                 tower on the CPU then)",
+                mode.name()
+            ));
+        }
+        Ok(Tower::Cpu(enc))
+    }
+
+    /// The free VRAM `p` needs to be read at full speed, when the GPU has less
+    /// ([`crate::vision::GpuEncoder::short_of`]).
+    #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
+    fn short_of(&self, p: &Preprocessed, several: bool) -> Option<usize> {
+        match self {
+            Tower::Cpu(_) => None,
+            #[cfg(feature = "cuda")]
+            Tower::Gpu(e) => e.short_of(p, several),
+        }
+    }
+
+    /// After the last image for now ([`crate::vision::GpuEncoder::settle`]).
+    fn settle(&mut self) {
+        match self {
+            Tower::Cpu(_) => {}
+            #[cfg(feature = "cuda")]
+            Tower::Gpu(e) => {
+                if let Err(e) = e.settle() {
+                    tracing::warn!(error = %e, "vision: the tower's GPU memory was not given back");
                 }
             }
         }
-        Tower::Cpu(enc)
+    }
+
+    /// The last image's copies ahead of its first kernel, and how its weights were reached.
+    fn last_reach(&self) -> (Duration, &'static str) {
+        match self {
+            Tower::Cpu(_) => (Duration::ZERO, "read by the CPU"),
+            #[cfg(feature = "cuda")]
+            Tower::Gpu(e) => {
+                let (copy, reach) = e.last_reach();
+                (copy, reach.map_or("in GPU memory", |r| r.name()))
+            }
+        }
+    }
+
+    /// Where the weights are between images, and their bytes (0: not counted, on the CPU).
+    fn weights_at(&self) -> (&'static str, usize) {
+        match self {
+            Tower::Cpu(_) => ("host memory", 0),
+            #[cfg(feature = "cuda")]
+            Tower::Gpu(e) => e.weights_at(),
+        }
     }
 
     /// Device memory the largest image's scratch takes on the GPU (0 on the CPU).
@@ -224,6 +327,26 @@ impl Tower {
             Tower::Cpu(_) => 0,
             #[cfg(feature = "cuda")]
             Tower::Gpu(e) => e.scratch_bytes(),
+        }
+    }
+
+    /// The room an image's scratch leaves the language model's step buffers on the GPU
+    /// ([`crate::vision::GpuEncoder::steps_room`]); `None` on the CPU.
+    fn steps_room(&self) -> Option<Arc<AtomicUsize>> {
+        match self {
+            Tower::Cpu(_) => None,
+            #[cfg(feature = "cuda")]
+            Tower::Gpu(e) => Some(e.steps_room()),
+        }
+    }
+
+    /// The room a copy of the whole tower leaves beside that
+    /// ([`crate::vision::GpuEncoder::whole_leaves`]); `None` on the CPU.
+    fn whole_leaves(&self) -> Option<Arc<AtomicUsize>> {
+        match self {
+            Tower::Cpu(_) => None,
+            #[cfg(feature = "cuda")]
+            Tower::Gpu(e) => Some(e.whole_leaves()),
         }
     }
 
@@ -282,7 +405,7 @@ impl Vision {
     /// Loads the mmproj `path` (`--mmproj`) for a language model of architecture `arch` and
     /// width `n_embd`, onto CUDA device `gpu` when there is one. A directory is an HF
     /// checkpoint whose own tower is taken (#1220: a GGUF language model with the safetensors
-    /// snapshot's tower, no converted mmproj needed).
+    /// snapshot's tower, no converted mmproj needed). `mode`: [`Tower::place`]'s.
     pub(super) fn load(
         path: &Path,
         arch: &str,
@@ -290,11 +413,12 @@ impl Vision {
         tokenizer: &Tokenizer,
         threads: usize,
         gpu: Option<usize>,
+        mode: MmprojMode,
     ) -> Result<Self, LoadError> {
         let err = |e: String| LoadError::Device(format!("--mmproj {}: {e}", path.display()));
         Self::check_arch(arch).map_err(err)?;
         let g = open_mmproj(path).map_err(err)?;
-        Self::from_gguf(&g, arch, n_embd, tokenizer, threads, gpu).map_err(err)
+        Self::from_gguf(&g, arch, n_embd, tokenizer, threads, gpu, mode).map_err(err)
     }
 
     /// The vision tower the HF checkpoint `dir` ships (`model.visual.*`), if it has one, for a
@@ -307,6 +431,7 @@ impl Vision {
         tokenizer: &Tokenizer,
         threads: usize,
         gpu: Option<usize>,
+        mode: MmprojMode,
     ) -> Result<Option<Self>, String> {
         if Self::check_arch(arch).is_err() {
             return Ok(None);
@@ -314,7 +439,7 @@ impl Vision {
         let Some(g) = crate::hf::open_vision(dir).map_err(|e| e.to_string())? else {
             return Ok(None);
         };
-        Self::from_gguf(&g, arch, n_embd, tokenizer, threads, gpu).map(Some)
+        Self::from_gguf(&g, arch, n_embd, tokenizer, threads, gpu, mode).map(Some)
     }
 
     fn check_arch(arch: &str) -> Result<(), String> {
@@ -337,6 +462,7 @@ impl Vision {
         tokenizer: &Tokenizer,
         threads: usize,
         gpu: Option<usize>,
+        mode: MmprojMode,
     ) -> Result<Self, String> {
         let marks = Marks::of(arch, tokenizer)?;
         let mut backend = Backend::cpu().map_err(|e| e.to_string())?;
@@ -359,10 +485,15 @@ impl Vision {
         }
         let hp = encoder.hparams().clone();
         // The GPU tower keeps its own copy of the weights: the CPU tower's are dropped then.
-        let tower = Tower::place(encoder, gpu);
+        let tower = Tower::place(encoder, gpu, mode)?;
+        let (weights, bytes) = tower.weights_at();
+        let mode = tower.mode();
         tracing::info!(
             tower = %g.path().display(),
             layers = tower.config().n_layer,
+            mmproj_mode = mode.name(),
+            weights,
+            weights_mib = bytes >> 20,
             largest_image_scratch_mib = tower.scratch_bytes() >> 20,
             "vision: images accepted (the vision tower runs on {})",
             tower.place_name()
@@ -372,13 +503,70 @@ impl Vision {
             hp,
             marks,
             rows: Mutex::new(RowCache::default()),
+            readers: AtomicUsize::new(0),
+            desk: OnceLock::new(),
         })
+    }
+
+    /// The mode its tower runs in.
+    pub(super) fn mode(&self) -> MmprojMode {
+        self.tower.lock().unwrap_or_else(|e| e.into_inner()).mode()
+    }
+
+    /// Images ask for VRAM of the chats' history from now on, at the desk returned: the
+    /// engine's worker serves it ([`Desk`]).
+    pub(super) fn open_desk(&self) -> Arc<Desk> {
+        self.desk.get_or_init(Arc::default).clone()
+    }
+
+    fn tower(&self) -> std::sync::MutexGuard<'_, Tower> {
+        self.tower.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Encodes `p` when the tower is free, with `left` images of its request to go after it.
+    /// The rows, whether it ran `alone`, and its time but for the wait for the tower, the copies
+    /// ahead of the kernels and the way to the weights.
+    fn read(
+        &self,
+        p: &Preprocessed,
+        left: usize,
+        alone: impl Fn() -> bool,
+    ) -> Result<(ImageEmbedding, bool, Duration, Duration, &'static str), VisionError> {
+        let mut tower = self.tower();
+        if let Some(desk) = self.desk.get() {
+            let several = left > 0 || self.readers.load(Ordering::SeqCst) > 1;
+            if let Some(want) = tower.short_of(p, several)
+                && !desk.ask(want)
+            {
+                tracing::info!(
+                    want_mib = want >> 20,
+                    "vision: a long step runs, the image is read with the GPU memory free now"
+                );
+            }
+        }
+        // Asked once the tower is ours: an encode queued behind another one sees the engine
+        // as it is when its own encode starts.
+        let was_alone = alone();
+        let t = Instant::now();
+        let e = tower.encode(p, was_alone)?;
+        let (copy, reach) = tower.last_reach();
+        Ok((e, was_alone, t.elapsed(), copy, reach))
     }
 
     /// Device memory the GPU tower's largest image's scratch takes (0 on the CPU), for the
     /// language model's budgets on that GPU.
     pub(super) fn gpu_scratch_bytes(&self) -> usize {
         self.tower.lock().unwrap().scratch_bytes()
+    }
+
+    /// [`Tower::steps_room`].
+    pub(super) fn steps_room(&self) -> Option<Arc<AtomicUsize>> {
+        self.tower.lock().unwrap().steps_room()
+    }
+
+    /// [`Tower::whole_leaves`].
+    pub(super) fn whole_leaves(&self) -> Option<Arc<AtomicUsize>> {
+        self.tower().whole_leaves()
     }
 
     /// Expands each image placeholder of `tokens` (one per image, in order) to its image's
@@ -446,7 +634,11 @@ impl Vision {
         let mut spans = Vec::with_capacity(pending.len());
         let mut n_embd = 0;
         let reencode = reencode();
+        let mut left = pending.len();
+        // From this request's first image to encode to its last.
+        let mut reading = None;
         for p in pending {
+            left -= 1;
             let cached = if reencode {
                 None
             } else {
@@ -461,25 +653,24 @@ impl Vision {
                     rows
                 }
                 None => {
-                    let t = std::time::Instant::now();
-                    let mut was_alone = false;
-                    let e = blocking(|| {
-                        let mut tower = self.tower.lock().unwrap_or_else(|e| e.into_inner());
-                        // Asked once the tower is ours: an encode queued behind another one
-                        // sees the engine as it is when its own encode starts.
-                        was_alone = alone();
-                        tower.encode(&p.pixels, was_alone)
-                    })
-                    .map_err(|e| {
+                    let t = Instant::now();
+                    reading.get_or_insert_with(|| Reading::start(self));
+                    let read = blocking(|| self.read(&p.pixels, left, &alone));
+                    let (e, was_alone, took, copy, weights) = read.map_err(|e| {
                         tracing::error!(tokens = p.nx * p.ny, error = %e, "vision: image not encoded");
                         EngineError::Internal(format!("vision encoder: {e}"))
                     })?;
                     assert_eq!((e.nx, e.ny), (p.nx, p.ny), "the tower's grid");
                     let ms = t.elapsed().as_millis() as u64;
+                    let copy_ms = copy.as_millis() as u64;
+                    let compute_ms = took.saturating_sub(copy).as_millis() as u64;
                     if reencode {
                         tracing::info!(
                             tokens = e.n_tokens(),
                             ms,
+                            copy_ms,
+                            compute_ms,
+                            weights,
                             alone = was_alone,
                             rows = %format!("{:016x}", rows_hash(&e.data)),
                             "vision: image encoded"
@@ -488,6 +679,9 @@ impl Vision {
                         tracing::info!(
                             tokens = e.n_tokens(),
                             ms,
+                            copy_ms,
+                            compute_ms,
+                            weights,
                             alone = was_alone,
                             "vision: image encoded"
                         );
@@ -516,6 +710,36 @@ impl Vision {
         }
         let media = Media::with_layout(spans, n_embd, self.marks.layout);
         Ok((Arc::new(media), key))
+    }
+}
+
+/// A request whose images are being encoded. When the last one is done the tower gives back the
+/// VRAM its weights were copied to, and the chats' history gets back what it lent.
+struct Reading<'a>(&'a Vision);
+
+impl<'a> Reading<'a> {
+    fn start(v: &'a Vision) -> Self {
+        v.readers.fetch_add(1, Ordering::SeqCst);
+        Self(v)
+    }
+}
+
+impl Drop for Reading<'_> {
+    fn drop(&mut self) {
+        let v = self.0;
+        if v.readers.fetch_sub(1, Ordering::SeqCst) > 1 {
+            return;
+        }
+        blocking(|| {
+            let mut tower = v.tower();
+            // Another request came for the tower meanwhile: it goes on with what is there.
+            if v.readers.load(Ordering::SeqCst) == 0 {
+                tower.settle();
+                if let Some(desk) = v.desk.get() {
+                    desk.give_back();
+                }
+            }
+        });
     }
 }
 

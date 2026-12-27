@@ -1361,6 +1361,24 @@ const MOVES_OUTPUT: [&str; 35] = [
     "may shift",
 ];
 
+/// #1488: images take their GPU memory only while they are read unless asked otherwise.
+#[test]
+fn mmproj_mode_parses_and_defaults_to_swap() {
+    use legion::vision::hold::MmprojMode;
+
+    let mode = |args: &[&str]| serve_args(args).engine.model.mmproj_mode;
+    assert_eq!(mode(&[]), MmprojMode::Swap);
+    for (name, want) in [
+        ("swap", MmprojMode::Swap),
+        ("ram", MmprojMode::Ram),
+        ("cpu", MmprojMode::Cpu),
+        ("vram", MmprojMode::Vram),
+    ] {
+        assert_eq!(mode(&["--mmproj-mode", name]), want);
+        assert_eq!(want.name(), name);
+    }
+}
+
 /// Every flag that `docs/serving.md` or `--help` says moves the output is compared between the
 /// ranks of a model over machines, or listed with the reason it need not be (#1484).
 #[test]

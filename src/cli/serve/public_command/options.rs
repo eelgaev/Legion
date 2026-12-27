@@ -88,6 +88,7 @@ pub const CHANGES_OUTPUT: &[(&str, &[&str])] = &[
     ("cache-type-k", &["f16"]),
     ("cache-type-v", &["f16"]),
     ("tp-wire", &["f32"]),
+    ("mmproj-mode", &["swap", "ram", "vram"]),
     ("tp-moe-ep", &[]),
     ("glm-route-bias", &["0"]),
     ("glm-prune", &[]),
@@ -179,6 +180,7 @@ pub const CHANGES_OUTPUT: &[(&str, &[&str])] = &[
 /// Switches, numbers and choices: nothing private fits in them, and the value is checked too.
 pub const PLAIN: &[&str] = &[
     "no-mmproj",
+    "mmproj-mode",
     "device",
     "ctx-size",
     "threads",

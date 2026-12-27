@@ -109,6 +109,16 @@ fn plain_options_keep_their_values_and_order() {
     assert_eq!(p.changes_output, want);
 }
 
+/// Where the image encoder's weights are changes nothing; the encoder on the CPU rounds apart.
+#[test]
+fn only_an_image_encoder_on_the_cpu_is_marked() {
+    for mode in ["swap", "ram", "vram"] {
+        assert!(of_line(&["--mmproj-mode", mode]).changes_output.is_empty());
+    }
+    let cpu = of_line(&["--mmproj-mode", "cpu"]).changes_output;
+    assert_eq!(cpu, ["--mmproj-mode cpu"]);
+}
+
 #[test]
 fn what_the_help_says_moves_replies_is_marked() {
     let p = of_line(&[

@@ -644,6 +644,41 @@ fn rings_hold_the_largest_image() {
     assert!(!positions(512, 0).holds(1024, 1120));
 }
 
+/// #1488: where an image's step reads its window before it writes over it (`--tp` on one
+/// machine), images leave the rings of 512-token steps as they are for text, so the chat
+/// history keeps the 500 MiB a sequence they took. The ring still has a cell for each token of
+/// the largest image; only one past a full window of more than 576 tokens reads early.
+#[test]
+fn images_leave_tensor_parallel_rings_at_the_text_size() {
+    let ring = |image, early| {
+        KvRing::for_window(1024, ring_hold(512, 3, ring_image(1024, image, early)), 4)
+    };
+    assert_eq!(ring(1120, true), ring(0, true));
+    assert_eq!(ring(1120, true).positions(), 1600);
+    assert_eq!(ring(1120, false).positions(), 2240);
+    // `--tp 2` under `--attention auto`, which picks paged attention for one GPU: the rings
+    // stayed the image's there. One GPU's own rings hold the image, paged or not.
+    for paged in [true, false] {
+        let on = |tp, compact| ring(1120, reads_window_early(tp, paged, compact)).positions();
+        assert_eq!(on(true, false), 1600, "paged {paged}");
+        assert_eq!((on(true, true), on(false, false)), (2240, 2240));
+    }
+    let r = ring(1120, true);
+    assert!(r.reads_early(1024, 1024, 1120) && r.reads_early(1024, 100_000, 577));
+    assert!(!r.reads_early(1024, 100_000, 576) && !r.reads_early(1024, 480, 1120));
+    // Text steps, verify steps and a prompt's first step never do.
+    assert!(!r.reads_early(1024, 100_000, 512) && !r.reads_early(1024, 0, 1120));
+    // Short steps and a small window: the image alone sizes the ring, a cell per token.
+    for (window, step, image) in [(8, 2, 1120), (1024, 2, 1120), (1024, 512, 4096)] {
+        let r = KvRing::for_window(
+            window,
+            ring_hold(step, 3, ring_image(window, image, true)),
+            1,
+        );
+        assert!(r.positions() >= image, "{window} {step} {image}");
+    }
+}
+
 /// `--tp` plans dense Gemma 4 here, and sizes the cache itself: other architectures, Gemma 4
 /// with experts, drafter models and `--kv-cache-tokens` are load errors (before any GPU is
 /// looked for).
@@ -2228,8 +2263,13 @@ fn a_gpu_vision_tower_that_leaves_no_room_retries_on_the_cpu() {
     assert!(vision_cpu_retry(&cfg));
     // Once only, and on CUDA only.
     let mut again = cfg.clone();
-    again.vision_cpu = true;
+    again.mmproj_mode = MmprojMode::Cpu;
     assert!(!vision_cpu_retry(&again));
+    // A mode asked for is kept: the load says what does not fit.
+    for mode in [MmprojMode::Ram, MmprojMode::Vram] {
+        again.mmproj_mode = mode;
+        assert!(!vision_cpu_retry(&again));
+    }
     let mut cpu = cfg.clone();
     cpu.device = DeviceChoice::Cpu;
     assert!(!vision_cpu_retry(&cpu));

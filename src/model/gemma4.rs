@@ -1224,8 +1224,7 @@ impl Model {
                 pass.kv
                     .write_granules(ctx, &mut graph, il, granules, pass.write_cells(il));
             } else {
-                pass.kv
-                    .write(ctx, &mut graph, il, k, v, pass.write_cells(il));
+                pass.write_kv(&mut graph, il, k, v);
             }
         }
         let o = self.gemma4_attend(pass, il, self.gemma().swa[il], hp.n_head, q)?;

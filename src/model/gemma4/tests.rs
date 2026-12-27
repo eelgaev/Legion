@@ -998,7 +998,8 @@ const IMAGE_PROMPT: usize = IMAGE_AT + IMAGE_SIDE * IMAGE_SIDE + 10;
 /// sliding-window caches in `ring` (none: the whole span). `image_rows`: the image's rows in
 /// its tokens' place, else the prompt as text only. `stages`: two CPU stages split at layer
 /// `.0`, a step in micro-chunks of `.1` tokens, an image in one micro-chunk of up to `.2`
-/// ([`crate::model::core::Executor::set_image_step`]); one CPU stage without.
+/// ([`crate::model::core::Executor::set_image_step`]); one CPU stage without. `steps` of more
+/// than [`IMAGE_PROMPT`] tokens: a wider image, by what they are longer.
 fn image_prompt_rows(
     gguf: &crate::gguf::GgufFile,
     image_rows: bool,
@@ -1008,8 +1009,9 @@ fn image_prompt_rows(
 ) -> Vec<f32> {
     use crate::ggml::Backend;
     use crate::model::core::{Attention, Executor, Group, ImageSpan, Logits, Media, SeqInput};
-    let n = IMAGE_PROMPT;
-    assert_eq!(steps.iter().sum::<usize>(), n);
+    let n = steps.iter().sum::<usize>();
+    let nx = (n - IMAGE_AT - 10) / IMAGE_SIDE;
+    assert_eq!(n, IMAGE_AT + nx * IMAGE_SIDE + 10);
     let prompt: Vec<u32> = (0..n).map(|i| ((i * 7 + 3) % 50) as u32).collect();
     let blocks: Vec<u32> = (0..8).collect();
     let cpu = || {
@@ -1034,14 +1036,14 @@ fn image_prompt_rows(
     m.set_cell_gather(true);
     let n_layer = m.hp.n_layer;
     let n_embd = m.hp.n_embd as usize;
-    let image = IMAGE_SIDE * IMAGE_SIDE;
+    let image = nx * IMAGE_SIDE;
     let rows: Vec<f32> = (0..image * n_embd)
         .map(|i| ((i * 37 + 11) % 101) as f32 / 50.0 - 1.0)
         .collect();
     let media = Media::sequential(
         vec![ImageSpan {
             start: IMAGE_AT,
-            nx: IMAGE_SIDE,
+            nx,
             ny: IMAGE_SIDE,
             rows: rows.into(),
         }],
@@ -1176,6 +1178,40 @@ fn whole_images_match_one_step() {
         whole_d <= limit,
         "whole image: {whole_d}, over {limit} (3 × the text control {text_d})"
     );
+}
+
+/// #1488: a 192-token image after a full window, through a ring of 192 positions: a cell for
+/// each of its tokens, but not for the window beside them. Its step reads the window before it
+/// writes over it, so every row (the shared-KV layers' reads included, and the text after the
+/// image) has the bits it has through a ring that holds both, and without rings. A ring one
+/// block shorter, where two of the image's tokens share a cell, differs.
+#[test]
+fn an_image_over_its_ring_reads_the_window_first() {
+    use crate::model::core::KvRing;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tiny.gguf");
+    tiny::write_dense(&path, 5).unwrap();
+    let gguf = crate::gguf::GgufFile::open(&path).unwrap();
+    let window = tiny::WINDOW as usize;
+    let image = 192;
+    let steps = [16, 16, 8, image, 10];
+    let ring = |blocks| KvRing { blocks, sets: 1 };
+    let (long, exact, short) = (KvRing::for_window(window, image, 1), ring(3), ring(2));
+    assert!(!long.reads_early(window, IMAGE_AT, image));
+    assert!(exact.reads_early(window, IMAGE_AT, image));
+    let run = |r| image_prompt_rows(&gguf, true, r, None, &steps);
+    let through = run(Some(exact));
+    let bits = |h: &[f32]| h.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    assert!(
+        bits(&through) == bits(&run(Some(long))),
+        "against a long ring"
+    );
+    assert!(
+        rel_diff(&run(None), &through) <= 1e-3,
+        "against no ring, as whole_images_match_one_step"
+    );
+    let short_d = rel_diff(&through, &run(Some(short)));
+    assert!(short_d > 1e-2, "a ring shorter than the image: {short_d}");
 }
 
 /// #1217, [`whole_images_match_one_step`] over two pipeline stages: the prompt (an image after

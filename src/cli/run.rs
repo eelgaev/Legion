@@ -101,6 +101,7 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
     cfg.residency = residency;
     cfg.mmproj = m.mmproj.clone();
     cfg.no_mmproj = m.no_mmproj;
+    cfg.mmproj_mode = m.mmproj_mode;
     cfg.chat_template_file = m.chat_template_file.clone();
     cfg.gpus = m.gpus;
     cfg.tp = m.tp;

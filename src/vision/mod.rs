@@ -7,6 +7,8 @@ mod glm5v;
 #[cfg(feature = "cuda")]
 mod gpu;
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub mod hold;
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 mod place;
 mod preprocess;
 mod qwen3vl;

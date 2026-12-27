@@ -533,6 +533,57 @@ fn gpu_clipped_tower_rows_agree_on_a_checkpoint() {
     assert!(failed.is_empty(), "rows disagree on {failed:?}");
 }
 
+/// Every tower's rows are the same bits in `--mmproj-mode` swap, ram and vram (#1488), however
+/// the kernels reach weights in host memory and wherever the scratch is, image after image, and
+/// with the VRAM on loan given back in between.
+#[test]
+#[ignore = "needs a GPU"]
+fn gpu_tower_rows_do_not_depend_on_where_the_weights_are() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    tiny::write(&path("qwen"), 64, 7, false).unwrap();
+    tiny::write_gemma4v(&path("gemma"), 64, 5).unwrap();
+    tiny::write_gemma4v_as(&path("clipped"), 64, 5, tiny::GEMMA_E4B).unwrap();
+    tiny::write_glm5v(&path("glm"), 64, 11, true).unwrap();
+    for (name, sizes) in [
+        ("qwen", [(16, 16), (200, 120)]),
+        ("gemma", [(16, 16), (400, 400)]),
+        ("clipped", [(16, 16), (400, 400)]),
+        ("glm", [(24, 24), (96, 96)]),
+    ] {
+        let mut cpu = Backend::cpu().unwrap();
+        cpu.set_threads(2);
+        let enc = Encoder::load(&path(name), cpu).unwrap();
+        let Some(mut vram) = GpuEncoder::new(&enc, 0).unwrap() else {
+            eprintln!("{name}: no GPU tower on device 0, skipped");
+            continue;
+        };
+        for mode in [MmprojMode::Swap, MmprojMode::Ram] {
+            let mut host = GpuEncoder::new_in(&enc, 0, mode).unwrap().unwrap();
+            for (w, h) in sizes {
+                let img = tiny::bmp(w, h, |x, y| {
+                    [(x * 13) as u8, (y * 29) as u8, ((x + y) * 7) as u8]
+                });
+                let p = super::super::preprocess(enc.hparams(), &img).unwrap();
+                let want = vram.encode(&p).unwrap();
+                let at = format!("{name} {w} x {h} {}", mode.name());
+                assert_eq!(host.encode(&p).unwrap(), want, "{at}");
+                host.settle().unwrap();
+                for reach in [Reach::Whole, Reach::Slot, Reach::InPlace, Reach::Slot] {
+                    host.set_reach(reach);
+                    for place in [Place::Vram, Place::Host] {
+                        host.set_place(place);
+                        let got = host.encode(&p).unwrap();
+                        assert_eq!(got, want, "{at}: {reach:?}, scratch at {place:?}");
+                    }
+                }
+                host.settle().unwrap();
+                host.clear_forced();
+            }
+        }
+    }
+}
+
 /// Every tower's rows are the same bits wherever its scratch is (#1487): in VRAM, all but the
 /// attention's scores in pinned host memory, all of it there, and in VRAM again.
 #[test]

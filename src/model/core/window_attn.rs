@@ -4,7 +4,60 @@
 //! where the layer's cache is one. The attention scale is the architecture's.
 
 use super::{AttnInputs, Model, ModelError, Pass, concat_cols, gather_mask, paged};
-use crate::ggml::Tensor;
+use crate::ggml::{Graph, Tensor};
+
+/// The keys and values a pass gathered around its ring writes ([`super::GroupShape::early`]):
+/// `(layer that owns the ring, group, K, V)`, each `[head_dim, n_head_kv, keys, 1]`.
+pub(crate) type EarlyKeys<'a> = std::cell::RefCell<Vec<(usize, usize, Tensor<'a>, Tensor<'a>)>>;
+
+impl<'a> Pass<'a> {
+    /// Writes the step's `k` and `v` into layer `il`'s cache. For a group whose step overwrites
+    /// ring cells its own tokens still read ([`super::GroupShape::early`]: an image past a full
+    /// window, #1488), the keys before the step's are gathered ahead of the write and the rest
+    /// after it; [`Model::window_attend`] reads the two joined, the same keys in the same order
+    /// as a gather from a ring long enough for both.
+    pub(crate) fn write_kv(&self, graph: &mut Graph<'a>, il: usize, k: Tensor<'a>, v: Tensor<'a>) {
+        let (ctx, kv) = (self.ctx, self.kv);
+        let mut old = Vec::new();
+        if kv.is_ring(il) && kv.compact(il) == 0 {
+            for (gi, sh) in self.shape.iter().enumerate().filter(|(_, g)| g.early > 0) {
+                let AttnInputs::Gather {
+                    ring: Some(ids),
+                    swa: Some(mask),
+                    ..
+                } = self.attn[gi]
+                else {
+                    continue;
+                };
+                // One id per key: cells, not blocks.
+                let (n_kv, early) = (mask.ne()[0], sh.early as i64);
+                if ids.ne()[0] != n_kv {
+                    continue;
+                }
+                let (k, v) = kv.read_cells(ctx, il, ctx.view_1d(ids, early, 0), early, 1);
+                graph.expand(k);
+                graph.expand(v);
+                let rest = ctx.view_1d(ids, n_kv - early, sh.early * ids.nb()[0]);
+                old.push((gi, k, v, rest));
+            }
+        }
+        kv.write(ctx, graph, il, k, v, self.write_cells(il));
+        for (gi, k0, v0, rest) in old {
+            let (k1, v1) = kv.read_cells(ctx, il, rest, rest.ne()[0], 1);
+            let (k, v) = (ctx.concat(k0, k1, 2), ctx.concat(v0, v1, 2));
+            self.early.borrow_mut().push((il, gi, k, v));
+        }
+    }
+
+    /// The keys [`Self::write_kv`] gathered for group `gi` from the ring layer `il` reads (its
+    /// own, or the one of the layer it shares).
+    fn early_keys(&self, il: usize, gi: usize) -> Option<(Tensor<'a>, Tensor<'a>)> {
+        let src = self.kv.source(il);
+        (self.early.borrow().iter())
+            .find(|e| (e.0, e.1) == (src, gi))
+            .map(|e| (e.2, e.3))
+    }
+}
 
 impl Model {
     /// Causal attention of every group's queries `q` (`[d, n_head, n]`) over the cache layer
@@ -170,7 +223,8 @@ impl Model {
             if blocks.ne()[0] == n_kv * ns {
                 // Cells (tensor parallelism, `Model::set_cell_gather`): flash attention, which
                 // a meta device splits by heads with GQA (its mul_mat does not).
-                let (k, v) = pass.kv.read_cells(ctx, il, blocks, n_kv, ns);
+                let (k, v) = (pass.early_keys(il, gi))
+                    .unwrap_or_else(|| pass.kv.read_cells(ctx, il, blocks, n_kv, ns));
                 let o = ctx.flash_attn_ext(
                     ctx.permute(q, [0, 2, 1, 3]),
                     ctx.permute(k, [0, 2, 1, 3]),

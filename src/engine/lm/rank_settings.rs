@@ -274,6 +274,10 @@ pub const FREE: &[(&str, &str)] = &[
     ("--pipeline-auto", "a layer split only"),
     ("--auto-recover-memory", "refused with `--tp-rank`"),
     (
+        "--mmproj-mode",
+        "rank 0 alone runs the vision tower and sends its rows",
+    ),
+    (
         "--cpu-expert-share",
         "each rank's experts go into the exchanged sum, so every rank gets the same total; \
          `auto` measures each machine",

@@ -7,7 +7,7 @@ const SCORES: usize = 124 * MIB;
 
 #[test]
 fn vram_while_the_scratch_leaves_the_steps_their_room() {
-    let first = |free| Place::first(TOTAL, SCORES, Some(free));
+    let first = |free| Place::first(TOTAL, SCORES, Some(free), 0);
     assert_eq!(first(16 << 30), Place::Vram);
     assert_eq!(first(TOTAL + GROWTH_ROOM_MIN), Place::Vram);
     assert_eq!(first(TOTAL + GROWTH_ROOM_MIN - 1), Place::Scores);
@@ -18,7 +18,20 @@ fn vram_while_the_scratch_leaves_the_steps_their_room() {
 
 #[test]
 fn unknown_free_memory_tries_vram() {
-    assert_eq!(Place::first(TOTAL, SCORES, None), Place::Vram);
+    assert_eq!(Place::first(TOTAL, SCORES, None, 0), Place::Vram);
+}
+
+/// #1488: step buffers the load measured but no step took yet keep their VRAM: the scratch
+/// moves on as if they had it.
+#[test]
+fn step_buffers_not_made_yet_keep_their_room() {
+    let steps = 980 * MIB;
+    let first = |free| Place::first(TOTAL, SCORES, Some(free), steps);
+    let room = steps + GROWTH_ROOM_MIN;
+    assert_eq!(first(TOTAL + room), Place::Vram);
+    assert_eq!(first(TOTAL + room - 1), Place::Scores);
+    assert_eq!(first(SCORES + room - 1), Place::Host);
+    assert_eq!(first(room), Place::Host);
 }
 
 #[test]

@@ -37,7 +37,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use crate::ggml::DeviceKind;
+use crate::ggml::{BufferType, ComputeAllocator, DeviceKind, GgmlError, SharedAllocator};
 
 #[cfg(test)]
 mod tests;
@@ -139,6 +139,41 @@ pub(super) fn size(measured: usize, room: usize, n: usize, free: usize) -> usize
         room
     } else {
         measured
+    }
+}
+
+/// What a load reserved on a stage: `n` buffers made for `bytes` bytes, each `size` big.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Reserved {
+    pub n: usize,
+    bytes: usize,
+    size: usize,
+}
+
+impl Reserved {
+    /// Of the buffers just reserved for `bytes` bytes each.
+    pub fn of(ready: &[ComputeAllocator], bytes: usize) -> Self {
+        Self {
+            n: ready.len(),
+            bytes,
+            size: ready.iter().map(|a| a.buffer_size()).max().unwrap_or(0),
+        }
+    }
+
+    /// Whether `lane` is bigger than it was reserved.
+    pub fn grew(&self, lane: &SharedAllocator) -> bool {
+        lane.lock().unwrap_or_else(|e| e.into_inner()).buffer_size() > self.size
+    }
+
+    /// One more such buffer.
+    pub fn buffer(&self, buft: BufferType) -> Result<ComputeAllocator, GgmlError> {
+        ComputeAllocator::headroom(buft).touched(self.bytes)
+    }
+
+    /// One more, for prompt graphs to share.
+    pub fn lane(&self, buft: BufferType) -> Result<SharedAllocator, GgmlError> {
+        let a = self.buffer(buft)?.with_fresh_plans(true);
+        Ok(std::sync::Arc::new(std::sync::Mutex::new(a)))
     }
 }
 
