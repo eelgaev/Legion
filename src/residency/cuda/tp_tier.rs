@@ -746,6 +746,35 @@ pub fn tp_tier_lend(more: usize) -> usize {
     more
 }
 
+/// Releases up to `less` VRAM chunks no slot holds from every tensor's shared pool of every
+/// lazy buffer (the reverse of [`tp_tier_lend`], #1488): the chunks released per tensor, as
+/// many as the shortest pool has. The pools stay alike.
+pub fn tp_tier_unlend(less: usize) -> usize {
+    let list = LAZY.lock().unwrap();
+    // SAFETY: as in `tp_tier_back`; one buffer borrowed at a time, under the list's lock.
+    let buffer = |p: usize| unsafe { &mut *(p as *mut TierBuffer) };
+    let spare = (list.iter())
+        .filter_map(|&p| buffer(p).lazy.as_ref())
+        .flat_map(|l| l.pool.iter().map(Vec::len))
+        .min()
+        .unwrap_or(0);
+    let n = less.min(spare);
+    for &p in list.iter() {
+        let b = buffer(p);
+        if b.lazy.is_none() {
+            continue;
+        }
+        for pool in &mut b.slots().pool {
+            for h in pool.split_off(pool.len() - n) {
+                // SAFETY: a pool's chunk is mapped nowhere: the slot that held it was unmapped,
+                // its device idle, before the chunk came back.
+                unsafe { cuMemRelease(h) };
+            }
+        }
+    }
+    n
+}
+
 /// A new allocation of `n` bytes at `location`, mapped nowhere.
 fn new_piece(n: usize, location: (u32, i32)) -> Result<CUmemGenericAllocationHandle, String> {
     let prop = alloc_prop(location.0, location.1);

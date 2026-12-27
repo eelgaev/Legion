@@ -644,6 +644,34 @@ fn rings_hold_the_largest_image() {
     assert!(!positions(512, 0).holds(1024, 1120));
 }
 
+/// #1488: where an image's step reads its window before it writes over it (`--tp` on one
+/// machine), images leave the rings of 512-token steps as they are for text, so the chat
+/// history keeps the 500 MiB a sequence they took. The ring still has a cell for each token of
+/// the largest image; only one past a full window of more than 576 tokens reads early.
+#[test]
+fn images_leave_tensor_parallel_rings_at_the_text_size() {
+    let ring = |image, early| {
+        KvRing::for_window(1024, ring_hold(512, 3, ring_image(1024, image, early)), 4)
+    };
+    assert_eq!(ring(1120, true), ring(0, true));
+    assert_eq!(ring(1120, true).positions(), 1600);
+    assert_eq!(ring(1120, false).positions(), 2240);
+    let r = ring(1120, true);
+    assert!(r.reads_early(1024, 1024, 1120) && r.reads_early(1024, 100_000, 577));
+    assert!(!r.reads_early(1024, 100_000, 576) && !r.reads_early(1024, 480, 1120));
+    // Text steps, verify steps and a prompt's first step never do.
+    assert!(!r.reads_early(1024, 100_000, 512) && !r.reads_early(1024, 0, 1120));
+    // Short steps and a small window: the image alone sizes the ring, a cell per token.
+    for (window, step, image) in [(8, 2, 1120), (1024, 2, 1120), (1024, 512, 4096)] {
+        let r = KvRing::for_window(
+            window,
+            ring_hold(step, 3, ring_image(window, image, true)),
+            1,
+        );
+        assert!(r.positions() >= image, "{window} {step} {image}");
+    }
+}
+
 /// `--tp` plans dense Gemma 4 here, and sizes the cache itself: other architectures, Gemma 4
 /// with experts, drafter models and `--kv-cache-tokens` are load errors (before any GPU is
 /// looked for).

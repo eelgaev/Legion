@@ -16,6 +16,8 @@
 //! (`LEGION_DEBUG_VISION_CPU=1` runs the CPU tower instead, for A/B runs).
 
 use std::os::raw::{c_int, c_void};
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 use crate::cpu::gpu_exact::{f16_to_f32, f32_to_f16};
 use crate::ggml::{Tensor, types};
@@ -290,6 +292,17 @@ impl Pinned {
         }
         Ok(self.0)
     }
+
+    /// `values` as F16, the bytes [`DevBuf::f16s`] uploads.
+    fn f16s(values: &[f32]) -> Result<Self, VisionError> {
+        let mut p = Self(std::ptr::null_mut(), 0);
+        let at = p.reserve((values.len() * 2).max(1))?.cast::<[u8; 2]>();
+        for (i, &v) in values.iter().enumerate() {
+            // SAFETY: two bytes a value, within the allocation.
+            unsafe { at.add(i).write(f32_to_f16(v).to_le_bytes()) };
+        }
+        Ok(p)
+    }
 }
 
 impl Drop for Pinned {
@@ -409,8 +422,16 @@ impl GpuEncoder {
     /// The CPU tower `enc`'s weights on CUDA device `device`. `Ok(None)`: the device or the
     /// tower's shapes do not fit the kernels (the CPU tower runs then).
     pub fn new(enc: &Encoder, device: usize) -> Result<Option<Self>, VisionError> {
+        Self::new_in(enc, device, false)
+    }
+
+    /// [`Self::new`]; `host`: Gemma 4's matrices in pinned host memory, copied to the GPU as an
+    /// image needs them (#1488). The other towers keep theirs in VRAM.
+    pub fn new_in(enc: &Encoder, device: usize, host: bool) -> Result<Option<Self>, VisionError> {
         Ok(match enc.hparams().projector {
-            super::Projector::Gemma4v => gemma4v::GemmaGpu::new(enc, device)?.map(Self::Gemma),
+            super::Projector::Gemma4v => {
+                gemma4v::GemmaGpu::new(enc, device, host)?.map(Self::Gemma)
+            }
             super::Projector::Glm5v => glm5v::GlmGpu::new(enc, device)?.map(Self::Glm),
             super::Projector::Qwen3vl => QwenGpu::new(enc, device)?.map(Self::Qwen),
         })
@@ -447,6 +468,16 @@ impl GpuEncoder {
             Self::Qwen(g) => g.scratch_bytes(),
             Self::Gemma(g) => g.scratch_bytes(),
             Self::Glm(g) => g.scratch_bytes(),
+        }
+    }
+
+    /// The VRAM an image's scratch leaves the language model's step buffers to grow into, past
+    /// the least room they always get: 0 until the engine stores more ([`super::place`]).
+    pub fn steps_room(&self) -> Arc<AtomicUsize> {
+        match self {
+            Self::Qwen(g) => g.rooms.steps.clone(),
+            Self::Gemma(g) => g.rooms.steps.clone(),
+            Self::Glm(g) => g.rooms.steps.clone(),
         }
     }
 

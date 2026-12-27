@@ -19,25 +19,33 @@
 use std::os::raw::{c_int, c_void};
 
 use super::{
-    ATTN_BUDGET, CC_MAJOR, Clamp, DevBuf, Gemm, Kernel, NON_BLOCKING, OUT_F16, Op, Pinned, Rooms,
-    TILE, cudaDeviceGetAttribute, cudaSetDevice, cudaStreamCreateWithFlags, cudaStreamDestroy,
-    gemm_on, launch, ok, sm_count, values, vector,
+    ATTN_BUDGET, CC_MAJOR, Clamp, DevBuf, Gemm, H2D, Kernel, NON_BLOCKING, OUT_F16, Op, Pinned,
+    Rooms, TILE, cudaDeviceGetAttribute, cudaMemcpyAsync, cudaSetDevice, cudaStreamCreateWithFlags,
+    cudaStreamDestroy, gemm_on, launch, ok, room::Room, sm_count, values, vector,
 };
 use crate::vision::gemma4v::{Clip, ROPE_THETA, UNCLAMPED, clip, standardizes};
 use crate::vision::qwen3vl::{Encoder, EncoderConfig, ImageEmbedding};
 use crate::vision::share::{Caps, Turns};
 use crate::vision::{Preprocessed, VisionError, VisionHparams};
 
-/// A bias-free matrix as F16 rows on the device: `n` rows of `k`.
+/// Where a matrix's values are.
+enum Weights {
+    Vram(DevBuf),
+    /// Pinned host memory: copied into the scratch before its GEMM ([`GemmaGpu::at_hand`]).
+    Host(Pinned),
+}
+
+/// A bias-free matrix as F16 rows: `n` rows of `k`.
 struct Mat {
-    w: DevBuf,
+    w: Weights,
     n: usize,
     k: usize,
 }
 
 impl Mat {
-    /// The tensors `names` (each `[k, n_i]`) stacked row-wise into one matrix.
-    fn stacked(enc: &Encoder, names: &[String]) -> Result<Self, VisionError> {
+    /// The tensors `names` (each `[k, n_i]`) stacked row-wise into one matrix, in VRAM or in
+    /// pinned host memory (`host`).
+    fn stacked(enc: &Encoder, names: &[String], host: bool) -> Result<Self, VisionError> {
         let mut rows = Vec::new();
         let (mut n, mut k) = (0, 0);
         for name in names {
@@ -50,15 +58,28 @@ impl Mat {
             n += shape[1] as usize;
             rows.extend(values(t)?);
         }
-        Ok(Self {
-            w: DevBuf::f16s(&rows)?,
-            n,
-            k,
-        })
+        let w = if host {
+            Weights::Host(Pinned::f16s(&rows)?)
+        } else {
+            Weights::Vram(DevBuf::f16s(&rows)?)
+        };
+        Ok(Self { w, n, k })
     }
 
-    fn one(enc: &Encoder, name: &str) -> Result<Self, VisionError> {
-        Self::stacked(enc, &[name.to_string()])
+    fn one(enc: &Encoder, name: &str, host: bool) -> Result<Self, VisionError> {
+        Self::stacked(enc, &[name.to_string()], host)
+    }
+
+    fn bytes(&self) -> usize {
+        self.n * self.k * 2
+    }
+
+    /// Bytes of the scratch it is copied into (0 in VRAM).
+    fn staged(&self) -> usize {
+        match self.w {
+            Weights::Vram(_) => 0,
+            Weights::Host(_) => self.bytes(),
+        }
     }
 }
 
@@ -131,6 +152,8 @@ struct Scratch {
     vt: usize,
     s: usize,
     p: usize,
+    /// The matrix copied from host memory for the GEMM under way (`GemmaGpu::stage` bytes).
+    w: usize,
     out: usize,
     total: usize,
     chunk: usize,
@@ -150,6 +173,9 @@ pub struct GemmaGpu {
     std_bias: DevBuf,
     std_scale: DevBuf,
     proj: Mat,
+    /// The largest matrix kept in pinned host memory (bytes; 0: all in VRAM): the scratch has
+    /// room for one of them.
+    stage: usize,
     n_ff: usize,
     pin_in: Pinned,
     pin_out: Pinned,
@@ -165,7 +191,14 @@ pub struct GemmaGpu {
 unsafe impl Send for GemmaGpu {}
 
 impl GemmaGpu {
-    pub(super) fn new(enc: &Encoder, device: usize) -> Result<Option<Self>, VisionError> {
+    /// `host`: the blocks' matrices (nearly all of the tower) stay in pinned host memory and
+    /// each is copied into the scratch before its GEMM (#1488): the tower once over the link per
+    /// image, the same bits.
+    pub(super) fn new(
+        enc: &Encoder,
+        device: usize,
+        host: bool,
+    ) -> Result<Option<Self>, VisionError> {
         let c = enc.config().clone();
         let d = c.d_head();
         let pp3 = 3 * c.patch_size * c.patch_size;
@@ -202,13 +235,18 @@ impl GemmaGpu {
                 ffn_post: v("ffn_post_norm")?,
                 q_norm: v("attn_q_norm")?,
                 k_norm: v("attn_k_norm")?,
-                qkv: Mat::stacked(enc, &[t("attn_q"), t("attn_k"), t("attn_v")])?,
-                out: Mat::one(enc, &t("attn_out"))?,
-                gate_up: Mat::stacked(enc, &[t("ffn_gate"), t("ffn_up")])?,
-                down: Mat::one(enc, &t("ffn_down"))?,
+                qkv: Mat::stacked(enc, &[t("attn_q"), t("attn_k"), t("attn_v")], host)?,
+                out: Mat::one(enc, &t("attn_out"), host)?,
+                gate_up: Mat::stacked(enc, &[t("ffn_gate"), t("ffn_up")], host)?,
+                down: Mat::one(enc, &t("ffn_down"), host)?,
                 clips: Clips::of(enc, il)?,
             });
         }
+        let stage = (blocks.iter())
+            .flat_map(|b| [&b.qkv, &b.out, &b.gate_up, &b.down])
+            .map(Mat::staged)
+            .max()
+            .unwrap_or(0);
         // Without the standardization (the smaller towers): `(x - 0) * 1`, the same bits.
         let (std_bias, std_scale) = if standardizes(&enc.weights) {
             (
@@ -250,7 +288,7 @@ impl GemmaGpu {
         };
         let rooms = Rooms::new(device as c_int, stream)?;
         Ok(Some(Self {
-            patch: Mat::one(enc, "v.patch_embd.weight").map(|m| Mat {
+            patch: Mat::one(enc, "v.patch_embd.weight", false).map(|m| Mat {
                 // The kernel [p, p, 3, e]: e rows of 3 p p.
                 n: e,
                 k: pp3,
@@ -261,7 +299,8 @@ impl GemmaGpu {
             blocks,
             std_bias,
             std_scale,
-            proj: Mat::one(enc, "mm.input_projection.weight")?,
+            proj: Mat::one(enc, "mm.input_projection.weight", false)?,
+            stage,
             n_ff,
             cfg: c,
             hp,
@@ -291,19 +330,41 @@ impl GemmaGpu {
         gemm_on(self.stream, self.caps, g, batch)
     }
 
+    /// The address the next GEMM reads `w` at: where it is in VRAM, else its copy at offset
+    /// `at` of the scratch, made on the stream now (after the kernels queued so far, which may
+    /// read the matrix before it there). With no scratch in VRAM the kernels read the pinned
+    /// matrix itself.
+    fn at_hand(&self, w: &Mat, room: &Room, at: usize) -> Result<*const c_void, VisionError> {
+        match &w.w {
+            Weights::Vram(b) => Ok(b.0),
+            Weights::Host(p) if !room.in_vram(at) => Ok(p.0),
+            Weights::Host(p) => {
+                let to = room.at(at);
+                // SAFETY: `stage` bytes of the scratch from `at`, at least the matrix's; the
+                // pinned copy lives as long as the encoder, which drains the stream per image.
+                let e = unsafe { cudaMemcpyAsync(to, p.0, w.bytes(), H2D, self.stream) };
+                ok(e, "cudaMemcpyAsync(tower weights)")?;
+                Ok(to)
+            }
+        }
+    }
+
     /// `y = x W^T` of `w` over `m` rows of F16 `x` (row stride `w.k`), F32 or F16 (`flags`).
+    /// `room`, `at`: the image's scratch and its room for a matrix ([`Self::at_hand`]).
     fn linear(
         &self,
         w: &Mat,
+        (room, at): (&Room, usize),
         x: *const c_void,
         m: usize,
         y: *mut c_void,
         flags: i32,
     ) -> Result<(), VisionError> {
+        let b = self.at_hand(w, room, at)?;
         self.gemm(
             Gemm {
                 a: x,
-                b: w.w.0,
+                b,
                 c: y,
                 bias: std::ptr::null(),
                 res: std::ptr::null(),
@@ -393,6 +454,8 @@ impl GemmaGpu {
         let vt = take(heads * d * kpad * 2);
         let s = take(heads * chunk * kpad * 4);
         let p = take(heads * chunk * kpad * 2);
+        // Beside the scores and probabilities: in VRAM as long as they are ([`Place::Scores`]).
+        let w = take(self.stage);
         let out = take(n_tok * c.n_out * 4);
         Scratch {
             pix,
@@ -406,6 +469,7 @@ impl GemmaGpu {
             vt,
             s,
             p,
+            w,
             out,
             total: at,
             chunk,
@@ -474,6 +538,7 @@ impl GemmaGpu {
             vt: o_vt,
             s: o_s,
             p: o_p,
+            w: o_w,
             out: o_out,
             total,
             chunk,
@@ -496,10 +561,12 @@ impl GemmaGpu {
             );
         }
 
-        // The scores and probabilities are one range, up to the rows' offset.
+        // The scores and probabilities (and the matrix at hand) are one range, up to the rows'
+        // offset.
         let largest = self.scratch_bytes();
         let room = self.rooms.take(total, o_s..o_out, largest)?;
         let ptr = |o: usize| room.at(o);
+        let hand = (&room, o_w);
         let result = (|| -> Result<(), VisionError> {
             // SAFETY: into the scratch from the pinned buffers, the pixels and the rotation
             // table each to their own (aligned) offset; the padded values start as zeros.
@@ -544,7 +611,7 @@ impl GemmaGpu {
                 ..geo
             };
             self.launch(Kernel::G4Im2col, n, 256, &mut o)?;
-            self.linear(&self.patch, bigp, n, x.cast(), 0)?;
+            self.linear(&self.patch, hand, bigp, n, x.cast(), 0)?;
             let mut o = Op {
                 y: x,
                 w: self.pos.0.cast(),
@@ -564,7 +631,7 @@ impl GemmaGpu {
                 if let Some(cl) = cl {
                     self.clamp(h.cast(), n, e, true, &[cl.qkv_in])?;
                 }
-                self.linear(&blk.qkv, h.cast(), n, bigp, 0)?;
+                self.linear(&blk.qkv, hand, h.cast(), n, bigp, 0)?;
                 if let Some(cl) = cl {
                     self.clamp(bigp, n, 3 * e, false, &cl.qkv_out)?;
                 }
@@ -644,7 +711,7 @@ impl GemmaGpu {
                 if let Some(cl) = cl {
                     self.clamp(h.cast(), n, e, true, &[cl.out_in])?;
                 }
-                self.linear(&blk.out, h.cast(), n, bigp, 0)?;
+                self.linear(&blk.out, hand, h.cast(), n, bigp, 0)?;
                 if let Some(cl) = cl {
                     self.clamp(bigp, n, e, false, &[cl.out_out])?;
                 }
@@ -665,7 +732,7 @@ impl GemmaGpu {
                 if let Some(cl) = cl {
                     self.clamp(h.cast(), n, e, true, &[cl.gate_up_in])?;
                 }
-                self.linear(&blk.gate_up, h.cast(), n, bigp, OUT_F16)?;
+                self.linear(&blk.gate_up, hand, h.cast(), n, bigp, OUT_F16)?;
                 if let Some(cl) = cl {
                     self.clamp(bigp, n, 2 * self.n_ff, true, &cl.gate_up_out)?;
                 }
@@ -679,7 +746,7 @@ impl GemmaGpu {
                 if let Some(cl) = cl {
                     self.clamp(ffp, n, self.n_ff, true, &[cl.down_in])?;
                 }
-                self.linear(&blk.down, ffp, n, bigp, 0)?;
+                self.linear(&blk.down, hand, ffp, n, bigp, 0)?;
                 if let Some(cl) = cl {
                     self.clamp(bigp, n, e, false, &[cl.down_out])?;
                 }
@@ -701,7 +768,7 @@ impl GemmaGpu {
                 ..geo
             };
             self.launch(Kernel::G4Pool, n_tok, 256, &mut o)?;
-            self.linear(&self.proj, h.cast(), n_tok, ptr(o_out), 0)?;
+            self.linear(&self.proj, hand, h.cast(), n_tok, ptr(o_out), 0)?;
             // SAFETY: into the pinned output buffer, which holds the rows.
             unsafe { room.fetch(pin_out, o_out, out_bytes) }
         })();

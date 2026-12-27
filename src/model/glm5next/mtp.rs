@@ -75,6 +75,7 @@ impl Model {
             split: None,
             mtp: false,
             final_norm: Default::default(),
+            early: Default::default(),
             steer: None,
         };
         let w = |name: &str| self.lw(il, name);

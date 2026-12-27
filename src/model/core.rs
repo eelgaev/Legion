@@ -757,6 +757,11 @@ pub struct GroupShape {
     pub(crate) table: usize,
     /// Paged attention over a pool with rings: blocks per ring ([`KvRing`]), 0 without.
     pub(crate) ring: usize,
+    /// Gather attention by cells, one sequence whose step and window are more positions than
+    /// its ring has ([`KvRing::reads_early`]: an image in one step, #1488): the keys of the
+    /// gathered window before the step's own, which the sliding-window layers read before the
+    /// step writes over them. 0: the window is read after the step's writes.
+    pub(crate) early: usize,
     /// Logits rows per sequence.
     logits: Vec<usize>,
     /// No sequence reads an output row other than its last token's (logits none, the last
@@ -846,6 +851,7 @@ impl GroupShape {
             },
             table: table.unwrap_or(0),
             ring: 0,
+            early: 0,
             logits: g.seqs.iter().map(|s| s.logits.rows(n_tok)).collect(),
             last_only: g.seqs.iter().all(|s| s.logits.last_only()),
             verify: g.verify,
@@ -957,8 +963,13 @@ pub(crate) fn with_kv(
     kv: &KvPool,
 ) -> Vec<GroupShape> {
     if let Some(r) = kv.ring() {
-        for g in shape.iter_mut() {
-            g.ring = r.blocks;
+        for (sh, g) in shape.iter_mut().zip(groups) {
+            sh.ring = r.blocks;
+            if let ([s], 0) = (&g.seqs[..], sh.table)
+                && r.reads_early(kv.window(), s.n_past, sh.n_tok)
+            {
+                sh.early = early_keys(s.n_past, sh.n_tok, sh.n_kv, kv.window());
+            }
         }
     }
     let per = kv.slot_blocks() as u32;
@@ -968,6 +979,13 @@ pub(crate) fn with_kv(
         }
     }
     shape
+}
+
+/// Of the last [`swa_span`] positions a step of `n_tok` tokens after `n_past` gathers, those
+/// before its own tokens ([`GroupShape::early`]).
+fn early_keys(n_past: usize, n_tok: usize, n_kv: usize, window: usize) -> usize {
+    let first = (n_past + n_tok).saturating_sub(swa_span(n_kv, n_tok, window));
+    n_past - first
 }
 
 /// `shape`, of `groups` whose recurrent slots are `rec`'s: its groups with a steered sequence
@@ -1756,6 +1774,8 @@ pub struct Pass<'a> {
     /// The final norm of the layers' output, when the architecture's last layer already made
     /// it (Gemma 4 with `--meta-norm-add`, the same bits as the norm here); taken by the step.
     pub(crate) final_norm: std::cell::Cell<Option<Tensor<'a>>>,
+    /// The ring layers' keys gathered around their writes ([`GroupShape::early`]).
+    pub(crate) early: window_attn::EarlyKeys<'a>,
     /// The control vector's factor per token ([`Inputs::steer`]; [`Pass::sublayer_out`]).
     pub(crate) steer: Option<Tensor<'a>>,
 }
@@ -4578,6 +4598,7 @@ impl Model {
             split: None,
             mtp: opts.mtp,
             final_norm: Default::default(),
+            early: Default::default(),
             steer: inputs.steer,
         };
         let arch = &hp.arch;

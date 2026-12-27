@@ -4,6 +4,8 @@
 
 use std::ops::Range;
 use std::os::raw::{c_int, c_void};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::{
     D2H, H2D, Pinned, cudaDeviceGetAttribute, cudaFreeAsync, cudaGetLastError, cudaMallocAsync,
@@ -25,6 +27,8 @@ pub(super) struct Rooms {
     /// A GPU sharing the host's memory: its free bytes do not count what the OS can give back.
     integrated: bool,
     host: Pinned,
+    /// VRAM the language model's step buffers may still take ([`Place::first`]'s `steps`).
+    pub(super) steps: Arc<AtomicUsize>,
     /// Tests: the first place to try.
     #[cfg(test)]
     pub(super) force: Option<Place>,
@@ -58,6 +62,7 @@ impl Rooms {
             stream,
             integrated: integrated != 0,
             host: Pinned(std::ptr::null_mut(), 0),
+            steps: Arc::default(),
             #[cfg(test)]
             force: None,
         })
@@ -82,7 +87,8 @@ impl Rooms {
     ) -> Result<Room, VisionError> {
         let free = self.free();
         let known = free.filter(|_| !self.integrated);
-        let mut place = Place::first(total, scores.len(), known);
+        let steps = self.steps.load(Ordering::Relaxed);
+        let mut place = Place::first(total, scores.len(), known, steps);
         #[cfg(test)]
         if let Some(p) = self.force {
             place = p;
@@ -106,7 +112,8 @@ impl Rooms {
                 // Other work took memory since the first look: the margin again.
                 Some(next) if e == OUT_OF_MEMORY => {
                     let known = self.free().filter(|_| !self.integrated);
-                    place = match Place::first(total, scores.len(), known) {
+                    let steps = self.steps.load(Ordering::Relaxed);
+                    place = match Place::first(total, scores.len(), known, steps) {
                         Place::Host => Place::Host,
                         _ => next,
                     };
@@ -179,6 +186,11 @@ impl Room {
         };
         // SAFETY: offsets within the allocation.
         unsafe { base.cast::<u8>().add(o).cast() }
+    }
+
+    /// Whether offset `o` is in VRAM.
+    pub(super) fn in_vram(&self, o: usize) -> bool {
+        !self.on_host || self.apart.contains(&o)
     }
 
     /// Copies `n` bytes of pinned host memory at `src` to offset `o`, before the first kernel.

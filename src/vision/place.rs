@@ -28,9 +28,12 @@ impl Place {
     /// The first place to try for a scratch of `total` bytes, `scores` of them the attention's
     /// scores and probabilities, on a GPU with `free` bytes free (`None`: not known, or the
     /// host's own memory; VRAM is tried). What goes to VRAM leaves the language model's steps the
-    /// room a step buffer leaves them ([`GROWTH_ROOM_MIN`]).
-    pub fn first(total: usize, scores: usize, free: Option<usize>) -> Self {
-        let fits = |bytes: usize| free.is_none_or(|f| f >= bytes.saturating_add(GROWTH_ROOM_MIN));
+    /// room a step buffer leaves them ([`GROWTH_ROOM_MIN`]) and `steps` bytes: what their
+    /// buffers were measured to need and have not taken yet, where the load keeps no room of
+    /// its own for the scratch (#1488; 0 elsewhere).
+    pub fn first(total: usize, scores: usize, free: Option<usize>, steps: usize) -> Self {
+        let leave = GROWTH_ROOM_MIN.saturating_add(steps);
+        let fits = |bytes: usize| free.is_none_or(|f| f >= bytes.saturating_add(leave));
         if fits(total) {
             Self::Vram
         } else if fits(scores) {

@@ -152,6 +152,34 @@ fn gathered(step: &[StepPart]) -> usize {
         .sum()
 }
 
+/// An image's step (#1488): the others' verify group first, the image whole at the end of the
+/// context; slots measure it apart, so it is none of their corners.
+#[test]
+fn an_image_step_ends_at_the_context() {
+    let mut s = Sched {
+        max_seqs: 4,
+        spec_k: 3,
+        chunk: 512,
+        max_batch: 1024,
+        prefill_slots: 4,
+    };
+    let step = image_step(&s, 32768, 1120, 32768);
+    let part = |n_seqs, n_tok, n_past, verify| StepPart {
+        n_seqs,
+        n_tok,
+        n_past,
+        verify,
+    };
+    let image = part(1, 1120, 32768 - 1120, false);
+    assert_eq!(step, vec![part(3, 4, 32764, true), image]);
+    let c = slot_corners(&s, 32768);
+    assert!(c.mixed.iter().flatten().all(|p| p.n_tok <= 512));
+    // Alone, and longer than the context.
+    s.max_seqs = 1;
+    assert_eq!(image_step(&s, 32768, 1120, 256), vec![image]);
+    assert_eq!(image_step(&s, 512, 1120, 256), vec![part(1, 512, 0, false)]);
+}
+
 /// The steps measured cover what the scheduler can run: several prompt chunks at once (one
 /// per prefilling sequence, as many as the batch and the prefill slots take), beside the
 /// other sequences' verify group, which comes first; every corner within the gather budget.

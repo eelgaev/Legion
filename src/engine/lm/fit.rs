@@ -143,6 +143,31 @@ pub fn corners_within(s: &Sched, ctx: usize, budget: usize) -> Corners {
     c
 }
 
+/// The step of an image of `image` tokens that see each other, which runs whole (#1217), ending
+/// at the end of context `ctx`: the other sequences' verify (or decode) group at `others` keys
+/// each, then the image. Not among [`corners`]: with sequence slots its room is not held but
+/// taken when it comes ([`super::image_room`], #1488).
+pub fn image_step(s: &Sched, ctx: usize, image: usize, others: usize) -> Vec<StepPart> {
+    let image = image.clamp(1, ctx.max(1));
+    let run = s.spec_k + 1;
+    let mut step = Vec::new();
+    if s.max_seqs > 1 {
+        step.push(StepPart {
+            n_seqs: s.max_seqs - 1,
+            n_tok: run,
+            n_past: others.saturating_sub(run),
+            verify: s.spec_k > 0,
+        });
+    }
+    step.push(StepPart {
+        n_seqs: 1,
+        n_tok: image,
+        n_past: ctx - image.min(ctx),
+        verify: false,
+    });
+    step
+}
+
 /// The step of `n_seqs` sequences of `n_tok` tokens each that takes the most with paged
 /// attention, whose buffers grow with the context the sequences read together, in a pool of
 /// `pool` positions and a context of `ctx` (#1381): one sequence as long as both allow, the

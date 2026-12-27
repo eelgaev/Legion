@@ -112,6 +112,36 @@ fn warm_slots_give_their_shared_vram_least_recently_finished_first() {
     assert_eq!(b.held(0), (2 * C, C));
 }
 
+/// #1488: shared VRAM leaves for a step that needs it: what no slot holds first, then the warm
+/// slots', then the running ones' from whichever has most.
+#[test]
+fn shared_vram_is_given_up_spare_then_warm_then_running() {
+    let mut b = SlotBacking::new(4, 8 * C, 0, usize::MAX, 8 * C);
+    b.backed(0, 4 * C, 3 * C);
+    b.backed(1, 2 * C, 2 * C);
+    b.backed(2, 2 * C, 2 * C);
+    assert_eq!(b.spare(), C);
+    assert_eq!(b.shrink(C, &[1]), vec![]);
+    assert_eq!(b.shrink(2 * C, &[1]), vec![(1, C)]);
+    assert_eq!(b.shrink(4 * C, &[1]), vec![(0, 2 * C), (1, 0)]);
+    let all = b.shrink(100 * C, &[1]);
+    assert_eq!(all, vec![(0, 0), (1, 0), (2, 0)]);
+    for (s, keep) in b.shrink(4 * C, &[1]) {
+        let (to, _) = b.held(s);
+        b.backed(s, to, keep);
+    }
+    assert_eq!((b.spare(), b.used()), (4 * C, 4 * C));
+    b.shrunk(4 * C);
+    assert_eq!(b.spare(), 0);
+    // The blocks are gone for good: a slot that grows goes to the host tier.
+    let p = b.plan(2, 3 * C, &[], &[]).unwrap().unwrap();
+    assert_eq!((p.to, p.lent), (3 * C, 2 * C));
+    // Never more than the host tier has room for.
+    let mut b = SlotBacking::new(2, 4 * C, 0, C, 3 * C);
+    b.backed(0, 3 * C, 3 * C);
+    assert_eq!(b.shrink(3 * C, &[]), vec![(0, 2 * C)]);
+}
+
 #[test]
 fn shared_vram_counts_against_no_host_budget() {
     let mut b = SlotBacking::new(2, 4 * C, 0, C, 2 * C);

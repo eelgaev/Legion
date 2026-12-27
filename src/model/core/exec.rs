@@ -771,6 +771,16 @@ fn tier_lend(_: usize) -> usize {
     0
 }
 
+#[cfg(feature = "cuda")]
+fn tier_unlend(chunks: usize) -> usize {
+    crate::residency::cuda::tp_tier_unlend(chunks)
+}
+
+#[cfg(not(feature = "cuda"))]
+fn tier_unlend(_: usize) -> usize {
+    0
+}
+
 fn lent_scratch(device: Device, held: usize, buffer: String) -> Result<(), GgmlError> {
     if device.memory().0 >= LENT_SCRATCH {
         Ok(())
@@ -2985,6 +2995,16 @@ impl Executor {
         added
     }
 
+    /// Gives up to `blocks` (whole lazy chunks) of the slots' shared VRAM that no slot holds
+    /// back to the GPUs (#1488), for a step that needs more than the cache was sized beside:
+    /// the blocks given back.
+    pub fn unlend_kv_slots(&mut self, blocks: usize) -> usize {
+        let chunk = crate::engine::lm::LAZY_CHUNK_BLOCKS;
+        let gone = tier_unlend(blocks / chunk) * chunk;
+        self.kv_slot_lend = self.kv_slot_lend.saturating_sub(gone);
+        gone
+    }
+
     /// Backs sequence slot `slot`'s first `tokens` (rounded up to whole chunks) with host
     /// memory where its host tier has none yet ([`Self::set_kv_slot_host_budget`]), or with
     /// the slots' shared VRAM ([`Self::set_kv_slot_lend`]): `lent` tokens of the slot past its
@@ -3010,6 +3030,14 @@ impl Executor {
     pub fn set_kv_spill(&mut self, si: usize, buft: BufferType) {
         if let Some(s) = self.stages.get_mut(si) {
             s.kv_spill = Some(buft);
+        }
+    }
+
+    /// Stage `si`'s KV context in its device's own buffer type again, from the next
+    /// [`Self::resize_kv`] on: it fits after all (#1488).
+    pub fn clear_kv_spill(&mut self, si: usize) {
+        if let Some(s) = self.stages.get_mut(si) {
+            s.kv_spill = None;
         }
     }
 

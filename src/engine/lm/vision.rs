@@ -22,7 +22,7 @@
 
 use std::hash::{Hash, Hasher};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::ggml::Backend;
@@ -189,15 +189,16 @@ impl Tower {
         }
     }
 
-    /// The CPU tower `enc`, or its weights on CUDA device `gpu` when the kernels take it.
+    /// The CPU tower `enc`, or its weights on CUDA device `gpu` when the kernels take it
+    /// (`host_weights`: Gemma 4's matrices in pinned host memory, #1488).
     /// Notes a GPU tower for [`placed_on_gpu`].
     #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
-    fn place(enc: Encoder, gpu: Option<usize>) -> Self {
+    fn place(enc: Encoder, gpu: Option<usize>, host_weights: bool) -> Self {
         #[cfg(feature = "cuda")]
         {
             let cpu_only = std::env::var_os("LEGION_DEBUG_VISION_CPU").is_some_and(|v| v == "1");
             if let Some(dev) = gpu.filter(|_| !cpu_only) {
-                match crate::vision::GpuEncoder::new(&enc, dev) {
+                match crate::vision::GpuEncoder::new_in(&enc, dev, host_weights) {
                     Ok(Some(g)) => {
                         ON_GPU.store(true, Ordering::Relaxed);
                         return Tower::Gpu(g);
@@ -224,6 +225,16 @@ impl Tower {
             Tower::Cpu(_) => 0,
             #[cfg(feature = "cuda")]
             Tower::Gpu(e) => e.scratch_bytes(),
+        }
+    }
+
+    /// The room an image's scratch leaves the language model's step buffers on the GPU
+    /// ([`crate::vision::GpuEncoder::steps_room`]); `None` on the CPU.
+    fn steps_room(&self) -> Option<Arc<AtomicUsize>> {
+        match self {
+            Tower::Cpu(_) => None,
+            #[cfg(feature = "cuda")]
+            Tower::Gpu(e) => Some(e.steps_room()),
         }
     }
 
@@ -282,7 +293,7 @@ impl Vision {
     /// Loads the mmproj `path` (`--mmproj`) for a language model of architecture `arch` and
     /// width `n_embd`, onto CUDA device `gpu` when there is one. A directory is an HF
     /// checkpoint whose own tower is taken (#1220: a GGUF language model with the safetensors
-    /// snapshot's tower, no converted mmproj needed).
+    /// snapshot's tower, no converted mmproj needed). `host_weights`: [`Tower::place`]'s.
     pub(super) fn load(
         path: &Path,
         arch: &str,
@@ -290,11 +301,12 @@ impl Vision {
         tokenizer: &Tokenizer,
         threads: usize,
         gpu: Option<usize>,
+        host_weights: bool,
     ) -> Result<Self, LoadError> {
         let err = |e: String| LoadError::Device(format!("--mmproj {}: {e}", path.display()));
         Self::check_arch(arch).map_err(err)?;
         let g = open_mmproj(path).map_err(err)?;
-        Self::from_gguf(&g, arch, n_embd, tokenizer, threads, gpu).map_err(err)
+        Self::from_gguf(&g, arch, n_embd, tokenizer, threads, gpu, host_weights).map_err(err)
     }
 
     /// The vision tower the HF checkpoint `dir` ships (`model.visual.*`), if it has one, for a
@@ -307,6 +319,7 @@ impl Vision {
         tokenizer: &Tokenizer,
         threads: usize,
         gpu: Option<usize>,
+        host_weights: bool,
     ) -> Result<Option<Self>, String> {
         if Self::check_arch(arch).is_err() {
             return Ok(None);
@@ -314,7 +327,7 @@ impl Vision {
         let Some(g) = crate::hf::open_vision(dir).map_err(|e| e.to_string())? else {
             return Ok(None);
         };
-        Self::from_gguf(&g, arch, n_embd, tokenizer, threads, gpu).map(Some)
+        Self::from_gguf(&g, arch, n_embd, tokenizer, threads, gpu, host_weights).map(Some)
     }
 
     fn check_arch(arch: &str) -> Result<(), String> {
@@ -337,6 +350,7 @@ impl Vision {
         tokenizer: &Tokenizer,
         threads: usize,
         gpu: Option<usize>,
+        host_weights: bool,
     ) -> Result<Self, String> {
         let marks = Marks::of(arch, tokenizer)?;
         let mut backend = Backend::cpu().map_err(|e| e.to_string())?;
@@ -359,10 +373,11 @@ impl Vision {
         }
         let hp = encoder.hparams().clone();
         // The GPU tower keeps its own copy of the weights: the CPU tower's are dropped then.
-        let tower = Tower::place(encoder, gpu);
+        let tower = Tower::place(encoder, gpu, host_weights);
         tracing::info!(
             tower = %g.path().display(),
             layers = tower.config().n_layer,
+            weights_in_host_memory = host_weights && tower.steps_room().is_some(),
             largest_image_scratch_mib = tower.scratch_bytes() >> 20,
             "vision: images accepted (the vision tower runs on {})",
             tower.place_name()
@@ -379,6 +394,11 @@ impl Vision {
     /// language model's budgets on that GPU.
     pub(super) fn gpu_scratch_bytes(&self) -> usize {
         self.tower.lock().unwrap().scratch_bytes()
+    }
+
+    /// [`Tower::steps_room`].
+    pub(super) fn steps_room(&self) -> Option<Arc<AtomicUsize>> {
+        self.tower.lock().unwrap().steps_room()
     }
 
     /// Expands each image placeholder of `tokens` (one per image, in order) to its image's

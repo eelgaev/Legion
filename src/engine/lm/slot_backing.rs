@@ -124,6 +124,44 @@ impl SlotBacking {
         }))
     }
 
+    /// What the slots give up for `less` blocks of the shared VRAM to leave it (#1488): (slot,
+    /// shared VRAM blocks it keeps), the warm slots' (`warm`, least recently finished first)
+    /// before the others', a chunk at a time from whichever has most. Fewer where the host
+    /// tier has no room for them.
+    pub fn shrink(&self, less: usize, warm: &[u32]) -> Vec<(u32, usize)> {
+        let less = less.next_multiple_of(LAZY_CHUNK_BLOCKS).min(self.lend);
+        let host = self.budget.saturating_sub(self.used) / LAZY_CHUNK_BLOCKS * LAZY_CHUNK_BLOCKS;
+        let mut short = less.saturating_sub(self.spare()).min(host);
+        let mut keep = self.lent.clone();
+        for &w in warm {
+            let take = keep[w as usize].min(short);
+            keep[w as usize] -= take;
+            short -= take;
+        }
+        while short > 0 {
+            let Some(most) = keep.iter_mut().max().filter(|k| **k > 0) else {
+                break;
+            };
+            let take = LAZY_CHUNK_BLOCKS.min(*most).min(short);
+            *most -= take;
+            short -= take;
+        }
+        (keep.iter().zip(&self.lent).enumerate())
+            .filter(|(_, (keep, held))| keep < held)
+            .map(|(s, (&keep, _))| (s as u32, keep))
+            .collect()
+    }
+
+    /// Shared VRAM blocks no slot holds.
+    pub fn spare(&self) -> usize {
+        self.lend - self.lent.iter().sum::<usize>()
+    }
+
+    /// `less` spare blocks of the shared VRAM are gone.
+    pub fn shrunk(&mut self, less: usize) {
+        self.lend -= less.min(self.spare());
+    }
+
     /// Slot `slot` was given back: only its VRAM blocks stay backed.
     pub fn trimmed(&mut self, slot: u32) {
         let s = slot as usize;

@@ -533,6 +533,44 @@ fn gpu_clipped_tower_rows_agree_on_a_checkpoint() {
     assert!(failed.is_empty(), "rows disagree on {failed:?}");
 }
 
+/// Gemma 4's rows are the same bits with its matrices in pinned host memory (#1488), wherever
+/// the scratch they are copied into is, for the plain and the clipped tower; the scratch grows
+/// by one matrix at most.
+#[test]
+#[ignore = "needs a GPU"]
+fn gpu_gemma_rows_do_not_depend_on_where_the_weights_are() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    tiny::write_gemma4v(&path("plain"), 64, 5).unwrap();
+    tiny::write_gemma4v_as(&path("clipped"), 64, 5, tiny::GEMMA_E4B).unwrap();
+    for name in ["plain", "clipped"] {
+        let mut cpu = Backend::cpu().unwrap();
+        cpu.set_threads(2);
+        let enc = Encoder::load(&path(name), cpu).unwrap();
+        let Some(mut vram) = GpuEncoder::new(&enc, 0).unwrap() else {
+            eprintln!("{name}: no GPU tower on device 0, skipped");
+            continue;
+        };
+        let mut host = GpuEncoder::new_in(&enc, 0, true).unwrap().unwrap();
+        assert!(host.scratch_bytes() > vram.scratch_bytes(), "{name}");
+        for (w, h) in [(16, 16), (400, 400)] {
+            let img = tiny::bmp(w, h, |x, y| {
+                [(x * 13) as u8, (y * 29) as u8, ((x + y) * 7) as u8]
+            });
+            let p = super::super::preprocess(enc.hparams(), &img).unwrap();
+            let want = vram.encode(&p).unwrap();
+            for place in [Place::Vram, Place::Scores, Place::Host, Place::Vram] {
+                host.set_place(place);
+                assert_eq!(
+                    host.encode(&p).unwrap(),
+                    want,
+                    "{name} {w} x {h}: {place:?}"
+                );
+            }
+        }
+    }
+}
+
 /// Every tower's rows are the same bits wherever its scratch is (#1487): in VRAM, all but the
 /// attention's scores in pinned host memory, all of it there, and in VRAM again.
 #[test]
