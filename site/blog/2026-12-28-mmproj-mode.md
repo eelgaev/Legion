@@ -4,6 +4,7 @@ page-title: Image support without slower long chats
 time: 2026-12-28T21:56Z
 description: The new --mmproj-mode keeps the image model in RAM until it is needed, for every model with image support. In our test with Gemma 4 31B, image support had cut a 38K-token chat from 94 to 46 tok/s without anyone sending an image.
 prs: 742
+general: true
 tags: ac922, v100, sm70, gemma4, kv
 ---
 We turned on image support for Gemma 4 31B, and long chats dropped to half their speed. Nobody had sent an image yet.
