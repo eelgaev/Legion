@@ -14,8 +14,11 @@
 //! `Context::reinit_where`); the MTP head's graphs view the cache through the alias, so the
 //! target's and the head's graphs, which alternate every step, keep theirs.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use super::*;
 use crate::ggml::Device;
+use crate::residency::kv_gaps::{Gaps, Mapper};
 
 /// One GPU's tiered buffer type: tensors get `hbm_rows` rows in VRAM (rounded up to the
 /// mapping granule), the rest on host node `node`; with `slot_rows`, each slot of that many
@@ -84,6 +87,8 @@ struct LazySlots {
     pool: Vec<Vec<CUmemGenericAllocationHandle>>,
     /// The shared zeroed pieces: bytes, handle.
     zeros: Vec<(usize, CUmemGenericAllocationHandle)>,
+    /// The chunks with nothing mapped: no step may run until they are ([`tp_tier_mend`]).
+    gaps: Gaps,
 }
 
 impl LazySlots {
@@ -95,6 +100,35 @@ impl LazySlots {
 
 /// The live lazy tier buffers (their [`TierBuffer`] boxes).
 static LAZY: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// The live lazy buffers' gaps, counted under [`LAZY`]'s lock ([`count_gaps`]).
+static TORN: AtomicUsize = AtomicUsize::new(0);
+
+/// Maps pieces for the device, which may then read and write them.
+struct Vmm(usize);
+
+impl Mapper for Vmm {
+    fn map(&mut self, at: u64, n: usize, piece: u64) -> Result<(), String> {
+        // SAFETY: an unmapped stretch of a live buffer's reserved range.
+        unsafe {
+            cu(cuMemMap(at, n, 0, piece, 0), "cuMemMap(KV tier chunk)")?;
+            let a = access(CU_MEM_LOCATION_TYPE_DEVICE, self.0 as i32);
+            if let Err(e) = cu(
+                cuMemSetAccess(at, n, &a, 1),
+                "cuMemSetAccess(KV tier chunk)",
+            ) {
+                cuMemUnmap(at, n);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    fn unmap(&mut self, at: u64, n: usize) -> Result<(), String> {
+        // SAFETY: a stretch mapped on its own, the device idle.
+        cu(unsafe { cuMemUnmap(at, n) }, "cuMemUnmap(KV tier chunk)")
+    }
+}
 
 impl TierBuffer {
     fn release(&self) {
@@ -245,6 +279,7 @@ unsafe extern "C" fn tier_alloc(
             chunks: Vec::new(),
             pool: Vec::new(),
             zeros: Vec::new(),
+            gaps: Gaps::default(),
         }),
     });
     if b.lazy.is_some() {
@@ -274,7 +309,9 @@ unsafe extern "C" fn tier_free(buffer: ffi::ggml_backend_buffer_t) {
     }
     if b.lazy.is_some() {
         let me = &*b as *const TierBuffer as usize;
-        LAZY.lock().unwrap().retain(|&p| p != me);
+        let mut list = LAZY.lock().unwrap();
+        list.retain(|&p| p != me);
+        count_gaps(&list);
     }
     // SAFETY: no kernel may still read the range; then frees the box handed to ggml.
     unsafe {
@@ -478,20 +515,7 @@ impl TierBuffer {
         n: usize,
         h: CUmemGenericAllocationHandle,
     ) -> Result<(), String> {
-        let at = self.va + off as u64;
-        // SAFETY: an unmapped stretch of this buffer's reserved range.
-        unsafe {
-            cu(cuMemMap(at, n, 0, h, 0), "cuMemMap(KV tier zeros)")?;
-            let a = access(CU_MEM_LOCATION_TYPE_DEVICE, self.device as i32);
-            if let Err(e) = cu(
-                cuMemSetAccess(at, n, &a, 1),
-                "cuMemSetAccess(KV tier zeros)",
-            ) {
-                cuMemUnmap(at, n);
-                return Err(e);
-            }
-        }
-        Ok(())
+        Vmm(self.device).map(self.va + off as u64, n, h)
     }
 }
 
@@ -502,10 +526,60 @@ impl TierBuffer {
 /// chunks) are VRAM chunks of the shared pool while it has some (#1159), the rest pinned
 /// memory on the GPU's host node: new chunks take VRAM first, then the slot's chunks move
 /// between the two to match (the lowest host chunks into VRAM, the highest VRAM chunks out),
-/// their rows copied.
+/// their rows copied. Chunks an earlier call left with nothing mapped are mapped first.
 pub fn tp_tier_back(slot: usize, rows: usize, lent: usize) -> Result<(), String> {
     let list = LAZY.lock().unwrap();
-    for &p in list.iter() {
+    let done = mend(&list).and_then(|_| back(&list, slot, rows, lent));
+    count_gaps(&list);
+    done
+}
+
+/// Counts `list`'s gaps for [`tp_tier_torn`].
+fn count_gaps(list: &[usize]) {
+    let gaps = (list.iter())
+        // SAFETY: as in `back`.
+        .filter_map(|&p| unsafe { &*(p as *const TierBuffer) }.lazy.as_ref())
+        .map(|l| l.gaps.len())
+        .sum();
+    TORN.store(gaps, Ordering::Release);
+}
+
+/// Maps what belongs in every gap of `list`'s buffers. An error: some are left.
+fn mend(list: &[usize]) -> Result<(), String> {
+    let mut done = Ok(());
+    for &p in list {
+        // SAFETY: as in `back`.
+        let b = unsafe { &mut *(p as *mut TierBuffer) };
+        let mut vmm = Vmm(b.device);
+        if let Some(l) = b.lazy.as_mut().filter(|l| !l.gaps.is_empty()) {
+            let _on = OnDevice::new(vmm.0);
+            done = done.and(l.gaps.mend(&mut vmm));
+        }
+    }
+    done
+}
+
+/// Whether some slot has a chunk with nothing mapped (#1409).
+pub fn tp_tier_torn() -> bool {
+    TORN.load(Ordering::Acquire) > 0
+}
+
+/// Before anything reads the slots: chunks a failed move left with nothing mapped have their
+/// memory back, their rows still in it. An error: some are left, and nothing may read any slot
+/// (attention reads the batch's longest span in each, masked).
+pub fn tp_tier_mend() -> Result<(), String> {
+    if !tp_tier_torn() {
+        return Ok(());
+    }
+    let list = LAZY.lock().unwrap();
+    let done = mend(&list);
+    count_gaps(&list);
+    done
+}
+
+/// [`tp_tier_back`] on `list`'s buffers, none with a gap.
+fn back(list: &[usize], slot: usize, rows: usize, lent: usize) -> Result<(), String> {
+    for &p in list {
         // SAFETY: a live lazy buffer: `tier_free` takes it off the list before freeing it, under
         // the same lock.
         let b = unsafe { &mut *(p as *mut TierBuffer) };
@@ -583,6 +657,7 @@ impl TierBuffer {
         // New chunks: VRAM while under the target, else host memory. Those mapped are zeroed
         // even when a later one fails, so no slot holds rows that were never written.
         let have = self.slots().chunks[t][slot].len();
+        let zero = self.zero_piece(chunk)?;
         let mut failed = None;
         for i in have..n {
             let at = base + i * chunk;
@@ -601,18 +676,14 @@ impl TierBuffer {
                     }
                 },
             };
-            // SAFETY: the shared zeros' mapping there (each chunk mapped on its own).
-            unsafe { cuMemUnmap(self.va + at as u64, chunk) };
-            if let Err(e) = self.map_handle(at, chunk, h) {
+            // On an error the zeros are back in place: the range stays readable.
+            if let Err(e) = self.swap(at, chunk, zero, h) {
                 if lent {
                     self.slots().pool[t].push(h);
                 } else {
                     // SAFETY: the piece just made, mapped nowhere.
                     unsafe { cuMemRelease(h) };
                 }
-                // The zeros back in place: the range stays readable.
-                let zero = self.zero_piece(chunk)?;
-                self.map_handle(at, chunk, zero)?;
                 failed = Some(e);
                 break;
             }
@@ -652,10 +723,10 @@ impl TierBuffer {
     }
 
     /// Copies the `n` bytes of `old`, mapped at `off`, into `new` and maps it there in its place
-    /// (both handles stay the caller's), the device idle. On an error `old` is mapped at `off`
-    /// again and `new` is mapped nowhere.
+    /// (both handles stay the caller's), the device idle. On an error `old`, whose rows are
+    /// whole, is mapped at `off` again (or a gap, [`Gaps::swap`]) and `new` is mapped nowhere.
     fn move_chunk(
-        &self,
+        &mut self,
         off: usize,
         n: usize,
         old: CUmemGenericAllocationHandle,
@@ -693,13 +764,20 @@ impl TierBuffer {
             })();
             cuMemAddressFree(scratch, n);
             copied?;
-            cuMemUnmap(self.va + off as u64, n);
         }
-        self.map_handle(off, n, new).inspect_err(|_| {
-            // The old rows back in place (a mapping that just worked there); if that fails too
-            // the error already returned stops the engine.
-            let _ = self.map_handle(off, n, old);
-        })
+        self.swap(off, n, old, new)
+    }
+
+    /// [`Gaps::swap`] at `off` of this lazy buffer.
+    fn swap(
+        &mut self,
+        off: usize,
+        n: usize,
+        old: CUmemGenericAllocationHandle,
+        new: CUmemGenericAllocationHandle,
+    ) -> Result<(), String> {
+        let (at, mut vmm) = (self.va + off as u64, Vmm(self.device));
+        self.slots().gaps.swap(&mut vmm, at, n, old, new)
     }
 }
 
@@ -712,7 +790,7 @@ pub fn tp_tier_lend(more: usize) -> usize {
         let mut made: Vec<(usize, usize, CUmemGenericAllocationHandle)> = Vec::new();
         let mut short = false;
         'all: for (bi, &p) in list.iter().enumerate() {
-            // SAFETY: as in `tp_tier_back`.
+            // SAFETY: as in `back`.
             let b = unsafe { &*(p as *const TierBuffer) };
             let Some(l) = b.lazy.as_ref() else {
                 continue;
@@ -738,7 +816,7 @@ pub fn tp_tier_lend(more: usize) -> usize {
             return k;
         }
         for (bi, t, h) in made {
-            // SAFETY: as in `tp_tier_back`.
+            // SAFETY: as in `back`.
             let b = unsafe { &mut *(list[bi] as *mut TierBuffer) };
             b.slots().pool[t].push(h);
         }
@@ -751,7 +829,7 @@ pub fn tp_tier_lend(more: usize) -> usize {
 /// many as the shortest pool has. The pools stay alike.
 pub fn tp_tier_unlend(less: usize) -> usize {
     let list = LAZY.lock().unwrap();
-    // SAFETY: as in `tp_tier_back`; one buffer borrowed at a time, under the list's lock.
+    // SAFETY: as in `back`; one buffer borrowed at a time, under the list's lock.
     let buffer = |p: usize| unsafe { &mut *(p as *mut TierBuffer) };
     let spare = (list.iter())
         .filter_map(|&p| buffer(p).lazy.as_ref())
@@ -790,11 +868,19 @@ fn new_piece(n: usize, location: (u32, i32)) -> Result<CUmemGenericAllocationHan
 /// Gives back the chunks [`tp_tier_back`] mapped for slot `slot` of every lazy tier buffer (no
 /// sequence is in the slot), once the GPUs finished what may still read them: host memory is
 /// released, VRAM chunks go back to the pool, and the shared zeros take their place. Its own
-/// VRAM rows stay.
+/// VRAM rows stay. Where the zeros cannot be mapped the slot is given back all the same, with a
+/// gap that [`tp_tier_mend`] closes before the next step.
 pub fn tp_tier_trim(slot: usize) -> Result<(), String> {
     let list = LAZY.lock().unwrap();
-    for &p in list.iter() {
-        // SAFETY: as in `tp_tier_back`.
+    let done = trim(&list, slot);
+    count_gaps(&list);
+    done
+}
+
+/// [`tp_tier_trim`] on `list`'s buffers.
+fn trim(list: &[usize], slot: usize) -> Result<(), String> {
+    for &p in list {
+        // SAFETY: as in `back`.
         let b = unsafe { &mut *(p as *mut TierBuffer) };
         let held = |l: &LazySlots| {
             l.chunks
@@ -808,10 +894,11 @@ pub fn tp_tier_trim(slot: usize) -> Result<(), String> {
         // SAFETY: a plain synchronization: nothing may still read the slot's chunks.
         rt(unsafe { cudaDeviceSynchronize() }, "cudaDeviceSynchronize")?;
         for t in 0..b.slots().tensors.len() {
-            let va = b.va;
+            let (va, mut vmm) = (b.va, Vmm(b.device));
+            let chunk = LAZY_CHUNK_ROWS * b.slots().tensors[t].1;
+            let zero = b.zero_piece(chunk)?;
             let l = b.slots();
             let (off, row, vram) = l.tensors[t];
-            let chunk = LAZY_CHUNK_ROWS * row;
             let base = off + slot * l.slot_rows * row + vram;
             let chunks = std::mem::take(&mut l.chunks[t][slot]);
             for (i, &(h, lent)) in chunks.iter().enumerate() {
@@ -824,9 +911,11 @@ pub fn tp_tier_trim(slot: usize) -> Result<(), String> {
                     unsafe { cuMemRelease(h) };
                 }
             }
-            let zero = b.zero_piece(chunk)?;
             for i in 0..chunks.len() {
-                b.map_handle(base + i * chunk, chunk, zero)?;
+                let at = va + (base + i * chunk) as u64;
+                if let Err(e) = l.gaps.fill(&mut vmm, at, chunk, zero) {
+                    tracing::warn!(slot, "part of a KV slot given back is not mapped yet: {e}");
+                }
             }
         }
     }

@@ -190,3 +190,78 @@ fn a_move_that_failed_is_tried_again() {
     b.trimmed(1);
     assert_eq!((b.spare(), b.used(), b.half()), (4 * C, 0, None));
 }
+
+/// #1409: a long text prompt's move that failed part-way wakes an idle worker (no image desk to
+/// look at) once the next try is due, again after a failed try, until the slot is whole.
+#[test]
+fn an_idle_worker_wakes_for_a_move_that_failed() {
+    use crate::engine::lm::image_room::{idle_retry, tries_again};
+    let mut b = SlotBacking::new(2, 8 * C, 0, 4 * C, 8 * C);
+    b.backed(0, 4 * C, 4 * C);
+    let wait = |b: &SlotBacking| idle_retry(false, 0, b.half().is_some());
+    assert_eq!(wait(&b), None);
+    // The prompt borrowed nothing: no chunks are owed, only the move is open.
+    b.half_moved(0, 3 * C);
+    let left = wait(&b).expect("a try is due");
+    assert!(tries_again(1, true, Some(left)));
+    // That try failed too: the slot is as it was.
+    assert_eq!(wait(&b), Some(left));
+    b.backed(0, 4 * C, 4 * C);
+    assert_eq!(wait(&b), None);
+    // The other reasons to wake stay.
+    assert!(idle_retry(true, 0, false).is_some() && idle_retry(false, 1, false).is_some());
+}
+
+/// #1409: the first slot moved, the second failed: what the first gave up is spare for the caller
+/// to take (and to give back after its steps), only the second is to be placed again.
+#[test]
+fn what_was_given_up_before_a_move_failed_is_taken() {
+    let mut b = SlotBacking::new(3, 8 * C, 0, 16 * C, 8 * C);
+    b.backed(0, 4 * C, 4 * C);
+    b.backed(1, 4 * C, 4 * C);
+    let mut calls = Vec::new();
+    let failed = b.give_up(6 * C, &[0, 1], |slot, to, keep| {
+        calls.push((slot, to, keep));
+        if slot == 1 {
+            Err("no host memory".into())
+        } else {
+            Ok(())
+        }
+    });
+    assert_eq!(failed, Err("no host memory".into()));
+    assert_eq!(calls, [(0, 4 * C, 0), (1, 4 * C, 2 * C)]);
+    assert_eq!((b.spare(), b.half()), (4 * C, Some(1)));
+    assert_eq!((b.held(0), b.held(1)), ((4 * C, 0), (4 * C, 4 * C)));
+    // The caller takes it, and it comes back after the prompt: slot 0 may have it again.
+    b.shrunk(4 * C);
+    assert_eq!(b.spare(), 0);
+    b.grown(4 * C);
+    b.backed(1, 4 * C, 4 * C);
+    let p = b.plan(0, 4 * C, &[], &[]).unwrap().unwrap();
+    assert_eq!((p.lent, p.demote.len(), b.half()), (4 * C, 0, None));
+}
+
+/// #1409: nothing moved before the first failure: nothing is spare, and the next try takes the
+/// blocks of the slot that failed, not another's.
+#[test]
+fn a_first_move_that_fails_gives_nothing() {
+    let mut b = SlotBacking::new(2, 8 * C, 0, 16 * C, 8 * C);
+    b.backed(0, 4 * C, 4 * C);
+    b.backed(1, 4 * C, 4 * C);
+    let mut calls = Vec::new();
+    b.give_up(6 * C, &[1, 0], |slot, _, keep| {
+        calls.push((slot, keep));
+        Err("no host memory".into())
+    })
+    .unwrap_err();
+    assert_eq!(calls, [(0, 2 * C)]);
+    assert_eq!((b.spare(), b.half()), (0, Some(0)));
+    calls.clear();
+    b.give_up(2 * C, &[1], |slot, _, keep| {
+        calls.push((slot, keep));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(calls, [(0, 2 * C)]);
+    assert_eq!((b.spare(), b.half()), (2 * C, None));
+}

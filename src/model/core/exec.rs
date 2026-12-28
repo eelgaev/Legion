@@ -768,6 +768,26 @@ fn tier_trim(_: usize) -> Result<(), String> {
 }
 
 #[cfg(feature = "cuda")]
+fn tier_mend() -> Result<(), String> {
+    crate::residency::cuda::tp_tier_mend()
+}
+
+#[cfg(not(feature = "cuda"))]
+fn tier_mend() -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn tier_torn() -> bool {
+    crate::residency::cuda::tp_tier_torn()
+}
+
+#[cfg(not(feature = "cuda"))]
+fn tier_torn() -> bool {
+    false
+}
+
+#[cfg(feature = "cuda")]
 fn tier_lend(chunks: usize) -> usize {
     crate::residency::cuda::tp_tier_lend(chunks)
 }
@@ -2818,6 +2838,7 @@ impl Executor {
         groups: &[Group<'_>],
         parts: &[&[f32]],
     ) -> Result<MtpOutput, ModelError> {
+        self.slots_mapped()?;
         if self.tp.is_some() {
             return self.tp_mtp(groups, parts);
         }
@@ -2835,6 +2856,7 @@ impl Executor {
         first: &[f32],
         rows: crate::ggml::RowsAt,
     ) -> Result<MtpOutput, ModelError> {
+        self.slots_mapped()?;
         let one = !self.mtp_runs_par(groups) && self.budget_chunks(groups).len() <= 1;
         if one && self.tp.is_some() {
             // Over machines: every rank copies its own rows on the device (#1176).
@@ -3066,6 +3088,23 @@ impl Executor {
     /// whose sequence left it (waits for the GPUs first).
     pub fn trim_kv_slot(&self, slot: usize) -> Result<(), String> {
         tier_trim(slot)
+    }
+
+    /// Whether a move that failed left part of a slot with nothing mapped (#1409).
+    pub fn kv_slots_torn(&self) -> bool {
+        tier_torn()
+    }
+
+    /// Maps what a failed move left unmapped, the same rows (#1409). An error: some of it still
+    /// is, and nothing may read any slot (attention reads the batch's longest span in each).
+    /// Every step and draft pass starts with it; without such a move it costs nothing.
+    pub fn mend_kv_slots(&self) -> Result<(), String> {
+        tier_mend().map_err(|e| format!("part of the KV cache is not mapped: {e}"))
+    }
+
+    /// [`Self::mend_kv_slots`] before a step.
+    fn slots_mapped(&self) -> Result<(), ModelError> {
+        (self.mend_kv_slots()).map_err(|e| ModelError::Ggml(GgmlError::External(e)))
     }
 
     /// Whether stage `si`'s KV context spills into host memory (#1131).
@@ -4104,6 +4143,7 @@ impl Executor {
     /// [`Self::set_pipeline_riders`], the groups before such a chunk run as the first
     /// micro-chunk.
     pub fn step(&mut self, groups: &[Group<'_>]) -> Result<StepOutput, ModelError> {
+        self.slots_mapped()?;
         self.applied.clear();
         // The last draft pass's read-ahead, before this step's fill asks for its rows.
         self.issue_ngram_ahead();

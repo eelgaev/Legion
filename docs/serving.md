@@ -46,6 +46,7 @@ Supported devices: `cpu` or `cuda`.
 | `--kv-admission` | - | `reserve` | Model engine: how admission sizes a request's KV cache. `reserve` = the whole prompt plus `max_tokens` at admission (a running request never runs short); `on-demand` = the prompt plus a step's headroom, sequences grow as they decode and the cheapest one is preempted and recomputed when the cache runs short. See [KV admission on demand](#kv-admission-on-demand). |
 | `--itl-target` | - | off | Model engine: inter-token latency target in ms. While sequences decode, each step takes only the prompt tokens a step-time model (fitted online) puts under the target. See [Latency targets](#latency-targets). |
 | `--ttft-target` | - | off | Model engine: time-to-first-token target in ms. Prompts that would miss it read first; with `--itl-target`, a step may take more prompt tokens to save one. See [Latency targets](#latency-targets). |
+| `--decode-floor` | - | off | Model engine: while a prompt is read, writing chats get steps of their own between its steps until each is back at this many tokens/s, for about half the time at most; a prompt that needs the time for its `--ttft-target` goes first. See [Latency targets](#latency-targets). |
 | `--max-seqs` | - | `16` | Model engine: sequences generated at once (continuous batching). |
 | `--pipeline-groups` | - | `0` (off) | Model engine, several GPUs as a layer split: the decoding sequences as this many groups whose steps are in flight at once, each GPU running one group's step while the next GPU runs another's (#415). Prompts drain the groups first. Qwen3.8-Flash-Next UD-Q4_K_XL on four V100s, `--deterministic`, 8 fixed prompts (#752), `4` against off: MTP k=2 C=4 88 -> 110 tok/s, C=8 107 -> 155; without MTP C=8 133 -> 155; C=1 and 8K prefill unchanged. |
 | `--pipeline-min-group` | - | `2` | With `--pipeline-groups`: the fewest sequences per group; fewer sequences make fewer groups, below two whole steps run. `1`: each sequence may be a group of its own. Same setup (#752), `1` against `2`: MTP C=3 79 -> 95 tok/s (three groups instead of whole steps), C=4 equal, C=2 -4%; without MTP C=4 7% below whole steps, because each round's fixed host time outweighs the stages it fills. |
@@ -505,7 +506,7 @@ through the same tiles). What does change the output:
 | `--glm-pair-split`: which experts are computed in two halves (added in the exchange) follows the cache's contents. | off | as `--glm-pair-balance` (not measured) |
 | `--qsa-topk-ggml`: ggml's radix `top_k` picks between scores tied exactly at the threshold in the order its threads arrive. | off | refused (the gather path, e.g. with `--attention gather` or a KV cache in host memory, still picks with ggml's `top_k`) |
 | A positive `--spec-draft-temperature`: the stochastic drafts of all requests draw from one RNG. | `0` | refused |
-| `--itl-target` / `--ttft-target`: measured times and deadlines move prompt cuts and the order. | off | refused |
+| `--itl-target` / `--ttft-target` / `--decode-floor`: measured times and deadlines move prompt cuts and the order. | off | refused |
 
 `--deterministic` sets the first five and refuses the settings above that it cannot make
 repeatable. With the GLM pair balance or split it makes each step wait for the expert cache's
@@ -958,19 +959,27 @@ counted in `legion_engine_kv_preemptions`.
 Each step runs every decoding sequence plus prompt chunks up to `--max-batch-tokens`. A long
 prompt arriving while chats decode therefore makes every chat wait one long step per chunk:
 their inter-token latency (ITL) jumps for as long as the prompt is read. `--itl-target <ms>` and
-`--ttft-target <ms>` (both off by default) size each step's prompt budget instead
-(`src/engine/lm/slo.rs`, #628):
+`--ttft-target <ms>` size each step's prompt budget instead, and `--decode-floor <tokens/s>` puts
+steps without prompt tokens between (all off by default; `src/engine/lm/slo.rs`, #628, #1409):
 
 - **Step-time model.** The engine fits the time of steps with decoding rows online (least
   squares, recent steps weighing most) as a linear function of the decode / verify rows, the
-  positions they attend to, whether the step reads a prompt chunk, its tokens and the positions
-  they attend to. Every 30 s it logs the model's out-of-sample error (`step budget: step-time
+  positions they attend to, whether the step reads a prompt chunk, its tokens, the positions
+  they attend to and how deep in its chat the chunk lies. Every 30 s it logs the model's out-of-sample error (`step budget: step-time
   model`: mean absolute error in ms and percent, RMS, steps over the ITL target).
 - **`--itl-target`.** While sequences decode, a step takes the most prompt tokens (whole KV
   blocks) whose predicted step stays under the target, and at least one block. Until the model
   has seen a few steps with prompt chunks, a probe: two blocks, doubled after a step under the
   target and halved after one over. With nothing decoding a prompt gets the whole
   `--max-batch-tokens`, so a prompt alone reads as fast as without targets.
+- **`--decode-floor`.** A step that reads part of a long chat costs hundreds of ms however few
+  tokens it reads, so a budget alone cannot give the other chats a speed. After a step with
+  prompt tokens, steps of the writing chats alone follow until each has the tokens it would have
+  at this rate since that step began. None starts once they took as long as that step did, so
+  they run up to one step over and the prompt keeps about half the time or more. With
+  `--ttft-target`, a prompt that can still make its target, but not on half the time, goes
+  first and the floor waits. `--itl-target` sets the longest gap, `--decode-floor` the speed; a
+  short `--itl-target` makes a long prompt crawl.
 - **`--ttft-target`.** Deadline: arrival plus the target. A prompt is at risk when, read in
   arrival order at the planned pace, it would finish after its deadline. Prompts at risk read
   first, the fewest tokens left first, within their `--scheduling-policy priority` class (classes

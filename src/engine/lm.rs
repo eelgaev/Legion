@@ -2228,8 +2228,8 @@ pub struct LmConfig {
     pub stream_thread_seqs: usize,
     /// How admission sizes a request's KV cache (`--kv-admission`, [`KvAdmission`]).
     pub kv_admission: KvAdmission,
-    /// `--itl-target` / `--ttft-target`: each step's prompt budget from a step-time model
-    /// ([`slo`]); off by default.
+    /// `--itl-target` / `--ttft-target` / `--decode-floor`: each step's prompt budget from a
+    /// step-time model ([`slo`]); off by default.
     pub slo: SloTargets,
     /// Speculative decoding (off by default).
     pub spec: SpecConfig,
@@ -3534,6 +3534,7 @@ fn fit_tp_cache(
         compute: compute.saturating_sub(margin),
         mixed,
         image: None,
+        copies: None,
         given: 0,
     });
     tracing::info!(
@@ -3611,6 +3612,7 @@ fn fit_tp_slots(
         compute,
         mixed: last[0] + (slopes[0] * asked.saturating_sub(c1) as f64) as usize,
         image,
+        copies: None,
         given: 0,
     };
     // What an image at the end of the context takes past the buffers planned: slots that share
@@ -3630,6 +3632,22 @@ fn fit_tp_slots(
         let span =
             |i: usize| slot_stage_span((last[i], slopes[i]), (with[i], with_slopes[i]), c, asked);
         upto = (0..4).filter(|&i| with[i] > 0).map(span).min().unwrap_or(0);
+        // #1409: longer spans are copied too, into room the slots' shared chunks give up while
+        // such a prompt is read ([`Worker::make_copy_room`]).
+        let grown = |b: usize, s: f64| b + (s * asked.saturating_sub(c1) as f64) as usize;
+        // Not where decode steps (one row) copy too: their graphs outlive the prompt, and the
+        // room would not come back.
+        let prompts_only = cfg.kv_slot_stage_rows > 1;
+        steps.copies = (prompts_only && upto > 0 && upto < asked).then(|| image_room::CopyRoom {
+            with: std::array::from_fn(|i| {
+                (with[i] > 0).then(|| {
+                    let far = grown(with[i], with_slopes[i]);
+                    image_room::ImageLine::through((c1, with[i]), (asked, far))
+                })
+            }),
+            planned: std::array::from_fn(|i| grown(last[i], slopes[i])),
+            upto,
+        });
     }
     exec.set_kv_slot_stage(0, 0, upto);
     let per = exec.kv_block_bytes().max(1);
@@ -3701,6 +3719,7 @@ fn fit_tp_slots(
     if lend == 0 {
         // The image's room is free already, or its step takes host memory.
         steps.image = None;
+        steps.copies = None;
         if image_free {
             steps.compute += image_extra;
         } else if image_extra > 0 {
@@ -3936,6 +3955,9 @@ pub enum KvSlots {
 /// Default [`LmConfig::kv_slot_stage_rows`]: prompt steps only (an MTP verify has `k + 1` rows),
 /// and enough rows that flash attention reads the span in several tiles.
 pub const KV_SLOT_STAGE_ROWS: usize = 64;
+
+/// Attention's keys grow in steps of this many tokens: a long prompt's copies do too (#1409).
+const COPY_STEP: usize = 256;
 
 /// The longest span sequence-slot attention copies (#1153), from a compute buffer measured at
 /// contexts `c0 < c1` without the copies and with them, each as (bytes at `c1`, growth per
@@ -10993,8 +11015,11 @@ impl Worker {
             if self.lent && prefilling.is_empty() {
                 self.restore_cache();
             }
-            if prefilling.iter().all(|s| s.media().is_none()) {
-                self.take_image_room_back();
+            if prefilling
+                .iter()
+                .all(|s| s.media().is_none() && !self.copies_far(s))
+            {
+                self.take_step_room_back();
             }
             self.serve_images();
             // Block for work only when idle; otherwise take what arrived and keep stepping.
@@ -11365,11 +11390,13 @@ impl Worker {
             // An image asks for the history's VRAM before its request is sent (#1488).
             let look = self.image_desk.is_some().then_some(image_room::LOOK);
             if self.drop_failed.is_some() {
-                self.take_image_room_back();
+                self.take_step_room_back();
             }
             self.serve_images();
-            // Also for a tower on the CPU, which has no desk to look at.
-            let again = self.drop_failed.is_some().then_some(image_room::RETRY);
+            // Also for a tower on the CPU or none, which has no desk to look at.
+            let half = (self.slot_backing.as_ref()).is_some_and(|b| b.half().is_some())
+                || self.exec.kv_slots_torn();
+            let again = image_room::idle_retry(self.drop_failed.is_some(), self.image_chunks, half);
             let waits = (release_left.into_iter().chain(refill_left))
                 .chain(look)
                 .chain(again);
@@ -11645,6 +11672,10 @@ impl Worker {
         slot: usize,
         hydrate: &mut Option<Arc<conv_tier::HydrateTask>>,
     ) -> Placement {
+        // What it takes over is read here.
+        if let Err(e) = self.exec.mend_kv_slots() {
+            return Placement::Failed(e);
+        }
         let len = prompt.len();
         // Longest cached prefix with a saved state, block-aligned, leaving at least one prompt
         // token to compute (its logits start the reply). A model without recurrent state
@@ -12453,26 +12484,12 @@ impl Worker {
     /// Before a step that runs images ending at `depths` tokens of their chats (longer than a
     /// prompt step; beside other prompt chunks: `others`): the slots' shared VRAM gives up what
     /// its buffers need past the room planned for them (#1488), warm slots' blocks first. They
-    /// go on in the host tier, the same rows. [`Self::take_image_room_back`] ends it.
+    /// go on in the host tier, the same rows. [`Self::take_step_room_back`] ends it.
     fn make_image_room(&mut self, depths: &[usize], others: bool) -> Result<(), String> {
-        let (Some(room), Some(b)) = (self.step_room, &self.slot_backing) else {
+        let extra = self.step_room.map_or(0, |r| r.extra(depths, others));
+        let Some((less, gone)) = self.borrow_for_steps(extra, &[])? else {
             return Ok(());
         };
-        if !b.lends() {
-            return Ok(());
-        }
-        let bytes = self.shared_chunk_bytes();
-        let extra = room.extra(depths, others);
-        let chunks = room.chunks(extra, bytes);
-        if chunks == 0 {
-            return Ok(());
-        }
-        let less = chunks * LAZY_CHUNK_BLOCKS;
-        let gone = self.give_up_shared(less)?;
-        if let Some(room) = &mut self.step_room {
-            room.given += gone / LAZY_CHUNK_BLOCKS * bytes;
-        }
-        self.tell_steps_room();
         tracing::info!(
             image_ends_at = ?depths,
             extra_mib = extra >> 20,
@@ -12490,10 +12507,84 @@ impl Worker {
         Ok(())
     }
 
-    /// Between steps, once no prompt with an image is being read: the step buffer an image grew
-    /// is dropped (the next prompt or verify step allocates its own again), and the slots'
-    /// shared VRAM has back what [`Self::make_image_room`] took (#1488).
-    fn take_image_room_back(&mut self) {
+    /// Takes from the slots' shared VRAM what is short of `extra` bytes per GPU past the step
+    /// buffers' plan, `first`'s blocks before the others': the blocks asked for and given.
+    /// `None`: nothing is short, or nothing is shared.
+    fn borrow_for_steps(
+        &mut self,
+        extra: usize,
+        first: &[u32],
+    ) -> Result<Option<(usize, usize)>, String> {
+        let (Some(room), Some(b)) = (self.step_room, &self.slot_backing) else {
+            return Ok(None);
+        };
+        let bytes = self.shared_chunk_bytes();
+        let chunks = room.chunks(extra, bytes);
+        if !b.lends() || chunks == 0 {
+            return Ok(None);
+        }
+        let less = chunks * LAZY_CHUNK_BLOCKS;
+        let gone = self.give_up_shared(less, first)?;
+        if let Some(room) = &mut self.step_room {
+            room.given += gone / LAZY_CHUNK_BLOCKS * bytes;
+        }
+        self.tell_steps_room();
+        Ok(Some((less, gone)))
+    }
+
+    /// Whether `s` is a prompt whose next steps read more of its chat than the planned step
+    /// buffers hold a copy of (#1409).
+    fn copies_far(&self, s: &Seq<'_>) -> bool {
+        let next = (s.n_past + self.max_batch_tokens).min(s.prompt.len());
+        (self.step_room.and_then(|r| r.copies)).is_some_and(|c| next > c.upto)
+    }
+
+    /// Before a step of `chunks` (index into `prefilling`, tokens): a prompt that reads further
+    /// back than the planned step buffers hold a copy of borrows the rest from the slots' shared
+    /// VRAM (#1409), its own blocks first, so that flash attention does not read the host part
+    /// over the link once per tile of its rows. As much as its span takes now, more as it grows;
+    /// [`Self::take_step_room_back`] ends it. The same bits either way: a copy.
+    fn make_copy_room(&mut self, prefilling: &[Seq<'_>], chunks: &[(usize, usize)], image: bool) {
+        let Some(c) = (self.step_room.and_then(|r| r.copies)).filter(|_| !chunks.is_empty()) else {
+            return;
+        };
+        let (rows, from, _) = self.exec.kv_slot_stage();
+        let far = (chunks.iter())
+            .filter(|&&(i, len)| {
+                len >= rows && prefilling[i].n_past + len > c.upto && !image && rows > 0
+            })
+            .map(|&(i, len)| {
+                let s = &prefilling[i];
+                // With the chunk after it, whose graph may be built during this step.
+                let end = (s.n_past + len + self.max_batch_tokens).min(s.prompt.len());
+                (end.next_multiple_of(COPY_STEP), s.kv_slot)
+            })
+            .max();
+        let Some((want, slot)) = far else {
+            self.exec.set_kv_slot_stage(rows, from, c.upto);
+            return;
+        };
+        match self.borrow_for_steps(c.extra(want), &[slot]) {
+            Ok(Some((_, gone))) if gone > 0 => tracing::info!(
+                span_tokens = want,
+                given_tokens = gone * KV_BLOCK,
+                shared_device_tokens = self.exec.kv_slot_lend() * KV_BLOCK,
+                "a long prompt: the chats' history lent GPU memory for its steps' copies"
+            ),
+            Ok(_) => {}
+            // It reads on without: slower, the same bits.
+            Err(e) => tracing::warn!("no GPU memory from the history for a long prompt: {e}"),
+        }
+        let given = self.step_room.map_or(0, |r| r.given);
+        let upto = c.reach(want, given, COPY_STEP);
+        self.exec.set_kv_slot_stage(rows, from, upto);
+    }
+
+    /// Between steps, once no prompt with an image or past the planned copies is being read: the
+    /// step buffer it grew is dropped (the next prompt or verify step allocates its own again),
+    /// and the slots' shared VRAM has back what [`Self::make_image_room`] (#1488) and
+    /// [`Self::make_copy_room`] (#1409) took.
+    fn take_step_room_back(&mut self) {
         let given = self.step_room.map_or(0, |r| r.given);
         let before = self.before_image;
         if before.is_none() && given == 0 {
@@ -12509,13 +12600,19 @@ impl Worker {
         {
             return;
         }
+        if let Some(c) = self.step_room.and_then(|r| r.copies) {
+            let (rows, from, _) = self.exec.kv_slot_stage();
+            self.exec.set_kv_slot_stage(rows, from, c.upto);
+        }
         let t = Instant::now();
         let freed = match self.exec.drop_prompt_steps() {
             Ok(freed) => freed,
             // Tried again until it works: nothing of an image stays in VRAM.
             Err(e) => {
                 if self.drop_failed.replace(t).is_none() {
-                    tracing::error!("an image's step buffer stays, tried again: {e}");
+                    tracing::error!(
+                        "a long prompt's or an image's step buffer stays, tried again: {e}"
+                    );
                 }
                 return;
             }
@@ -12549,7 +12646,7 @@ impl Worker {
             back_tokens = added * KV_BLOCK,
             shared_device_tokens = self.exec.kv_slot_lend() * KV_BLOCK,
             ms = t.elapsed().as_secs_f64() * 1e3,
-            "the image's step is over: the chats' history has its GPU memory back"
+            "the long prompt or image is read: the chats' history has its GPU memory back"
         );
     }
 
@@ -12558,33 +12655,38 @@ impl Worker {
         (LAZY_CHUNK_BLOCKS * self.exec.kv_block_bytes() / self.step_gpus.len().max(1)).max(1)
     }
 
-    /// The slots' shared VRAM gives up to `less` blocks back to the GPUs, warm slots' first;
-    /// their rows go on in the host tier. The blocks given up.
-    fn give_up_shared(&mut self, less: usize) -> Result<usize, String> {
-        let Some(b) = &self.slot_backing else {
+    /// The slots' shared VRAM gives up to `less` blocks back to the GPUs, `first`'s and warm
+    /// slots' first; their rows go on in the host tier. The blocks given up.
+    fn give_up_shared(&mut self, less: usize, first: &[u32]) -> Result<usize, String> {
+        if self.slot_backing.is_none() {
             return Ok(0);
-        };
+        }
         let mut warm: Vec<(u64, u32)> = self.warm.iter().map(|w| (w.stamp, w.kv_slot)).collect();
         warm.sort_unstable();
-        let warm: Vec<u32> = warm.into_iter().map(|w| w.1).collect();
-        for (slot, keep) in b.shrink(less, &warm) {
-            let Some(b) = &mut self.slot_backing else {
-                break;
-            };
-            let (to, _) = b.held(slot);
-            let moved = (self.exec).back_kv_slot(slot as usize, to * KV_BLOCK, keep * KV_BLOCK);
-            // Failed part-way: every row stays readable where it is, the chunks stay the slot's,
-            // and the move is tried again ([`Self::settle_slots`], or the next image's).
-            match &moved {
-                Ok(()) => b.backed(slot, to, keep),
-                Err(_) => b.half_moved(slot, keep),
-            }
-            moved?;
-        }
-        let spare = self.slot_backing.as_ref().map_or(0, |b| b.spare());
-        let gone = self.exec.unlend_kv_slots(less.min(spare));
-        if let Some(b) = &mut self.slot_backing {
-            b.shrunk(gone);
+        let warm: Vec<u32> = (first.iter().copied())
+            .chain(warm.into_iter().map(|w| w.1))
+            .collect();
+        let Some(b) = &mut self.slot_backing else {
+            return Ok(0);
+        };
+        // Failed part-way: the chunks stay the slot's and the move is tried again
+        // ([`Self::settle_slots`], or the next image's). No row is lost, and what is not mapped
+        // is before the next step ([`Executor::mend_kv_slots`]).
+        let exec = &self.exec;
+        let moved = b.give_up(less, &warm, |slot, to, keep| {
+            exec.back_kv_slot(slot as usize, to * KV_BLOCK, keep * KV_BLOCK)
+        });
+        // Also what slots gave up before one failed: it comes back with the rest.
+        let gone = self.exec.unlend_kv_slots(less.min(b.spare()));
+        b.shrunk(gone);
+        match moved {
+            Err(e) if gone == 0 => return Err(e),
+            Err(e) => tracing::warn!(
+                given_tokens = gone * KV_BLOCK,
+                asked_tokens = less * KV_BLOCK,
+                "the chats' history gave up less GPU memory than asked: {e}"
+            ),
+            Ok(()) => {}
         }
         Ok(gone)
     }
@@ -12592,15 +12694,20 @@ impl Worker {
     /// With no image that needs their VRAM: slots whose move to the host tier failed part-way
     /// have their shared VRAM back whole, so none reads rows over the link that it has VRAM for.
     fn settle_slots(&mut self, idle: bool) {
-        let Some(slot) = self.slot_backing.as_ref().and_then(|b| b.half()) else {
+        let half = self.slot_backing.as_ref().and_then(|b| b.half());
+        if half.is_none() && !self.exec.kv_slots_torn() {
             return;
-        };
+        }
         let since = self.settle_retry.map(|t| t.elapsed());
         if !image_room::tries_again(1, idle, since) {
             return;
         }
         self.settle_retry = Some(Instant::now());
-        let Some(b) = &mut self.slot_backing else {
+        let (Some(slot), Some(b)) = (half, &mut self.slot_backing) else {
+            // A slot given back whose range is not whole.
+            if let Err(e) = self.exec.mend_kv_slots() {
+                tracing::debug!("{e}");
+            }
             return;
         };
         let (to, lent) = b.held(slot);
@@ -12653,14 +12760,14 @@ impl Worker {
     /// shared chunks, and they get it back after the last one (#1488). Never fails a request:
     /// what is not given, the image does without.
     fn serve_images(&mut self) {
-        let Some(desk) = self.image_desk.clone() else {
-            return;
-        };
-        let Some((want, n)) = desk.order() else {
-            self.settle_slots(desk.idle());
+        let desk = self.image_desk.clone();
+        let Some((desk, (want, n))) = desk.as_ref().and_then(|d| Some((d, d.order()?))) else {
+            // Without a desk (no images) only a long prompt's chunks are owed (#1409).
+            let idle = desk.as_ref().is_none_or(|d| d.idle());
+            self.settle_slots(idle);
             // What did not fit when the images were done: tried again without another image.
             let since = self.image_retry.map(|t| t.elapsed());
-            if image_room::tries_again(self.image_chunks, desk.idle(), since) {
+            if image_room::tries_again(self.image_chunks, idle, since) {
                 let t = Instant::now();
                 let added = self.image_chunks_back();
                 if added > 0 {
@@ -12668,7 +12775,7 @@ impl Worker {
                         back_tokens = added * KV_BLOCK,
                         shared_device_tokens = self.exec.kv_slot_lend() * KV_BLOCK,
                         ms = t.elapsed().as_secs_f64() * 1e3,
-                        "GPU memory is free again: the chats' history has back what images took"
+                        "GPU memory is free again: the chats' history has back what steps took"
                     );
                 }
             }
@@ -12681,7 +12788,7 @@ impl Worker {
             // The tower is on the first GPU; every GPU gives up the same blocks.
             let chunks = image_room::chunks_for(want, free(self.step_gpus.first()), chunk);
             if chunks > 0 {
-                match self.give_up_shared(chunks * LAZY_CHUNK_BLOCKS) {
+                match self.give_up_shared(chunks * LAZY_CHUNK_BLOCKS, &[]) {
                     Ok(gone) => {
                         self.image_chunks += gone / LAZY_CHUNK_BLOCKS;
                         tracing::info!(
@@ -14362,18 +14469,23 @@ impl Worker {
             self.prefill_chunk
         };
         let chunk = grid::shared_step_cap(chunk, self.prompt_shared_cell, shared_step);
-        // `--itl-target` / `--ttft-target`: the budget the targets allow, prompts at risk first.
-        if self.slo.is_some() {
-            budget = self.slo_budget(decoding, prefilling, n_tok, chunk, budget);
-        }
         // `--auto-recover-memory` (#1397): after a prompt step ran out of GPU memory, smaller
         // ones until the engine idles (no cap otherwise: the plan is as before).
         let oom_cap = self.auto_recover.as_ref().map_or(0, |a| a.cap());
         let chunk = auto_recover::capped(chunk, oom_cap);
         budget = auto_recover::capped(budget, oom_cap);
+        // `--itl-target` / `--ttft-target`: the budget the targets allow, prompts at risk first,
+        // judged at the steps they get (within the cap above).
+        if self.slo.is_some() {
+            budget = self.slo_budget(decoding, prefilling, n_tok, chunk, budget);
+        }
         // Prompts always make some progress, even under a full decode batch.
         if budget == 0 && !prefilling.is_empty() {
             budget = KV_BLOCK;
+        }
+        // But after a long prompt step the writing chats have some steps alone (#1409).
+        if !decoding.is_empty() && self.floor_owes(decoding) {
+            budget = 0;
         }
         let mut chunks = Vec::new();
         let mut cuts = Vec::new();
@@ -14454,6 +14566,7 @@ impl Worker {
             chunks.push((i, len));
         }
         // Images longer than the prompt steps the cache was sized beside (#1488).
+        let mut image = false;
         if self.image_step > self.ring_step {
             let long = |&&(i, len): &&(usize, usize)| {
                 bidir && len > self.ring_step && prefilling[i].media().is_some()
@@ -14465,8 +14578,11 @@ impl Worker {
                 let bytes = self.exec.compute_bytes_all();
                 self.before_image.get_or_insert(bytes);
                 self.make_image_room(&depths, chunks.len() > depths.len())?;
+                image = true;
             }
         }
+        // Prompts that read further back than the planned buffers copy (#1409).
+        self.make_copy_room(prefilling, &chunks, image);
         // The lead last: its micro-chunks follow the riders' (rows in the order of groups,
         // which are the chunks').
         if riders && chunks.len() > 1 {

@@ -162,6 +162,7 @@ fn an_image_deep_in_a_chat_takes_chunks_once() {
     let mut room = StepRoom {
         compute: 982 * MIB,
         mixed: 365 * MIB,
+        copies: None,
         image: Some(line),
         given: 0,
     };
@@ -230,4 +231,36 @@ fn an_image_never_keeps_a_text_server_from_starting() {
     assert_eq!(slots(90, 110, true, true), (110, false));
     assert_eq!(slots(90, 110, false, false), (110, false));
     assert_eq!(slots(90, 110, false, true), (90, true));
+}
+
+/// #1409: Gemma 4 31B over two 16 GB GPUs at 262,144 tokens: the planned step buffers hold a copy
+/// of 88,384 tokens; longer spans borrow, and what was not given shortens the copy.
+#[test]
+fn a_long_prompt_borrows_for_its_copies_and_no_more() {
+    let line = |at: usize, per: usize| ImageLine::through((0, at), (262_144, at + per * 262_144));
+    // 4.4 KiB of keys and values and 1 KiB of masks per token, 300 MiB beside them.
+    let (upto, per) = (88_384, 4506 + 1024);
+    let room = CopyRoom {
+        with: [Some(line(300 * MIB, per)), None, None, None],
+        planned: [300 * MIB + per * upto, 90 * MIB, 40 * MIB, 0],
+        upto,
+    };
+    assert_eq!((room.extra(33_000), room.extra(upto)), (0, 0));
+    let extra = room.extra(130_048);
+    assert!(extra.abs_diff(per * (130_048 - upto)) < 1024);
+    assert_eq!(room.reach(130_048, extra, 256), 130_048);
+    assert_eq!(room.reach(130_048, 0, 256), upto);
+    let half = room.reach(130_048, extra / 2, 256);
+    assert!(room.extra(half) <= extra / 2 && room.extra(half + 256) > extra / 2);
+    // Two chunks of the shared history for 130K, six for the whole context.
+    let steps = StepRoom {
+        compute: COMPUTE,
+        mixed: 500 * MIB,
+        image: None,
+        copies: Some(room),
+        given: 0,
+    };
+    let chunk = LAZY_CHUNK_BLOCKS * KV_BLOCK * TOKEN;
+    assert_eq!(steps.chunks(extra, chunk), 2);
+    assert_eq!(steps.chunks(room.extra(262_144), chunk), 6);
 }
