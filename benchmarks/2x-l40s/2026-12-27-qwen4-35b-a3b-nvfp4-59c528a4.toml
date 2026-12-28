@@ -1,0 +1,101 @@
+format = 1
+title = "Qwen4-35B-A3B NVFP4 on one L40S, DFlash2 drafts"
+description = "One of the two GPUs. Measured on the branch of PR #743 (294133af on main). With the DFlash2 drafter."
+date = 2026-12-27
+model = "RadixArk/Qwen4-35B-A3B-NVFP4"
+model_file = ""
+weights_link = "https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4"
+drafter = "RadixArk/Qwen4-35B-A3B-Dflash2"
+drafter_file = ""
+drafter_link = "https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2"
+command = "legion serve --model Qwen4-35B-A3B-NVFP4 --device cuda --max-seqs 16 --ctx-size 131072 --kv-cache-tokens 294912 --prefix-cache-states 0 --no-mmproj --ada-prompt-kernels --nvfp4-ada-prefetch --hc-bf16 --hc-moe-fold --hc-fp8 --hc-fp8-mma=3 --head-fp8 --nvfp4-expert-rows-bf16 --shexp-side --dense-int8 --dense-int8-prompt --qsa-attn-half union --qsa-scores-f16 --qsa-pool-pad-steps 64 --gdn-state bf16 --prompt-bf16-mixed --prompt-fold-min 1 --max-batch-tokens 8192 --prefill-chunk 8192 --prompt-step-grid 4096 --prefill-slots 16 --admit-gather-ms 1 --prompt-buffer-reserve --spec dflash --spec-draft Qwen4-35B-A3B-Dflash2 --spec-draft-weights q8_0 --spec-draft-vocab-list builtin --spec-draft-vocab-conv on --spec-block-window on --spec-gate-cost-model off --spec-draft-batched-attn --spec-fixed-from 8"
+experts_on_gpu = 1.0
+changes_output = ["--ada-prompt-kernels", "--hc-bf16", "--hc-fp8", "--hc-fp8-mma=3", "--head-fp8", "--nvfp4-expert-rows-bf16", "--shexp-side", "--dense-int8", "--dense-int8-prompt", "--qsa-attn-half union", "--qsa-scores-f16", "--gdn-state bf16", "--prompt-bf16-mixed", "--prompt-fold-min 1", "--max-batch-tokens 8192", "--prompt-step-grid 4096", "--prefill-slots 16", "--admit-gather-ms 1"]
+
+[machine]
+name = "2x L40S"
+vendor = "Red Hat"
+product = "KVM"
+family = "Red Hat Enterprise Linux"
+machines = 1
+gpu = "NVIDIA L40S"
+gpus = 2
+gpus_used = 1
+vram_gb = 45
+memory = "separate"
+power_w = 350
+cpu = "Intel Xeon Gold 6448Y"
+sockets = 1
+cores = 56
+smt = 1
+smt_max = 1
+ram_gb = 128
+ram_type = "RAM"
+
+[machine.gpu_link]
+gpu_to_gpu = "pcie"
+gpu_to_cpu = "pcie"
+pcie_gen = 4
+pcie_lanes = 16
+pcie_gen_max = 4
+pcie_lanes_max = 16
+addressing = "hmm"
+
+[software]
+legion = "ce4d8a19"
+distro = "Arch Linux"
+kernel = "7.3.9"
+arch = "x86_64"
+container = false
+virtual_machine = true
+driver = "620.85.02"
+cuda_driver = "13.5"
+cuda_build = "13.5"
+
+[[result]]
+prompts = "v1-prose"
+users = 1
+prompt = 32768
+reply = 256
+read_tok_s = 17129
+write_tok_s = 195
+first_token_s = 1.91
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-prose"
+users = 4
+prompt = 32768
+reply = 256
+read_tok_s = 16080
+write_tok_s = 490
+first_token_s = 8.15
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-code"
+users = 1
+prompt = 32768
+reply = 256
+read_tok_s = 17231
+write_tok_s = 213
+first_token_s = 1.9
+cached_tokens = 0
+failed = 0
+runs = 3
+
+[[result]]
+prompts = "v1-code"
+users = 4
+prompt = 32768
+reply = 256
+read_tok_s = 16162
+write_tok_s = 517
+first_token_s = 8.12
+cached_tokens = 0
+failed = 0
+runs = 3
