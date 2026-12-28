@@ -621,6 +621,30 @@ fn auto_keep_carved_keeps_an_even_split() {
     }
 }
 
+/// #682: a small need does not hide the new VRAM the staging buffers take past what the lent
+/// parts leave (three layers of 398 slots kept 119 each and were 368 MiB short).
+#[test]
+fn auto_keep_carved_counts_new_vram_past_what_is_left() {
+    const MIB: u64 = 1 << 20;
+    let mut kept = 0;
+    for slots in [372, 398, 411, 512] {
+        let layers = &stage_with_head(3, slots)[..3];
+        for need in [0, 4 * MIB, 16 * MIB] {
+            let (keep, _) = auto_keep_carved(layers, 512, 2, need, true, false);
+            if keep.iter().all(|&k| k == 0) {
+                continue;
+            }
+            kept += 1;
+            let (left, new) = carve(layers, &keep, 512, true);
+            assert!(
+                left + 3 * GRANULE * 3 >= new + need,
+                "{slots} slots, {keep:?}: {left} left, {new} new, {need} needed"
+            );
+        }
+    }
+    assert!(kept > 0);
+}
+
 /// The last stage of Qwen3.8-Flash-Next: `n` staged layers of `slots` slots (two with Q8_0 down)
 /// and the MTP head.
 fn stage_with_head(n: usize, slots: usize) -> Vec<LendLayer> {

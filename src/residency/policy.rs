@@ -1081,7 +1081,8 @@ pub fn auto_keep_carved(
             .filter(|(_, t)| !**t)
             .map(|(&p, _)| p as u64)
             .sum();
-        left.saturating_sub(new) + pads >= need
+        // The rounding makes up for new VRAM past what is left too (`new` can be the bigger).
+        left + pads >= new + need
     };
     if fits(&plain) {
         return (plain.clone(), plain);
