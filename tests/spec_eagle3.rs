@@ -426,6 +426,34 @@ fn rollback_matches_a_fresh_drafter() {
 
 /// A `start` past the committed end (positions the prefix cache skipped) restarts the cache.
 #[test]
+fn later_bytes_are_what_the_caches_can_still_grow_to() {
+    // #1490: a load leaves this much free for the caches, which grow with their sequences.
+    let f = fixture(&TinyEagle3::default());
+    let i = TargetInfo {
+        ctx_size: 768,
+        max_seqs: 2,
+        ..info(&f)
+    };
+    let mut d =
+        Eagle3Drafter::load_on(&i, Eagle3Options::default(), Backend::cpu().unwrap()).unwrap();
+    // K and V, 2 bytes a value.
+    let cells = |n: usize| 4 * d.config().n_kv_head * d.config().head_dim * n;
+    let (full, two_thirds) = (cells(768), cells(512));
+    // Both sequences' caches, and the old one beside the new while one grows.
+    assert_eq!(d.later_bytes(), 3 * full);
+    let s = seq(700, 5);
+    s.step(&mut d, 1, 0, 300, 4);
+    assert_eq!(d.later_bytes(), 3 * full - two_thirds);
+    // Past 512 cells: to the longest sequence, not to twice the size.
+    s.step(&mut d, 1, 300, 300, 4);
+    assert_eq!(d.later_bytes(), 2 * full);
+    s.step(&mut d, 2, 0, 700, 4);
+    assert_eq!(d.later_bytes(), 0);
+    d.release(1);
+    assert_eq!(d.later_bytes(), 2 * full);
+}
+
+#[test]
 fn a_gap_restarts_the_cache() {
     let f = fixture(&TinyEagle3::default());
     let s = seq(20, 8);

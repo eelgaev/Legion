@@ -1125,3 +1125,35 @@ fn walk_time() {
     }
     println!("a walk {now:.1} us; its scores one by one {:.1} us", us(t));
 }
+
+#[test]
+fn later_bytes_are_the_caches_not_made_yet() {
+    // #1490: what a load leaves free for the drafter's caches. The pool is made whole when the
+    // first sequence drafts, and is as big as said before.
+    let fx = Fixture::new();
+    let path = fx.gguf("d.gguf", &v2_draft());
+    let info = TargetInfo {
+        max_seqs: 4,
+        ..fx.info(&path)
+    };
+    let a = tokens_to(16);
+    let batched = DflashOptions {
+        batched_attn: true,
+        ..sampling(64)
+    };
+    let mut d = DflashDrafter::load(&info, batched).unwrap();
+    let before = d.later_bytes();
+    step(&mut d, 1, &a[..13], 0, 13, 7, 0);
+    let pool = d.pool.as_ref().expect("made on the first draft");
+    let made: usize = (0..d.model.cfg.n_layer)
+        .flat_map(|il| ["k", "v"].map(|kind| pool.tensor(kind, il).nbytes()))
+        .sum();
+    assert!(made > 0);
+    assert_eq!(before, made);
+    assert_eq!(d.later_bytes(), 0);
+    // A cache per sequence: one fewer to come with each sequence that drafts.
+    let mut d = DflashDrafter::load(&info, sampling(64)).unwrap();
+    assert_eq!(d.later_bytes(), made);
+    step(&mut d, 1, &a[..13], 0, 13, 7, 0);
+    assert_eq!(d.later_bytes(), made / 4 * 3);
+}

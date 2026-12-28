@@ -1547,14 +1547,15 @@ impl Executor {
     }
 
     /// Room to save `slots` copies of rings ([`Self::save_ring`]): per stage, that many
-    /// rings' worth of its ring layers in `bufts[stage]` (pinned host memory). Returns the
+    /// rings' worth of its ring layers in `bufts[stage]` (pinned host memory). Fewer where
+    /// another rank has room for fewer ([`Self::ring_save_slots`] says how many). Returns the
     /// bytes taken. After the last [`Self::resize_kv`].
     pub fn enable_ring_saves(
         &mut self,
         bufts: &[crate::ggml::BufferType],
         slots: usize,
     ) -> Result<usize, ModelError> {
-        self.tp_enable_ring_saves(slots)?;
+        let slots = self.tp_enable_ring_saves(slots)?;
         let (mut saves, mut bytes) = (Vec::new(), 0);
         for (s, &buft) in self.stages.iter().zip(bufts) {
             let c = s.kv.ring_copies(buft, slots)?;

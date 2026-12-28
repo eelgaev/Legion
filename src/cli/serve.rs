@@ -1578,7 +1578,8 @@ struct EngineArgs {
     /// Model engine, on a GPU that shares memory with the host (a DGX Spark's GB10): GiB the
     /// automatic KV pool leaves free for the OS and other programs, on top of what it keeps
     /// for the step buffers (default 16). The pool takes the rest, up to max(--ctx-size,
-    /// 262144) tokens, and a --ctx-size that does not fit is refused at load. Lower it on a
+    /// 262144) tokens, and a --ctx-size that does not fit is refused at load. Prefix caching's
+    /// ring copies (--ring-checkpoints) then get what is left beside it. Lower it on a
     /// machine that runs nothing else when the weights leave no room for the context (e.g. 8
     /// for GLM-5.3-Flash Maya-S with MTP and 16 sequences at 131072 on one Spark); below
     /// ~4 GiB the box may swap. No effect on other GPUs or on the output.
@@ -1941,7 +1942,9 @@ struct EngineArgs {
     /// sequences' rings (context checkpoints) kept in pinned host memory, so a new prompt
     /// resumes a cached conversation where it leaves it, not only near the end of its last
     /// prompt. Each copy holds one ring (~1.2 GiB on Gemma 4 31B with --tp 2). Default: 3 per
-    /// --max-seqs where a third of the free host memory holds them, at least 1 per sequence.
+    /// --max-seqs where a third of the free host memory holds them, at least 1 per sequence. On
+    /// a GPU that shares memory with the host 1 per --max-seqs, and never more (given or not)
+    /// than fit beside --uma-free-gib and the step buffers: the log says how many there are.
     /// 0: off, prefix caching as before checkpoints (one copy per sequence at its last prompt's
     /// end, no --ring-checkpoint-every copies, a side request may take over a chat's cache, no
     /// host KV tier memory taken).

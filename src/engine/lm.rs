@@ -58,6 +58,7 @@ pub mod rank_settings;
 mod reasoning_stop;
 pub mod report;
 mod response_format;
+mod ring_room;
 mod slo;
 mod slot_backing;
 mod spec;
@@ -4376,7 +4377,7 @@ pub const RING_CHECKPOINTS_PER_RING: usize = 3;
 /// [`RING_CHECKPOINTS_PER_RING`] per ring where a third of the host memory left (`free`)
 /// holds them, never fewer than one per ring (a warm sequence's copy at its last prompt's end);
 /// one per ring where the free memory is unknown (an integrated GPU's memory is its KV
-/// cache's too).
+/// cache's too: [`ring_room::RingRoom::fit`] then takes those that do not fit away).
 pub fn ring_checkpoint_slots(
     given: Option<usize>,
     rings: usize,
@@ -4411,6 +4412,87 @@ pub fn ring_checkpoints_in_budget(
     let slots = slots.min(rings) + extra;
     let held = held - (extra * bytes).div_ceil(block_bytes.max(1));
     (slots, Some(held))
+}
+
+/// Prefix caching's copies of `rings` rings ([`RingCheckpoints`]), allocated and logged, no more
+/// than fit beside `reserve` ([`ring_room::RingRoom::reserve`]). Where they fill a lazily backed host tier's memory its budget shrinks.
+/// Returns the bytes taken; [`Executor::ring_save_slots`] says how many copies there are.
+fn save_rings(
+    exec: &mut Executor,
+    layout: &layout::Layout,
+    cfg: &LmConfig,
+    reserve: Option<u64>,
+    rings: usize,
+    max_seqs: usize,
+) -> u64 {
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    let bytes = exec.ring_copy_bytes();
+    // A host tier backed as it fills holds its budget's memory only later: the checkpoints get
+    // a third of what it leaves of the node, at most.
+    let budget = exec.kv_slot_host_budget();
+    let block_bytes = exec.kv_block_bytes();
+    let free = reserve.is_none().then(|| ring_save_free(layout)).flatten();
+    let free = free.map(|f| budget.map_or(f, |b| f.min((b * block_bytes) as u64)));
+    let slots = ring_checkpoint_slots(cfg.ring_checkpoints, rings, bytes, free);
+    let (slots, budget) = ring_checkpoints_in_budget(
+        slots,
+        rings,
+        bytes,
+        budget,
+        block_bytes,
+        exec.kv_slot_blocks() + max_seqs * LAZY_CHUNK_BLOCKS,
+    );
+    let room = ring_room::RingRoom {
+        bufts: ring_save_bufts(layout),
+        reserve,
+    };
+    let saved = match room.fit(slots, bytes) {
+        0 => Ok(0),
+        n => exec.enable_ring_saves(&room.bufts, n),
+    };
+    let saved = match saved {
+        Ok(saved) => saved as u64,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "prefix caching: no room to save the rings; a warm sequence resumes only while \
+                 its ring still holds the window"
+            );
+            return 0;
+        }
+    };
+    // Another rank may have had room for fewer.
+    let made = exec.ring_save_slots();
+    if made > 0 {
+        if budget.is_some() && budget != exec.kv_slot_host_budget() {
+            exec.set_kv_slot_host_budget(budget);
+        }
+        tracing::info!(
+            gib = gib(saved),
+            checkpoints = made,
+            every = cfg.ring_checkpoint_every,
+            span = cfg.ring_checkpoint_span,
+            host_tier_backed_tokens = budget.map(|b| b * KV_BLOCK),
+            "prefix caching: finished sequences stay warm, their rings saved at the end of each \
+             prompt and every `every` tokens over its last `span` (context checkpoints, in pinned \
+             host memory)"
+        );
+    }
+    if made < slots {
+        tracing::warn!(
+            made,
+            wanted = slots,
+            sequences = rings,
+            gib_each = gib(bytes as u64),
+            kept_free_gib = reserve.map(gib),
+            missing_gib = gib(((slots - made) * bytes) as u64),
+            "prefix caching: this GPU shares the host's memory, which holds fewer ring copies \
+             than wanted. A cached chat without one resumes only while its ring still holds the \
+             window, else its prompt is read again. For more copies lower --uma-free-gib (memory \
+             kept for the OS and other programs) or --max-seqs"
+        );
+    }
+    saved
 }
 
 /// Under tensor parallelism each GPU gathers its share of a cache row (its KV heads) by cells
@@ -5586,7 +5668,8 @@ struct LoadFacts<'a> {
     vision_scratch: usize,
     ngram: Option<report::NgramPlacement>,
     engram: Option<report::NgramPlacement>,
-    /// Saved prefix-cache states in pinned host memory, all stages.
+    /// Saved prefix-cache states in pinned host memory, all stages (and the rings' copies on a
+    /// GPU sharing that memory).
     saved_host_bytes: u64,
     /// Tensor parallelism over machines: the pinned exchange buffers made at load (#1133).
     tp_buffer_bytes: u64,
@@ -8968,6 +9051,9 @@ impl LmEngine {
         }
         // Before the buffers below: one per kept prompt graph (#1183).
         exec.set_prompt_graphs(prompt_graphs);
+        // What the kept prompt graphs' buffers still take on a GPU sharing the host's memory
+        // where they are not reserved below (#1490).
+        let mut prompt_later = 0;
         // An integrated GPU's kept prompt graphs' compute buffers, allocated now at the size
         // of a full chunk at the end of the context, so the first long prompt does not grow
         // them chunk by chunk (#836; `--no-prompt-buffer-reserve`).
@@ -8994,7 +9080,9 @@ impl LmEngine {
                 .map_err(|e| {
                     LoadError::Device(format!("cannot build a {tokens}-token prompt step: {e}"))
                 })?;
-            if reserved.iter().any(|&(n, _)| n > 0) {
+            if reserved.iter().all(|&(n, _)| n == 0) {
+                prompt_later = prompt_graphs * room;
+            } else {
                 tracing::info!(
                     tokens,
                     n_past,
@@ -9203,6 +9291,16 @@ impl LmEngine {
             (p.halves.tell(&exec, p.rank, peer))
                 .map_err(|e| LoadError::Device(format!("--tp-prefill experts: {e}")))?;
         }
+        // What the ring copies leave free where they share the GPU's memory (#1490): the OS's
+        // share, the headroom for the step buffers still to come, the prompt buffers the load
+        // did not reserve and the drafter's caches, made when a sequence first drafts.
+        let ring_reserve = integrated.then(|| {
+            let drafter = match &drafting {
+                Drafting::Model(d) => d.later_bytes(),
+                _ => 0,
+            };
+            (cfg.uma_free + cfg.compute_headroom + prompt_later + drafter) as u64
+        });
         if let Some(mut start) = tp_start.take() {
             if cfg.tp_net.is_some() {
                 start.compare(rank_settings::of(&rank_settings::Rank {
@@ -9232,7 +9330,10 @@ impl LmEngine {
                     exec,
                     start,
                     n_blocks,
-                    ring_save_bufts(&layout),
+                    ring_room::RingRoom {
+                        bufts: ring_save_bufts(&layout),
+                        reserve: ring_reserve,
+                    },
                     drafter,
                     kv_lend,
                     cfg.gpus,
@@ -9285,6 +9386,19 @@ impl LmEngine {
                 );
             }
         }
+        // Prefix caching where the radix tree cannot serve (rings, slots): warm sequences,
+        // each ring saved at the end of its prompt in pinned host memory.
+        let warm_on = saved_slots > 0
+            && (ring.is_some() || exec.kv_slot_blocks() > 0)
+            && !hp.has_slot_state();
+        // On a GPU sharing the host's memory before the plan below, which counts them (#1490).
+        let mut ring_saved_bytes = 0;
+        if warm_on
+            && integrated
+            && let Some(r) = ring
+        {
+            ring_saved_bytes = save_rings(&mut exec, &layout, &cfg, ring_reserve, r.sets, max_seqs);
+        }
         let load_report = load_report(
             &layout,
             &mut exec,
@@ -9311,7 +9425,7 @@ impl LmEngine {
                 vision_scratch,
                 ngram,
                 engram,
-                saved_host_bytes,
+                saved_host_bytes: saved_host_bytes + ring_saved_bytes,
                 tp_buffer_bytes,
             },
         );
@@ -9438,53 +9552,17 @@ impl LmEngine {
         let verify_warming = Arc::new(AtomicBool::new(false));
         // Sequence slots (`--kv-slots`): one per admitted sequence, its blocks in order.
         let slot_blocks = exec.kv_slot_blocks();
-        // Prefix caching where the radix tree cannot serve (rings, slots): warm sequences,
-        // each ring saved at the end of its prompt in pinned host memory.
-        let warm_on =
-            saved_slots > 0 && (ring.is_some() || slot_blocks > 0) && !hp.has_slot_state();
-        if warm_on && let Some(r) = ring {
-            let bytes = exec.ring_copy_bytes();
-            // A host tier backed as it fills holds its budget's memory only later: the
-            // checkpoints get a third of what it leaves of the node, at most.
+        if warm_on
+            && !integrated
+            && let Some(r) = ring
+        {
             let budget = exec.kv_slot_host_budget();
-            let block_bytes = exec.kv_block_bytes();
-            let free = (!integrated).then(|| ring_save_free(&layout)).flatten();
-            let free = free.map(|f| budget.map_or(f, |b| f.min((b * block_bytes) as u64)));
-            let slots = ring_checkpoint_slots(cfg.ring_checkpoints, r.sets, bytes, free);
-            let (slots, budget) = ring_checkpoints_in_budget(
-                slots,
-                r.sets,
-                bytes,
-                budget,
-                block_bytes,
-                slot_blocks + max_seqs * LAZY_CHUNK_BLOCKS,
-            );
-            match exec.enable_ring_saves(&ring_save_bufts(&layout), slots) {
-                Ok(saved) => {
-                    if let Some(held) = budget
-                        && budget != exec.kv_slot_host_budget()
-                    {
-                        exec.set_kv_slot_host_budget(budget);
-                        if let Ok(mut s) = stats.lock() {
-                            s.kv_blocks_total = lazy_slot_cap(held, max_seqs).min(n_blocks) as u32;
-                        }
-                    }
-                    tracing::info!(
-                        gib = saved as f64 / (1u64 << 30) as f64,
-                        checkpoints = slots,
-                        every = cfg.ring_checkpoint_every,
-                        span = cfg.ring_checkpoint_span,
-                        host_tier_backed_tokens = budget.map(|b| b * KV_BLOCK),
-                        "prefix caching: finished sequences stay warm, their rings saved at \
-                         the end of each prompt and every `every` tokens over its last `span` \
-                         (context checkpoints, in pinned host memory)"
-                    )
-                }
-                Err(e) => tracing::warn!(
-                    error = %e,
-                    "prefix caching: no room to save the rings; a warm sequence resumes only \
-                     while its ring still holds the window"
-                ),
+            save_rings(&mut exec, &layout, &cfg, ring_reserve, r.sets, max_seqs);
+            if let Some(held) = exec.kv_slot_host_budget()
+                && budget != Some(held)
+                && let Ok(mut s) = stats.lock()
+            {
+                s.kv_blocks_total = lazy_slot_cap(held, max_seqs).min(n_blocks) as u32;
             }
         }
         let kv_admission = preempt::resolve(cfg.kv_admission, pipeline_groups, slot_blocks);

@@ -935,15 +935,34 @@ impl Executor {
         }
     }
 
-    /// The other ranks' [`Self::enable_ring_saves`], before this rank's: all of them or none.
-    pub(super) fn tp_enable_ring_saves(&mut self, slots: usize) -> Result<(), ModelError> {
+    /// The other ranks' [`Self::enable_ring_saves`], before this rank's: the copies every rank
+    /// makes, at most `slots` ([`agree_ring_copies`]).
+    pub(super) fn tp_enable_ring_saves(&mut self, slots: usize) -> Result<usize, ModelError> {
         match self.tp.as_mut() {
-            Some(lead) => lead
-                .call(&Request::EnableRingSaves {
-                    slots: slots as u32,
-                })
-                .map(|_| ()),
-            None => Ok(()),
+            Some(lead) => agree_ring_copies(slots, |req| lead.call(req)),
+            None => Ok(slots),
         }
     }
+}
+
+/// Of `slots` copies of rings, those every rank `call` asks has room for: agreed on before any
+/// rank makes one, so none holds more than are used (#1490). The other ranks then make them;
+/// none where one has no room.
+fn agree_ring_copies(
+    slots: usize,
+    mut call: impl FnMut(&Request) -> Result<Vec<Reply>, ModelError>,
+) -> Result<usize, ModelError> {
+    let room = call(&Request::RingRoom {
+        slots: slots as u32,
+    })?;
+    let agreed = room.into_iter().try_fold(slots, |least, r| match r {
+        Reply::RingRoom { slots } => Ok(least.min(slots as usize)),
+        r => Err(err(format!("a rank answered its ring room with {r:?}"))),
+    })?;
+    if agreed > 0 {
+        call(&Request::EnableRingSaves {
+            slots: agreed as u32,
+        })?;
+    }
+    Ok(agreed)
 }

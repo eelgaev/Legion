@@ -214,6 +214,13 @@ pub trait ModelDrafter: Send {
     /// The sequence is gone (finished, cancelled or failed); free its state.
     fn release(&mut self, _seq: SeqId) {}
 
+    /// Bytes of its sequences' caches that it has yet to allocate (it makes them
+    /// as sequences first draft), so that a load does not give that memory away. 0 (the
+    /// default): none, or not known.
+    fn later_bytes(&self) -> usize {
+        0
+    }
+
     /// `Some(n)`: one pass drafts a whole block of up to `n` tokens whatever the depth asked
     /// for (DFlash 2). The engine then picks the depth from measured step costs
     /// ([`depth::DepthModel::block`]) instead of from acceptance alone, up to `n` when
