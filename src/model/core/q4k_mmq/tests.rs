@@ -183,9 +183,16 @@ fn cuda_bits_are_ggmls() {
         variant(6656),
         variant(19968),
     ];
-    let weights = [(6656, 4096), (4096, 6656), (2560, 260), (512, 1000)];
-    let rows = check::check(&mut gpu, sms, &variants, &weights, &[9, 16, 32], 0, 1)
-        .expect("the check runs");
+    let weights = [
+        (6656, 4096),
+        (4096, 6656),
+        (19968, 1000),
+        (2560, 260),
+        (512, 1000),
+    ];
+    let cols = [9, 16, 17, 24, 32];
+    let rows =
+        check::check(&mut gpu, sms, &variants, &weights, &cols, 0, 1).expect("the check runs");
     for c in rows {
         assert_eq!(c.differing, 0, "{c:?}");
     }

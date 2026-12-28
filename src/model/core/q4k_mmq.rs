@@ -230,12 +230,14 @@ pub fn mul_mat_as<'a>(
         w.ne(),
         x.ne()
     );
+    // The kernel ends a window with its row: larger ones are all the same.
+    let window = i32::try_from(v.window).unwrap_or(i32::MAX);
     ctx.external_with(
         &Q4K_MMQ,
         types::F32,
         [w.ne()[1], x.ne()[1], 1, 1],
         &[x, w],
-        &[sms as i32, v.ctas as i32, v.window as i32],
+        &[sms as i32, v.ctas as i32, window],
     )
 }
 
