@@ -126,7 +126,7 @@ pub fn check(
         for &n in cols {
             let xs = input(k, n, 1000 + (wi * 256 + n) as u64);
             let dims = [k as i64, n as i64];
-            let own = [variant(k as i64, rows as i64, sms)];
+            let own = [variant(k as i64)];
             for &v in if variants.is_empty() {
                 &own[..]
             } else {

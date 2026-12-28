@@ -8,9 +8,10 @@
 //! time is all weight reads, and with no read on its way during the math a verify step of 9 rows
 //! costs a quarter more than one of 8.
 //!
-//! The op streams the weights by `cp.async` through a ring a few stages deep, 16 rows a warp,
-//! after an L2 prefetch in longer runs (llama.cpp's few-row MMQ does that on a DGX Spark). A warp
-//! computes its rows over all of K, in the pieces ggml's grid cuts a row tile into
+//! The op launches a CTA per block of 16 rows, with a warp per 8 columns, and streams the weights
+//! by `cp.async` through a ring its warps share, after an L2 prefetch in longer runs (llama.cpp's
+//! few-row MMQ does that on a DGX Spark) that goes on into the block computed next. A warp
+//! computes the rows over all of K, in the pieces ggml's grid cuts a row tile into
 //! ([`Plan::pieces`]) and from the last piece to the first, which is the order ggml's fixup adds
 //! them: ggml's bits without partial sums in memory or a fixup launch. Consecutive op nodes on
 //! the same input quantize it once ([`quant_run`]).
@@ -48,15 +49,12 @@ pub const MAX_COLS: i64 = 32;
 /// 256-row K and V; 1,000 rows take 1.6 times ggml's time).
 pub const MIN_ROWS: i64 = 4096;
 
-/// Rows of more values than this are long: [`faster`] asks more of them.
+/// Rows of more values than this are long: [`variant`] prefetches less of them at a time.
 const LONG_K: i64 = 8192;
 
-/// Whether the op beats ggml's MMQ on `n` columns and a weight of `rows` rows of `k` values
-/// (`legion q4k-mmq-check` on a GB10): any of at least [`MIN_ROWS`] rows, but long rows only from
-/// 5,120 rows and up to 16 columns (14,336 x 4,096 takes 1.1-1.3 times ggml's time, 10,240 x
-/// 5,120 at 24 columns 1.09 times).
-pub fn faster(k: i64, rows: i64, n: i64) -> bool {
-    rows >= MIN_ROWS && (k <= LONG_K || (rows >= 5120 && n <= 16))
+/// Whether the op beats ggml's MMQ on a weight of `rows` rows (`legion q4k-mmq-check` on a GB10).
+pub fn faster(rows: i64) -> bool {
+    rows >= MIN_ROWS
 }
 
 /// Rows per MMQ tile (`I` of ggml's Q4_K config).
@@ -87,43 +85,30 @@ pub fn set_q4k_mmq(on: bool) {
     ON.store(on, Ordering::Relaxed);
 }
 
+/// Most CTAs of [`Variant::ctas`].
+pub const MAX_CTAS: usize = 14;
+
 /// How a node runs: the bits are the same either way. In the node's parameters, so that a captured
 /// graph never replays another variant's launches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Variant {
-    /// Warps (CTAs of one warp) per SM.
-    pub warps: usize,
-    /// Stages of a warp's `cp.async` ring, one of [`STAGES`].
-    pub stages: usize,
-    /// Units (256 values) of each of a warp's rows prefetched into L2 at a time, 0 none, -1 a
-    /// block's whole rows when it starts, -2 also the next block's halfway through one.
-    pub ahead: i32,
+    /// CTAs (blocks of 16 rows) an SM runs at a time.
+    pub ctas: usize,
+    /// Units (256 values) of each of a block's rows prefetched into L2 at a time.
+    pub window: usize,
 }
 
-/// The ring depths built.
-pub const STAGES: std::ops::RangeInclusive<usize> = 2..=4;
-
-/// The variant [`mul_mat`] takes for a weight of `rows` rows of `k` values on a GPU with `sms` SMs:
-/// the fastest ones of `legion q4k-mmq-check` on a GB10 for Muse Glimmer's weights at 16 columns.
-/// Weights of up to 12 blocks of 16 rows an SM run in one wave (a second one for a few blocks
-/// costs a third of the time), with rows of up to 4,096 values prefetched whole. Larger ones walk:
-/// few warps keep the prefetched rows of long weights in the L2 (the head, the 19,968-value FFN
-/// down weight), 20 do better at up to 32 blocks an SM (gate, up).
-pub fn variant(k: i64, rows: i64, sms: i64) -> Variant {
-    let blocks = (rows + 15) / 16;
-    let (warps, ahead) = if k > LONG_K {
-        (5, 8)
-    } else if blocks <= 12 * sms {
-        (12, if k <= 4096 { -1 } else { 4 })
-    } else if blocks <= 32 * sms {
-        (20, 4)
-    } else {
-        (5, 4)
-    };
+/// The variant [`mul_mat`] takes for a weight with rows of `k` values: the fastest of `legion
+/// q4k-mmq-check` on a GB10 for Muse Glimmer's weights at 16 columns. Half a row at a time, less
+/// of long rows (the 19,968-value FFN down weight), whose halves do not all stay in the L2.
+pub fn variant(k: i64) -> Variant {
     Variant {
-        warps,
-        stages: 2,
-        ahead,
+        ctas: 4,
+        window: if k > LONG_K {
+            6
+        } else {
+            (k as usize / (2 * QK)).max(1)
+        },
     }
 }
 
@@ -181,7 +166,7 @@ pub fn takes(w: Tensor<'_>, x: Tensor<'_>) -> bool {
     ON.load(Ordering::Relaxed)
         && cfg!(feature = "cuda")
         && fits(w, x)
-        && faster(w.ne()[0], w.ne()[1], x.ne()[1])
+        && faster(w.ne()[1])
         && crate::ggml::stage_graph::enabled()
         && !w.is_host()
         && !w.is_meta()
@@ -227,7 +212,7 @@ pub fn dims_fit(k: i64, rows: i64, n: i64) -> bool {
 /// `w @ x` (F32 `[rows, n]`, ggml's `mul_mat`'s shape and bits) for operands [`takes`] takes.
 pub fn mul_mat<'a>(ctx: &'a Context, w: Tensor<'a>, x: Tensor<'a>) -> Tensor<'a> {
     let sms = gpu_sms(w);
-    let v = variant(w.ne()[0], w.ne()[1], sms);
+    let v = variant(w.ne()[0]);
     mul_mat_as(ctx, w, x, sms, v)
 }
 
@@ -240,7 +225,7 @@ pub fn mul_mat_as<'a>(
     v: Variant,
 ) -> Tensor<'a> {
     assert!(
-        fits(w, x) && sms > 0 && STAGES.contains(&v.stages) && v.warps > 0,
+        fits(w, x) && sms > 0 && (1..=MAX_CTAS).contains(&v.ctas) && v.window > 0,
         "q4k_mmq: w {:?}, x {:?}, {v:?}",
         w.ne(),
         x.ne()
@@ -250,7 +235,7 @@ pub fn mul_mat_as<'a>(
         types::F32,
         [w.ne()[1], x.ne()[1], 1, 1],
         &[x, w],
-        &[sms as i32, v.warps as i32, v.stages as i32, v.ahead],
+        &[sms as i32, v.ctas as i32, v.window as i32],
     )
 }
 
@@ -397,7 +382,8 @@ mod cuda {
         rows: i32,
         tiles: i32,
         ctas: i32,
-        ahead: i32,
+        window: i32,
+        next: i32,
     }
 
     /// `dim3`.
@@ -430,8 +416,11 @@ mod cuda {
     /// `cudaLaunchAttributeProgrammaticStreamSerialization`.
     const ATTR_PROGRAMMATIC_STREAM_SERIALIZATION: c_int = 6;
 
-    /// Kernels of the table: the quantization, then 3 column group counts per ring depth.
-    const KERNELS: usize = 10;
+    /// Kernels of the table: the quantization, the matmul.
+    const KERNELS: usize = 2;
+
+    /// Shared memory of the matmul's ring: 3 stages of 16 rows of a block.
+    const RING_BYTES: usize = 3 * 16 * BLOCK_BYTES;
 
     unsafe extern "C" {
         static legion_q4k_mmq_kernels: [*const c_void; KERNELS];
@@ -446,6 +435,9 @@ mod cuda {
     }
 
     const FUNC_ATTR_MAX_DYNAMIC_SHARED: c_int = 8;
+
+    /// Most shared memory of a CTA, and of an SM's CTAs together, on a GB10.
+    const MAX_SMEM: usize = 99 << 10;
 
     /// Devices the shared-memory cache covers.
     const DEVICES: usize = 64;
@@ -591,18 +583,18 @@ mod cuda {
                 rows: rows as i32,
                 tiles: p.tiles as i32,
                 ctas: p.ctas as i32,
-                ahead: params[3],
+                window: params[2],
+                next: params[0] * params[1],
             };
             let groups = (n + GROUP - 1) / GROUP;
             if quantizes(dst) {
                 launch(0, [groups * GROUP, (k + 511) / 512], 128, 0, &mut a, stream)?;
             }
-            let (warps, stages) = (params[1] as i64, params[2] as usize);
-            let kernel = 1 + 3 * (stages - STAGES.start()) + groups as usize - 2;
-            let smem = stages * 16 * BLOCK_BYTES;
-            opt_in(dev, kernel, smem)?;
-            let grid = [((rows + 15) / 16).min(params[0] as i64 * warps), 1];
-            launch(kernel, grid, 32, smem, &mut a, stream)
+            // As much shared memory as leaves room for `Variant::ctas` CTAs on an SM.
+            let smem = (MAX_SMEM / params[1] as usize & !15).max(RING_BYTES);
+            opt_in(dev, 1, MAX_SMEM)?;
+            let grid = [(rows + 15) / 16, 1];
+            launch(1, grid, 32 * groups as u32, smem, &mut a, stream)
         }
     }
 }

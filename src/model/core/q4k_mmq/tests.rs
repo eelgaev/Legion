@@ -2,11 +2,7 @@ use super::check::{input, weights};
 use super::*;
 use crate::ggml::{Backend, ComputeAllocator};
 
-const V: Variant = Variant {
-    warps: 5,
-    stages: 2,
-    ahead: 4,
-};
+const V: Variant = Variant { ctas: 5, window: 4 };
 
 /// ggml's grid for Muse Glimmer's weights on a GB10 (48 SMs): the FFN's 156 row tiles and the
 /// 52 of its down weight share 48 CTAs, the head's 1,579 have one each.
@@ -71,38 +67,22 @@ fn the_kernels_walk_is_the_pieces_reversed() {
     }
 }
 
-/// Muse Glimmer's weights on a GB10 (48 SMs) take the timed variants: Q and the attention output
-/// in one wave, gate/up on 20 warps an SM, down and the head on 5.
+/// Half a row is prefetched at a time (Muse Glimmer's gate, Q and head; its attention output),
+/// less of long rows (its FFN down weight).
 #[test]
-fn variants_by_shape() {
-    let v = |k, rows| {
-        let v = variant(k, rows, 48);
-        (v.warps, v.ahead)
-    };
-    assert_eq!(v(6656, 4096), (12, 4));
-    assert_eq!(v(4096, 6656), (12, -1));
-    assert_eq!(v(6656, 19968), (20, 4));
-    assert_eq!(v(19968, 6656), (5, 8));
-    assert_eq!(v(6656, 202048), (5, 4));
+fn variants_by_row_length() {
+    let v = |k| (variant(k).ctas, variant(k).window);
+    assert_eq!(v(6656), (4, 13));
+    assert_eq!(v(4096), (4, 8));
+    assert_eq!(v(19968), (4, 6));
+    assert_eq!(v(256), (4, 1));
 }
 
-/// Muse Glimmer's large weights take the op, its K and V and other models' long rows where ggml's
-/// MMQ is faster do not.
+/// Muse Glimmer's large weights take the op, its K and V do not.
 #[test]
 fn shapes_it_is_faster_on() {
-    for (k, rows) in [
-        (6656, 19968),
-        (19968, 6656),
-        (6656, 4096),
-        (4096, 6656),
-        (6656, 202048),
-    ] {
-        assert!(faster(k, rows, 9) && faster(k, rows, 16), "{k} x {rows}");
-    }
-    assert!(faster(6656, 19968, 32));
-    assert!(!faster(19968, 6656, 17));
-    assert!(!faster(14336, 4096, 9));
-    assert!(!faster(6656, 256, 16));
+    assert!([19968, 6656, 4096, 202048].into_iter().all(faster));
+    assert!(!faster(256));
 }
 
 #[test]
@@ -193,19 +173,15 @@ fn cuda_bits_are_ggmls() {
         return;
     };
     let mut gpu = crate::ggml::backend_by_name("CUDA0").expect("CUDA0");
-    let v = |warps, stages, ahead| Variant {
-        warps,
-        stages,
-        ahead,
-    };
-    // The last two are the ones Muse Glimmer's Q and gate/up run on a GB10 (12 and 20 warps).
+    let v = |ctas, window| Variant { ctas, window };
+    // The last two are the ones Muse Glimmer's gate and down run.
     let variants = [
         V,
-        v(2, 2, 0),
-        v(5, 4, -1),
-        v(16, 3, 3),
-        variant(6656, 4096, 48),
-        variant(6656, 19968, 48),
+        v(1, 1),
+        v(14, 40),
+        v(3, 5),
+        variant(6656),
+        variant(19968),
     ];
     let weights = [(6656, 4096), (4096, 6656), (2560, 260), (512, 1000)];
     let rows = check::check(&mut gpu, sms, &variants, &weights, &[9, 16, 32], 0, 1)

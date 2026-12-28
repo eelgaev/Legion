@@ -18,19 +18,21 @@
 //     dst = last + (((0 + P[b - 1]) + P[b - 2]) + ...)
 // walking back from the CTA b that holds the tile's end. The pieces' ends depend on ggml's grid
 // only (`cut`: CTA b starts at unit b * total / ctas). So any code that sums the same pieces in
-// the same order gives the same bits. Here a warp computes 16 rows over all of K, the pieces from
-// the last to the first (the order the fixup adds them), the units of a piece in K order: no
-// partial sums in memory, no fixup launch.
+// the same order gives the same bits. Here a warp computes 16 rows of 8 columns over all of K, the
+// pieces from the last to the first (the order the fixup adds them), the units of a piece in K
+// order: no partial sums in memory, no fixup launch.
 //
-// The loop: a CTA is one warp; the grid is a few per SM (the host's choice) and they stay, each
-// walking the 16-row blocks `gridDim.x` apart. A block's rows of a unit (256 values, 144 bytes a
-// row) are one stage of a cp.async ring, filled NST - 1 stages ahead.
+// The loop: a CTA is a 16-row block, a warp per 8 columns; a block's rows of a unit (256 values,
+// 144 bytes a row) are one stage of the cp.async ring in shared memory that its warps share.
 // The activations are read through L1, in the order a lane's MMA fragments take them.
 //
 // A GB10's DRAM serves the ring's short row pieces (144 bytes of each of 16 rows) slowly, slower
 // than ggml's own tile loads. So the rows are first prefetched into L2 in address order, as
 // llama.cpp's few-row MMQ does there (ggml/src/ggml-cuda/mmq-few.cu, MIT; ggml-org/llama.cpp#31533
-// by anujj): a window of units ahead of the ring, or whole blocks, the next block's after this one's.
+// by anujj). And they are on their way all the time: while a CTA computes one window of its block's
+// units it prefetches the next, a row or two a unit, and during its last window the first one of
+// the block that starts when it ends. One launch of a CTA per block spreads the last blocks over
+// the SMs like the first; few blocks at a time keep what is prefetched in the L2.
 
 #include "ggml-cuda/common.cuh"
 #include "ggml-cuda/vecdotq.cuh"
@@ -50,8 +52,8 @@ struct legion_q4k_mmq {
     int32_t       rows;
     int32_t       tiles; // ggml's row tiles of 128
     int32_t       ctas;  // ggml's grid
-    int32_t       ahead; // units a warp prefetches into L2 at a time; 0: none, -1: a block when it
-                         // starts, -2: also the next block halfway through one
+    int32_t       window; // units prefetched into L2 at a time
+    int32_t       next;   // blocks from a CTA's to the one that starts when it ends
 };
 }
 
@@ -62,6 +64,7 @@ constexpr int NROWS  = 16;                           // weight rows of a warp
 constexpr int NCOLS  = 8;                            // columns of a group (an m16n8k32 MMA's)
 constexpr int Y_INT4 = 4 * WARP_SIZE + 4 * 4;        // int4 of a unit's group: fragments, scales
 constexpr int CHUNKS = NROWS * QB / 16;              // 16-byte copies of a stage
+constexpr int NST    = 3;                            // stages of the ring
 constexpr int QTHREADS = 128;
 
 static_assert(sizeof(block_q4_K) == QB, "Q4_K block");
@@ -188,212 +191,190 @@ __device__ __forceinline__ int unpack_scales(const int * scales, const int ksc) 
 constexpr int   MAGIC_BITS = 0x4B400000;
 constexpr float MAGIC      = 12582912.0f;
 
-// NG groups of 8 columns, a ring of NST stages. Grid: up to ceil(rows / 16) CTAs of one warp.
-template <int NG, int NST>
-__global__ void __launch_bounds__(WARP_SIZE) mm(const legion_q4k_mmq p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+
+// A lane's sums over one unit of 256 values: `xs` the unit's 16 blocks, `bq`, `bd` the lane's
+// activations, on top of `acc`, in ggml's order.
+__device__ __forceinline__ void unit_math(const char * xs, const int g, const int t, const int4 (&bq)[4],
+                                          const int4 (&bd)[4], float (&acc)[4]) {
+    int   qs[2][4][2];
+    int   sc[2][2], mn[2][2];
+    half2 dm[2];
+#pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        const block_q4_K * bx = (const block_q4_K *) (xs + (g + 8 * r) * QB);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            qs[r][j][0] = get_int_b4(bx->qs + 32 * j,      t);
+            qs[r][j][1] = get_int_b4(bx->qs + 32 * j + 16, t);
+        }
+        const int4 hdr = *(const int4 *) bx;
+        const int scales[3] = {hdr.y, hdr.z, hdr.w};
+        sc[r][0] = unpack_scales(scales, 0);
+        sc[r][1] = unpack_scales(scales, 1);
+        mn[r][0] = unpack_scales(scales, 2);
+        mn[r][1] = unpack_scales(scales, 3);
+        dm[r] = bx->dm * make_half2(1.0f, -1.0f);
+    }
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        const int j = s / 2, shift = 4 * (s % 2);
+        float2 dmA[2];
+        int a[2][2];
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            a[r][0] = (qs[r][j][0] >> shift) & 0x0F0F0F0F;
+            a[r][1] = (qs[r][j][1] >> shift) & 0x0F0F0F0F;
+            const unsigned int sc8 = ((unsigned int) sc[r][s / 4] >> (8 * (s % 4))) & 0xFF;
+            const unsigned int mn8 = ((unsigned int) mn[r][s / 4] >> (8 * (s % 4))) & 0xFF;
+            dmA[r] = __half22float2(dm[r] * make_half2((float) sc8, (float) mn8));
+        }
+        const int4 b4 = bq[j];
+        const int  b0 = s % 2 == 0 ? b4.x : b4.z;
+        const int  b1 = s % 2 == 0 ? b4.y : b4.w;
+        const int4 d4 = bd[j];
+        const int  h0 = s % 2 == 0 ? d4.x : d4.z;
+        const int  h1 = s % 2 == 0 ? d4.y : d4.w;
+        const float2 dsB[2] = {__half22float2(*(const half2 *) &h0), __half22float2(*(const half2 *) &h1)};
+        int m[4] = {MAGIC_BITS, MAGIC_BITS, MAGIC_BITS, MAGIC_BITS};
+        asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, "
+            "{%8, %9}, {%0, %1, %2, %3};\n"
+            : "+r"(m[0]), "+r"(m[1]), "+r"(m[2]), "+r"(m[3])
+            : "r"(a[0][0]), "r"(a[1][0]), "r"(a[0][1]), "r"(a[1][1]), "r"(b0), "r"(b1));
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const float cf = __int_as_float(m[l]) - MAGIC;
+            acc[l] += dmA[l / 2].x * dsB[l % 2].x * cf;
+            acc[l] += dmA[l / 2].y * dsB[l % 2].y;
+        }
+    }
+}
+
+// A stretch of a 16-row block's units prefetched together: up to `p.window` of them from
+// `at.u` on, none over the end of a piece.
+struct window {
+    int  row0;
+    int  len;
+    walk at;
+
+    __device__ __forceinline__ window(const legion_q4k_mmq & p, const int row0)
+        : row0(row0), len(0), at(p, min(row0, p.rows - 1) / 128) {
+        len = min(p.window, at.end - at.u);
+    }
+    // The block's next window, or the first one of the block `p.next` further on.
+    __device__ __forceinline__ void next(const legion_q4k_mmq & p) {
+        if (at.u + len < at.end) {
+            at.u += len;
+        } else if (at.start > at.t0) {
+            at.piece(at.start);
+        } else {
+            *this = window(p, row0 + p.next * NROWS);
+            return;
+        }
+        len = min(p.window, at.end - at.u);
+    }
+    // Rows [r0, r1) of it into L2, in address order.
+    __device__ __forceinline__ void fetch(const legion_q4k_mmq & p, const int r0, const int r1) const {
+        for (int r = row0 + r0; r < min(row0 + r1, p.rows); ++r) {
+            const uintptr_t a0 = (uintptr_t) (p.w + (int64_t) r * p.w_ld) + (int64_t) (at.u - at.t0) * QB;
+            for (uintptr_t a = (a0 & ~uintptr_t(127)) + 128 * threadIdx.x; a < a0 + len * QB; a += 128 * blockDim.x) {
+                prefetch_l2(a);
+            }
+        }
+    }
+};
+
+#endif
+
+// Grid: ceil(rows / 16) CTAs of a warp per group of 8 columns.
+__global__ void __launch_bounds__(4 * WARP_SIZE) mm(const legion_q4k_mmq p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     extern __shared__ __align__(16) char ring[];
-    const int lane = threadIdx.x;
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int cg = threadIdx.x / WARP_SIZE, ng = blockDim.x / WARP_SIZE;
     const int g = lane / 4, t = lane % 4;
-    const int step = gridDim.x * NROWS;
+    const int row0 = blockIdx.x * NROWS;
 
     pdl_launch_dependents();
 
-    // The L2 prefetches: `pf` walks the units as the loop below does, a window at a time and at
-    // least one window ahead of it, on into the CTA's next blocks.
-    int  pf_row = blockIdx.x * NROWS;
-    walk pf(p, min(pf_row, p.rows - 1) / 128);
-    const auto window = [&]() {
-        if (pf_row >= p.rows) {
-            return;
+    window pf(p, row0);
+    if ((int) blockIdx.x < p.next) {
+        pf.fetch(p, 0, NROWS);
+    }
+    int done = 0, len = pf.len;  // units computed of the window, and its units
+    pf.next(p);
+
+    walk ahead(p, row0 / 128);  // the units to load
+    walk at = ahead;            // the units to multiply
+    const int t0 = at.t0;
+
+    const auto load = [&](const int st) {
+        if (st < p.nb) {
+            const char * src = p.w + (int64_t) (ahead.u - t0) * QB;
+            char * dst = ring + (st % NST) * (NROWS * QB);
+            for (int c = threadIdx.x; c < CHUNKS; c += blockDim.x) {
+                const int r = c / (QB / 16), ch = c % (QB / 16);
+                cp16(dst + c * 16, src + (int64_t) min(row0 + r, p.rows - 1) * p.w_ld + ch * 16);
+            }
+            ahead.next();
         }
-        const int64_t bytes = (int64_t) p.nb * QB;
-        const uintptr_t w0  = (uintptr_t) (p.w + (int64_t) pf_row * p.w_ld);
-        if (p.ahead < 0) {
-            const int  rows  = min(NROWS, p.rows - pf_row);
-            const bool whole = p.w_ld == bytes;
-            for (int r = 0; r < (whole ? 1 : rows); ++r) {
-                const uintptr_t a0 = w0 + (int64_t) r * p.w_ld;
-                const uintptr_t a1 = a0 + (whole ? rows * bytes : bytes);
-                for (uintptr_t a = (a0 & ~uintptr_t(127)) + 128 * lane; a < a1; a += 128 * WARP_SIZE) {
-                    prefetch_l2(a);
-                }
-            }
-        } else {
-            const int e = min(pf.u + p.ahead, pf.end);
-            for (int r = 0; r < min(NROWS, p.rows - pf_row); ++r) {
-                const uintptr_t row = w0 + (int64_t) r * p.w_ld;
-                const uintptr_t a1  = row + (int64_t) (e - pf.t0) * QB;
-                for (uintptr_t a = ((row + (int64_t) (pf.u - pf.t0) * QB) & ~uintptr_t(127)) + 128 * lane; a < a1;
-                     a += 128 * WARP_SIZE) {
-                    prefetch_l2(a);
-                }
-            }
-            if (e < pf.end) {
-                pf.u = e;
-                return;
-            }
-            if (pf.start > pf.t0) {
-                pf.piece(pf.start);
-                return;
-            }
-        }
-        pf_row += step;
-        if (pf_row < p.rows) {
-            pf = walk(p, pf_row / 128);
-        }
+        asm volatile("cp.async.commit_group;\n" ::);
     };
-    if (p.ahead != 0) {
-        window();
+#pragma unroll
+    for (int st = 0; st < NST - 1; ++st) {
+        load(st);
     }
     pdl_wait();
 
-    for (int row0 = blockIdx.x * NROWS; row0 < p.rows; row0 += step) {
-        if (p.ahead == -1 && row0 >= step) {
-            window();
+    float acc[4] = {}, end[4] = {}, rest[4] = {};
+    bool first = true;  // still in the tile's last piece
+    for (int st = 0; st < p.nb; ++st) {
+        pf.fetch(p, NROWS * done / len, NROWS * (done + 1) / len);
+        if (++done == len) {
+            done = 0;
+            len = pf.len;
+            pf.next(p);
         }
-        walk ahead(p, row0 / 128);  // the units to load
-        walk at = ahead;            // the units to multiply
-        const int t0 = at.t0;
-
-        const auto load = [&](const int st) {
-            if (st < p.nb) {
-                const char * src = p.w + (int64_t) (ahead.u - t0) * QB;
-                char * dst = ring + (st % NST) * (NROWS * QB);
+        // The activations of the unit, on their way while the weights arrive.
+        // Plain loads, not __ldg: ptxas may move read-only ones past the __syncthreads below, and in
+        // a whole-program compile it sinks them into the math, where each is waited for.
+        const int4 * y = p.y + ((int64_t) (at.u - t0) * ng + cg) * Y_INT4;
+        int4 bq[4], bd[4];
 #pragma unroll
-                for (int c = lane; c < CHUNKS; c += WARP_SIZE) {
-                    const int r = c / (QB / 16), ch = c % (QB / 16);
-                    cp16(dst + c * 16, src + (int64_t) min(row0 + r, p.rows - 1) * p.w_ld + ch * 16);
-                }
-                ahead.next();
-            }
-            asm volatile("cp.async.commit_group;\n" ::);
-        };
+        for (int j = 0; j < 4; ++j) {
+            bq[j] = y[j * WARP_SIZE + lane];
+            bd[j] = y[4 * WARP_SIZE + 4 * t + j];
+        }
+        asm volatile("cp.async.wait_group %0;\n" ::"n"(NST - 2));
+        // The unit is there, and every warp is through the one before it, whose slot is free.
+        __syncthreads();
+        load(st + NST - 1);
+        unit_math(ring + (st % NST) * (NROWS * QB), g, t, bq, bd, acc);
 
-        float acc[NG][4], end[NG][4], rest[NG][4];
-#pragma unroll
-        for (int c = 0; c < NG; ++c) {
+        if (at.last()) {
 #pragma unroll
             for (int l = 0; l < 4; ++l) {
-                acc[c][l] = end[c][l] = rest[c][l] = 0.0f;
+                if (first) {
+                    end[l] = acc[l];
+                } else {
+                    rest[l] += acc[l];
+                }
+                acc[l] = 0.0f;
             }
+            first = false;
         }
-        bool first = true;  // still in the tile's last piece
+        at.next();
+    }
+    asm volatile("cp.async.wait_group 0;\n" ::);
 
+    const bool split = at.end != t0 + p.nb;  // more than one piece
 #pragma unroll
-        for (int st = 0; st < NST - 1; ++st) {
-            load(st);
+    for (int l = 0; l < 4; ++l) {
+        const int i = row0 + g + 8 * (l / 2);
+        const int j = cg * NCOLS + 2 * t + l % 2;
+        if (i < p.rows && j < p.n) {
+            p.dst[(int64_t) j * p.rows + i] = split ? end[l] + rest[l] : end[l];
         }
-        for (int st = 0; st < p.nb; ++st) {
-            if (p.ahead > 0 ? st % p.ahead == 0 : p.ahead == -2 && st == p.nb / 2) {
-                window();
-            }
-            load(st + NST - 1);
-            // The activations of the unit, on their way while the weights arrive.
-            // Plain loads, not __ldg: ptxas may move read-only ones past the __syncwarp below, and in
-            // a whole-program compile it sinks them into the math, where each is waited for.
-            const int4 * y = p.y + (int64_t) (at.u - t0) * (NG * Y_INT4);
-            int4 bq[NG][4], bd[NG][4];
-#pragma unroll
-            for (int c = 0; c < NG; ++c) {
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    bq[c][j] = y[c * Y_INT4 + j * WARP_SIZE + lane];
-                    bd[c][j] = y[c * Y_INT4 + 4 * WARP_SIZE + 4 * t + j];
-                }
-            }
-            asm volatile("cp.async.wait_group %0;\n" ::"n"(NST - 1));
-            __syncwarp();
-
-            const char * xs = ring + (st % NST) * (NROWS * QB);
-            int   qs[2][4][2];
-            int   sc[2][2], mn[2][2];
-            half2 dm[2];
-#pragma unroll
-            for (int r = 0; r < 2; ++r) {
-                const block_q4_K * bx = (const block_q4_K *) (xs + (g + 8 * r) * QB);
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    qs[r][j][0] = get_int_b4(bx->qs + 32 * j,      t);
-                    qs[r][j][1] = get_int_b4(bx->qs + 32 * j + 16, t);
-                }
-                const int4 hdr = *(const int4 *) bx;
-                const int scales[3] = {hdr.y, hdr.z, hdr.w};
-                sc[r][0] = unpack_scales(scales, 0);
-                sc[r][1] = unpack_scales(scales, 1);
-                mn[r][0] = unpack_scales(scales, 2);
-                mn[r][1] = unpack_scales(scales, 3);
-                dm[r] = bx->dm * make_half2(1.0f, -1.0f);
-            }
-#pragma unroll
-            for (int s = 0; s < 8; ++s) {
-                const int j = s / 2, shift = 4 * (s % 2);
-                float2 dmA[2];
-                int a[2][2];
-#pragma unroll
-                for (int r = 0; r < 2; ++r) {
-                    a[r][0] = (qs[r][j][0] >> shift) & 0x0F0F0F0F;
-                    a[r][1] = (qs[r][j][1] >> shift) & 0x0F0F0F0F;
-                    const unsigned int sc8 = ((unsigned int) sc[r][s / 4] >> (8 * (s % 4))) & 0xFF;
-                    const unsigned int mn8 = ((unsigned int) mn[r][s / 4] >> (8 * (s % 4))) & 0xFF;
-                    dmA[r] = __half22float2(dm[r] * make_half2((float) sc8, (float) mn8));
-                }
-#pragma unroll
-                for (int c = 0; c < NG; ++c) {
-                    const int4 b4 = bq[c][j];
-                    const int  b0 = s % 2 == 0 ? b4.x : b4.z;
-                    const int  b1 = s % 2 == 0 ? b4.y : b4.w;
-                    const int4 d4 = bd[c][j];
-                    const int  h0 = s % 2 == 0 ? d4.x : d4.z;
-                    const int  h1 = s % 2 == 0 ? d4.y : d4.w;
-                    const float2 dsB[2] = {__half22float2(*(const half2 *) &h0), __half22float2(*(const half2 *) &h1)};
-                    int m[4] = {MAGIC_BITS, MAGIC_BITS, MAGIC_BITS, MAGIC_BITS};
-                    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, "
-                        "{%8, %9}, {%0, %1, %2, %3};\n"
-                        : "+r"(m[0]), "+r"(m[1]), "+r"(m[2]), "+r"(m[3])
-                        : "r"(a[0][0]), "r"(a[1][0]), "r"(a[0][1]), "r"(a[1][1]), "r"(b0), "r"(b1));
-#pragma unroll
-                    for (int l = 0; l < 4; ++l) {
-                        const float cf = __int_as_float(m[l]) - MAGIC;
-                        acc[c][l] += dmA[l / 2].x * dsB[l % 2].x * cf;
-                        acc[c][l] += dmA[l / 2].y * dsB[l % 2].y;
-                    }
-                }
-            }
-            __syncwarp();  // the slot is read before the copies of stage st + NST overwrite it
-
-            if (at.last()) {
-#pragma unroll
-                for (int c = 0; c < NG; ++c) {
-#pragma unroll
-                    for (int l = 0; l < 4; ++l) {
-                        if (first) {
-                            end[c][l] = acc[c][l];
-                        } else {
-                            rest[c][l] += acc[c][l];
-                        }
-                        acc[c][l] = 0.0f;
-                    }
-                }
-                first = false;
-            }
-            at.next();
-        }
-        asm volatile("cp.async.wait_group 0;\n" ::);
-
-        const bool split = at.end != t0 + p.nb;  // more than one piece
-#pragma unroll
-        for (int c = 0; c < NG; ++c) {
-#pragma unroll
-            for (int l = 0; l < 4; ++l) {
-                const int i = row0 + g + 8 * (l / 2);
-                const int j = c * NCOLS + 2 * t + l % 2;
-                if (i < p.rows && j < p.n) {
-                    p.dst[(int64_t) j * p.rows + i] = split ? end[c][l] + rest[c][l] : end[c][l];
-                }
-            }
-        }
-        __syncwarp();
     }
 #else
     NO_DEVICE_CODE;
@@ -402,15 +383,7 @@ __global__ void __launch_bounds__(WARP_SIZE) mm(const legion_q4k_mmq p) {
 
 }  // namespace
 
-// `quantize`, then `mm<NG, NST>` for NG 2-4 and NST 2-4 (index 1 + 3 (NST - 2) + NG - 2).
-#define LEGION_Q4K_MMQ(NST)                          \
-    reinterpret_cast<const void *>(&mm<2, NST>),     \
-    reinterpret_cast<const void *>(&mm<3, NST>),     \
-    reinterpret_cast<const void *>(&mm<4, NST>)
-
-extern "C" const void * const legion_q4k_mmq_kernels[10] = {
+extern "C" const void * const legion_q4k_mmq_kernels[2] = {
     reinterpret_cast<const void *>(&quantize),
-    LEGION_Q4K_MMQ(2),
-    LEGION_Q4K_MMQ(3),
-    LEGION_Q4K_MMQ(4),
+    reinterpret_cast<const void *>(&mm),
 };
