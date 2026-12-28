@@ -26,6 +26,7 @@ pub mod pinned_io;
 mod plan_peak;
 pub(crate) mod pool_room;
 pub mod post_alloc;
+mod power_iq1s;
 mod rows_at;
 pub mod stage_graph;
 mod uma_memory;

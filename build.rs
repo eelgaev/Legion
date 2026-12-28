@@ -150,6 +150,10 @@ fn main() {
             println!("cargo:rustc-link-arg={arg}");
         }
     }
+    // ggml's POWER9 dot product of IQ1_S is wrong (#1492): src/ggml/power_iq1s.rs takes its place.
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("powerpc64") {
+        println!("cargo:rustc-link-arg=-Wl,--wrap=ggml_vec_dot_iq1_s_q8_K");
+    }
     let mut libs = vec!["ggml", "ggml-base", "ggml-cpu"];
     if cuda {
         libs.push("ggml-cuda");
