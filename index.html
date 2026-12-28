@@ -139,22 +139,6 @@ CMAKE_CUDA_ARCHITECTURES=121 cargo build --release --features cuda   # GB10; 120
     <h2>From the blog</h2>
     <ul class="post-list">
       <li>
-        <a class="card tagged" href="blog/2026-12-27-weekly-2026-12-20.html">
-          <p class="post-meta"><time datetime="2026-12-27T09:16Z">2026-12-27 09:16 UTC</time></p>
-          <h3>Legion this week: 20-26 December 2026</h3>
-          <p>184 merged PRs. NemoChonk-Nano-95B-A7B is supported, --tp 2 runs four more models on two GPUs, DeepSeek-V4.1-Flash runs across two DGX Sparks, and long chats on two V100s come back in seconds.</p>
-        </a>
-        <p class="card-tags"><a class="tag" href="blog/tag/weekly.html">Weekly</a> <a class="tag" href="blog/tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="blog/tag/ac922.html">AC922</a> <a class="tag" href="blog/tag/v100.html">V100</a> <a class="tag" href="blog/tag/rtx-4090.html">RTX 4090</a> <a class="tag" href="blog/tag/sm70.html">sm_70 Volta</a> <a class="tag" href="blog/tag/sm89.html">sm_89 Ada</a> <a class="tag" href="blog/tag/sm120.html">sm_12x Blackwell</a> <a class="tag" href="blog/tag/gemma4.html">Gemma 4</a> <a class="tag" href="blog/tag/qwen4-35b-a3b.html">Qwen4-35B-A3B</a> <a class="tag" href="blog/tag/qwen3.8-flash-next.html">Qwen3.8-Flash-Next</a> <a class="tag" href="blog/tag/glm-5.3-flash.html">GLM-5.3-Flash</a> <a class="tag" href="blog/tag/fara1.5-4b.html">Fara1.5-4B</a> <a class="tag" href="blog/tag/muse.html">Muse</a> <a class="tag" href="blog/tag/nemochonk.html">NemoChonk</a> <a class="tag" href="blog/tag/kv.html">KV cache</a></p>
-      </li>
-      <li>
-        <a class="card tagged" href="blog/2026-12-25-muse-prompts-dgx-spark.html">
-          <p class="post-meta"><time datetime="2026-12-25T17:03Z">2026-12-25 17:03 UTC</time></p>
-          <h3>Muse Glimmer 1.5 30B (UD-Q4_K_XL) on one DGX Spark: long prompts now read 50% faster, 25% ahead of llama.cpp</h3>
-          <p>Legion used to read long prompts slower than llama.cpp with Muse Glimmer 1.5 30B on a DGX Spark. A new Q4_K matmul for prompts turns that around: 1,346 tok/s at 8K instead of 897, with exactly the same output bits as ggml.</p>
-        </a>
-        <p class="card-tags"><a class="tag" href="blog/tag/dgx-spark.html">DGX Spark</a> <a class="tag" href="blog/tag/muse.html">Muse</a></p>
-      </li>
-      <li>
         <a class="card tagged" href="blog/2026-12-23-legion-control-vectors.html">
           <p class="post-meta"><time datetime="2026-12-23T20:16Z">2026-12-23 20:16 UTC</time></p>
           <h3>Legion now supports Control Vectors</h3>
