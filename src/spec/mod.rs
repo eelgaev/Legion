@@ -455,6 +455,9 @@ pub struct SpecConfig {
     /// at `max_batch` sequences or more, instead of none (`--spec-gated-depth`, #1377; `None`:
     /// the engine's default, `lm::default_gated_depth`, else 0).
     pub gated_depth: Option<usize>,
+    /// Drafters whose depth follows measured costs ([`depth`]): from this many sequences on
+    /// they draft the whole `k`, as with `fixed` (`--spec-fixed-from`; 0: never).
+    pub fixed_from: usize,
     /// MTP heads under the depth policy: charge each further draft what its verify row costs
     /// more than padding, measured per verify shape ([`depth::DepthModel::record_fill`];
     /// `--spec-row-cost`, default true).
@@ -546,6 +549,7 @@ impl std::fmt::Debug for SpecConfig {
             .field("gate_until", &self.gate_until)
             .field("gate_queued", &self.gate_queued)
             .field("gated_depth", &self.gated_depth)
+            .field("fixed_from", &self.fixed_from)
             .field("row_cost", &self.row_cost)
             .field("pad_longest", &self.pad_longest)
             .field("chain_stop", &self.chain_stop)

@@ -35,6 +35,15 @@ pub(super) struct AdaptiveSettings {
     /// --deterministic ignore it.
     #[arg(long, value_name = "N")]
     pub spec_gated_depth: Option<usize>,
+    /// Drafters whose depth follows measured step costs (`--spec mtp`, DFlash 2): draft the
+    /// whole depth (--spec-k, or the drafter's block) once this many sequences decode, as
+    /// --spec-fixed does at any number; fewer keep the cost model. Not given: never. With many
+    /// users the model can settle at a shallow depth that later steps do not leave: one L40S,
+    /// Qwen4-35B-A3B NVFP4 with DFlash 2 at 16 users, 1,010-1,420 tok/s by start without it,
+    /// 1,270-1,430 with 8. Needs --spec-gate-cost-model off where the gate stops drafts at that
+    /// many. Greedy text moves as with any depth change; --deterministic ignores it.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..))]
+    pub spec_fixed_from: Option<u16>,
     /// Whether --spec-max-batch also stops the drafters whose depth follows measured step costs
     /// (`--spec mtp` and block drafters such as DFlash 2; src/spec/depth.rs). `off`: they keep
     /// drafting at any load and their cost model picks the depth (0 when drafts do not pay);

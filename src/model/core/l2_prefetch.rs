@@ -302,6 +302,26 @@ pub(crate) fn on_side(
     side::done(s)
 }
 
+/// Marks `stream`'s point that [`on_forked`] work starts from.
+#[cfg(feature = "cuda")]
+pub(crate) fn fork_here(stream: *mut std::os::raw::c_void) -> Result<(), String> {
+    side::mark(stream)
+}
+
+/// [`on_side`] from the point the last [`fork_here`] marked, whatever the compute stream was given
+/// since. A captured graph runs the first of a node's dependents on the node's own stream and
+/// hands the others to streams of their own, which start ~10 us later (measured on an L40S): so
+/// work that must start at once is captured before the side stream's.
+#[cfg(feature = "cuda")]
+pub(crate) fn on_forked(
+    launch: impl FnOnce(*mut std::os::raw::c_void) -> Result<(), String>,
+) -> Result<(), String> {
+    let s = side::from_mark()?;
+    launch(s)?;
+    crate::ggml::stage_graph::prio::mark_side(s);
+    side::done(s)
+}
+
 #[cfg(feature = "cuda")]
 unsafe fn cuda_side_join(
     _dst: &ffi::ggml_tensor,
@@ -427,12 +447,22 @@ mod side {
     /// Forks the side stream from `stream` (it runs what follows once `stream` reached this
     /// point) and returns it.
     pub(super) fn fork(stream: *mut c_void) -> Result<*mut c_void, String> {
+        mark(stream)?;
+        from_mark()
+    }
+
+    /// Records the fork event on `stream`.
+    pub(super) fn mark(stream: *mut c_void) -> Result<(), String> {
         let s = get()?;
-        // SAFETY: live events and streams of the current device.
-        unsafe {
-            rt(cudaEventRecord(s.fork, stream), "fork")?;
-            rt(cudaStreamWaitEvent(s.stream, s.fork, 0), "fork")?;
-        }
+        // SAFETY: a live event and stream of the current device.
+        rt(unsafe { cudaEventRecord(s.fork, stream) }, "fork")
+    }
+
+    /// The side stream, waiting for the last [`mark`].
+    pub(super) fn from_mark() -> Result<*mut c_void, String> {
+        let s = get()?;
+        // SAFETY: a live event and stream of the current device.
+        rt(unsafe { cudaStreamWaitEvent(s.stream, s.fork, 0) }, "fork")?;
         Ok(s.stream)
     }
 

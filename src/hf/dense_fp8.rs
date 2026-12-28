@@ -66,6 +66,10 @@ use crate::safetensors::{Checkpoint, Dtype, TensorInfo};
 /// GGUF metadata: the names of the weights with an FP8 copy ([`copy_names`]).
 pub const KEY: &str = "legion.dense_fp8";
 
+/// GGUF metadata: the copies [`KEY`] lists are int8 with a scale per 64 values
+/// (`--dense-int8`, [`crate::model::dense_i8`]).
+pub const INT8_KEY: &str = "legion.dense_int8";
+
 /// The weights `g` lists as having an FP8 copy ([`KEY`]), in its order; none without copies.
 pub fn listed(g: &crate::gguf::GgufFile) -> Vec<String> {
     let Some(v) = g.get(KEY) else {
@@ -123,6 +127,10 @@ pub const PROJECTIONS: &[&str] = &[
     "ffn_up",
     "ffn_down",
 ];
+
+/// The small projections `--dense-int8` copies too: a DeltaNet layer's gates, which then run in
+/// one launch with its other projections of the same input ([`crate::model::dense_i8::mul_mats`]).
+pub const INT8_GATES: &[&str] = &["ssm_alpha", "ssm_beta"];
 
 /// `--head-fp8` (#1375): the output head, copied as a projection is (one scale per vocabulary
 /// row) on `qwen4_exp` checkpoints. Its copy is not listed under [`KEY`]: the BF16 head stays
@@ -215,13 +223,24 @@ pub fn store_groups(names: Vec<(String, Vec<u64>)>) -> Vec<Vec<(String, Vec<u64>
 
 /// Whether the GGUF tensor `name` is one of a layer's [`PROJECTIONS`].
 pub fn takes(name: &str) -> bool {
+    is_one_of(name, PROJECTIONS)
+}
+
+/// Whether `name` is one of a layer's weights that `--dense-int8` can copy: [`PROJECTIONS`] and
+/// [`INT8_GATES`].
+pub fn takes_int8(name: &str) -> bool {
+    takes(name) || is_one_of(name, INT8_GATES)
+}
+
+/// Whether `name` is `blk.<il>.<p>.weight` with `p` in `of`.
+fn is_one_of(name: &str, of: &[&str]) -> bool {
     name.strip_prefix("blk.")
         .and_then(|r| r.split_once('.'))
         .is_some_and(|(il, rest)| {
             layer_index(il).is_some()
                 && rest
                     .strip_suffix(".weight")
-                    .is_some_and(|p| PROJECTIONS.contains(&p))
+                    .is_some_and(|p| of.contains(&p))
         })
 }
 
@@ -343,7 +362,8 @@ impl Builder {
             && self
                 .dense_fp8_layers
                 .is_some_and(|(trunk, _)| takes_mixer(name, trunk));
-        if !(head || mixer || self.dense_fp8_on && takes(name)) {
+        let gate = self.dense_int8 && is_one_of(name, INT8_GATES);
+        if !(head || mixer || self.dense_fp8_on && (takes(name) || gate)) {
             return Ok(());
         }
         // The model's own layers only: an MTP layer keeps BF16 ([`takes_trunk`]).
@@ -351,7 +371,7 @@ impl Builder {
             && !mixer
             && !self
                 .dense_fp8_layers
-                .is_some_and(|(trunk, _)| takes_trunk(name, trunk))
+                .is_some_and(|(trunk, _)| layer(name).is_some_and(|il| il < trunk))
         {
             self.dense_fp8_skipped += 1;
             return Ok(());
@@ -376,6 +396,12 @@ impl Builder {
                 "`{src}`: {selected} rows selected for a [{k}, {m}] tensor"
             ));
         }
+        let int8 = self.dense_int8 && !head && !mixer;
+        // Not the shared expert's: few bytes, and read beside the routed experts
+        // (`--shexp-side`).
+        if int8 && (name.contains("_shexp.") || !crate::model::dense_i8::takes_shape(k, m)) {
+            return Ok(());
+        }
         let elem = t.nbytes() / t.numel();
         let row_bytes = k * elem;
         let dtype = t.dtype.clone();
@@ -387,6 +413,11 @@ impl Builder {
                 return Ok(());
             }
             self.nvfp4_copy(name, ckpt, src, rows, bytes, m, k, row_bytes);
+            self.dense_fp8_names.push((name.to_string(), shape));
+            return Ok(());
+        }
+        if int8 {
+            self.int8_copy(name, (ckpt, src, rows, bytes), dtype, [m, k, row_bytes]);
             self.dense_fp8_names.push((name.to_string(), shape));
             return Ok(());
         }
@@ -469,7 +500,81 @@ const NVFP4_ROWS: usize = 256;
 /// What [`Builder::nvfp4_copy`] makes of a source's selected rows (row-major BF16 bytes).
 type FromRows<'a> = &'a dyn Fn(&[u8]) -> Result<Vec<u8>, String>;
 
+/// A copy's source: the checkpoint, the tensor's name, the rows it takes and what its bytes go
+/// through ([`with_rows`]).
+type Source = (
+    Arc<Checkpoint>,
+    String,
+    Option<Arc<Vec<(u64, u64)>>>,
+    Option<Transform>,
+);
+
 impl Builder {
+    /// `--dense-int8` (#1375): the copy of `name` as int8 codes and block scales
+    /// ([`crate::model::dense_i8`]), `m` rows of `k` values (`row_bytes` bytes of `dtype`). Its
+    /// recipes only; [`Self::finish`] pushes the tensors.
+    fn int8_copy(
+        &mut self,
+        name: &str,
+        source: Source,
+        dtype: Dtype,
+        [m, k, row_bytes]: [usize; 3],
+    ) {
+        use crate::model::dense_i8::{BLOCK, block_scale, quantize, scale_at};
+        let (ckpt, src, rows, bytes) = source;
+        let read = Arc::new(move |f: FromRows<'_>| -> Result<Vec<u8>, String> {
+            with_rows(
+                &ckpt,
+                &src,
+                rows.as_deref().map(Vec::as_slice),
+                bytes.as_ref(),
+                row_bytes,
+                f,
+            )
+        });
+        let codes: Compute = {
+            let (read, dtype) = (read.clone(), dtype.clone());
+            Arc::new(move || {
+                read(&|data| {
+                    let mut out = vec![0u8; m * k];
+                    par_items(&mut out, k, &|r, o| {
+                        let x = row_values(&dtype, data, r, row_bytes)?;
+                        for (x, o) in x.chunks(BLOCK).zip(o.chunks_mut(BLOCK)) {
+                            quantize(x, block_scale(x), o);
+                        }
+                        Ok(())
+                    })?;
+                    Ok(out)
+                })
+            })
+        };
+        let scales: Compute = Arc::new(move || {
+            read(&|data| {
+                let blocks = k / BLOCK;
+                let mut by_row = vec![0f32; m * blocks];
+                par_items(&mut by_row, blocks, &|r, o| {
+                    let x = row_values(&dtype, data, r, row_bytes)?;
+                    if x.iter().any(|v| !v.is_finite()) {
+                        return Err(format!("row {r}: a weight value is not finite"));
+                    }
+                    for (x, o) in x.chunks(BLOCK).zip(o) {
+                        *o = block_scale(x);
+                    }
+                    Ok(())
+                })?;
+                let mut out = vec![0u8; 4 * m * blocks];
+                for (i, s) in by_row.iter().enumerate() {
+                    let at = 4 * scale_at(i / blocks, i % blocks, blocks);
+                    out[at..at + 4].copy_from_slice(&s.to_le_bytes());
+                }
+                Ok(out)
+            })
+        });
+        let (codes_name, scale_name) = copy_names(name);
+        self.recipes.insert(codes_name, Recipe::Computed(codes));
+        self.recipes.insert(scale_name, Recipe::Computed(scales));
+    }
+
     /// `--dense-nvfp4` (#1382): the copy of `name` in NVFP4, from the BF16 source `src` (`rows`
     /// and `bytes` as the weight takes them, `m` rows of `k`): ModelOpt's quantization of a BF16
     /// weight ([`super::nvfp4::quantize_bf16_nvfp4`]), the per-tensor scale over the rows the

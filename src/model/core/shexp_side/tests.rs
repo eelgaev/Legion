@@ -34,34 +34,49 @@ fn copy_of(k: usize, rows: usize, seed: u64) -> (Vec<u8>, Vec<f32>, Vec<f32>) {
     (codes, scales, dec)
 }
 
-/// The op's output and logits at `n` tokens (`chain`: ggml's nodes on the decoded values), with
-/// a node of the compute stream between the op and its join.
-fn run(b: &mut Backend, n: usize, chain: bool) -> (Vec<f32>, Vec<f32>) {
+/// The op's output and logits at `n` tokens, from FP8 copies or (`bf16`) BF16 matrices (`chain`:
+/// ggml's nodes on the decoded values), with a node of the compute stream between the op and its
+/// join.
+fn run(b: &mut Backend, n: usize, chain: bool, bf16: bool) -> (Vec<f32>, Vec<f32>) {
     let copies =
         [(K, FF, 1), (K, FF, 2), (FF, K, 3)].map(|(k, m, seed)| (k, m, copy_of(k, m, seed)));
     let ctx = Context::new(64, 64);
+    // The matrices (and `h`, which `fits` compares) in memory of their own, as a model's are: the
+    // kernels start after the node, and a graph's buffer gives what only the node reads to the ops
+    // between.
+    let weights = Context::new(8, 0);
     let mut inputs = Vec::new();
     let ws = copies.each_ref().map(|(k, m, (codes, scales, dec))| {
         let ne = [*k as i64, *m as i64];
         if chain {
-            let w = ctx.new_tensor(types::F32, &ne).as_input();
+            let w = weights.new_tensor(types::F32, &ne);
             inputs.push((
                 w,
                 dec.iter()
+                    .map(|v| match bf16 {
+                        true => f32::from_bits(v.to_bits() & 0xffff_0000),
+                        false => *v,
+                    })
                     .flat_map(|v| v.to_le_bytes())
                     .collect::<Vec<u8>>(),
             ));
             (w, w)
+        } else if bf16 {
+            let w = weights.new_tensor(types::BF16, &ne);
+            let top = |v: &f32| ((v.to_bits() >> 16) as u16).to_le_bytes();
+            inputs.push((w, dec.iter().flat_map(top).collect()));
+            plain(w)
         } else {
-            let w = ctx.new_tensor(types::I8, &ne).as_input();
-            let s = ctx.new_tensor(types::F32, &[ne[1]]).as_input();
+            let w = weights.new_tensor(types::I8, &ne);
+            let s = weights.new_tensor(types::F32, &[ne[1]]);
             inputs.push((w, codes.clone()));
             inputs.push((s, scales.iter().flat_map(|v| v.to_le_bytes()).collect()));
             (w, s)
         }
     });
-    let gi = ctx.new_tensor(types::F32, &[K as i64, 1]).as_input();
-    let h = ctx.new_tensor(types::F32, &[K as i64, n as i64]).as_input();
+    let gi = weights.new_tensor(types::F32, &[K as i64, 1]);
+    let h = weights.new_tensor(types::F32, &[K as i64, n as i64]);
+    weights.alloc_tensors(b.buffer_type()).unwrap();
     let mut graph = ctx.new_graph(64);
     let [gate, up, down] = ws;
     let (sh, g) = if chain {
@@ -72,9 +87,10 @@ fn run(b: &mut Backend, n: usize, chain: bool) -> (Vec<f32>, Vec<f32>) {
         let (node, sh, g) = shexp(&ctx, gate, up, down, gi, h);
         graph.expand(node);
         let beside = ctx.mul(h, h);
+        graph.expand(beside);
         graph.expand(crate::model::core::l2_prefetch::side_join(
             &ctx,
-            beside,
+            start(&ctx, node, beside),
             &[node, h],
         ));
         (sh, g)
@@ -95,6 +111,9 @@ fn run(b: &mut Backend, n: usize, chain: bool) -> (Vec<f32>, Vec<f32>) {
 
 fn close(a: &[f32], b: &[f32], what: &str) {
     assert_eq!(a.len(), b.len());
+    // `f32::max` drops a NaN.
+    let finite = a.iter().chain(b).all(|v| v.is_finite());
+    assert!(finite, "{what}: a value is not finite");
     let max = b.iter().fold(1e-6f32, |m, v| m.max(v.abs()));
     let err = (a.iter().zip(b)).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
     assert!(err < 1e-4 * max, "{what}: {err} of {max}");
@@ -103,22 +122,26 @@ fn close(a: &[f32], b: &[f32], what: &str) {
 #[test]
 fn the_op_is_the_chain_on_decoded_copies() {
     let mut b = Backend::cpu().unwrap();
-    for n in [1, 4, 9] {
-        let (op, chain) = (run(&mut b, n, false), run(&mut b, n, true));
+    for (n, bf16) in [(1, false), (4, false), (9, false), (1, true), (16, true)] {
+        let (op, chain) = (run(&mut b, n, false, bf16), run(&mut b, n, true, bf16));
         close(&op.0, &chain.0, "output");
         close(&op.1, &chain.1, "gate logits");
     }
 }
 
 #[test]
+#[ignore = "needs a GPU"]
 fn the_kernels_are_the_cpu_reference() {
     let Some(dev) = crate::ggml::gpu_device() else {
         eprintln!("skipped: no CUDA device");
         return;
     };
     let (mut gpu, mut cpu) = (dev.init().unwrap(), Backend::cpu().unwrap());
-    for n in 1..=MAX_TOKENS as usize {
-        let (g, c) = (run(&mut gpu, n, false), run(&mut cpu, n, false));
+    for (n, bf16) in (1..=9)
+        .map(|n| (n, false))
+        .chain((1..=16).map(|n| (n, true)))
+    {
+        let (g, c) = (run(&mut gpu, n, false, bf16), run(&mut cpu, n, false, bf16));
         close(&g.0, &c.0, "output");
         close(&g.1, &c.1, "gate logits");
     }
@@ -166,6 +189,11 @@ fn the_join_names_its_fork() {
         fork(side_join(&ctx, beside, &[node, h])),
         Some(node.raw() as usize)
     );
+    let started = start(&ctx, node, beside);
+    assert_eq!(
+        fork(side_join(&ctx, started, &[node, h])),
+        Some(node.raw() as usize)
+    );
     assert_eq!(fork(side_join(&ctx, beside, &[h])), None);
-    assert_eq!(fork(node), None);
+    assert_eq!((fork(node), fork(started)), (None, None));
 }

@@ -2,6 +2,7 @@
 //! [`Device`]/[`Backend`] to compute with, [`Context`]/[`Tensor`]/[`Graph`] to describe
 //! computations, and quantization helpers.
 
+pub(crate) mod addr_hash;
 mod backend;
 pub mod co_init;
 mod context;

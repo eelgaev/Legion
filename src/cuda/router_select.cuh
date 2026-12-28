@@ -22,6 +22,106 @@ __device__ __forceinline__ float logit(const float * l, int e) {
     }
 }
 
+// A lane's best logit so far: its value and expert id (-inf and INT_MAX: none).
+struct Best {
+    float v;
+    int   e;
+};
+
+// The better of two: the bigger value, on ties the lower id. No NaN gets in here (lane_best).
+__device__ __forceinline__ Best better(const Best a, const Best b) {
+    return b.v > a.v || (b.v == a.v && b.e < a.e) ? b : a;
+}
+
+// The best of a lane's logits v (expert lane + 32 * i at i, up to n_expert): up to 8 in a tree
+// three comparisons deep, more one after another (a tree of 16 took longer). A NaN never wins.
+template <int N>
+__device__ __forceinline__ Best lane_best(const float (&v)[N], int n_expert, int lane) {
+    if constexpr (N > 8) {
+        Best best{-INFINITY, INT_MAX};
+#pragma unroll
+        for (int i = 0; i < N; i++) {
+            const int e = lane + 32 * i;
+            if (e < n_expert && (v[i] > best.v || (v[i] == best.v && e < best.e))) {
+                best = Best{v[i], e};
+            }
+        }
+        return best;
+    }
+    Best b[N];
+#pragma unroll
+    for (int i = 0; i < N; i++) {
+        const int e = lane + 32 * i;
+        b[i] = e < n_expert && v[i] == v[i] ? Best{v[i], e} : Best{-INFINITY, INT_MAX};
+    }
+#pragma unroll
+    for (int m = N / 2; m >= 1; m /= 2) {
+#pragma unroll
+        for (int i = 0; i < m; i++) {
+            b[i] = better(b[i], b[i + m]);
+        }
+    }
+    return b[0];
+}
+
+// topk_warp_picks for at most 32 * N experts.
+template <bool CG, int N>
+__device__ __forceinline__ void topk_warp_picks_n(const float * l, int n_expert, int k, int32_t * ids, int lane,
+                                                  float & pick) {
+    float v[N];
+#pragma unroll
+    for (int i = 0; i < N; i++) {
+        const int e = lane + 32 * i;
+        v[i] = e < n_expert ? logit<CG>(l, e) : -INFINITY;
+    }
+    // Only the lane whose logit a round takes looks for its best again.
+    Best best = lane_best<N>(v, n_expert, lane);
+    for (int r = 0; r < k; r++) {
+        float top = best.v;
+#pragma unroll
+        for (int m = 16; m >= 1; m /= 2) {
+            top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, m));
+        }
+        const unsigned at = __ballot_sync(0xffffffffu, best.v == top && best.e != INT_MAX);
+        // All logits NaN (no value ever beats -inf): no expert won, so take expert r, a valid
+        // and distinct id, instead of INT_MAX, which the expert matmuls would index with
+        // (#1266). The same on every lane; finite or -inf logits always pick an expert. Nothing
+        // is taken out then, so the next round picks r + 1.
+        const bool none = at == 0u;
+        int be = r;
+        if (!none) {
+            int from = __ffs(at) - 1;
+            be = __shfl_sync(0xffffffffu, best.e, from);
+            if ((at & (at - 1u)) != 0u) {
+                // Equal values on several lanes: the lowest id.
+                be = (at >> lane) & 1u ? best.e : INT_MAX;
+#pragma unroll
+                for (int m = 16; m >= 1; m /= 2) {
+                    be = min(be, __shfl_xor_sync(0xffffffffu, be, m));
+                }
+                from = be % 32;
+            }
+            top = __shfl_sync(0xffffffffu, best.v, from);
+        }
+        if (lane == 0) {
+            ids[r] = be;
+        }
+        if (lane == r) {
+            pick = top;
+        }
+        // take it out
+        if (!none && be % 32 == lane) {
+#pragma unroll
+            for (int i = 0; i < N; i++) {
+                if (lane + 32 * i == be) {
+                    v[i] = -INFINITY;
+                }
+            }
+            best = lane_best<N>(v, n_expert, lane);
+        }
+    }
+}
+
 // One warp (all 32 lanes call it): the k largest of the n_expert logits l into ids[0..k), in
 // descending order of value (ties: the lower id first). Each lane holds n_expert / 32 logits;
 // k rounds of a warp argmax. Lane 0 writes ids. Lane r (r < 32) gets round r's logit in `pick`
@@ -30,57 +130,10 @@ __device__ __forceinline__ float logit(const float * l, int e) {
 template <bool CG>
 __device__ __forceinline__ void topk_warp_picks(const float * l, int n_expert, int k, int32_t * ids, int lane,
                                                 float & pick) {
-    const int per = (n_expert + 31) / 32;
-    float v[MAX_PER_LANE];
-#pragma unroll
-    for (int i = 0; i < MAX_PER_LANE; i++) {
-        const int e = lane + 32 * i;
-        v[i] = i < per && e < n_expert ? logit<CG>(l, e) : -INFINITY;
-    }
-    for (int r = 0; r < k; r++) {
-        // this lane's best (lowest id on ties: ids grow with i)
-        float bv = -INFINITY;
-        int be = INT_MAX;
-#pragma unroll
-        for (int i = 0; i < MAX_PER_LANE; i++) {
-            const int e = lane + 32 * i;
-            if (i < per && e < n_expert && (v[i] > bv || (v[i] == bv && e < be))) {
-                bv = v[i];
-                be = e;
-            }
-        }
-#pragma unroll
-        for (int m = 16; m >= 1; m /= 2) {
-            const float ov = __shfl_xor_sync(0xffffffffu, bv, m);
-            const int oe = __shfl_xor_sync(0xffffffffu, be, m);
-            if (ov > bv || (ov == bv && oe < be)) {
-                bv = ov;
-                be = oe;
-            }
-        }
-        // All logits NaN (no value ever beats -inf): no expert won, so take expert r, a valid
-        // and distinct id, instead of INT_MAX, which the expert matmuls would index with
-        // (#1266). The same on every lane; finite or -inf logits always pick an expert. Nothing
-        // is taken out then, so the next round picks r + 1.
-        const bool none = be == INT_MAX;
-        if (none) {
-            be = r;
-        }
-        if (lane == 0) {
-            ids[r] = be;
-        }
-        if (lane == r) {
-            pick = bv;
-        }
-        // take it out
-        if (!none && be % 32 == lane) {
-#pragma unroll
-            for (int i = 0; i < MAX_PER_LANE; i++) {
-                if (lane + 32 * i == be) {
-                    v[i] = -INFINITY;
-                }
-            }
-        }
+    if (n_expert <= 32 * 8) {
+        topk_warp_picks_n<CG, 8>(l, n_expert, k, ids, lane, pick);
+    } else {
+        topk_warp_picks_n<CG, MAX_PER_LANE>(l, n_expert, k, ids, lane, pick);
     }
 }
 

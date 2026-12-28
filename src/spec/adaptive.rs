@@ -30,6 +30,18 @@ pub fn gated_depth(cfg: &SpecConfig) -> usize {
     cfg.gated_depth.unwrap_or(0)
 }
 
+/// Whether a round of `batch` sequences drafts the whole depth without asking the cost model
+/// (`--spec-fixed-from`; `fixed_below_gate`'s models below their gate).
+pub fn fixed_at(batch: usize, cfg: &SpecConfig) -> bool {
+    (cfg.fixed_below_gate && batch < cfg.max_batch) || whole_at(batch, cfg)
+}
+
+/// Whether `--spec-fixed-from` asks for the whole depth at `batch` sequences. It is the user's
+/// choice, so it holds where drafting is measured to lose too, which ends `fixed_below_gate`'s.
+pub fn whole_at(batch: usize, cfg: &SpecConfig) -> bool {
+    cfg.fixed_from > 0 && batch >= cfg.fixed_from
+}
+
 /// The batch [`adaptive_k`]'s gate weighs: the `drafting` sequences of the next verify step,
 /// and with `gate_queued` (`--spec-gate-queued`, #1377) the `queued` ones still prefilling or
 /// waiting for a slot. A burst of more users than `--spec-max-batch` then drafts nothing while
@@ -250,6 +262,7 @@ impl Default for SpecConfig {
             gate_until: 0,
             gate_queued: true,
             gated_depth: None,
+            fixed_from: 0,
             row_cost: true,
             pad_longest: false,
             chain_stop: false,

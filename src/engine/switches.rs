@@ -538,6 +538,12 @@ pub struct Switches {
     /// mixers (the NVFP4 checkpoints, [`crate::model::qwen4::set_hc_bf16`], opt-in, moves
     /// output).
     pub hc_bf16: Option<bool>,
+    /// The BF16 paths of prompt-only steps in big mixed steps too
+    /// ([`crate::model::core::set_bf16_mixed`], opt-in, moves output; off by default).
+    pub prompt_bf16_mixed: Option<bool>,
+    /// Prompt steps on Ada GPUs read the dense projections' int8 copies, with int8 activations
+    /// ([`crate::model::dense_i8::gemm::set_on`], opt-in, moves output; off by default).
+    pub dense_int8_prompt: Option<bool>,
     /// qwen4exp's mixer gated mix also writing the block input as F16 for its Q8_0 projections
     /// on a V100 ([`crate::model::qwen4::set_mix16`]).
     pub hc_mix16: Option<bool>,
@@ -1140,6 +1146,8 @@ impl Switches {
         set(self.hc_xn_rebuild, qwen4::set_up_mix_rebuild);
         set(self.hc_streams_bf16, qwen4::set_streams_bf16);
         set(self.hc_bf16, qwen4::set_hc_bf16);
+        set(self.prompt_bf16_mixed, core::set_bf16_mixed);
+        set(self.dense_int8_prompt, crate::model::dense_i8::gemm::set_on);
         set(self.hc_mix16, qwen4::set_mix16);
         set(self.hc_mix_rebuild_bf16, qwen4::set_mix_rebuild_bf16);
         set(self.hc_chain, qwen4::set_hc_chain);

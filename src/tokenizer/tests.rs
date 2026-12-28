@@ -251,3 +251,48 @@ fn tokens_within_stops_at_the_byte() {
         assert_eq!(t.tokens_within(&ids, "no", 2), first);
     }
 }
+
+/// [`ascii::word_end`] is the Qwen patterns' match wherever it answers, on random strings of the
+/// characters that matter to them, and it answers for most of plain text.
+#[test]
+fn ascii_words_are_the_regex_matches() {
+    let alphabet: Vec<char> = "aZstrevmlLd09 '.,!-_\n\r\t\u{1}\u{7f}\u{b}\u{85}\u{a0}é\u{300}日٣½"
+        .chars()
+        .collect();
+    let mut state = 77u64;
+    let mut next = |n: usize| {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) as usize % n
+    };
+    for re in [RE_QWEN2, RE_QWEN35] {
+        let regex = Regex::new(re).unwrap();
+        let mut answered = 0;
+        for _ in 0..60_000 {
+            let len = 1 + next(9);
+            let text: String = (0..len).map(|_| alphabet[next(alphabet.len())]).collect();
+            let mut pos = 0;
+            while pos < text.len() {
+                let m = regex.find_from_pos(&text, pos).unwrap().unwrap();
+                assert_eq!(m.start(), pos, "{text:?}");
+                if let Some(end) = ascii::word_end(text.as_bytes(), pos) {
+                    assert_eq!(end, m.end(), "{text:?} from {pos}");
+                    answered += 1;
+                }
+                pos = m.end();
+            }
+        }
+        assert!(answered > 50_000, "{answered}");
+        let text = "The cache holds 64 lines, each (64 bytes) wide; it's read in 3 cycles.";
+        let mut pos = 0;
+        let mut asked = 0;
+        while pos < text.len() {
+            pos = ascii::word_end(text.as_bytes(), pos).unwrap_or_else(|| {
+                asked += 1;
+                regex.find_from_pos(text, pos).unwrap().unwrap().end()
+            });
+        }
+        assert_eq!(asked, 1);
+    }
+}

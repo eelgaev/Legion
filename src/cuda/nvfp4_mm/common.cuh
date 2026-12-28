@@ -221,6 +221,18 @@ template <int MI, int NT, int ST = STAGES, int WARPS = 8> __host__ __device__ co
     return ST * stage_bytes<MI, NT, WARPS>();  // 90 KiB for MI = 2, NT = 16, three stages
 }
 static_assert(smem_bytes<2, 16>() <= 96 * 1024, "shared memory");
+// RUN4 (#1375, a DIAG bit of nvfp4_gemm that changes no sum): the weights in stages of four
+// blocks of a row, 144 bytes, in two stages of cp.async, each loading while the four steps of the
+// other run; the activations' next block goes through registers. A row's 36 bytes a step kept
+// the copies at ~460 GB/s on an L40S, and the MMAs waited for them half of the time.
+constexpr int RUN4 = 1 << 20;
+constexpr int R4_LDW = 144;  // smem bytes per weight row and stage (36 words: conflict-free)
+template <int MI, int NT, int WARPS = 8> __host__ __device__ constexpr int run4_bytes() {
+    return 2 * (16 * WARPS * MI * R4_LDW + 8 * NT * LDX * 2);
+}
+template <int MI, int NT, int ST, int WARPS, int DIAG> __host__ __device__ constexpr int gemm_smem() {
+    return DIAG & RUN4 ? run4_bytes<MI, NT, WARPS>() : smem_bytes<MI, NT, ST, WARPS>();
+}
 
 __device__ __forceinline__ void cp_async4(void * s, const void * g, bool valid) {
     const uint32_t a = (uint32_t) __cvta_generic_to_shared(s);
@@ -562,6 +574,41 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) nvfp4_gemm(const legion_nvfp
         }
     };
 
+    // RUN4: stage `g` of the weights (blocks 4 g .. 4 g + 3) into its slot, and the activations'
+    // block `step` in two halves of the work: into registers, then into its slot.
+    constexpr int R4_X = 2 * BM * R4_LDW;  // where the activations' slots start
+    auto load4 = [&](int64_t g) {
+        unsigned char * ws = smem + (g % 2) * BM * R4_LDW;
+#pragma unroll
+        for (int i = 0; i < BM * 9 / THREADS; i++) {
+            const int c = threadIdx.x + i * THREADS, r = c / 9, part = c % 9 * 16;
+            if (!(DIAG & DIAG_NOW)) cp_async16(ws + r * R4_LDW + part, row_src(r) + g * 144 + part, row_ok(r));
+        }
+    };
+    constexpr int XN = (BN * 8 + THREADS - 1) / THREADS;
+    uint4 xr[XN];
+    auto x_read = [&](int64_t step) {
+#pragma unroll
+        for (int i = 0; i < XN; i++) {
+            const int c = threadIdx.x + i * THREADS, t = c / 8;
+            xr[i] = make_uint4(0, 0, 0, 0);
+            if (!(DIAG & DIAG_NOX) && t < n_tok && step < steps) {
+                const int64_t off = GROUPED ? x_off[t] : (n0 + t) * p.x_ld;
+                xr[i] = *(const uint4 *) (p.x + off + step * BK + c % 8 * 8);
+            }
+        }
+    };
+    auto x_store = [&](int64_t step) {
+        __nv_bfloat16 * xs = (__nv_bfloat16 *) (smem + R4_X) + (step % 2) * BN * LDX;
+#pragma unroll
+        for (int i = 0; i < XN; i++) {
+            const int c = threadIdx.x + i * THREADS;
+            if (BN * 8 % THREADS == 0 || c < BN * 8) {
+                *(uint4 *) (xs + c / 8 * LDX + c % 8 * 8) = xr[i];
+            }
+        }
+    };
+
     // Each row's next PF blocks in one L2 bulk prefetch, PF blocks ahead of the copies: the
     // copies read one block (36 bytes) of a row per step, too short a run for the LPDDR5X
     // (see nvfp4_mvs). The routed experts' SwiGLU tile at prefill (#1176 r35): runs of 8 blocks.
@@ -606,8 +653,10 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) nvfp4_gemm(const legion_nvfp
         }
 #endif
     };
-    prefetch(0);
-    prefetch(PF);
+    if constexpr (!(DIAG & RUN4)) {
+        prefetch(0);
+        prefetch(PF);
+    }
 #if __CUDA_ARCH__ >= 900
     // p.xpf bit 0 (#1183): the tile's whole token rows, once, before the first copies. Without
     // it each step's copies read 128 bytes of every token row, scattered rows (a grouped tile's
@@ -651,8 +700,9 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) nvfp4_gemm(const legion_nvfp
         for (int i = 0; i < MI; i++)
 #pragma unroll
             for (int h = 0; h < 2; h++) {
-                rows[i][h] = ws + (warp * 16 * MI + i * 16 + h * 8 + lane / 4) * LDW +
-                             ((row_off[i][h] + (uint32_t) step * 36) & 15);
+                const int r = warp * 16 * MI + i * 16 + h * 8 + lane / 4;
+                rows[i][h] = DIAG & RUN4 ? ws + r * R4_LDW + step % 4 * 36
+                                         : ws + r * LDW + ((row_off[i][h] + (uint32_t) step * 36) & 15);
                 ssc[i][h] = DIAG & DIAG_NODEC ? 0 : scale_bf16x2(rows[i][h][lane % 4]);
             }
 #pragma unroll
@@ -718,6 +768,39 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) nvfp4_gemm(const legion_nvfp
         }
     };
 
+    if constexpr ((DIAG & RUN4) != 0) {
+        const int64_t stages = steps / 4;
+        load4(0);
+        asm volatile("cp.async.commit_group;\n" ::);
+        if (stages > 1) {  // k = 256 is one stage; an empty group keeps the waits below
+            load4(1);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+        x_read(0);
+        x_store(0);
+        x_read(1);
+        for (int64_t step = 0; step < steps; step++) {
+            if (step == 0) {
+                asm volatile("cp.async.wait_group 1;\n" ::);
+            } else if (step % 4 == 0) {
+                asm volatile("cp.async.wait_group 0;\n" ::);
+            }
+            __syncthreads();
+            if (step % 4 == 0 && step > 0 && step / 4 + 1 < stages) {
+                load4(step / 4 + 1);
+                asm volatile("cp.async.commit_group;\n" ::);
+            }
+            x_store(step + 1);
+            x_read(step + 2);
+            const unsigned char * ws = smem + (step / 4 % 2) * BM * R4_LDW;
+            const __nv_bfloat16 * xs = (const __nv_bfloat16 *) (smem + R4_X) + (step % 2) * BN * LDX;
+            if (n_tok == BN) {
+                mma_stage(ws, xs, step, std::true_type{});
+            } else {
+                mma_stage(ws, xs, step, std::false_type{});
+            }
+        }
+    } else {
 #pragma unroll
     for (int s = 0; s < ST - 1; s++) {
         if (s < steps) {
@@ -765,6 +848,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) nvfp4_gemm(const legion_nvfp
         }
     }
     asm volatile("cp.async.wait_group 0;\n" ::);
+    }
 
     // DIAG_NOEPI: no stores (a limit below 0 never happens, so the sums stay live).
     if ((DIAG & DIAG_NOEPI) && !(p.limit < 0.0f)) {
@@ -782,7 +866,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) nvfp4_gemm(const legion_nvfp
         // the same sums) in the same places. GLU: a warp's output rows are its gate tile's (16:
         // MO 1), each with the same row of its up tile, BF16; the 256 x 64 down tile (no GLU):
         // its MI tiles of 16 rows.
-        constexpr int DYN = smem_bytes<MI, NT, ST, WARPS>();
+        constexpr int DYN = gemm_smem<MI, NT, ST, WARPS, DIAG>();
         constexpr int MO = GLU ? 1 : MI;  // 16-row output tiles a warp
         // Output (i, j, e)'s BF16 value (store_out's / glu_out's).
         auto bf16_out = [&](int i, int j, int e) -> __nv_bfloat16 {
@@ -1730,7 +1814,7 @@ int gemm(const legion_nvfp4_mm & p, cudaStream_t st) {
 // Grouped tiles only (the routed experts' prefill). -1 where the stages do not fit.
 template <int MI, int NT, bool GLU, int ST, int MINB, int DIAG = 0>
 int gemm_tuned(const legion_nvfp4_mm & p, cudaStream_t st) {
-    constexpr int SMEM = smem_bytes<MI, NT, ST>();
+    constexpr int SMEM = gemm_smem<MI, NT, ST, 8, DIAG>();
     // An sm_120 / sm_121 SM has 100 KiB of shared memory, 1 KiB of it reserved per CTA; the
     // kernel's static arrays (the grouped tile's token offsets) take 16 bytes per token.
     constexpr int PER_CTA = SMEM + 16 * 8 * NT + 16 + 1024;
@@ -2026,6 +2110,20 @@ int gemm_glu(const legion_nvfp4_mm & p, cudaStream_t st) {
     }
 }
 
+// Variant 51 (#1375): the grouped SwiGLU's 64-token tile with its weights staged four blocks at a
+// time (RUN4). -1 where a row is not whole 16-byte aligned stages.
+template <int MI, int NT, bool GLU>
+int gemm_run4(const legion_nvfp4_mm & p, cudaStream_t st) {
+    if constexpr (GLU && NT == 8) {
+        const uintptr_t at = (uintptr_t) p.w | (uintptr_t) p.w2 | (uintptr_t) p.w_ld | (uintptr_t) p.w_e;
+        if (p.plan && p.k % 256 == 0 && at % 16 == 0) {
+            return p.wst & 1 ? gemm_tuned<MI, NT, GLU, 2, 1, RUN4 | EPI_WIDE>(p, st)
+                             : gemm_tuned<MI, NT, GLU, 2, 1, RUN4>(p, st);
+        }
+    }
+    return -1;
+}
+
 // stages * 10 + CTAs per SM: 31 is the default kernel (gemm); the others for 64- and 128-token
 // tiles. 100 and up: gemm_pf's prefetch runs and gemm_l1's L1 copies. p.wst: gemm_down's (22)
 // and gemm_glu's (31 and 41) epilogues.
@@ -2052,6 +2150,7 @@ int gemm_variant(const legion_nvfp4_mm & p, int variant, cudaStream_t st) {
             case 22: return gemm_down<MI, NT, GLU>(p, st);
             case 32: return gemm_tuned<MI, NT, GLU, 3, 2>(p, st);
             case 41: return gemm_glu<MI, NT, GLU, 4>(p, st);
+            case 51: return gemm_run4<MI, NT, GLU>(p, st);
             default: return -1;
         }
     }

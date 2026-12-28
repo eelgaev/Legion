@@ -92,6 +92,11 @@ fn decode_matmuls_are_listed() {
         "l2_prefetch",
         "l2_join",
         "side_join",
+        "shexp_side",
+        "shexp_start",
+        "dense_i8",
+        "dense_i8_gemm",
+        "dense_i8_quant",
     ] {
         assert!(PURE.contains(&name), "{name}");
     }

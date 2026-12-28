@@ -86,7 +86,7 @@ pub(super) enum Schedule {
 
 /// Kernels in `legion_gdn_mma_kernels`.
 #[cfg(feature = "cuda")]
-const KERNELS: usize = 14;
+const KERNELS: usize = 15;
 
 /// The table's [`Schedule::WideTwo`] with the gated output norm (`gdn_split<128, 16, 1, 1, 2,
 /// true>`, the same shared memory; [`gdn_mma_gn`]).
@@ -148,6 +148,29 @@ const AHEAD_CONV_SMEM: usize = 4 * 4 * 16 * 128
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 const PIPE_KERNEL: usize = 13;
 
+/// [`PIPE_KERNEL`] with two consumers a value head, 64 of its columns each (`gdn_pipe<2>`, #1375):
+/// the same bits and shared memory, for a GPU with the SMs for them beside the producers.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+const PIPE_SPLIT_KERNEL: usize = 14;
+
+/// Whether [`PIPE_SPLIT_KERNEL`] runs where the GPU has the SMs (off only in tests, to compare).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+static PIPE_SPLIT: AtomicBool = AtomicBool::new(true);
+
+/// CTAs of a [`PIPE_KERNEL`] or (true) [`PIPE_SPLIT_KERNEL`] launch for `h` value and `h_k` key
+/// heads on `sms` SMs. At most 4 producers a key head: a producer's next item is then fewer
+/// chunks ahead than the ring's slots (the kernel's waits cannot close a cycle). Two consumers a
+/// head only beside all those producers, which feed them twice as fast.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn pipe_ctas(h: i64, h_k: i64, sms: i64) -> (i64, bool) {
+    let np = 4 * h_k;
+    if PIPE_SPLIT.load(Ordering::Relaxed) && 2 * h + np <= sms {
+        (2 * h + np, true)
+    } else {
+        (h + (sms - h).min(4 * h_k), false)
+    }
+}
+
 /// [`PIPE_KERNEL`]'s dynamic shared memory, the larger of `gdn_mma.cu`'s `pipe_prod_shared` (a
 /// producer: q and k as BF16 halves, 4 value heads' P, inverse, Gram, prefix and beta, the raw
 /// rows of q, k and 4 v heads, 19 x 128 each, their gates and conv taps) and `pipe_cons_shared`
@@ -159,6 +182,11 @@ const PIPE_SMEM: usize = 100352;
 /// publisher warp (a producer).
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 const PIPE_WARPS: u32 = 17;
+
+/// Warps of a [`PIPE_SPLIT_KERNEL`] CTA (`HALF_THREADS / 32`: a consumer's 8 compute, 2 loader and
+/// 8 norm warps).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+const PIPE_SPLIT_WARPS: u32 = 18;
 
 /// Chunk slots in [`PIPE_KERNEL`]'s ring (`PIPE_RING`): how far its producers may run ahead.
 const PIPE_RING: usize = 8;
@@ -183,7 +211,9 @@ pub(super) fn pipe_bytes(h: i64, h_k: i64) -> (usize, usize) {
     let slot = h_k as usize * PIPE_QK + h as usize * PIPE_HEAD;
     (
         PIPE_RING * slot,
-        4 * (PIPE_RING * h_k as usize + h as usize),
+        // The ready flags, two consumers' progress a head, and the row sums they post each other
+        // (`pipe_half`: 8 warps, 4 chunks, 4 words of 8 bytes).
+        4 * (PIPE_RING * h_k as usize + (2 + 2 * 8 * 4 * 4 * 2) * h as usize),
     )
 }
 
@@ -584,8 +614,8 @@ mod launch {
     use super::{
         AHEAD, AHEAD_CODES_KERNEL, AHEAD_CODES_SMEM, AHEAD_CONV_KERNEL, AHEAD_CONV_SMEM,
         AHEAD_GN_KERNEL, AHEAD_SMEM, Args, CODES_HEADS, CODES_KERNEL, CODES_SMEM, FORCE, GN_KERNEL,
-        KERNELS, PIPE_KERNEL, PIPE_MIN_PRODUCERS, PIPE_SMEM, PIPE_WARPS, Ran, STAGED, Schedule,
-        staged_for,
+        KERNELS, PIPE_KERNEL, PIPE_MIN_PRODUCERS, PIPE_SMEM, PIPE_SPLIT_KERNEL, PIPE_SPLIT_WARPS,
+        PIPE_WARPS, Ran, STAGED, Schedule, pipe_ctas, staged_for,
     };
 
     /// `dim3`.
@@ -744,7 +774,7 @@ mod launch {
             AHEAD_GN_KERNEL => AHEAD_SMEM,
             AHEAD_CODES_KERNEL => AHEAD_CODES_SMEM,
             AHEAD_CONV_KERNEL => AHEAD_CONV_SMEM,
-            PIPE_KERNEL => PIPE_SMEM,
+            PIPE_KERNEL | PIPE_SPLIT_KERNEL => PIPE_SMEM,
             _ => s.smem(),
         }
     }
@@ -799,9 +829,10 @@ mod launch {
         let Ok((dev, sms)) = device() else {
             return false;
         };
-        let ctas = h + (sms - h).min(4 * h_k);
+        let (ctas, split) = pipe_ctas(h, h_k, sms);
         h + PIPE_MIN_PRODUCERS <= sms
             && opt_in(dev, Schedule::WideTwo, PIPE_KERNEL)
+            && opt_in(dev, Schedule::WideTwo, pipe_kernel(split))
             && ctas <= pipe_resident(dev, sms)
     }
 
@@ -831,18 +862,18 @@ mod launch {
                     "gdn_mma: the folded conv needs aligned rows and the norm's rows".into(),
                 );
             }
-            // At most 4 producers a key head: a producer's next item is then fewer chunks ahead
-            // than the ring's slots (the kernel's waits cannot close a cycle). The CTAs spin on
+            // The CTAs spin on
             // each other's flags, so the launch is cooperative (all of them resident at once, or
             // no launch) and only where the device admits that many co-resident CTAs.
-            let ctas = a.h + (sms - a.h).min(4 * a.h_k);
+            let (ctas, split) = pipe_ctas(a.h, a.h_k, sms);
             if !a.pipe.is_null()
                 && a.h + PIPE_MIN_PRODUCERS <= sms
                 && (a.conv_w as usize).is_multiple_of(16)
                 && opt_in(dev, s, PIPE_KERNEL)
+                && opt_in(dev, s, pipe_kernel(split))
                 && ctas <= pipe_resident(dev, sms)
             {
-                return launch_pipe(a, stream, ctas).map(|()| Ran::Norm);
+                return launch_pipe(a, stream, ctas, pipe_kernel(split)).map(|()| Ran::Norm);
             }
             if !opt_in(dev, s, k) {
                 return Err(format!(
@@ -902,11 +933,20 @@ mod launch {
         })
     }
 
-    /// Launches [`PIPE_KERNEL`] on `a` (opted in already) with `ctas` CTAs (at most
+    /// The kernel of [`pipe_ctas`]'s choice.
+    fn pipe_kernel(split: bool) -> usize {
+        if split {
+            PIPE_SPLIT_KERNEL
+        } else {
+            PIPE_KERNEL
+        }
+    }
+
+    /// Launches pipe kernel `k` on `a` (opted in already) with `ctas` CTAs (at most
     /// [`pipe_resident`]) as a cooperative kernel, so they are all resident at once (the
     /// runtime refuses the launch otherwise; it never starts a part of the grid): the first
-    /// `a.h` the consumers, the rest producers.
-    fn launch_pipe(a: &mut Args, stream: *mut c_void, ctas: i64) -> Result<(), String> {
+    /// `a.h` (or twice that) the consumers, the rest producers.
+    fn launch_pipe(a: &mut Args, stream: *mut c_void, ctas: i64, k: usize) -> Result<(), String> {
         let mut coop = LaunchAttribute {
             id: LAUNCH_ATTR_COOPERATIVE,
             pad: [0; 4],
@@ -921,7 +961,11 @@ mod launch {
             },
             block: Dim3 {
                 x: 32,
-                y: PIPE_WARPS,
+                y: if k == PIPE_SPLIT_KERNEL {
+                    PIPE_SPLIT_WARPS
+                } else {
+                    PIPE_WARPS
+                },
                 z: 1,
             },
             dynamic_smem: PIPE_SMEM,
@@ -930,17 +974,12 @@ mod launch {
             num_attrs: 1,
         };
         #[cfg(test)]
-        super::LAST_KERNEL.store(PIPE_KERNEL as i8, Ordering::Relaxed);
+        super::LAST_KERNEL.store(k as i8, Ordering::Relaxed);
         let mut argv = [(a as *mut Args).cast::<c_void>()];
         // SAFETY: as `launch`'s; the scratch is the node's own rows; the config and its
         // attribute outlive the call.
-        match unsafe {
-            cudaLaunchKernelExC(
-                &config,
-                legion_gdn_mma_kernels[PIPE_KERNEL],
-                argv.as_mut_ptr(),
-            )
-        } {
+        match unsafe { cudaLaunchKernelExC(&config, legion_gdn_mma_kernels[k], argv.as_mut_ptr()) }
+        {
             0 => Ok(()),
             e => Err(format!("gdn_mma: CUDA error {e}")),
         }

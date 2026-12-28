@@ -211,6 +211,15 @@ pub fn integrated_gpu() -> bool {
     device_by_kind(DeviceKind::Gpu).is_none() && device_by_kind(DeviceKind::IntegratedGpu).is_some()
 }
 
+/// Whether a drafter on the target's one GPU reads a prompt step's captured rows where the step
+/// left them ([`crate::spec::ModelDrafter::step_device`], #1375): on discrete GPUs but V100s, whose
+/// NVLink copies to the host were not measured against it. The executor still reads them back
+/// where a step runs in parts or stages.
+fn drafts_beside_prompts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !integrated_gpu() && !any_volta(&crate::ggml::devices()))
+}
+
 /// Whether the load drops the model files' pages from the page cache (#836): on an integrated
 /// GPU, unless `--keep-load-cache`. There the weights, the KV cache and the step buffers come
 /// out of the same memory as the page cache; allocated while tens of GiB of it sit in memory,
@@ -279,6 +288,21 @@ fn check_gpu_code(layout: &layout::Layout) -> Result<(), LoadError> {
     for dev in layout_gpus(layout) {
         if let Some(index) = cuda_index(dev)
             && let Some(e) = crate::hw::cuda_arch::check(index, || dev.description())
+        {
+            return Err(LoadError::Device(e));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses `--dense-int8`'s copies on a layout with a GPU their kernel does not run on
+/// ([`crate::model::dense_i8::refused`]); the code for it is [`check_gpu_code`]'s to check.
+#[cfg(feature = "cuda")]
+fn check_dense_int8(layout: &layout::Layout) -> Result<(), LoadError> {
+    for dev in layout_gpus(layout) {
+        if let Some(index) = cuda_index(dev)
+            && let Some(cc) = crate::hw::per_device::compute_capability(index)
+            && let Some(e) = crate::model::dense_i8::refused(index, &dev.description(), cc)
         {
             return Err(LoadError::Device(e));
         }
@@ -1218,6 +1242,7 @@ fn hf_options(cfg: &LmConfig) -> crate::hf::OpenOptions {
         head_fp8: cfg.head_fp8,
         hc_fp8: cfg.hc_fp8,
         dense_nvfp4: cfg.dense_nvfp4,
+        dense_int8: cfg.dense_int8,
         mtp_sparse_head: cfg.mtp_sparse_head,
         glm_hc_f32: cfg.glm_hc_f32,
     }
@@ -1248,6 +1273,10 @@ fn check_dense_fp8(cfg: &LmConfig) -> Result<(), String> {
             "{flag} does not run under tensor parallelism over one machine's GPUs yet \
              (--tp; over machines, --tp-rank, it does)"
         ));
+    }
+    // `--dense-int8`: the ranks' shares are cut with the FP8 copies' row scales.
+    if cfg.dense_int8 && (cfg.node.is_some() || cfg.tp_net.is_some()) {
+        return Err("--dense-int8 runs on one machine without tensor parallelism only".into());
     }
     // `--head-fp8`: a model split over machines checks only the dense copies' mode between
     // ranks. Under tensor parallelism over machines every rank holds the head, and so its copy,
@@ -2285,6 +2314,9 @@ pub struct LmConfig {
     /// `--dense-nvfp4`: with `dense_fp8`, a GLM-5.3-Flash checkpoint's copies are NVFP4
     /// ([`crate::hf::OpenOptions::dense_nvfp4`]).
     pub dense_nvfp4: bool,
+    /// `--dense-int8`: with `dense_fp8`, a qwen4exp checkpoint's copies are int8
+    /// ([`crate::hf::OpenOptions::dense_int8`]).
+    pub dense_int8: bool,
     /// `--glm-hc-f32`: a GLM-5.3-Flash checkpoint's hyper-connection mixer rows widened to F32
     /// at load ([`crate::hf::OpenOptions::glm_hc_f32`]).
     pub glm_hc_f32: bool,
@@ -2845,6 +2877,7 @@ impl LmConfig {
             head_fp8: false,
             hc_fp8: false,
             dense_nvfp4: false,
+            dense_int8: false,
             glm_hc_f32: false,
             residency: Default::default(),
             gpus: 1,
@@ -2972,6 +3005,8 @@ pub struct LmEngine {
     submit: Option<std::sync::mpsc::Sender<Job>>,
     /// Requests sent and taken in (`--pipeline-auto`'s steps end early when one waits).
     arrived: Arc<arrivals::Arrivals>,
+    /// Requests being checked and tokenized ([`waves::gather_burst`]).
+    coming: Arc<waves::Coming>,
     worker: Option<std::thread::JoinHandle<()>>,
     /// `--tp 2` with one rank per GPU: what the ranks sum through, the worker's.
     pair: Option<std::sync::Weak<crate::model::core::pair::sum::PairSum>>,
@@ -6386,6 +6421,10 @@ impl LmEngine {
         // is read, not mid-serve (#1201).
         #[cfg(feature = "cuda")]
         check_gpu_code(&layout)?;
+        #[cfg(feature = "cuda")]
+        if gguf.get(crate::hf::dense_fp8::INT8_KEY).is_some() {
+            check_dense_int8(&layout)?;
+        }
         let mode = layout.mode;
         // `--meta-co-init` on a meta device unless told otherwise (#1361), before any kept
         // graph is made (a graph registers itself only while it is on). A load without a meta
@@ -8951,7 +8990,7 @@ impl LmEngine {
                 shared.then(|| uma_step_graph_bytes(cfg.max_batch_tokens, chunked) + ctx_step());
             let room = charged.unwrap_or(0);
             let reserved = exec
-                .reserve_prompt_buffers(tokens, n_past, room)
+                .reserve_prompt_buffers(tokens, n_past, room, cfg.keep_vram_free)
                 .map_err(|e| {
                     LoadError::Device(format!("cannot build a {tokens}-token prompt step: {e}"))
                 })?;
@@ -9314,6 +9353,7 @@ impl LmEngine {
 
         let (submit, rx) = std::sync::mpsc::channel();
         let arrived = Arc::new(arrivals::Arrivals::default());
+        let coming = Arc::new(waves::Coming::default());
         let warming = Arc::new(AtomicBool::new(false));
         let refits_cache = refit.is_some();
         let refit_go = Arc::new(AtomicBool::new(false));
@@ -9908,6 +9948,7 @@ impl LmEngine {
             pipeline_prompt,
             pipe_auto,
             arrived: arrived.clone(),
+            coming: coming.clone(),
             steady_steps: cfg.residency.deterministic,
             pipeline_groups,
             pipeline_min_group: cfg.pipeline_min_group.max(1),
@@ -9997,6 +10038,7 @@ impl LmEngine {
             board,
             submit: Some(submit),
             arrived,
+            coming,
             worker: Some(worker),
             pair: cfg.tp_pair.as_ref().map(|p| Arc::downgrade(&p.sum)),
             load_report,
@@ -10222,7 +10264,16 @@ impl LmEngine {
     /// `generate`'s first half: the request checked, its grammars compiled and its prompt
     /// tokenized, for [`Self::submit_prepared`] on this engine or on a replica of it
     /// (`--tp-replicas`: every replica loads the same model, so tokenizes alike).
-    pub fn prepare(&self, mut req: GenerateRequest) -> Result<Prepared, EngineError> {
+    pub fn prepare(&self, req: GenerateRequest) -> Result<Prepared, EngineError> {
+        let arriving = self.coming.enter();
+        let mut p = self.prepare_for_any(req)?;
+        p.arriving = Some(arriving);
+        Ok(p)
+    }
+
+    /// [`Self::prepare`] for whichever replica takes the request: it counts as arrived where it
+    /// is submitted, as it is, and not on the engine that only tokenizes it.
+    fn prepare_for_any(&self, mut req: GenerateRequest) -> Result<Prepared, EngineError> {
         let grammar = req
             .response_format
             .as_ref()
@@ -10283,6 +10334,7 @@ impl LmEngine {
             .then(|| self.compile_strict_tools(&tools, all_tools))
             .flatten();
         Ok(Prepared {
+            arriving: None,
             wave_key,
             grammar,
             tool_grammar,
@@ -10321,6 +10373,8 @@ impl LmEngine {
             return Err(Refused::Full(Box::new(p)));
         }
         let queued = QueueSlot(self.queued.clone());
+        // Counted until the job is in the queue: dropped earlier, a burst could close without it.
+        let arriving = p.arriving.unwrap_or_else(|| self.coming.enter());
         let (out, rx) = mpsc::unbounded_channel();
         self.submit
             .as_ref()
@@ -10355,6 +10409,7 @@ impl LmEngine {
             .map_err(|_| {
                 Refused::Failed(EngineError::Internal("the model worker stopped".into()))
             })?;
+        drop(arriving);
         self.arrived.sent();
         Ok(Box::pin(UnboundedReceiverStream::new(rx)))
     }
@@ -10362,6 +10417,9 @@ impl LmEngine {
 
 /// A request [`LmEngine::prepare`] checked and tokenized, not yet queued.
 pub struct Prepared {
+    /// Dropped once it is queued ([`waves::gather_burst`]); `None` until then for a request any
+    /// replica may take.
+    arriving: Option<waves::Arriving>,
     wave_key: Option<Box<waves::RequestKey>>,
     grammar: Option<crate::grammar::Grammar>,
     tool_grammar: Option<crate::grammar::Grammar>,
@@ -10396,7 +10454,7 @@ impl super::replicas::Replica for LmEngine {
     type Prepared = Prepared;
 
     fn prepare(&self, req: GenerateRequest) -> Result<Prepared, EngineError> {
-        LmEngine::prepare(self, req)
+        self.prepare_for_any(req)
     }
 
     fn prompt(p: &Prepared) -> &[u32] {
@@ -10654,6 +10712,8 @@ struct Worker {
     pipe_auto: usize,
     /// [`LmEngine::arrived`].
     arrived: Arc<arrivals::Arrivals>,
+    /// [`LmEngine::coming`].
+    coming: Arc<waves::Coming>,
     /// `--deterministic`: no step's size depends on when requests arrive.
     steady_steps: bool,
     /// Decoding groups in flight over the stages ([`LmConfig::pipeline_groups`]; below 2:
@@ -11054,7 +11114,7 @@ impl Worker {
                             // `--admit-gather-ms`: the rest of a burst, admitted with it.
                             if let Some(quiet) = self.admit_gather {
                                 let mut more = Vec::new();
-                                open &= waves::gather(&rx, quiet, &mut more);
+                                open &= waves::gather_burst(&rx, quiet, &self.coming, &mut more);
                                 for job in more {
                                     self.prefetch_first(&job.prompt);
                                     queue(&mut waiting, job);
@@ -13860,9 +13920,14 @@ impl Worker {
         // (#1373): most likely the depth policy drafts nothing after it either.
         // On two GPUs that run as ranks without peer access a step with prompt chunks leaves its rows
         // there too: read back and uploaded again for the take-in they kept both GPUs idle for 11-18 ms
-        // a step (two L40S; pairs with NVLink were not measured and keep the host copy).
+        // a step (two L40S; pairs with NVLink were not measured and keep the host copy). So does one
+        // discrete GPU on PCIe: Qwen4-35B-A3B's five captured layers of an 8,192-token step are 336 MB,
+        // 46-94 ms of an L40S idle (#1375).
         let on_device = match &self.drafting {
-            Drafting::Model(d) if !plan.chunks.is_empty() && self.exec.is_far_pair() => {
+            Drafting::Model(d)
+                if !plan.chunks.is_empty()
+                    && (self.exec.is_far_pair() || drafts_beside_prompts()) =>
+            {
                 d.reads_device_rows()
             }
             Drafting::Model(d) if d.holds_take_ins() && !plan.verify => None,
@@ -15074,8 +15139,7 @@ impl Worker {
                 // The next step reads about this step's span, and the prompts joining it.
                 d.set_context(draft_span);
                 // The two rules below replace the choice.
-                let fixed =
-                    self.spec_config.fixed_below_gate && draft_batch < self.spec_config.max_batch;
+                let fixed = crate::spec::adaptive::fixed_at(draft_batch, &self.spec_config);
                 let window = self.spec_config.block_window
                     && d.is_block()
                     && draft_batch == 1
@@ -15083,8 +15147,11 @@ impl Worker {
                 let runs = |s: &&Seq<'_>| s.runs_depth(crate::spec::depth::FIRST_TIMED, max_ctx);
                 d.set_runs_choice(!fixed && !window && drafting.iter().all(runs));
                 // A MTP head's fixed depth, or no drafts where they are measured to lose (a
-                // dense head in a long chat, #1479).
-                let c = if fixed && !d.is_block() {
+                // dense head in a long chat, #1479), unless `--spec-fixed-from` asks for them.
+                let whole = crate::spec::adaptive::whole_at(draft_batch, &self.spec_config);
+                let c = if whole && !d.is_block() {
+                    d.fixed_whole(&gains, k_max)
+                } else if fixed && !d.is_block() {
                     d.fixed_or_none(&gains, k_max)
                 } else {
                     d.choose(&gains, k_max)

@@ -2055,6 +2055,12 @@ constexpr int PIPE_RING    = 8;   // chunk slots in the ring: how far producers 
 constexpr int PIPE_R       = 4;   // most value heads a key head
 constexpr int PIPE_WARPS   = 17;  // 16 compute warps, and in a consumer the loader warp
 constexpr int PIPE_THREADS = 32 * PIPE_WARPS;
+// gdn_pipe<2>'s CTAs (pipe_half's 8 compute, 2 loader and 8 norm warps); its producers use the
+// first PIPE_WARPS.
+constexpr int HALF_WARPS   = 8;
+constexpr int HALF_LOADERS = 2;
+constexpr int HALF_THREADS = 32 * (2 * HALF_WARPS + HALF_LOADERS);
+static_assert(HALF_THREADS > PIPE_THREADS, "a producer has all its warps");
 
 // A ring slot: H_k pipe_qk (the key heads' q and k, gdn_ahead's s.q and s.k bytes), then H
 // pipe_head (the value heads' P, inverse, prefix, beta and the conv's v values).
@@ -2116,7 +2122,365 @@ __device__ __noinline__ void pipe_wait(const uint32_t * p, uint32_t want) {
     }
 }
 
-static __global__ __launch_bounds__(PIPE_THREADS, 1) void gdn_pipe(legion_gdn_mma_args a) {
+#ifdef LEGION_GDN_MMA_AVAILABLE
+// gdn_pipe<2>'s consumer (#1375): half a value head's columns. Everything the recurrence makes of
+// a column depends on that column of the state and of v alone, so two CTAs (on two SMs) each run
+// it for 64 of the 128 columns: half the MMAs a chunk on an SM. 8 compute warps of 8 columns as
+// gdn_pipe<1>'s 16 have (the same MMAs on the same accumulators in the same order: its bits),
+// whose small matrices stay in registers. The gated norm is off their serial chain: 8 norm warps
+// take a chunk's outputs from shared memory. It needs a row's sum of squares over all 128 columns:
+// a norm warp posts its half of two rows' sums for its twin in the other CTA and takes the twin's
+// a chunk later, when they are there, so neither waits for the other's current chunk. Two loader
+// warps keep three chunks' inputs in shared memory. L40S, 32 value heads: 362 -> 260 us at 1,978
+// tokens, 1,424 -> 1,077 at 8,192, of the form with one loader, two buffers and the norm in the
+// compute warps.
+constexpr int HALF_COLS = 64, HALF_XCH = 4;  // HALF_XCH: chunks of posted sums kept
+constexpr int HALF_BUFS    = 3;  // chunks' inputs in shared memory
+
+// pipe_head with the CTA's columns of v.
+struct alignas(16) pipe_half_head {
+    matrix<16, 16> p, inverse;
+    float          prefix[16], beta[16];
+    float          vc[16 * HALF_COLS];
+};
+
+static_assert(offsetof(pipe_half_head, vc) == offsetof(pipe_head, vc), "copied as one");
+
+struct alignas(128) pipe_half_shared {
+    pipe_qk        qk[HALF_BUFS];
+    pipe_half_head hd[HALF_BUFS];
+    float          z_in[HALF_BUFS + 1][16 * HALF_COLS], out[3][16 * HALF_COLS];
+};
+
+// Named barrier `id` for THREADS threads.
+template <int THREADS> __device__ __forceinline__ void bar_sync(int id) {
+    asm volatile("bar.sync %0, %1;" ::"r"(id), "n"(THREADS) : "memory");
+}
+
+template <int THREADS> __device__ __forceinline__ void bar_arrive(int id) {
+    asm volatile("bar.arrive %0, %1;" ::"r"(id), "n"(THREADS) : "memory");
+}
+
+// After the consumers' progress words: the posted sums, [HALF_XCH][H][2][HALF_WARPS][4] (two rows'
+// two parts a warp), each beside its chunk + 1 in one 8-byte word. Such a word is stored and
+// loaded whole, so the tag alone says that its sum is there: no fence (one would wait for the
+// chunk's outputs, 40% of the loop).
+static_assert(sizeof(pipe_half_shared) <= 100352, "within gdn_mma.rs's PIPE_SMEM");
+
+template <typename QK, typename HD>
+__device__ __forceinline__ void pipe_half(const legion_gdn_mma_args & a, pipe_half_shared & s, int64_t chunks,
+                                          uint32_t * ready, uint32_t * done, uint64_t * xch, QK ring_qk, HD ring_hd) {
+    constexpr int C = 16, N = 8, W = HALF_WARPS;
+    constexpr int T = 32 * (W + HALF_LOADERS), TF = 32 * (2 * W + HALF_LOADERS), TN = 32 * 2 * W;  // threads at each barrier
+    const int     lane = threadIdx.x, warp = threadIdx.y, tid = warp * 32 + lane;
+    const int     H = (int) a.H, H_k = (int) a.H_k;
+    const int     h = (int) blockIdx.x % H, part = (int) blockIdx.x / H, kh = h % H_k, col0 = part * HALF_COLS;
+    const int64_t soff = (int64_t) h * D * D;
+    if (part == 0) {
+        // The next step's conv state, as gdn_pipe<1>'s.
+        const int64_t qoff = kh * a.sq1, voff = h * a.sv1;
+        const int64_t ch[3]   = { qoff, a.conv_kc + qoff, a.conv_vc + voff };
+        const float * rows[3] = { a.q + qoff, a.k + qoff, a.v + voff };
+        for (int i = tid; i < 3 * (CONV_TAPS - 1) * D; i += HALF_THREADS) {
+            const int m = i / ((CONV_TAPS - 1) * D), j = (i / D) % (CONV_TAPS - 1), c = i % D;
+            if (m == 2 || h < a.H_k) {
+                const int64_t tok = a.n_tokens - (CONV_TAPS - 1) + j;
+                a.conv_hist[j + (CONV_TAPS - 1) * (ch[m] + c)] = rows[m][tok * (m == 2 ? a.sv2 : a.sq2) + c];
+            }
+        }
+    }
+    // Named barriers: 2 + b buffer b full (the loader to the compute warps), 4 + b free (both the
+    // compute and the norm warps to the loader), 6 + b chunk c's outputs there (compute to norm),
+    // 8 + b chunk c - 2's read (norm to compute); b = c & 1.
+    constexpr int FULL = 2, FREE = 10;
+    if (warp >= W && warp < W + HALF_LOADERS) {
+        const int lt = tid - 32 * W, LT = 32 * HALF_LOADERS;
+        for (int64_t c = 0; c < chunks; ++c) {
+            const int     b  = (int) (c % HALF_BUFS);
+            const int64_t t0 = c * C;
+            if (c >= HALF_BUFS) {
+                bar_sync<TF>(FREE + b);
+            }
+            pipe_wait(ready + (c % PIPE_RING) * H_k + kh, (uint32_t) (c + 1));
+            {
+                const float * src = reinterpret_cast<const float *>(ring_qk(c, kh));
+                float *       dst = reinterpret_cast<float *>(&s.qk[b]);
+                for (int i = lt; i < (int) (sizeof(pipe_qk) / 16); i += LT) {
+                    cp_async16(dst + 4 * i, src + 4 * i, true);
+                }
+            }
+            {
+                constexpr int VC  = offsetof(pipe_head, vc) / 16;
+                const float * src = reinterpret_cast<const float *>(ring_hd(c, h));
+                float *       dst = reinterpret_cast<float *>(&s.hd[b]);
+                for (int i = lt; i < VC; i += LT) {
+                    cp_async16(dst + 4 * i, src + 4 * i, true);
+                }
+                for (int i = lt; i < C * (HALF_COLS / 4); i += LT) {
+                    const int t = i / (HALF_COLS / 4), d = 4 * (i % (HALF_COLS / 4));
+                    cp_async16(s.hd[b].vc + t * HALF_COLS + d, src + 4 * VC + t * D + col0 + d, true);
+                }
+            }
+            for (int i = lt; i < C * (HALF_COLS / 4); i += LT) {
+                const int     t = i / (HALF_COLS / 4), d = 4 * (i % (HALF_COLS / 4));
+                const bool    ok = t0 + t < a.n_tokens;
+                const int64_t tt = ok ? t0 + t : 0;
+                cp_async16(s.z_in[c % (HALF_BUFS + 1)] + t * HALF_COLS + d, a.z + tt * a.z_ld + h * D + col0 + d, ok);
+            }
+            asm volatile("cp.async.commit_group;" ::: "memory");
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+            asm volatile("bar.sync 1, %0;" ::"n"(32 * HALF_LOADERS) : "memory");
+            if (lt == 0) {
+                st_release(done + part * H + h, (uint32_t) (c + 1));
+            }
+            bar_arrive<T>(FULL + b);
+        }
+        return;
+    }
+    if (warp >= W + HALF_LOADERS) {
+        // ---- the norm warps: a chunk's sums of squares, then the chunk before's rows ----
+        const int nw = warp - W - HALF_LOADERS;
+        auto sums_at = [&](int64_t c, int p) {
+            return xch + ((((c % HALF_XCH) * H + h) * 2 + p) * W + nw) * 4 + lane % 4;
+        };
+        auto peek = [](const uint64_t * at) {
+            uint64_t v;
+            asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(v) : "l"(at) : "memory");
+            return v;
+        };
+        const float nwt[2] = { a.norm_w[col0 + lane], a.norm_w[col0 + 32 + lane] };
+        float       own[2][2] = {};  // the chunk before's sums: [row][32 columns]
+        uint64_t    word      = 0;   // the twin's, as last read (lane i % 4: sum i)
+        // Rows 2 nw and 2 nw + 1 of chunk c: the twin's sums, then the norm, gate and output.
+        auto finish = [&](int64_t c) {
+            for (uint32_t n = 0; (uint32_t) (word >> 32) != (uint32_t) (c + 1); ++n) {
+                if (n > (1u << 26)) {
+                    __trap();
+                }
+                word = peek(sums_at(c, 1 - part));
+            }
+            __syncwarp();
+            const float got = __uint_as_float((uint32_t) word);
+    #pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const int     t   = 2 * nw + r;
+                const int64_t tok = c * C + t;
+                const float   e0 = own[r][0], e1 = own[r][1];
+                const float   o0 = __shfl_sync(0xffffffff, got, 2 * r, 32),
+                              o1 = __shfl_sync(0xffffffff, got, 2 * r + 1, 32);
+                if (tok >= a.n_tokens) {
+                    continue;
+                }
+                // (sum[0] + sum[2]) + (sum[1] + sum[3]) over the row's four 32-column parts.
+                const float   tot   = part == 0 ? (e0 + o0) + (e1 + o1) : (o0 + e0) + (o1 + e1);
+                const float   mean  = tot / a.head_v;
+                const float   scale = rsqrtf(mean + a.eps);
+                const int64_t row   = tok * a.H * D + h * D + col0;
+                const float * o     = s.out[c % 3] + t * HALF_COLS;
+                const float * z     = s.z_in[c % (HALF_BUFS + 1)] + t * HALF_COLS;
+    #pragma unroll
+                for (int j = 0; j < 2; j++) {
+                    const int           v  = 32 * j + lane;
+                    const float         zv = z[v];
+                    const float         y  = scale * o[v] * nwt[j];
+                    const float         g  = a.silu ? zv / (1.0f + expf(-zv)) : 1.0f / (1.0f + expf(-zv));
+                    const __nv_bfloat16 bv = __float2bfloat16(y * g);
+                    if (a.f32_out == 2) {
+                        __stcs(a.dst + row + v, o[v]);
+                    } else if (a.f32_out) {
+                        __stcs(a.dst + row + v, y * g);
+                    } else {
+                        __stcs((__nv_bfloat16 *) a.gout + row + v, bv);
+                    }
+                }
+            }
+        };
+            for (int64_t chunk = 0; chunk < chunks; ++chunk) {
+            // The twin's sums of the chunk before, on their way.
+            if (chunk > 0) {
+                word = peek(sums_at(chunk - 1, 1 - part));
+            }
+            bar_sync<TN>(6 + (int) (chunk & 1));
+            const float * const out = s.out[chunk % 3];
+            // This chunk's sums for the twin, then the chunk before's rows.
+            float sum[2][2];
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+#pragma unroll
+                for (int j = 0; j < 2; j++) {
+                    const float v   = out[(2 * nw + r) * HALF_COLS + 32 * j + lane];
+                    float       tmp = 0.0f;
+                    tmp += v * v;
+#pragma unroll
+                    for (int offset = 16; offset > 0; offset >>= 1) {
+                        tmp += __shfl_xor_sync(0xffffffff, tmp, offset, 32);
+                    }
+                    sum[r][j] = tmp;
+                }
+            }
+            if (lane < 4) {
+                const uint64_t v =
+                    (uint64_t) (uint32_t) (chunk + 1) << 32 | __float_as_uint(sum[lane / 2][lane % 2]);
+                asm volatile("st.relaxed.gpu.global.u64 [%0], %1;" ::"l"(sums_at(chunk, part)), "l"(v) : "memory");
+            }
+            if (chunk > 0) {
+                finish(chunk - 1);
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                own[i / 2][i % 2] = sum[i / 2][i % 2];
+            }
+            // Chunk - 1's outputs and z rows (chunk + 2's place) are read.
+            if (chunk + 2 < chunks) {
+                bar_arrive<TN>(8 + (int) (chunk & 1));
+            }
+            if (chunk + HALF_BUFS < chunks) {
+                bar_arrive<TF>(FREE + (int) (chunk % HALF_BUFS));
+            }
+        }
+        finish(chunks - 1);
+        return;
+    }
+    // ---- the compute warps ----
+    const int c8 = col0 + warp * N;  // the warp's columns
+    acc       state[D / 16];
+#pragma unroll
+    for (int kb = 0; kb < D / 16; ++kb) {
+#pragma unroll
+        for (int i = 0; i < acc::ne; ++i) {
+            state[kb].x[i] = a.state[soff + (c8 + acc::get_j(i)) * D + 16 * kb + acc::get_i(i)];
+        }
+    }
+    for (int64_t chunk = 0; chunk < chunks; ++chunk) {
+        const int     b     = (int) (chunk % HALF_BUFS);
+        const int64_t t0    = chunk * C;
+        const int     valid = (int) min((int64_t) C, a.n_tokens - t0);
+        bar_sync<T>(FULL + b);
+        const pipe_qk &   qk  = s.qk[b];
+        const pipe_half_head & hd = s.hd[b];
+        float * const     out = s.out[chunk % 3];
+        // delta = beta * (v - decay * K S), base output = decay * Q S, for the warp's columns. All of
+        // a chunk's small matrices stay in the warp's registers (state_b: the halves store() and
+        // load() would give).
+        // (acc's elements i and i + 1 are of one token, i = 0, 2.)
+        float decay_of[2], left[2];
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            decay_of[p] = expf(hd.prefix[acc::get_i(2 * p)]);
+        }
+        acc    base_output;
+        b_tile dh, dl;
+        {
+            acc qs, ks;
+#pragma unroll
+            for (int kb = 0; kb < D / 16; ++kb) {
+                const auto qh = load<a_tile, false>(qk.q, 0, 16 * kb, false);
+                const auto ql = load<a_tile, false>(qk.q, 0, 16 * kb, true);
+                const auto kh_ = load<a_tile, false>(qk.k, 0, 16 * kb, false);
+                const auto kl = load<a_tile, false>(qk.k, 0, 16 * kb, true);
+                b_tile     bh, bl;
+                state_b(state[kb], bh, bl);
+                // The two chains in turn, so neither waits out its own latency.
+                mma::mma(qs, ql, bh);
+                mma::mma(ks, kl, bh);
+                mma::mma(qs, qh, bl);
+                mma::mma(ks, kh_, bl);
+                mma::mma(qs, qh, bh);
+                mma::mma(ks, kh_, bh);
+            }
+            acc delta;
+#pragma unroll
+            for (int i = 0; i < acc::ne; ++i) {
+                const int   t = acc::get_i(i), v = c8 + acc::get_j(i);
+                const float vv = t < valid ? hd.vc[t * HALF_COLS + v - col0] : 0.f;
+                delta.x[i]       = hd.beta[t] * (vv - decay_of[i / 2] * ks.x[i]);
+                base_output.x[i] = decay_of[i / 2] * qs.x[i];
+            }
+            state_b(delta, dh, dl);
+        }
+        // solved = inverse * delta
+        acc    solved;
+        b_tile sh, sl;
+        {
+            const auto ih = load<a_tile, false>(hd.inverse, 0, 0, false);
+            const auto il = load<a_tile, false>(hd.inverse, 0, 0, true);
+            mma::mma(solved, il, dh);
+            mma::mma(solved, ih, dl);
+            mma::mma(solved, ih, dh);
+            state_b(solved, sh, sl);
+        }
+        // Chunk - 3's outputs (this chunk's place) are read.
+        if (chunk >= 2) {
+            bar_sync<TN>(8 + (int) (chunk & 1));
+        }
+        // out = base output + P * solved, the warp's columns.
+        {
+            const auto ph = load<a_tile, false>(hd.p, 0, 0, false);
+            const auto pl = load<a_tile, false>(hd.p, 0, 0, true);
+            acc        x;
+            mma::mma(x, pl, sh);
+            mma::mma(x, ph, sl);
+            mma::mma(x, ph, sh);
+#pragma unroll
+            for (int i = 0; i < acc::ne; ++i) {
+                const int t = acc::get_i(i), v = c8 + acc::get_j(i);
+                // Never merged into a multiply-add with base_output's product (gdn_split's).
+                out[t * HALF_COLS + v - col0] = __fadd_rn(base_output.x[i], x.x[i]);
+            }
+        }
+        // delta = solved * decay to chunk end, the warp's columns (gdn_single's values).
+        const float end = hd.prefix[valid - 1];
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            left[p] = expf(end - hd.prefix[acc::get_i(2 * p)]);
+        }
+        {
+            acc delta;
+#pragma unroll
+            for (int i = 0; i < acc::ne; ++i) {
+                const float hi = __bfloat162float(__float2bfloat16(solved.x[i]));
+                const float lo = __bfloat162float(__float2bfloat16(solved.x[i] - hi));
+                delta.x[i]     = (hi + lo) * left[i / 2];
+            }
+            state_b(delta, dh, dl);
+        }
+        // S = decay(chunk) * S + K^T * delta
+        {
+            const float decay = expf(end);
+#pragma unroll
+            for (int kb = 0; kb < D / 16; ++kb) {
+                const auto kh_ = load<a_tile, true>(qk.k, 16 * kb, 0, false);
+                const auto kl  = load<a_tile, true>(qk.k, 16 * kb, 0, true);
+                acc &      x   = state[kb];
+#pragma unroll
+                for (int i = 0; i < acc::ne; ++i) {
+                    x.x[i] *= decay;
+                }
+                mma::mma(x, kl, dh);
+                mma::mma(x, kh_, dl);
+                mma::mma(x, kh_, dh);
+            }
+        }
+        // The chunk's outputs are there: the norm warps' part.
+        bar_arrive<TN>(6 + (int) (chunk & 1));
+        // The buffer is read.
+        if (chunk + HALF_BUFS < chunks) {
+            bar_arrive<TF>(FREE + b);
+        }
+    }
+#pragma unroll
+    for (int kb = 0; kb < D / 16; ++kb) {
+#pragma unroll
+        for (int i = 0; i < acc::ne; ++i) {
+            a.state_out[soff + (c8 + acc::get_j(i)) * D + 16 * kb + acc::get_i(i)] = state[kb].x[i];
+        }
+    }
+}
+#endif  // LEGION_GDN_MMA_AVAILABLE
+
+// SPLIT: consumer CTAs a value head (2: pipe_half's, the first H the heads' columns 0-63).
+template <int SPLIT>
+static __global__ __launch_bounds__(SPLIT == 2 ? HALF_THREADS : PIPE_THREADS, 1) void gdn_pipe(legion_gdn_mma_args a) {
 #ifdef LEGION_GDN_MMA_AVAILABLE
     constexpr int C = 16;
     constexpr int N = 8;
@@ -2129,7 +2493,7 @@ static __global__ __launch_bounds__(PIPE_THREADS, 1) void gdn_pipe(legion_gdn_mm
     const size_t  slot   = (size_t) H_k * sizeof(pipe_qk) + (size_t) H * sizeof(pipe_head);
     unsigned char * const ring  = reinterpret_cast<unsigned char *>(a.pipe);
     uint32_t * const      ready = reinterpret_cast<uint32_t *>(ring + PIPE_RING * slot);  // [PIPE_RING][H_k]
-    uint32_t * const      done  = ready + PIPE_RING * H_k;                                // [H]
+    uint32_t * const      done  = ready + PIPE_RING * H_k;                                // [SPLIT * H]
     auto ring_qk = [&](int64_t c, int kh) {
         return reinterpret_cast<pipe_qk *>(ring + (c % PIPE_RING) * slot + kh * sizeof(pipe_qk));
     };
@@ -2138,13 +2502,16 @@ static __global__ __launch_bounds__(PIPE_THREADS, 1) void gdn_pipe(legion_gdn_mm
                                              h * sizeof(pipe_head));
     };
     auto commit = [] { asm volatile("cp.async.commit_group;" ::: "memory"); };
-    if ((int) blockIdx.x >= H) {
+    if ((int) blockIdx.x >= SPLIT * H) {
         // ---- producer ----
+        if (warp > W) {
+            return;
+        }
         auto &        s     = *reinterpret_cast<pipe_prod_shared *>(bytes);
         auto          sync  = [] { asm volatile("bar.sync 1, %0;" ::"n"(32 * W) : "memory"); };
-        const int     NP    = (int) gridDim.x - H;
+        const int     NP    = (int) gridDim.x - SPLIT * H;
         const int64_t items = chunks * H_k;
-        const int64_t first = (int) blockIdx.x - H;  // the CTA's items: first + j * NP
+        const int64_t first = (int) blockIdx.x - SPLIT * H;  // the CTA's items: first + j * NP
         // Named barriers: 1 the compute warps', 2 + (j & 1) the CTA's item j may fill its slot,
         // 4 + (j & 1) item j is in its slot. The 17th warp publishes: it waits for item j + 1's
         // slot to be free (the key head's value heads copied chunk c - PIPE_RING) while the
@@ -2157,7 +2524,7 @@ static __global__ __launch_bounds__(PIPE_THREADS, 1) void gdn_pipe(legion_gdn_mm
                 }
                 const int64_t c  = item / H_k;
                 const int     kh = (int) (item % H_k);
-                if (c >= PIPE_RING && lane < R) {
+                if (c >= PIPE_RING && lane < SPLIT * R) {
                     pipe_wait(done + kh + lane * H_k, (uint32_t) (c - PIPE_RING + 1));
                 }
                 __syncwarp();
@@ -2420,7 +2787,15 @@ static __global__ __launch_bounds__(PIPE_THREADS, 1) void gdn_pipe(legion_gdn_mm
         asm volatile("cp.async.wait_group 0;" ::: "memory");
         return;
     }
+    if constexpr (SPLIT == 2) {
+        pipe_half(a, *reinterpret_cast<pipe_half_shared *>(bytes), chunks, ready, done,
+                  reinterpret_cast<uint64_t *>(done + 2 * H), ring_qk, ring_hd);
+        return;
+    }
     // ---- consumer: value head h ----
+    if (warp > W) {
+        return;
+    }
     auto &        s    = *reinterpret_cast<pipe_cons_shared *>(bytes);
     const int     h    = (int) blockIdx.x, kh = h % H_k;
     const int64_t soff = (int64_t) h * D * D;
@@ -2672,7 +3047,7 @@ static __global__ __launch_bounds__(PIPE_THREADS, 1) void gdn_pipe(legion_gdn_mm
 // part 4), and last that form split into producers and consumers (gdn_pipe, #1392). They sit in
 // an anonymous namespace: with relocatable device code the device link left extern "C" kernels
 // out of the linked image.
-extern "C" const void * const legion_gdn_mma_kernels[14] = {
+extern "C" const void * const legion_gdn_mma_kernels[15] = {
     reinterpret_cast<const void *>(&gdn_single<16, 32, 1>),
     reinterpret_cast<const void *>(&gdn_single<16, 32, 2>),
     reinterpret_cast<const void *>(&gdn_single<16, 128>),
@@ -2686,5 +3061,6 @@ extern "C" const void * const legion_gdn_mma_kernels[14] = {
     reinterpret_cast<const void *>(&gdn_ahead<false>),
     reinterpret_cast<const void *>(&gdn_ahead<true>),
     reinterpret_cast<const void *>(&gdn_ahead<false, true>),
-    reinterpret_cast<const void *>(&gdn_pipe),
+    reinterpret_cast<const void *>(&gdn_pipe<1>),
+    reinterpret_cast<const void *>(&gdn_pipe<2>),
 };

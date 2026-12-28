@@ -1693,6 +1693,15 @@ impl DepthModel {
         k
     }
 
+    /// For a MTP head that drafts `k` whatever it costs
+    /// ([`crate::spec::SpecConfig::fixed_from`]): the step is timed as that depth's.
+    pub fn fixed_whole(&mut self, gains: &[Vec<f32>], k: usize) -> usize {
+        self.batch = gains.len();
+        self.plain_of = None;
+        self.arm_cycle(gains.len(), k);
+        k
+    }
+
     fn fixed_choice(&mut self, gains: &[Vec<f32>], k: usize) -> usize {
         let b = gains.len();
         if b == 0 || k == 0 {

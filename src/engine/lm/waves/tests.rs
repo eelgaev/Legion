@@ -301,3 +301,141 @@ fn gather_reports_a_closed_channel() {
     assert!(!gather(&rx, Duration::from_millis(10), &mut held));
     assert_eq!(held, vec![7]);
 }
+
+#[test]
+fn a_lone_request_that_came_in_long_ago_is_not_held() {
+    let (_tx, rx) = channel::<i32>();
+    let coming = std::sync::Arc::new(Coming::default());
+    drop(coming.enter());
+    std::thread::sleep(Duration::from_millis(60));
+    let mut held = Vec::new();
+    let t = Instant::now();
+    assert!(gather_burst(
+        &rx,
+        Duration::from_millis(50),
+        &coming,
+        &mut held
+    ));
+    assert!(t.elapsed() < Duration::from_millis(40));
+    assert!(held.is_empty());
+}
+
+#[test]
+fn a_request_still_tokenized_is_waited_for_one_window() {
+    let (tx, rx) = channel();
+    let coming = std::sync::Arc::new(Coming::default());
+    let on_its_way = coming.enter();
+    std::thread::sleep(Duration::from_millis(60));
+    let sender = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        tx.send(7).unwrap();
+        drop(on_its_way);
+        tx
+    });
+    let mut held = Vec::new();
+    assert!(gather_burst(
+        &rx,
+        Duration::from_millis(50),
+        &coming,
+        &mut held
+    ));
+    assert_eq!(held, vec![7]);
+    drop(sender.join().unwrap());
+
+    // One that never comes: a window, no more.
+    let _stuck = coming.enter();
+    let (_tx, rx) = channel::<i32>();
+    let t = Instant::now();
+    assert!(gather_burst(
+        &rx,
+        Duration::from_millis(50),
+        &coming,
+        &mut Vec::new()
+    ));
+    assert!(t.elapsed() < Duration::from_millis(500));
+}
+
+/// Two came in at once and one is still being tokenized when the arrivals fall quiet: the window
+/// it is waited for starts there, not with the gather.
+#[test]
+fn the_wait_for_tokenizing_starts_at_the_silence() {
+    let quiet = Duration::from_millis(200);
+    let (tx, rx) = channel();
+    let coming = std::sync::Arc::new(Coming::default());
+    let slow = coming.enter();
+    let sender = std::thread::spawn(move || {
+        std::thread::sleep(quiet * 3 / 2);
+        tx.send(7).unwrap();
+        drop(slow);
+        tx
+    });
+    let mut held = Vec::new();
+    assert!(gather_burst(&rx, quiet, &coming, &mut held));
+    assert_eq!(held, vec![7]);
+    drop(sender.join().unwrap());
+}
+
+/// Three came in at once and are queued one after the other: the window for what is still being
+/// tokenized ends one after the silence, not one after each of them.
+#[test]
+fn a_queued_request_does_not_extend_the_window() {
+    let quiet = Duration::from_millis(200);
+    let (tx, rx) = channel();
+    let coming = std::sync::Arc::new(Coming::default());
+    let slow: Vec<_> = (0..3).map(|_| coming.enter()).collect();
+    let sender = std::thread::spawn(move || {
+        // At 1.5, 2.5 and 3.5 windows: silence at 1, so the second is past the end at 2.
+        for (i, guard) in slow.into_iter().enumerate() {
+            std::thread::sleep(if i == 0 { quiet * 3 / 2 } else { quiet });
+            tx.send(i).unwrap();
+            drop(guard);
+        }
+        tx
+    });
+    let mut held = Vec::new();
+    assert!(gather_burst(&rx, quiet, &coming, &mut held));
+    assert_eq!(held, vec![0]);
+    drop(sender.join().unwrap());
+}
+
+/// A request that comes in after the silence starts the quiet period and the window again.
+#[test]
+fn a_newer_request_starts_the_window_again() {
+    let quiet = Duration::from_millis(200);
+    let (tx, rx) = channel();
+    let coming = std::sync::Arc::new(Coming::default());
+    let first = coming.enter();
+    let late = coming.clone();
+    let sender = std::thread::spawn(move || {
+        std::thread::sleep(quiet * 3 / 2);
+        let second = late.enter();
+        // At 3 windows: past the first's end at 2, within the second's at 3.5.
+        std::thread::sleep(quiet * 3 / 2);
+        tx.send(7).unwrap();
+        drop((first, second));
+        tx
+    });
+    let mut held = Vec::new();
+    assert!(gather_burst(&rx, quiet, &coming, &mut held));
+    assert_eq!(held, vec![7]);
+    drop(sender.join().unwrap());
+}
+
+/// Nothing is left to wait for once the last request on its way is refused, or was received
+/// just before its guard was dropped.
+#[test]
+fn the_window_ends_with_the_last_request_on_its_way() {
+    let quiet = Duration::from_millis(800);
+    let (_tx, rx) = channel::<i32>();
+    let coming = std::sync::Arc::new(Coming::default());
+    let refused = coming.enter();
+    std::thread::sleep(quiet);
+    let t = Instant::now();
+    let dropper = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        drop(refused);
+    });
+    assert!(gather_burst(&rx, quiet, &coming, &mut Vec::new()));
+    assert!(t.elapsed() < quiet / 2, "{:?}", t.elapsed());
+    dropper.join().unwrap();
+}

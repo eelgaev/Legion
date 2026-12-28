@@ -492,6 +492,7 @@ The exact `legion serve` command behind every row of the tables, and how it was 
 **NVIDIA L40S**
 
 - [Qwen3.8-Flash-Next NVFP4, 2x L40S (tensor parallel)](docs/run/l40s/qwen38-flash-next-nvfp4-2x-tp.md)
+- [Qwen4-35B-A3B NVFP4 (RadixArk), 1x L40S](docs/run/l40s/qwen4-35b-a3b-nvfp4-1x.md)
 
 **IBM AC922**
 

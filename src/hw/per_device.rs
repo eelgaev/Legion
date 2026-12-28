@@ -135,6 +135,10 @@ pub fn ada_prompt(cc: Option<(i32, i32)>) -> bool {
     ada_prompt_by(cc, ADA_PROMPT.load(Ordering::Relaxed))
 }
 
+/// [`ada_prompt`] of device `dev`.
+pub fn ada_prompt_on(dev: usize) -> bool {
+    ada_prompt(cc(dev))
+}
 /// [`ada_prompt`] with the switch `on` (the tests').
 fn ada_prompt_by(cc: Option<(i32, i32)>, on: bool) -> bool {
     on && cc == Some((8, 9))

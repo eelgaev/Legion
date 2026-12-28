@@ -86,6 +86,10 @@ pub struct OpenOptions {
     /// `--dense-nvfp4` (with `dense_fp8`): a `glm5_next` checkpoint's copies are NVFP4 (W4A16,
     /// one per-tensor scale) instead of FP8 ([`dense_fp8`]). Other architectures ignore it.
     pub dense_nvfp4: bool,
+    /// `--dense-int8` (with `dense_fp8`): a qwen4exp checkpoint's copies are int8 with a scale
+    /// per 64 values instead of FP8 ([`crate::model::dense_i8`]), and the shared experts get
+    /// none. Other architectures ignore it.
+    pub dense_int8: bool,
     /// `--mtp-sparse-head`: the MTP head's layer gets the trunk's compress ratio and attends
     /// through its shipped indexer (sparse, as Qwen4-35B-A3B's head GGUF runs it) instead of
     /// densely ([`qwen4::build_mtp`]). Only the drafts can change.
@@ -94,6 +98,22 @@ pub struct OpenOptions {
     /// as shipped) widened to F32 at load, exactly ([`glm5next`]). Other architectures ignore
     /// it.
     pub glm_hc_f32: bool,
+}
+
+impl OpenOptions {
+    /// Whether a checkpoint of `model_type` gets copies of its dense projections, and whether
+    /// they are NVFP4 or int8 ones instead of FP8. A model that has no int8 copies ignores
+    /// `--dense-int8`: it gets no FP8 ones in their place.
+    fn dense_copies(&self, model_type: &str) -> [bool; 3] {
+        let glm = matches!(model_type, "glm5_next" | "glm5_next_text");
+        let qwen4 = matches!(model_type, QWEN4_TYPES!());
+        let on = self.dense_fp8 && (qwen4 || glm && !self.dense_int8);
+        [
+            on,
+            on && glm && self.dense_nvfp4,
+            on && qwen4 && self.dense_int8,
+        ]
+    }
 }
 
 /// Opens the checkpoint in `dir` as a synthetic GGUF model.
@@ -120,16 +140,9 @@ pub(crate) fn open(dir: &Path, opts: &OpenOptions) -> Result<GgufFile, GgufError
     }
     b.mtp_nvfp4 = opts.mtp_nvfp4;
     b.glm_hc_f32 = opts.glm_hc_f32;
-    b.dense_fp8_on = opts.dense_fp8
-        && matches!(
-            model_type.as_str(),
-            QWEN4_TYPES!() | "glm5_next" | "glm5_next_text"
-        );
+    [b.dense_fp8_on, b.dense_nvfp4, b.dense_int8] = opts.dense_copies(&model_type);
     b.head_fp8 = opts.head_fp8 && matches!(model_type.as_str(), QWEN4_TYPES!());
     b.hc_fp8 = opts.hc_fp8 && matches!(model_type.as_str(), QWEN4_TYPES!());
-    b.dense_nvfp4 = b.dense_fp8_on
-        && opts.dense_nvfp4
-        && matches!(model_type.as_str(), "glm5_next" | "glm5_next_text");
     match model_type.as_str() {
         "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text" => {
             qwen35::build(&mut b, &config).map_err(err)?
@@ -217,6 +230,8 @@ pub(crate) struct Builder {
     dense_fp8_on: bool,
     /// [`OpenOptions::dense_nvfp4`], for this checkpoint's architecture: the copies are NVFP4.
     dense_nvfp4: bool,
+    /// [`OpenOptions::dense_int8`], for this checkpoint's architecture.
+    dense_int8: bool,
     /// [`OpenOptions::mtp_sparse_head`].
     mtp_sparse_head: bool,
     /// [`OpenOptions::glm_hc_f32`].
@@ -263,6 +278,7 @@ impl Builder {
             mtp_nvfp4: false,
             dense_fp8_on: false,
             dense_nvfp4: false,
+            dense_int8: false,
             mtp_sparse_head: false,
             glm_hc_f32: false,
             dense_fp8_layers: None,
@@ -507,6 +523,8 @@ impl Builder {
             };
             let what = if self.dense_nvfp4 {
                 "NVFP4 copies (one scale per tensor)"
+            } else if self.dense_int8 {
+                "int8 copies (one scale per 64 values)"
             } else {
                 "FP8 E4M3 copies (one scale per row)"
             };
@@ -530,12 +548,19 @@ impl Builder {
                 }
                 for (name, shape) in group {
                     let (_, scale) = dense_fp8::copy_names(&name);
-                    let n = if per_row { shape[1] } else { 1 };
+                    let n = match (per_row, self.dense_int8) {
+                        (true, true) => shape[1] * shape[0] / crate::model::dense_i8::BLOCK as u64,
+                        (true, false) => shape[1],
+                        _ => 1,
+                    };
                     self.push(&scale, types::F32, vec![n], 0, 0);
                     names.push(Value::String(name));
                 }
             }
             kv.push((dense_fp8::KEY, Value::Array(names)));
+            if self.dense_int8 {
+                kv.push((dense_fp8::INT8_KEY, Value::Bool(true)));
+            }
         }
         // `--head-fp8`'s copy of the output head, last. Not under `dense_fp8::KEY`: the BF16
         // head stays loaded for every other reader (drafters, the draft head), and only the
@@ -657,6 +682,36 @@ fn num_f(cfg: &Json, key: &str) -> Result<f64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `--dense-int8` turns the copies on where a model has int8 ones; the others ignore it and
+    /// get no FP8 ones either.
+    #[test]
+    fn dense_int8_copies_nothing_of_other_models() {
+        let opts = |dense_fp8, dense_nvfp4, dense_int8| OpenOptions {
+            dense_fp8,
+            dense_nvfp4,
+            dense_int8,
+            ..Default::default()
+        };
+        let (int8, fp8) = (opts(true, false, true), opts(true, false, false));
+        for qwen4 in ["qwen4_moe", "qwen4_exp"] {
+            assert_eq!(int8.dense_copies(qwen4), [true, false, true]);
+            assert_eq!(fp8.dense_copies(qwen4), [true, false, false]);
+        }
+        for glm in ["glm5_next", "glm5_next_text"] {
+            assert_eq!(int8.dense_copies(glm), [false; 3]);
+            assert_eq!(fp8.dense_copies(glm), [true, false, false]);
+            assert_eq!(
+                opts(true, true, false).dense_copies(glm),
+                [true, true, false]
+            );
+        }
+        assert_eq!(int8.dense_copies("gemma4"), [false; 3]);
+        assert_eq!(
+            opts(false, false, false).dense_copies("qwen4_moe"),
+            [false; 3]
+        );
+    }
 
     #[test]
     fn half_conversion_is_exact() {

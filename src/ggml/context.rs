@@ -42,6 +42,8 @@ pub struct Context {
     mappings: RefCell<Vec<memmap2::MmapMut>>,
     /// [`Context::cast_shared`]'s nodes: (source, type, cast).
     pub(super) shared_casts: RefCell<Vec<SharedCast>>,
+    /// [`Self::shared_codes`]' nodes, each beside the tensor it was made from.
+    pub(super) shared_codes: RefCell<Vec<(NonNull<ffi::ggml_tensor>, NonNull<ffi::ggml_tensor>)>>,
     /// [`Context::shared_node`]'s nodes: (source, key, node).
     pub(super) shared_nodes: RefCell<Vec<SharedNode>>,
     /// The metadata memory, when it came from [`META_POOL`] (ggml's own otherwise); it goes back
@@ -201,6 +203,7 @@ impl Context {
             allocator: RefCell::new(None),
             mappings: RefCell::new(Vec::new()),
             shared_casts: RefCell::new(Vec::new()),
+            shared_codes: RefCell::new(Vec::new()),
             shared_nodes: RefCell::new(Vec::new()),
             _not_sync: PhantomData,
         }

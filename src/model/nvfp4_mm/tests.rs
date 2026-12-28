@@ -318,6 +318,12 @@ fn glu_gemm_tiles() {
         assert_eq!(glu_gemm_tile(2560, 512, per), (8, GEMM_GLU_SHORT));
     }
     assert!(gemm_tune_fits(2, 8, GEMM_GLU_SHORT));
+    // On Ada, four blocks a stage up to 128 pairs an expert, on rows of whole stages.
+    assert_eq!(ada_glu_tile(2048, 62), Some((8, GEMM_GLU_RUN4)));
+    assert_eq!(ada_glu_tile(2048, 129), None);
+    assert_eq!(ada_glu_tile(1152, 62), None);
+    assert!(gemm_tune_fits(2, 8, GEMM_GLU_RUN4));
+    assert!(!gemm_tune_fits(2, 16, GEMM_GLU_RUN4));
     // Past the mv kernel's default cutoff: the earlier choice.
     assert_eq!(glu_gemm_tile(2560, 512, 33), (8, GEMM_DEFAULT));
     assert_eq!(glu_gemm_tile(2560, 512, 80), (16, GEMM_DEFAULT));
@@ -328,7 +334,7 @@ fn glu_gemm_tiles() {
 fn gemm_tune_codes() {
     assert_eq!(GEMM_DEFAULT.code(), 31);
     assert_eq!(GEMM_DOWN.code(), 22);
-    for v in [21, 22, 31, 32, 41] {
+    for v in [21, 22, 31, 32, 41, 51] {
         assert_eq!(GemmTune::from_code(v).code(), v);
     }
     assert!(gemm_tune_fits(2, 8, GEMM_DOWN));
@@ -627,6 +633,52 @@ fn gemm_bench_times_each_default_on_its_exact_grid() {
 
 /// A recorded routing replays as rank 1 of 2 sees it: its experts as local indices, the other
 /// rank's as -1, decode records left out, and chunks of the requested tokens over every layer.
+#[test]
+fn gemm_bench_shapes_need_enough_experts() {
+    let ok = |n_expert, n_used, route: Option<gemm_bench::Route>| {
+        let cfg = gemm_bench::Config {
+            n_expert,
+            n_used,
+            route,
+            ..Default::default()
+        };
+        cfg.check().is_ok()
+    };
+    assert!(ok(512, 10, None) && ok(8, 8, None));
+    assert!(!ok(2, 3, None) && !ok(0, 0, None) && !ok(4, 0, None));
+    let route = gemm_bench::Route {
+        layers: Vec::new(),
+        n_expert: 2,
+        n_used: 3,
+        chunks: 1,
+    };
+    assert!(ok(2, 3, Some(route.clone())), "a rank's share");
+    assert!(!ok(0, 3, Some(route)));
+}
+
+/// Both sides of an expert are NVFP4 row lengths in the bench: whole blocks of 64 or an error.
+#[test]
+fn gemm_bench_shapes_are_whole_blocks() {
+    let check = |k, m| {
+        let cfg = gemm_bench::Config {
+            k,
+            m,
+            ..Default::default()
+        };
+        cfg.check()
+    };
+    assert!(check(256, 64).is_ok() && check(2560, 640).is_ok());
+    for (k, m, what) in [
+        (256, 65, "M = 65"),
+        (100, 64, "K = 100"),
+        (0, 64, "K = 0"),
+        (256, 0, "M = 0"),
+    ] {
+        let e = check(k, m).unwrap_err();
+        assert!(e.contains(what) && e.contains("multiple of 64"), "{e}");
+    }
+}
+
 #[test]
 fn gemm_bench_route_replays_one_ranks_experts() {
     use crate::tp_net::ep_place::write_record;
@@ -1769,7 +1821,12 @@ fn cuda_down_wide_store_bench() {
 fn glu_wide_store_on_the_swiglu_tiles() {
     let _lock = XPF_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     assert_eq!(GLU_WST, WST_WIDE);
-    let staged = [(16, GEMM_DEFAULT), (8, GEMM_DEFAULT), (8, GEMM_GLU_SHORT)];
+    let staged = [
+        (16, GEMM_DEFAULT),
+        (8, GEMM_DEFAULT),
+        (8, GEMM_GLU_SHORT),
+        (8, GEMM_GLU_RUN4),
+    ];
     for (nt, tune) in staged {
         assert_eq!(grouped_glu_wst(nt, tune), GLU_WST, "nt {nt} {tune:?}");
     }
@@ -1841,7 +1898,8 @@ struct GluWstCase {
 }
 
 /// `case`'s routed SwiGLU on the GEMM (every expert: an mv max of 0) at the 128- and 64-token
-/// tiles of the default kernel and the 64-token tile of [`GEMM_GLU_SHORT`], without and with
+/// tiles of the default kernel and the 64-token tiles of [`GEMM_GLU_SHORT`] and
+/// [`GEMM_GLU_RUN4`] (at k = 256 a row is one of its stages), without and with
 /// the clamp ([`GLU_LIMITS`]): every epilogue of [`GLU_WST_CHECKED`] (and the defaults, with
 /// and without the streaming stores) stores the bits of the fragments' own stores. The outputs
 /// are filled with a pattern before each run, so a value an epilogue leaves out shows.
@@ -1890,7 +1948,12 @@ fn glu_wst_case(gpu: &mut crate::ggml::Backend, case: &GluWstCase) {
         outs.iter().map(|o| o.bytes()).collect()
     };
     set_expert_mv_max(0);
-    for (nt, tune) in [(16, GEMM_DEFAULT), (8, GEMM_DEFAULT), (8, GEMM_GLU_SHORT)] {
+    for (nt, tune) in [
+        (16, GEMM_DEFAULT),
+        (8, GEMM_DEFAULT),
+        (8, GEMM_GLU_SHORT),
+        (8, GEMM_GLU_RUN4),
+    ] {
         force_gemm_tune(Some(tune), Some(nt));
         force_gemm_wst(Some(0));
         let want = run(gpu);

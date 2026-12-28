@@ -198,6 +198,21 @@ fn a_fixed_depth_follows_what_its_drafts_bring() {
     assert!(ks[290..].iter().all(|&k| k == 2), "{ks:?}");
 }
 
+/// `--spec-fixed-from`: the whole depth from the first round on, where [`DepthModel::fixed_or_none`]
+/// times a plain step first and stops at drafts that lose.
+#[test]
+fn a_depth_asked_for_is_kept_at_any_cost() {
+    let seq = AdaptiveState::default();
+    let gains: Vec<Vec<f32>> = vec![(0..=4).map(|k| seq.gain(k)).collect()];
+    let mut m = DepthModel::new(true);
+    m.set_context(231_000);
+    for _ in 0..200 {
+        assert_eq!(m.fixed_whole(&gains, 2), 2);
+        m.record_passes(1, 1, 15.0);
+        m.record_step(1, 20.0);
+    }
+}
+
 /// A head never sure of its first draft: its steps stay plain ones and no chain is judged. Dear
 /// passes stop after a few rounds and are probed rarely, cheap ones go on, and the first drafts
 /// it makes bring a dear head back.

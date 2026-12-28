@@ -16,7 +16,7 @@ fn copies_are_named_for_weights_and_scales() {
     );
     for name in [
         "blk.3.attn_qkv.input_scale",
-        "blk.3.ssm_alpha.weight",
+        "blk.3.ssm_a.weight",
         "blk.3.ffn_up_exps.scale",
         "blk.3.attn_qkv.fp8.weight",
         "output.weight",
@@ -149,11 +149,7 @@ fn a_bare_load_reads_the_copies_everywhere() {
     assert!(bare.copy_of(w).is_some(), "after the builds");
     // (The MTP layer's projections are named for a copy the file lacks: `Model::w` then reads
     // the weight itself.)
-    for name in [
-        "blk.0.ssm_alpha.weight",
-        "output.weight",
-        "token_embd.weight",
-    ] {
+    for name in ["blk.0.ssm_a.weight", "output.weight", "token_embd.weight"] {
         assert_eq!(bare.copy_of(name), None, "{name}");
     }
 }

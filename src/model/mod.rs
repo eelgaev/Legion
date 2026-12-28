@@ -5,6 +5,7 @@ pub mod bf16_experts;
 pub mod cluster_select;
 pub mod core;
 pub mod deepseek41;
+pub mod dense_i8;
 pub mod dense_mv;
 pub mod fp8;
 pub mod fp8_act;

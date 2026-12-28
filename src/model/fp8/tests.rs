@@ -812,3 +812,136 @@ fn cuda_fp8_glu_wide_store_bench() {
         }
     }
 }
+
+/// `src/cuda/fp8_stream.cu` (Ada only) against the decoded weights in F32, for each count of
+/// tokens it takes: rows of 512 values, and the longest that fit a block's shared memory.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU (compute capability 8.9)"]
+fn the_streamed_matmul_is_the_decoded_one() {
+    let Some(dev) = crate::ggml::gpu_device() else {
+        eprintln!("skipped: no CUDA device");
+        return;
+    };
+    if crate::model::dense_mv::compute_capability() != Some(89) {
+        eprintln!("skipped: not an Ada GPU");
+        return;
+    }
+    let (mut gpu, mut cpu) = (dev.init().unwrap(), crate::ggml::Backend::cpu().unwrap());
+    // Past the longest rows the GEMMs take over, whose activations are BF16 too.
+    let m = 1040i64;
+    let long = [(2048, 16), (2304, 16), (4608, 8), (4864, 8), (4096, 16)];
+    let short = (STREAM_MIN_N..=STREAM_MAX_N).map(|n| (512i64, n));
+    for (k, n) in short.chain(long) {
+        let run = |be: &mut crate::ggml::Backend, stream: bool| {
+            let ctx = Context::new(8, 8);
+            let w = ctx.new_tensor(types::I8, &[k, m]).as_input();
+            let sc = ctx.new_tensor(types::F32, &[m]).as_input();
+            let x = ctx.new_tensor(types::F32, &[k, n]).as_input();
+            let y = if stream {
+                mul_mat_stream(&ctx, w, x, sc)
+            } else {
+                mul_mat(&ctx, w, x, Some(sc))
+            }
+            .as_output();
+            let mut g = ctx.new_graph(8);
+            g.expand(y);
+            ctx.alloc_graph(&g, crate::ggml::ComputeAllocator::new(be.buffer_type()))
+                .unwrap();
+            w.set_bytes(&e4m3_noise((k * m) as usize, 5));
+            let scales: Vec<f32> = (unit_noise(m as usize, 6).iter())
+                .map(|v| 0.002 + 0.001 * v.abs())
+                .collect();
+            sc.set_f32(&scales);
+            // Values BF16 holds: the kernel rounds its input to BF16.
+            let xs: Vec<f32> = (unit_noise((k * n) as usize, 7).iter())
+                .map(|v| f32::from_bits(v.to_bits() & 0xffff_0000))
+                .collect();
+            x.set_f32(&xs);
+            be.compute(&g).unwrap();
+            y.to_f32()
+        };
+        let (g, c) = (run(&mut gpu, true), run(&mut cpu, false));
+        // `f32::max` drops a NaN.
+        let finite = g.iter().chain(&c).all(|v| v.is_finite());
+        assert!(finite, "k {k}, {n} tokens: a value is not finite");
+        let max = c.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let err = (g.iter().zip(&c)).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(
+            max > 0.0 && err < 1e-4 * max,
+            "k {k}, {n} tokens: {err} of {max}"
+        );
+    }
+}
+
+/// Streaming asked for without a weight scale: the GEMMs take it, with no scale to read.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU (compute capability 8.9)"]
+fn streaming_without_a_scale_takes_the_gemm() {
+    let Some(dev) = crate::ggml::gpu_device() else {
+        eprintln!("skipped: no CUDA device");
+        return;
+    };
+    let mut gpu = dev.init().unwrap();
+    let (k, m) = (512i64, 16i64);
+    for n in [STREAM_MIN_N, STREAM_MAX_N] {
+        let mut run = |stream: bool| {
+            let ctx = Context::new(8, 8);
+            let w = ctx.new_tensor(types::I8, &[k, m]).as_input();
+            let x = ctx.new_tensor(types::F32, &[k, n]).as_input();
+            let small = SmallBatch {
+                stream,
+                ..SmallBatch::default()
+            };
+            let y = mul_mat_small(&ctx, w, x, None, small).as_output();
+            let mut g = ctx.new_graph(8);
+            g.expand(y);
+            ctx.alloc_graph(&g, crate::ggml::ComputeAllocator::new(gpu.buffer_type()))
+                .unwrap();
+            w.set_bytes(&e4m3_noise((k * m) as usize, 5));
+            x.set_f32(&unit_noise((k * n) as usize, 7));
+            gpu.compute(&g).unwrap();
+            y.to_f32()
+        };
+        let (a, b) = (run(true), run(false));
+        assert!(a.iter().all(|v| v.is_finite()) && a.iter().any(|v| *v != 0.0));
+        assert_eq!(a, b, "{n} tokens");
+    }
+}
+
+/// The streamed kernel takes rows whose activations fit a block's 99 KB beside the rest.
+#[test]
+fn streamed_rows_fit_the_shared_memory() {
+    for n in [5, 8] {
+        assert!(
+            stream_takes(4608, 1024, n) && !stream_takes(4864, 1024, n),
+            "{n}"
+        );
+    }
+    for n in [9, 16] {
+        assert!(
+            stream_takes(2048, 1024, n) && !stream_takes(2304, 1024, n),
+            "{n}"
+        );
+    }
+    assert!(!stream_takes(2048, 1024, 4) && !stream_takes(2048, 1024, 17));
+    assert_eq!(stream_smem(4096, 16), 161_792);
+}
+
+/// Older code runs on an Ada GPU too, but holds no body of the streamed kernel.
+#[test]
+fn the_streamed_kernel_needs_ada_code_on_an_ada_gpu() {
+    assert!(stream_runs(Some(89), Image::Arch(89)));
+    for image in [
+        Image::Arch(86),
+        Image::Arch(80),
+        Image::None,
+        Image::Unknown,
+    ] {
+        assert!(!stream_runs(Some(89), image), "{image:?}");
+    }
+    for cc in [None, Some(80), Some(90), Some(121)] {
+        assert!(!stream_runs(cc, Image::Arch(89)), "{cc:?}");
+    }
+}
