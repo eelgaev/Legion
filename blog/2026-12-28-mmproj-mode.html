@@ -1,0 +1,341 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gemma 4 31B: image support without slower long chats · Legion</title>
+  <link rel="canonical" href="https://eelgaev.github.io/Legion/blog/2026-12-28-mmproj-mode.html">
+  <meta name="description" content="Turning on image support cut the speed of a 38K-token Gemma 4 31B chat from 94 to 46 tok/s, without anyone sending an image. The new --mmproj-mode keeps the image model in RAM until it is needed.">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Gemma 4 31B: image support without slower long chats · Legion">
+  <meta property="og:description" content="Turning on image support cut the speed of a 38K-token Gemma 4 31B chat from 94 to 46 tok/s, without anyone sending an image. The new --mmproj-mode keeps the image model in RAM until it is needed.">
+  <meta property="og:image" content="https://eelgaev.github.io/Legion/assets/og-mark.png">
+  <meta property="og:image:width" content="512">
+  <meta property="og:image:height" content="512">
+  <meta property="og:image:alt" content="Legion logo">
+  <meta name="twitter:card" content="summary">
+  <link rel="icon" href="../assets/legion.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="../assets/style.css">
+  <link rel="alternate" type="application/atom+xml" title="Legion blog" href="feed.xml">
+</head>
+<body>
+  <svg width="0" height="0" hidden aria-hidden="true">
+    <symbol id="legion-mark" viewBox="0 0 24 24">
+      <path d="M1 7V1h6M17 1h6v6M23 17v6h-6M7 23H1v-6" fill="none" stroke="currentColor" stroke-width="2"/>
+      <g fill="currentColor">
+        <rect x="4.5" y="4.5" width="3" height="3"/><rect x="8.5" y="4.5" width="3" height="3"/>
+        <rect x="12.5" y="4.5" width="3" height="3"/><rect x="16.5" y="4.5" width="3" height="3"/>
+        <rect x="4.5" y="8.5" width="3" height="3"/><rect x="8.5" y="8.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="12.5" y="8.5" width="3" height="3"/><rect x="16.5" y="8.5" width="3" height="3"/>
+        <rect x="4.5" y="12.5" width="3" height="3"/><rect x="8.5" y="12.5" width="3" height="3"/>
+        <rect x="12.5" y="12.5" width="3" height="3"/><rect x="16.5" y="12.5" width="3" height="3" style="fill: var(--mark-lit, currentColor)"/>
+        <rect x="4.5" y="16.5" width="3" height="3"/><rect x="8.5" y="16.5" width="3" height="3"/>
+        <rect x="12.5" y="16.5" width="3" height="3"/><rect x="16.5" y="16.5" width="3" height="3"/>
+      </g>
+    </symbol>
+  </svg>
+  <header class="site-header">
+    <div class="inner">
+      <a class="brand" href="../"><svg class="mark" aria-hidden="true"><use href="#legion-mark"/></svg><span>Legion</span></a>
+      <nav class="site-nav" aria-label="Site">
+        <a href="../">Home</a>
+        <a href="../features.html">Features</a>
+        <a href="../models.html">Models</a>
+        <a href="../benchmarks/">Benchmarks</a>
+        <a href="../dashboard.html">Dashboard</a>
+        <a href="./" aria-current="page">Blog</a>
+        <a href="https://github.com/eelgaev/Legion">GitHub</a>
+        <a href="https://github.com/eelgaev/Legion" class="stars"><img src="https://img.shields.io/github/stars/eelgaev/Legion?style=social" alt="GitHub stars" height="20"></a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <article class="post">
+      <p class="post-meta"><time datetime="2026-12-28T21:56Z">2026-12-28 21:56 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/ac922.html">AC922</a> <a class="tag" href="tag/v100.html">V100</a> <a class="tag" href="tag/sm70.html">sm_70 Volta</a> <a class="tag" href="tag/gemma4.html">Gemma 4</a> <a class="tag" href="tag/kv.html">KV cache</a></span></p>
+      <h1>Gemma 4 31B QAT (UD-Q4_K_XL) on an AC922: image support that doesn't slow down long chats</h1>
+      <p class="lede">We turned on image support for Gemma 4 31B, and long chats dropped to half their speed. Nobody had sent an image yet.</p>
+
+      <p>The image model (the "mmproj" file) was sitting in GPU memory, waiting. So was extra buffer space for the largest image Gemma can take. Together they pushed the chat history out of GPU memory and into RAM, where every step had to read it over the link again.</p>
+
+      <p>Most chats never see an image. GPU memory should go to what every request uses, not to what might be used once a day. That's what <a href="https://github.com/eelgaev/Legion/pull/742">#742</a> changes: the image model now waits in RAM, and <code>--mmproj-mode</code> lets you pick how it gets used.</p>
+
+      <h2>What it cost</h2>
+
+      <figure class="chart kind-ranked">
+        <h3>Writing speed as a chat gets longer, no image sent</h3>
+        <p class="note">tok/s, Gemma 4 31B QAT UD-Q4_K_XL with its MTP drafter, 1 user, greedy, 300 tokens. The same Legion build with and without --mmproj, before this change.</p>
+        <div class="ranked">
+        <section class="rk-panel">
+        <h4>341 tokens <small>0 to 130</small></h4>
+        <ol class="rk">
+        <li style="--s:var(--c8)" title="--mmproj · 341 tokens · 114"><span class="lab">--mmproj</span><span class="trk"><b class="v" style="width:87.7%"></b></span><span class="val">114</span></li>
+        <li style="--s:var(--c1)" title="text only · 341 tokens · 119"><span class="lab">text only</span><span class="trk"><b class="v" style="width:91.5%"></b></span><span class="val">119</span></li>
+        </ol>
+        </section>
+        <section class="rk-panel">
+        <h4>8.4K tokens <small>0 to 130</small></h4>
+        <ol class="rk">
+        <li style="--s:var(--c8)" title="--mmproj · 8.4K tokens · 78"><span class="lab">--mmproj</span><span class="trk"><b class="v" style="width:60%"></b></span><span class="val">78</span></li>
+        <li style="--s:var(--c1)" title="text only · 8.4K tokens · 104"><span class="lab">text only</span><span class="trk"><b class="v" style="width:80%"></b></span><span class="val">104</span></li>
+        </ol>
+        </section>
+        <section class="rk-panel">
+        <h4>17K tokens <small>0 to 130</small></h4>
+        <ol class="rk">
+        <li style="--s:var(--c8)" title="--mmproj · 17K tokens · 64"><span class="lab">--mmproj</span><span class="trk"><b class="v" style="width:49.2%"></b></span><span class="val">64</span></li>
+        <li style="--s:var(--c1)" title="text only · 17K tokens · 101"><span class="lab">text only</span><span class="trk"><b class="v" style="width:77.7%"></b></span><span class="val">101</span></li>
+        </ol>
+        </section>
+        <section class="rk-panel">
+        <h4>38K tokens <small>0 to 130</small></h4>
+        <ol class="rk">
+        <li style="--s:var(--c8)" title="--mmproj · 38K tokens · 46"><span class="lab">--mmproj</span><span class="trk"><b class="v" style="width:35.4%"></b></span><span class="val">46</span></li>
+        <li style="--s:var(--c1)" title="text only · 38K tokens · 94"><span class="lab">text only</span><span class="trk"><b class="v" style="width:72.3%"></b></span><span class="val">94</span></li>
+        </ol>
+        </section>
+        </div>
+        <p class="note">Hardware: IBM AC922, 2x Tesla V100 SXM2 16 GB</p>
+        <details class="cli" id="cli">
+        <summary>Serve command</summary>
+        <p class="note">CLI (Legion):</p>
+        <pre><code><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> gemma-4-31B-it-qat-UD-Q4_K_XL.gguf <span class="k-key">--mmproj</span> mmproj-F16.gguf <span class="k-dim">\</span>
+  <span class="k-key">--device</span> cuda <span class="k-key">--tp</span> <span class="k-num">2</span> <span class="k-key">--max-seqs</span> <span class="k-num">4</span> <span class="k-key">--ctx-size</span> <span class="k-num">262144</span> <span class="k-dim">\</span>
+  <span class="k-key">--spec</span> mtp <span class="k-key">--spec-draft</span> mtp-gemma-4-31B-it.gguf <span class="k-key">--spec-k</span> <span class="k-num">3</span> <span class="k-dim">\</span>
+  <span class="k-key">--spec-gate-cost-model</span> off <span class="k-key">--spec-max-rows</span> <span class="k-num">63</span> <span class="k-key">--meta-co-init</span></code></pre>
+        </details>
+      </figure>
+
+      <p>A short chat barely notices. At 38K tokens, a 300-token answer took about 3 seconds longer.</p>
+
+      <p>Two things took the space:</p>
+
+      <ul>
+        <li><strong>The image model:</strong> about 1.1 GB on one GPU. That's room for about 27,000 tokens of chat history on that GPU.</li>
+        <li><strong>Gemma's bigger buffers:</strong> Gemma reads an image in one go, up to 1,120 tokens at once. Its sliding-window buffers had to be big enough for that, which cost another 1 GB on each GPU with four chats.</li>
+      </ul>
+
+      <p>Without images, about 45,000 tokens of history fit in GPU memory. With images on, none did. Part of that was our own bug: once memory got tight, Legion moved all of the history to RAM instead of keeping what still fit.</p>
+
+      <h2>The four modes</h2>
+
+      <table>
+        <thead><tr><th><code>--mmproj-mode</code></th><th>The image model lives in</th><th>Who reads the image</th><th>Use it when</th></tr></thead>
+        <tbody>
+          <tr><td><code>swap</code> (default)</td><td>RAM, copied to the GPU for an image, then removed</td><td>GPU</td><td>You send an image now and then</td></tr>
+          <tr><td><code>ram</code></td><td>RAM, always</td><td>GPU, reading each part over the link once per image</td><td>The link is fast, like NVLink on an AC922</td></tr>
+          <tr><td><code>cpu</code></td><td>RAM, always</td><td>CPU</td><td>The GPU has no room at all, and slow images are fine</td></tr>
+          <tr><td><code>vram</code></td><td>GPU memory, always</td><td>GPU</td><td>Most requests have an image</td></tr>
+        </tbody>
+      </table>
+
+      <p><code>swap</code>, <code>ram</code> and <code>vram</code> give exactly the same results. <code>cpu</code> rounds a little differently, so an answer about an image can differ slightly. Text answers are the same in all four.</p>
+
+      <p>The buffers are fixed in every mode. They're back to the size text needs, and Legion only finds extra room while it reads an image. If the GPU is full, the chat history lends some space and gets it back afterwards.</p>
+
+      <p>On a DGX Spark the CPU and GPU share one memory, so <code>swap</code>, <code>ram</code> and <code>vram</code> all do the same thing there.</p>
+
+      <h2>What each mode costs</h2>
+
+      <figure class="chart kind-ranked">
+        <h3>Writing speed with image support on, no image sent</h3>
+        <p class="note">tok/s, Gemma 4 31B QAT UD-Q4_K_XL with its MTP drafter, 1 user, greedy, 300 tokens. A new server for each mode.</p>
+        <div class="ranked">
+        <section class="rk-panel">
+        <h4>341 tokens <small>0 to 130</small></h4>
+        <ol class="rk">
+        <li style="--s:var(--c3)" title="text only · 341 tokens · 119"><span class="lab">text only</span><span class="trk"><b class="v" style="width:91.5%"></b></span><span class="val">119</span></li>
+        <li style="--s:var(--c1)" title="ram · 341 tokens · 119"><span class="lab">ram</span><span class="trk"><b class="v" style="width:91.5%"></b></span><span class="val">119</span></li>
+        <li style="--s:var(--c2)" title="swap · 341 tokens · 119"><span class="lab">swap</span><span class="trk"><b class="v" style="width:91.5%"></b></span><span class="val">119</span></li>
+        <li style="--s:var(--c4)" title="cpu · 341 tokens · 119"><span class="lab">cpu</span><span class="trk"><b class="v" style="width:91.5%"></b></span><span class="val">119</span></li>
+        <li style="--s:var(--c8)" title="vram · 341 tokens · 117"><span class="lab">vram</span><span class="trk"><b class="v" style="width:90%"></b></span><span class="val">117</span></li>
+        </ol>
+        </section>
+        <section class="rk-panel">
+        <h4>8.4K tokens <small>0 to 130</small></h4>
+        <ol class="rk">
+        <li style="--s:var(--c3)" title="text only · 8.4K tokens · 104"><span class="lab">text only</span><span class="trk"><b class="v" style="width:80%"></b></span><span class="val">104</span></li>
+        <li style="--s:var(--c1)" title="ram · 8.4K tokens · 105"><span class="lab">ram</span><span class="trk"><b class="v" style="width:80.8%"></b></span><span class="val">105</span></li>
+        <li style="--s:var(--c2)" title="swap · 8.4K tokens · 105"><span class="lab">swap</span><span class="trk"><b class="v" style="width:80.8%"></b></span><span class="val">105</span></li>
+        <li style="--s:var(--c4)" title="cpu · 8.4K tokens · 105"><span class="lab">cpu</span><span class="trk"><b class="v" style="width:80.8%"></b></span><span class="val">105</span></li>
+        <li style="--s:var(--c8)" title="vram · 8.4K tokens · 79"><span class="lab">vram</span><span class="trk"><b class="v" style="width:60.8%"></b></span><span class="val">79</span></li>
+        </ol>
+        </section>
+        <section class="rk-panel">
+        <h4>17K tokens <small>0 to 130</small></h4>
+        <ol class="rk">
+        <li style="--s:var(--c3)" title="text only · 17K tokens · 101"><span class="lab">text only</span><span class="trk"><b class="v" style="width:77.7%"></b></span><span class="val">101</span></li>
+        <li style="--s:var(--c1)" title="ram · 17K tokens · 101"><span class="lab">ram</span><span class="trk"><b class="v" style="width:77.7%"></b></span><span class="val">101</span></li>
+        <li style="--s:var(--c2)" title="swap · 17K tokens · 101"><span class="lab">swap</span><span class="trk"><b class="v" style="width:77.7%"></b></span><span class="val">101</span></li>
+        <li style="--s:var(--c4)" title="cpu · 17K tokens · 101"><span class="lab">cpu</span><span class="trk"><b class="v" style="width:77.7%"></b></span><span class="val">101</span></li>
+        <li style="--s:var(--c8)" title="vram · 17K tokens · 64"><span class="lab">vram</span><span class="trk"><b class="v" style="width:49.2%"></b></span><span class="val">64</span></li>
+        </ol>
+        </section>
+        <section class="rk-panel">
+        <h4>38K tokens <small>0 to 130</small></h4>
+        <ol class="rk">
+        <li style="--s:var(--c3)" title="text only · 38K tokens · 94"><span class="lab">text only</span><span class="trk"><b class="v" style="width:72.3%"></b></span><span class="val">94</span></li>
+        <li style="--s:var(--c1)" title="ram · 38K tokens · 95"><span class="lab">ram</span><span class="trk"><b class="v" style="width:73.1%"></b></span><span class="val">95</span></li>
+        <li style="--s:var(--c2)" title="swap · 38K tokens · 95"><span class="lab">swap</span><span class="trk"><b class="v" style="width:73.1%"></b></span><span class="val">95</span></li>
+        <li style="--s:var(--c4)" title="cpu · 38K tokens · 94"><span class="lab">cpu</span><span class="trk"><b class="v" style="width:72.3%"></b></span><span class="val">94</span></li>
+        <li style="--s:var(--c8)" title="vram · 38K tokens · 42"><span class="lab">vram</span><span class="trk"><b class="v" style="width:32.3%"></b></span><span class="val">42</span></li>
+        </ol>
+        </section>
+        </div>
+        <p class="note">Hardware: IBM AC922, 2x Tesla V100 SXM2 16 GB</p>
+        <details class="cli" id="cli">
+        <summary>Serve command</summary>
+        <p class="note">CLI (Legion):</p>
+        <pre><code><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> gemma-4-31B-it-qat-UD-Q4_K_XL.gguf <span class="k-key">--mmproj</span> mmproj-F16.gguf <span class="k-key">--mmproj-mode</span> ram <span class="k-dim">\</span>
+  <span class="k-key">--device</span> cuda <span class="k-key">--tp</span> <span class="k-num">2</span> <span class="k-key">--max-seqs</span> <span class="k-num">4</span> <span class="k-key">--ctx-size</span> <span class="k-num">262144</span> <span class="k-dim">\</span>
+  <span class="k-key">--spec</span> mtp <span class="k-key">--spec-draft</span> mtp-gemma-4-31B-it.gguf <span class="k-key">--spec-k</span> <span class="k-num">3</span> <span class="k-dim">\</span>
+  <span class="k-key">--spec-gate-cost-model</span> off <span class="k-key">--spec-max-rows</span> <span class="k-num">63</span> <span class="k-key">--meta-co-init</span></code></pre>
+        </details>
+      </figure>
+
+      <p>With the image model in RAM, turning on image support costs nothing.</p>
+
+      <p>Sending an image, from request to answer:</p>
+
+      <table>
+        <thead><tr><th></th><th style="text-align:right"><code>ram</code></th><th style="text-align:right"><code>swap</code></th><th style="text-align:right"><code>vram</code></th><th style="text-align:right"><code>cpu</code></th></tr></thead>
+        <tbody>
+          <tr><td>Small image, first after the start</td><td style="text-align:right">0.6 s</td><td style="text-align:right">0.6 s</td><td style="text-align:right">0.5 s</td><td style="text-align:right">33 s</td></tr>
+          <tr><td>Small image, a new one</td><td style="text-align:right">0.4 s</td><td style="text-align:right">0.4 s</td><td style="text-align:right">0.4 s</td><td style="text-align:right">33 s</td></tr>
+          <tr><td>Largest image, first after the start</td><td style="text-align:right">3.9 s</td><td style="text-align:right">3.9 s</td><td style="text-align:right">4.0 s</td><td style="text-align:right">didn't finish</td></tr>
+          <tr><td>Largest image, a new one</td><td style="text-align:right">3.9 s</td><td style="text-align:right">4.0 s</td><td style="text-align:right">4.0 s</td><td style="text-align:right">–</td></tr>
+        </tbody>
+      </table>
+
+      <p>A small image is 80 tokens here, the largest 1,120.</p>
+
+      <p>And how much chat history stays in GPU memory:</p>
+
+      <table>
+        <thead><tr><th>Mode</th><th style="text-align:right">Chat history in GPU memory</th></tr></thead>
+        <tbody>
+          <tr><td>text only</td><td style="text-align:right">45,056 tokens</td></tr>
+          <tr><td><code>ram</code></td><td style="text-align:right">45,056 tokens</td></tr>
+          <tr><td><code>swap</code></td><td style="text-align:right">45,056 tokens</td></tr>
+          <tr><td><code>cpu</code></td><td style="text-align:right">45,056 tokens</td></tr>
+          <tr><td><code>vram</code></td><td style="text-align:right">0</td></tr>
+        </tbody>
+      </table>
+
+      <p>On this machine <code>ram</code> and <code>swap</code> are equally fast, thanks to NVLink. Keeping the image model in GPU memory saves about 0.1 seconds on the first image, and nothing we could measure after that. <code>cpu</code> works, but it's very slow here.</p>
+
+      <h2>Is RAM the right place?</h2>
+
+      <p>If images are rare, yes. The history that got pushed out cost about 3 seconds on one long answer. So we were paying seconds on every long answer to save a tenth of a second on an image that mostly never came.</p>
+
+      <p>It's the wrong trade in a few cases:</p>
+
+      <ul>
+        <li><strong>Most of your requests have images.</strong> Use <code>vram</code>.</li>
+        <li><strong>Your whole chat history fits in GPU memory anyway.</strong> Then there's little to win.</li>
+        <li><strong>Your link is slow.</strong> On an older PCIe card, each image costs more. We haven't measured that yet.</li>
+      </ul>
+
+      <h2>How llama.cpp and vLLM do it</h2>
+
+      <table>
+        <thead><tr><th></th><th>Legion</th><th>llama.cpp</th><th>vLLM</th></tr></thead>
+        <tbody>
+          <tr><td>In GPU memory all the time</td><td><code>vram</code></td><td>default</td><td>default</td></tr>
+          <tr><td>In RAM, copied when needed</td><td><code>swap</code>, default</td><td>–</td><td>–</td></tr>
+          <tr><td>In RAM, read by the GPU</td><td><code>ram</code></td><td>–</td><td><code>--cpu-offload-gb</code> with <code>--cpu-offload-params</code></td></tr>
+          <tr><td>Read by the CPU</td><td><code>cpu</code></td><td><code>--no-mmproj-offload</code></td><td>–</td></tr>
+        </tbody>
+      </table>
+
+      <p>This is from reading the code: llama.cpp b12062 and vLLM 0.35.</p>
+
+      <p><strong>llama.cpp</strong> works out at startup how much memory the image model could need, and keeps that free, unless you turn its automatic fitting off, as we do here. It also limits an image to what fits in one processing step (<code>-ub</code>, 512 tokens by default). That avoids Gemma's bigger buffers, but large images lose detail. With <code>-ub 2048</code>, which we use on this machine, it reads the full image.</p>
+
+      <p><strong>vLLM</strong> can already read model weights from RAM, and you can point that at the image model, so <code>ram</code> isn't a new idea. We wanted it as one simple setting. vLLM also tries out test images at startup to see how much memory they need, and sets that aside.</p>
+
+      <figure class="chart kind-ranked">
+        <h3>Writing speed with image support on, no image sent</h3>
+        <p class="note">tok/s, Gemma 4 31B QAT UD-Q4_K_XL with its MTP drafter, 1 user, greedy, 300 tokens. llama.cpp b12062.</p>
+        <div class="ranked">
+        <section class="rk-panel">
+        <h4>341 tokens <small>0 to 130</small></h4>
+        <ol class="rk">
+        <li style="--s:var(--c1)" title="Legion, ram · 341 tokens · 119"><span class="lab">Legion, ram</span><span class="trk"><b class="v" style="width:91.5%"></b></span><span class="val">119</span></li>
+        <li style="--s:var(--c8)" title="llama.cpp · 341 tokens · 105"><span class="lab">llama.cpp</span><span class="trk"><b class="v" style="width:80.8%"></b></span><span class="val">105</span></li>
+        </ol>
+        </section>
+        <section class="rk-panel">
+        <h4>8.4K tokens <small>0 to 130</small></h4>
+        <ol class="rk">
+        <li style="--s:var(--c1)" title="Legion, ram · 8.4K tokens · 105"><span class="lab">Legion, ram</span><span class="trk"><b class="v" style="width:80.8%"></b></span><span class="val">105</span></li>
+        <li style="--s:var(--c8)" title="llama.cpp · 8.4K tokens · 76"><span class="lab">llama.cpp</span><span class="trk"><b class="v" style="width:58.5%"></b></span><span class="val">76</span></li>
+        </ol>
+        </section>
+        <section class="rk-panel">
+        <h4>17K tokens <small>0 to 130</small></h4>
+        <ol class="rk">
+        <li style="--s:var(--c1)" title="Legion, ram · 17K tokens · 101"><span class="lab">Legion, ram</span><span class="trk"><b class="v" style="width:77.7%"></b></span><span class="val">101</span></li>
+        <li style="--s:var(--c8)" title="llama.cpp · 17K tokens · 79"><span class="lab">llama.cpp</span><span class="trk"><b class="v" style="width:60.8%"></b></span><span class="val">79</span></li>
+        </ol>
+        </section>
+        <section class="rk-panel">
+        <h4>38K tokens <small>0 to 130</small></h4>
+        <ol class="rk">
+        <li style="--s:var(--c1)" title="Legion, ram · 38K tokens · 95"><span class="lab">Legion, ram</span><span class="trk"><b class="v" style="width:73.1%"></b></span><span class="val">95</span></li>
+        <li style="--s:var(--c8)" title="llama.cpp · 38K tokens · 56"><span class="lab">llama.cpp</span><span class="trk"><b class="v" style="width:43.1%"></b></span><span class="val">56</span></li>
+        </ol>
+        </section>
+        </div>
+        <p class="note">Hardware: IBM AC922, 2x Tesla V100 SXM2 16 GB</p>
+        <details class="cli" id="cli">
+        <summary>Serve command</summary>
+        <p class="note">CLI (Legion):</p>
+        <pre><code><span class="k-cmd">legion</span> serve <span class="k-key">--model</span> gemma-4-31B-it-qat-UD-Q4_K_XL.gguf <span class="k-key">--mmproj</span> mmproj-F16.gguf <span class="k-key">--mmproj-mode</span> ram <span class="k-dim">\</span>
+  <span class="k-key">--device</span> cuda <span class="k-key">--tp</span> <span class="k-num">2</span> <span class="k-key">--max-seqs</span> <span class="k-num">4</span> <span class="k-key">--ctx-size</span> <span class="k-num">262144</span> <span class="k-dim">\</span>
+  <span class="k-key">--spec</span> mtp <span class="k-key">--spec-draft</span> mtp-gemma-4-31B-it.gguf <span class="k-key">--spec-k</span> <span class="k-num">3</span> <span class="k-dim">\</span>
+  <span class="k-key">--spec-gate-cost-model</span> off <span class="k-key">--spec-max-rows</span> <span class="k-num">63</span> <span class="k-key">--meta-co-init</span></code></pre>
+        <p class="note">CLI (llama.cpp):</p>
+        <pre><code><span class="k-cmd">llama-server</span> <span class="k-key">-m</span> gemma-4-31B-it-qat-UD-Q4_K_XL.gguf <span class="k-key">--mmproj</span> mmproj-F16.gguf <span class="k-dim">\</span>
+  <span class="k-key">-md</span> mtp-gemma-4-31B-it.gguf <span class="k-key">--spec-type</span> draft-mtp <span class="k-key">--spec-draft-n-max</span> <span class="k-num">3</span> <span class="k-dim">\</span>
+  <span class="k-key">-ngl</span> <span class="k-num">99</span> <span class="k-key">-sm</span> tensor <span class="k-key">-np</span> <span class="k-num">4</span> <span class="k-key">-kvu</span> <span class="k-key">-c</span> <span class="k-num">262144</span> <span class="k-key">-fa</span> on <span class="k-key">-ctk</span> f16 <span class="k-key">-ctv</span> q8_0 <span class="k-key">-ub</span> <span class="k-num">2048</span> <span class="k-key">-b</span> <span class="k-num">2048</span></code></pre>
+        </details>
+      </figure>
+
+      <p>Images are closer. llama.cpp is a bit faster at large ones once it's warm:</p>
+
+      <table>
+        <thead><tr><th>Request to answer, thinking off</th><th style="text-align:right">Legion, <code>ram</code></th><th style="text-align:right">llama.cpp</th></tr></thead>
+        <tbody>
+          <tr><td>Small image, first after the start</td><td style="text-align:right">0.6 s</td><td style="text-align:right">2.8 s</td></tr>
+          <tr><td>Small image, a new one</td><td style="text-align:right">0.4 s</td><td style="text-align:right">0.6 s</td></tr>
+          <tr><td>Largest image, first after the start</td><td style="text-align:right">3.9 s</td><td style="text-align:right">3.9 s</td></tr>
+          <tr><td>Largest image, a new one</td><td style="text-align:right">3.9 s</td><td style="text-align:right">3.6 s</td></tr>
+          <tr><td>Three of the largest at once</td><td style="text-align:right">11.6 s</td><td style="text-align:right">10.4 s</td></tr>
+        </tbody>
+      </table>
+
+      <p>llama.cpp doesn't lose speed when image support is on: its text-only numbers are the same.</p>
+
+      <p>The two setups aren't identical: llama.cpp's four chats share one context of 262,144 tokens, while Legion gives each chat its own. llama.cpp's <code>--no-mmproj-offload</code> crashed on these V100s, so there's no number for it.</p>
+
+      <p>There are no vLLM numbers here, because we haven't run vLLM on this machine.</p>
+
+      <h2>Try it</h2>
+
+      <pre><code class="language-sh"><span class="k-cmd">legion</span> serve <span class="k-dim">\</span>
+  <span class="k-key">--model</span> gemma-4-31B-it-qat-UD-Q4_K_XL.gguf <span class="k-dim">\</span>
+  <span class="k-key">--mmproj</span> mmproj-F16.gguf <span class="k-dim">\</span>
+  <span class="k-key">--mmproj-mode</span> ram <span class="k-dim">\</span>
+  <span class="k-key">--device</span> cuda <span class="k-key">--tp</span> <span class="k-num">2</span></code></pre>
+
+      <p>Leave <code>--mmproj-mode</code> out and you get <code>swap</code>. It works for every model with image support, not just Gemma, although the bigger buffers were only a problem with the larger Gemma 4 models.</p>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    Legion · Apache-2.0 · <a href="https://github.com/eelgaev/Legion">github.com/eelgaev/Legion</a>
+  </footer>
+  <script src="../assets/local-time.js" defer></script>
+</body>
+</html>
