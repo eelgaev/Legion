@@ -8,11 +8,11 @@
   <updated>2026-12-28T21:56:00Z</updated>
   <author><name>Legion</name></author>
   <entry>
-    <title>Gemma 4 31B QAT (UD-Q4_K_XL) on an AC922: image support that doesn't slow down long chats</title>
+    <title>Image support that doesn't slow down long chats: the image model now waits in RAM, for every model</title>
     <link href="https://eelgaev.github.io/Legion/blog/2026-12-28-mmproj-mode.html"/>
     <id>https://eelgaev.github.io/Legion/blog/2026-12-28-mmproj-mode.html</id>
     <updated>2026-12-28T21:56:00Z</updated>
-    <summary>Turning on image support cut the speed of a 38K-token Gemma 4 31B chat from 94 to 46 tok/s, without anyone sending an image. The new --mmproj-mode keeps the image model in RAM until it is needed.</summary>
+    <summary>The new --mmproj-mode keeps the image model in RAM until it is needed, for every model with image support. In our test with Gemma 4 31B, image support had cut a 38K-token chat from 94 to 46 tok/s without anyone sending an image.</summary>
     <category term="ac922" label="AC922"/>
     <category term="v100" label="V100"/>
     <category term="sm70" label="sm_70 Volta"/>

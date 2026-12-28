@@ -3,12 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Gemma 4 31B: image support without slower long chats · Legion</title>
+  <title>Image support without slower long chats · Legion</title>
   <link rel="canonical" href="https://eelgaev.github.io/Legion/blog/2026-12-28-mmproj-mode.html">
-  <meta name="description" content="Turning on image support cut the speed of a 38K-token Gemma 4 31B chat from 94 to 46 tok/s, without anyone sending an image. The new --mmproj-mode keeps the image model in RAM until it is needed.">
+  <meta name="description" content="The new --mmproj-mode keeps the image model in RAM until it is needed, for every model with image support. In our test with Gemma 4 31B, image support had cut a 38K-token chat from 94 to 46 tok/s without anyone sending an image.">
   <meta property="og:type" content="website">
-  <meta property="og:title" content="Gemma 4 31B: image support without slower long chats · Legion">
-  <meta property="og:description" content="Turning on image support cut the speed of a 38K-token Gemma 4 31B chat from 94 to 46 tok/s, without anyone sending an image. The new --mmproj-mode keeps the image model in RAM until it is needed.">
+  <meta property="og:title" content="Image support without slower long chats · Legion">
+  <meta property="og:description" content="The new --mmproj-mode keeps the image model in RAM until it is needed, for every model with image support. In our test with Gemma 4 31B, image support had cut a 38K-token chat from 94 to 46 tok/s without anyone sending an image.">
   <meta property="og:image" content="https://eelgaev.github.io/Legion/assets/og-mark.png">
   <meta property="og:image:width" content="512">
   <meta property="og:image:height" content="512">
@@ -53,12 +53,14 @@
   <main>
     <article class="post">
       <p class="post-meta"><time datetime="2026-12-28T21:56Z">2026-12-28 21:56 UTC</time> · <a href="./">all posts</a><span class="post-tags"> · <a class="tag" href="tag/ac922.html">AC922</a> <a class="tag" href="tag/v100.html">V100</a> <a class="tag" href="tag/sm70.html">sm_70 Volta</a> <a class="tag" href="tag/gemma4.html">Gemma 4</a> <a class="tag" href="tag/kv.html">KV cache</a></span></p>
-      <h1>Gemma 4 31B QAT (UD-Q4_K_XL) on an AC922: image support that doesn't slow down long chats</h1>
+      <h1>Image support that doesn't slow down long chats: the image model now waits in RAM, for every model</h1>
       <p class="lede">We turned on image support for Gemma 4 31B, and long chats dropped to half their speed. Nobody had sent an image yet.</p>
 
       <p>The image model (the "mmproj" file) was sitting in GPU memory, waiting. So was extra buffer space for the largest image Gemma can take. Together they pushed the chat history out of GPU memory and into RAM, where every step had to read it over the link again.</p>
 
       <p>Most chats never see an image. GPU memory should go to what every request uses, not to what might be used once a day. That's what <a href="https://github.com/eelgaev/Legion/pull/742">#742</a> changes: the image model now waits in RAM, and <code>--mmproj-mode</code> lets you pick how it gets used.</p>
+
+      <p>This works for every model with image support in Legion. The numbers here are from Gemma 4 31B, where we noticed the problem and where it was worst.</p>
 
       <h2>What it cost</h2>
 
@@ -329,7 +331,7 @@
   <span class="k-key">--mmproj-mode</span> ram <span class="k-dim">\</span>
   <span class="k-key">--device</span> cuda <span class="k-key">--tp</span> <span class="k-num">2</span></code></pre>
 
-      <p>Leave <code>--mmproj-mode</code> out and you get <code>swap</code>. It works for every model with image support, not just Gemma, although the bigger buffers were only a problem with the larger Gemma 4 models.</p>
+      <p>Leave <code>--mmproj-mode</code> out and you get <code>swap</code>. The bigger buffers were only a problem with the larger Gemma 4 models. Other models get back the space their image model took.</p>
     </article>
   </main>
 
