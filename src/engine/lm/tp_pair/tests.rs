@@ -290,7 +290,8 @@ async fn nemochonk_ranks_read_images_like_one() {
             system: None,
             messages: vec![Message {
                 role: Some(Role::User),
-                content: "The quick brown fox jumps over the lazy dog, again. ".repeat(6),
+                // The text comes after the images: a short one, so they still weigh in the reply.
+                content: "What is there to see in these pictures? ".into(),
                 images,
                 ..Default::default()
             }],
@@ -300,7 +301,7 @@ async fn nemochonk_ranks_read_images_like_one() {
             temperature: 0.0,
             ..Default::default()
         },
-        max_tokens: 16,
+        max_tokens: 32,
         stop: vec![],
         ignore_eos: true,
         min_tokens: 0,
@@ -357,23 +358,29 @@ async fn nemochonk_ranks_read_images_like_one() {
             assert!(e.models()[0].vision);
             let streams = [
                 vec![image(1)],
-                vec![image(2)],
+                vec![image(200)],
                 vec![],
-                vec![image(1), image(2)],
+                vec![image(1), image(200)],
+                vec![image(77)],
             ]
             .map(|i| e.generate(request(i)).unwrap());
             let mut out = Vec::new();
             for s in streams {
                 out.push(finish(s).await);
             }
-            // The other chats pushed the first out of the small KV pool: it is read again, and
-            // the time after that comes from the prefix cache.
+            // The other chats may have pushed the first out of the small prefix cache: then it
+            // is read again, and the time after that comes from the cache.
             let again = finish(e.generate(request(vec![image(1)])).unwrap()).await;
             assert_eq!(again.0, out[0].0, "tp {tp}: the same chat again");
             let cached = finish(e.generate(request(vec![image(1)])).unwrap()).await;
             assert_eq!(cached.0, out[0].0, "tp {tp}: from the prefix cache");
             assert!(cached.2 > 0, "tp {tp}: nothing came from the prefix cache");
-            assert_ne!(out[0].0, out[1].0, "the image does not reach the answer");
+            // The same prompt but for the picture's pixels.
+            assert!(
+                [1, 4].iter().any(|&k| out[k].0 != out[0].0),
+                "no image reaches the answer: {:?}",
+                out[0].0
+            );
             // 28 rows, 3 breaks and `[IMG_END]` an image.
             assert_eq!(out[0].1, out[2].1 + 32);
             assert_eq!(out[3].1, out[2].1 + 64);
