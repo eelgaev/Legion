@@ -103,7 +103,7 @@ vLLM for NVFP4, Strata on gaming PCs; at 1 user by median). Legion's greedy outp
 says otherwise. Every command, Legion's and the other engines', is
 in [Run commands](#run-commands).
 
-Engines: Legion `main`; llama.cpp b12062 (`29c720e`, 2026-11-02, stock build); vLLM 0.33.0 (0.35.0 where a row says so; DGX Spark and L40S only; vLLM does not
+Engines: Legion `main`; llama.cpp b12062 (`29c720e`, 2026-11-02, stock build); vLLM 0.33.0 (a newer one where a row says so; DGX Spark and L40S only; vLLM does not
 support the V100); [Project Maya](https://github.com/mw00/project-maya) v1.1.51, the engine the Maya-S GGUFs are made
 for (AC922, Maya-S only, its recommended setup: one sequence, its own MTP drafting); [Strata](https://github.com/Niko1221/Strata)
 v0.2.13.1 (`628f749`, gaming PCs only, its recommended setup). All with 16 sequences (`--max-seqs 16`, `-np 16 -kvu`, `--max-num-seqs 16`) and prefix caching
@@ -265,6 +265,15 @@ Long context on the same DGX Spark, one request each, no drafting ²⁶:
 |---|---|--:|--:|--:|--:|--:|--:|--:|--:|
 | Legion | NVFP4 | 34.5 | 33.2 | 31.1 | 28.0 | 3,997 | 3,653 | 2,913 | 2,123 |
 | vLLM 0.35.0rc1 ²⁴ | NVFP4 | 39.3 | 38.5 | 37.4 | 35.4 | 5,527 | 5,178 | 4,435 | 3,020 |
+
+#### NVIDIA L40S
+
+| Engine | Weights | Drafting | Decode, 1 user | 4 users | 16 users | Prefill 8K | 32K | 123K |
+|---|---|---|--:|--:|--:|--:|--:|--:|
+| Legion | NVFP4, 8-bit copies of the BF16 weights | none ³⁷ | **155** | **377.3** | **863.4** | **18,847** | **17,863** | **17,011** |
+| vLLM 0.36.0 | NVFP4 | none ³⁸ | 104 | 321.9 | 777.4 | 16,085 | 15,560 | 15,117 |
+| Legion | NVFP4, 8-bit copies of the BF16 weights | DFlash 2 ³⁷ | **284** | **551.1** | **1,280.7** | **18,592** | **17,584** | — |
+| vLLM 0.36.0 | NVFP4 | MTP n=3 ³⁸ | 185 | 484.2 | 1,098.4 | 15,684 | 14,966 | — |
 
 #### RTX 4090 gaming PC
 
@@ -443,7 +452,12 @@ cells (7.9K and 31.8K tokens). MTP at 4 and 16 users ran in another session than
 
 ³⁶ Tensor parallel 2 with CUDA graphs, three starts, DFlash 2 at 6 drafts a step. Without drafting, 1 user is from another session.
 
-Measured 2026-10-20 to 2026-12-24. Each new speed record is added here.
+³⁷ One of the machine's two cards. Opt-in and output-moving flags (KL to the default command 0.012-0.017, vLLM's own 0.015-0.023);
+see the [run page](docs/run/l40s/qwen4-35b-a3b-nvfp4-1x.md). With drafts, 1 user is the median of 8 prompts, not a range.
+
+³⁸ On the same card, in turns with Legion, two starts each. It refuses DFlash 2 for this model, so it drafts with MTP.
+
+Measured 2026-10-20 to 2026-12-27. Each new speed record is added here.
 
 ## Roadmap
 
