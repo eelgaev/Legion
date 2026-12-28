@@ -50,6 +50,10 @@ struct legion_shexp_down16 {
 
 int legion_shexp_down16_launch(const legion_shexp_down16 * p, void * stream);
 
+// dst[i] = silu(gate[i]) * up[i] for `count` values (steps of 10-32 tokens, whose gate and up come
+// from fp8_mm.cu's GEMMs): ggml's swiglu, its bits. Returns a cudaError_t.
+int legion_shexp_swiglu_launch(const float * gate, const float * up, float * dst, int64_t count, void * stream);
+
 }  // extern "C"
 
 namespace {
@@ -173,6 +177,16 @@ __global__ void __launch_bounds__(WARPS * 32) shexp_act(const legion_shexp_act p
     }
 }
 
+constexpr int GLU_BLOCK = 256;
+
+__global__ void shexp_swiglu(const float * gate, const float * up, float * dst, int64_t count) {
+    const int64_t i = (int64_t) blockIdx.x * GLU_BLOCK + threadIdx.x;
+    if (i < count) {
+        const float g = gate[i];
+        dst[i] = g / (1.0f + expf(-g)) * up[i];
+    }
+}
+
 // CTAs of WARPS warps of two rows of the BF16 down matrix.
 template <int N>
 __global__ void __launch_bounds__(WARPS * 32) shexp_down16(const legion_shexp_down16 p) {
@@ -242,5 +256,13 @@ extern "C" int legion_shexp_down16_launch(const legion_shexp_down16 * p, void * 
     if (p->ff < 32 || p->ff % 32 != 0 || p->m < 1 || !launch<down16_launch>(*p, (cudaStream_t) stream)) {
         return (int) cudaErrorInvalidValue;
     }
+    return (int) cudaGetLastError();
+}
+
+extern "C" int legion_shexp_swiglu_launch(const float * gate, const float * up, float * dst, int64_t count, void * stream) {
+    if (count < 1) {
+        return (int) cudaErrorInvalidValue;
+    }
+    shexp_swiglu<<<(unsigned) ((count + GLU_BLOCK - 1) / GLU_BLOCK), GLU_BLOCK, 0, (cudaStream_t) stream>>>(gate, up, dst, count);
     return (int) cudaGetLastError();
 }

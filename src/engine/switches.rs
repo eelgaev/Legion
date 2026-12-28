@@ -57,6 +57,9 @@ pub struct Switches {
     pub hc_fp8_mma: Option<i64>,
     /// The most tokens of a step those take ([`crate::model::qwen4::hc_fp8::set_mma_max`]; 16 by default).
     pub hc_fp8_mma_max: Option<i64>,
+    /// The fewest tokens of a step whose streams stay BF16 between those
+    /// ([`crate::model::qwen4::hc_fp8::set_streams16`]; none by default).
+    pub hc_bf16_steps: Option<i64>,
     /// Gated DeltaNet verify and commit steps' delta rule as Legion's op
     /// ([`crate::model::core::set_gdn`]).
     pub gdn: Option<bool>,
@@ -180,6 +183,8 @@ pub struct Switches {
     /// Small steps' shared expert on a side stream beside the routed experts
     /// ([`crate::model::core::shexp_side::set_shexp_side`]).
     pub shexp_side: Option<bool>,
+    /// The most tokens of a step it takes ([`crate::model::core::shexp_side::set_max`]; 9 by default).
+    pub shexp_side_max: Option<i64>,
     /// The decode weight read-ahead into L2 ([`crate::model::core::read_ahead::set_mode`],
     /// #1427); `None` is automatic (an RTX 40).
     pub read_ahead: Option<bool>,
@@ -822,6 +827,9 @@ impl Switches {
         if let Some(to) = self.hc_fp8_mma_max {
             qwen4::hc_fp8::set_mma_max(to);
         }
+        if let Some(from) = self.hc_bf16_steps {
+            qwen4::hc_fp8::set_streams16(from);
+        }
         set(self.gdn, core::set_gdn);
         set(self.gdn_decode, core::set_gdn_decode);
         set(self.gdn_replay_staged, core::set_gdn_replay_staged);
@@ -906,6 +914,9 @@ impl Switches {
         set(self.router_mv, core::set_router_mv);
         set(self.router_side, core::router_mv::set_router_side);
         set(self.shexp_side, core::shexp_side::set_shexp_side);
+        if let Some(n) = self.shexp_side_max {
+            core::shexp_side::set_max(n);
+        }
         core::read_ahead::set_mode(self.read_ahead);
         set(self.mvf_ab, core::set_mvf_ab);
         set(self.router_join, core::set_router_join);

@@ -1591,6 +1591,21 @@ impl Model {
                     hc_up_mix::up_mix_rebuilt(ctx, up, lo, p.res, p.scales, norm, hc_n, scale);
                 return Ok((p.res, mixed, p.inject));
             }
+            // The FP8 mixers' twins, where the norm writes the BF16 xn and the streams' scales for them
+            // (`--hc-fp8`, below); with `--hc-bf16-steps` they read BF16 streams.
+            let steps16 = bf16 && hc_fp8::streams16(n);
+            let fp8 = (down.ty() == types::BF16
+                && hc_up_mix::rebuild()
+                && hc_norm::rebuild_xnb_fits(res.ne()[0], hc_n, inj.ne()[1], n))
+            .then(|| {
+                self.mixer_twin(&format!("{prefix}_down.weight"))
+                    .zip(self.mixer_twin(&format!("{prefix}_up.weight")))
+            })
+            .flatten()
+            .filter(|&(d, u)| hc_fp8::rebuilt_fits(d, u, res.ne()[0] * hc_n, n, hc_n, steps16));
+            // They come before the BF16 mixers' own rebuilt norm, which takes steps from
+            // `XNB_MIN_TOKENS` tokens on: the two ranges share 128 tokens.
+            let f16 = f16.filter(|_| fp8.is_none());
             // The BF16 mixers' rebuilt norm below takes this step (sm_80+, the NVFP4
             // checkpoints): with `bf16` (`--hc-bf16`, #1183) it reads and writes BF16 streams.
             let xnb_rebuilt = f16.is_some_and(|d| d.ty() == types::BF16)
@@ -1601,7 +1616,12 @@ impl Model {
             // (The BF16-stream kernels, `hc_post_norm_b16_kernel`, take 2560- and, #1375,
             // 2048-wide streams.)
             let streams16 = bf16 && xnb_rebuilt && hc_norm::REG_WIDTHS.contains(&res.ne()[0]);
-            let res = if streams16 { res } else { f32_streams(res) };
+            let steps16 = steps16 && fp8.is_some();
+            let res = if streams16 || steps16 {
+                res
+            } else {
+                f32_streams(res)
+            };
             // On a V100, the gated mix as one op that also writes the block input as F16, the
             // operand ggml-cuda's cuBLAS GEMMs convert it to in each of its Q8_0 projections, so
             // they take it instead (#774); and, where the norm can write the streams' scales
@@ -1703,6 +1723,35 @@ impl Model {
                     hc_chain::lo_act(ctx, ctx.mul_mat(down, p.xnb), scale, hc_chain::on_gpu(up));
                 let mixed =
                     hc_up_mix::up_mix_rebuilt(ctx, up, lo, p.res, p.scales, norm, hc_n, scale);
+                return Ok((p.res, mixed, p.inject));
+            }
+            // `--hc-fp8` steps whose mixer runs on the wide FP8 kernels (#1456, `--hc-fp8-mma-max`
+            // past 32 tokens): they round xn to BF16 for the down matmul and read it once more in
+            // the mix, so the norm writes the BF16 xn and the streams' scales, not the F32 xn (40 KB
+            // a token), and the mix rebuilds it. The same bits. With `--hc-bf16-steps` every step of the
+            // tensor-core kernels, whose streams then stay BF16 between the mixers: other values.
+            if let Some((down8, up8)) = fp8 {
+                let p = hc_norm::hc_post_norm_rebuilt_xnb(
+                    ctx,
+                    res,
+                    out,
+                    inject,
+                    norm,
+                    inj,
+                    self.hp.rms_eps,
+                    down,
+                    steps16,
+                );
+                let mixed = hc_fp8::mix_rebuilt(
+                    ctx,
+                    down8,
+                    up8,
+                    p.xnb,
+                    p.res,
+                    p.scales,
+                    norm,
+                    1.0 / hc_n as f32,
+                );
                 return Ok((p.res, mixed, p.inject));
             }
             // sm_80+, BF16 mixers (the NVFP4 checkpoints): the norm writes the BF16 xn and the
@@ -1968,7 +2017,8 @@ impl Model {
         let sp = if tap.on { None } else { self.shares(first, n) };
         // `--hc-bf16` (#1183): BF16 streams between the mixers, in prompt-only passes; under
         // [`Self::shares`] in each rank's share (#1456; not in `--tp-overlap`'s micro-batches).
-        let bf16 = hc_norm::hc_bf16() && pass.prompt_bf16() && !tap.on;
+        // `--hc-bf16-steps` (#1456): any step the tensor-core FP8 mixers take.
+        let bf16 = !tap.on && (hc_norm::hc_bf16() && pass.prompt_bf16() || hc_fp8::streams16(n));
         let ple_layer = q4.ple.as_ref().map(|p| p.layer);
         let (mut split, n_all) = (false, n);
         // `--tp-overlap` (#758): the split layers in two micro-batches.

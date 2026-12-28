@@ -12,13 +12,21 @@
 //! Gate, up and down keep the bits of `--fp8-small-batch-gemv`'s GEMV; the gate logit is summed
 //! in another order than ggml's dot product, so output can move: opt-in. The CPU implementation
 //! is the reference (plain F32 sums).
+//!
+//! Steps of 10 to [`WIDE_TOKENS`] tokens from FP8 copies (`--shexp-side-max`, [`set_max`]; several
+//! users' verify steps): the kernels `mul_mat` gives those steps ([`crate::model::fp8::Gemm`]) and
+//! ggml's SwiGLU, launched on the side stream ([`wide`]) at the node's own place, before the
+//! router's matmul: beside the routed experts the SwiGLU and the down matmul waited until those had
+//! left the GPU. The gate logit stays on the compute stream, on ggml's kernel. So only the launch
+//! order changes: the same bits.
 
 #[cfg(test)]
 mod tests;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::ggml::{Context, ExternalOp, Tensor, ffi, types};
+use crate::ggml::{Context, ExternalOp, Tensor, external_params, ffi, types};
+use crate::model::fp8::{self, SmallBatch};
 
 static ON: AtomicBool = AtomicBool::new(false);
 
@@ -32,11 +40,27 @@ pub(crate) fn on() -> bool {
     ON.load(Ordering::Relaxed)
 }
 
-/// Most tokens of a step the op takes (`MAX_TOK` in `src/cuda/shexp.cu`).
+/// Most tokens of a step the op of two kernels takes (`MAX_TOK` in `src/cuda/shexp.cu`).
 pub(crate) const MAX_TOKENS: i64 = 16;
 
 /// Most tokens a step from FP8 copies: past them the down matmul rounds its input to BF16.
 const MAX_TOKENS_FP8: i64 = 9;
+
+/// Most tokens of a step [`wide`] takes: past them the GEMMs read BF16 rows they would share.
+pub(crate) const WIDE_TOKENS: i64 = 32;
+
+/// Most tokens of a step from FP8 copies that runs beside the routed experts ([`set_max`]).
+static MAX: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(MAX_TOKENS_FP8);
+
+/// Steps of up to `n` tokens, at most [`WIDE_TOKENS`], from FP8 copies run the shared expert this
+/// way in graphs built from now on (`legion serve --shexp-side-max`; [`MAX_TOKENS_FP8`] by default).
+pub fn set_max(n: i64) {
+    MAX.store(n.min(WIDE_TOKENS), Ordering::Relaxed);
+}
+
+pub(crate) fn max() -> i64 {
+    MAX.load(Ordering::Relaxed)
+}
 
 /// The op's name.
 pub(crate) const NAME: &str = "shexp_side";
@@ -80,7 +104,21 @@ pub(crate) fn fits(
     gi: Tensor<'_>,
     h: Tensor<'_>,
 ) -> bool {
-    let [k, n, n2, n3] = h.ne();
+    let [k, n, _, _] = h.ne();
+    let most = match gate.0.ty() {
+        types::BF16 => MAX_TOKENS,
+        _ => MAX_TOKENS_FP8,
+    };
+    (1..=most).contains(&n)
+        && shapes_fit(gate, up, down, h)
+        && gi.ty() == types::F32
+        && gi.ne() == [k, 1, 1, 1]
+        && gi.is_contiguous()
+}
+
+/// What [`fits`] and [`fits_wide`] ask of the copies and `h`.
+fn shapes_fit(gate: Copy<'_>, up: Copy<'_>, down: Copy<'_>, h: Tensor<'_>) -> bool {
+    let [k, _, n2, n3] = h.ne();
     let ff = gate.0.ne()[1];
     let copy = |(w, s): Copy<'_>, k: i64| {
         let ty = gate.0.ty();
@@ -101,11 +139,6 @@ pub(crate) fn fits(
     };
     k % 32 == 0
         && ff % 32 == 0
-        && (1..=match gate.0.ty() {
-            types::BF16 => MAX_TOKENS,
-            _ => MAX_TOKENS_FP8,
-        })
-            .contains(&n)
         && [n2, n3] == [1, 1]
         && h.ty() == types::F32
         && h.is_contiguous()
@@ -114,9 +147,62 @@ pub(crate) fn fits(
         && up.0.ne()[1] == ff
         && copy(down, ff)
         && down.0.ne()[1] % 4 == 0
-        && gi.ty() == types::F32
-        && gi.ne() == [k, 1, 1, 1]
-        && gi.is_contiguous()
+}
+
+/// Whether [`wide`] takes the shared expert's copies and the block input `h` (F32 `[k, n]`) with the
+/// matmuls' kernels `small` picks: [`fits`]'s shapes at 10 to [`WIDE_TOKENS`] tokens, and a down matmul
+/// that reads the activations as they are (not the sliced-K GEMM, which takes BF16 rows).
+pub(crate) fn fits_wide(
+    gate: Copy<'_>,
+    up: Copy<'_>,
+    down: Copy<'_>,
+    h: Tensor<'_>,
+    small: SmallBatch,
+) -> bool {
+    let n = h.ne()[1];
+    (MAX_TOKENS_FP8 + 1..=WIDE_TOKENS).contains(&n)
+        && gate.0.ty() == types::I8
+        && small.sliced_k_tile.is_none()
+        && !fp8::sliced_k_takes(small, n, down.0.ne()[0])
+        && shapes_fit(gate, up, down, h)
+}
+
+/// The shared expert of `h` ([`fits_wide`]): `(node, output [m, n], the rows the node reads)`. As
+/// [`shexp`]'s node, but the join keeps `node` and the rows (`h`, or its BF16 copy). The node holds the
+/// output, the activations, and gate's and up's outputs.
+pub(crate) fn wide<'a>(
+    ctx: &'a Context,
+    gate: Copy<'a>,
+    up: Copy<'a>,
+    down: Copy<'a>,
+    h: Tensor<'a>,
+    small: SmallBatch,
+) -> (Tensor<'a>, Tensor<'a>, Tensor<'a>) {
+    let [k, n, _, _] = h.ne();
+    let (ff, m) = (gate.0.ne()[1], down.0.ne()[1]);
+    let sliced = !gate.0.is_host_view() && fp8::sliced_k_takes(small, n, k) && fp8::bf16_mma();
+    // As `mul_mat` rounds them: once for every matmul of `h`.
+    let x = if sliced {
+        ctx.cast_shared(h, types::BF16)
+    } else {
+        h
+    };
+    let node = ctx.external_with(
+        &SHEXP_SIDE,
+        types::F32,
+        [(m + 3 * ff) * n, 1, 1, 1],
+        &[gate.0, gate.1, up.0, up.1, down.0, down.1, x],
+        &[WIDE, sliced as i32],
+    );
+    (node, ctx.view_2d(node, [m, n], m as usize * 4, 0), x)
+}
+
+/// [`wide`]'s nodes' first parameter ([`shexp`]'s have none: 0).
+const WIDE: i32 = 1;
+
+/// Whether `node`, one of this op's, is [`wide`]'s.
+fn is_wide(node: &ffi::ggml_tensor) -> bool {
+    external_params(node)[0] == WIDE
 }
 
 /// The shared expert of `h` ([`fits`]): `(node, output [m, n], gate logits [1, n])`. The node holds
@@ -149,7 +235,12 @@ pub(crate) fn shexp<'a>(
 
 /// Launches `node` ([`shexp`]'s) after `after` was, to start where `node` stands in the graph
 /// ([`super::l2_prefetch::on_forked`]): the routed experts then go on without a change of stream.
+/// [`wide`]'s node was launched at its own place: just `after` then.
 pub(crate) fn start<'a>(ctx: &'a Context, node: Tensor<'a>, after: Tensor<'a>) -> Tensor<'a> {
+    // SAFETY: a node of the live context.
+    if is_wide(unsafe { &*node.raw() }) {
+        return after;
+    }
     ctx.external(&SHEXP_START, types::F32, [1, 1, 1, 1], &[node, after])
 }
 
@@ -161,6 +252,7 @@ unsafe fn cpu_start(_dst: &ffi::ggml_tensor, _ith: usize, _nth: usize) {
 ///
 /// # Safety
 /// `dst` is such a node; the tensors live as long as it.
+#[cfg(feature = "cuda")]
 unsafe fn sources(dst: &ffi::ggml_tensor) -> [&ffi::ggml_tensor; 8] {
     // SAFETY: the caller's.
     std::array::from_fn(|i| unsafe { &*dst.src[i] })
@@ -170,9 +262,16 @@ unsafe fn cpu_shexp(dst: &ffi::ggml_tensor, ith: usize, _nth: usize) {
     if ith != 0 {
         return;
     }
-    // SAFETY: a node made by `shexp`, host tensors of the shapes `fits` checked.
+    // SAFETY: a node made by `shexp` or `wide`, host tensors of the shapes their checks passed.
     unsafe {
-        let [gw, gs, uw, us, dw, ds, gi, h] = sources(dst);
+        let is_wide = is_wide(dst);
+        let [gw, gs, uw, us, dw, ds] = std::array::from_fn(|i| &*dst.src[i]);
+        // `wide` has no gate row, and on the host its rows are F32.
+        let (gi, h) = if is_wide {
+            (None, &*dst.src[6])
+        } else {
+            (Some(&*dst.src[6]), &*dst.src[7])
+        };
         let (k, n) = (h.ne[0] as usize, h.ne[1] as usize);
         let (ff, m) = (gw.ne[1] as usize, dw.ne[1] as usize);
         let floats = |t: &ffi::ggml_tensor, len: usize| {
@@ -191,12 +290,15 @@ unsafe fn cpu_shexp(dst: &ffi::ggml_tensor, ith: usize, _nth: usize) {
                 .sum();
             dot * *(s.data as *const f32).add(r)
         };
-        let out = std::slice::from_raw_parts_mut(dst.data as *mut f32, (m + 1 + ff) * n);
+        let len = if is_wide { m + 3 * ff } else { m + 1 + ff } * n;
+        let out = std::slice::from_raw_parts_mut(dst.data as *mut f32, len);
         let (sh, rest) = out.split_at_mut(m * n);
         let (act, logit) = rest.split_at_mut(ff * n);
         for t in 0..n {
             let x = &floats(h, k * n)[t * k..][..k];
-            logit[t] = floats(gi, k).iter().zip(x).map(|(a, b)| a * b).sum();
+            if let Some(gi) = gi {
+                logit[t] = floats(gi, k).iter().zip(x).map(|(a, b)| a * b).sum();
+            }
             let act = &mut act[t * ff..][..ff];
             for (r, a) in act.iter_mut().enumerate() {
                 let g = row(gw, gs, r, k, x);
@@ -245,6 +347,13 @@ mod cuda {
     unsafe extern "C" {
         fn legion_shexp_act_launch(p: *const Act, stream: *mut c_void) -> i32;
         fn legion_shexp_down16_launch(p: *const Down16, stream: *mut c_void) -> i32;
+        fn legion_shexp_swiglu_launch(
+            gate: *const f32,
+            up: *const f32,
+            dst: *mut f32,
+            count: i64,
+            stream: *mut c_void,
+        ) -> i32;
     }
 
     /// The down matmul from an FP8 copy or the BF16 matrix.
@@ -253,7 +362,68 @@ mod cuda {
         Bf16(Down16),
     }
 
-    pub(super) unsafe fn fork(_: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
+    /// [`super::wide`]'s node: gate and up, the SwiGLU, down.
+    ///
+    /// # Safety
+    /// A node made by `wide`, device tensors of the stream's device; the join keeps them allocated
+    /// until the side stream is done.
+    unsafe fn launch_wide(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
+        use crate::model::fp8::{Gemm, Gemv};
+        // SAFETY: the caller's; the node's size is `wide`'s.
+        let (gate, up, down, act, count) = unsafe {
+            let [gw, gs, uw, us, dw, ds, x] = std::array::from_fn(|i| &*dst.src[i]);
+            let (n, m, ff) = (x.ne[1], dw.ne[1], gw.ne[1]);
+            let out = dst.data as *mut f32;
+            let at = |values: i64| out.add((values * n) as usize);
+            let (act, g, u) = (at(m), at(m + ff), at(m + 2 * ff));
+            let mm =
+                |w: &ffi::ggml_tensor, s: &ffi::ggml_tensor, x: *const f32, dst: *mut f32| Gemv {
+                    w: w.data as *const u8,
+                    scale: s.data as *const f32,
+                    x,
+                    dst,
+                    k: w.ne[0],
+                    m: w.ne[1],
+                    n,
+                };
+            let sliced = super::external_params(dst)[1] != 0;
+            let rows = x.data as *const f32;
+            (
+                Gemm {
+                    mm: mm(gw, gs, rows, g),
+                    sliced,
+                },
+                Gemm {
+                    mm: mm(uw, us, rows, u),
+                    sliced,
+                },
+                Gemm {
+                    mm: mm(dw, ds, act, out),
+                    sliced: false,
+                },
+                act,
+                ff * n,
+            )
+        };
+        super::super::l2_prefetch::on_side(stream, |s| {
+            // SAFETY: as above, on a stream of the same device.
+            unsafe {
+                gate.launch(s)?;
+                up.launch(s)?;
+                match legion_shexp_swiglu_launch(gate.mm.dst, up.mm.dst, act, count, s) {
+                    0 => {}
+                    e => return Err(format!("shexp_side: CUDA error {e}")),
+                }
+                down.launch(s)
+            }
+        })
+    }
+
+    pub(super) unsafe fn fork(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
+        if super::is_wide(dst) {
+            // SAFETY: a node made by `wide`.
+            return unsafe { launch_wide(dst, stream) };
+        }
         super::super::l2_prefetch::fork_here(stream)
     }
 

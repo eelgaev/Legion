@@ -153,12 +153,20 @@ pub(in crate::cli) struct SwitchArgs {
         value_parser = clap::value_parser!(u8).range(1..=16)
     )]
     hc_fp8_mma: Option<u8>,
-    /// With --hc-fp8-mma: steps of up to TOKENS tokens take those kernels (16-32, default 16). A
-    /// verify step of 4 users has 24-32 rows; past the limit its mixers read the BF16 matrices.
+    /// With --hc-fp8-mma: steps of up to TOKENS tokens take those kernels (16-128, default 16). A
+    /// verify step of 4 users has 24-32 rows and one of 16 users up to 112; past the limit its mixers
+    /// read the BF16 matrices.
     /// Greedy text can differ, as with --hc-fp8-mma.
     #[arg(long, help_heading = HEADING, value_name = "TOKENS",
-          value_parser = clap::value_parser!(u8).range(16..=32))]
+          value_parser = clap::value_parser!(u8).range(16..=128))]
     hc_fp8_mma_max: Option<u8>,
+    /// With --hc-fp8-mma: steps of TOKENS (9-128) or more that take those kernels keep the
+    /// hyper-connection residual streams in BF16 between the mixers instead of F32, as --hc-bf16
+    /// does in prompts (off by default). Each new stream value is rounded to BF16, so the generated
+    /// text can differ.
+    #[arg(long, help_heading = HEADING, value_name = "TOKENS",
+          value_parser = clap::value_parser!(u8).range(9..=128))]
+    hc_bf16_steps: Option<u8>,
     /// CUDA, gated DeltaNet layers in MTP verify and commit steps: ggml's gated_delta_net
     /// instead of Legion's op (the default: the same bits; the verify step skips the final
     /// states it never reads, the commit writes them in place instead of computing the rows and
@@ -495,6 +503,12 @@ pub(in crate::cli) struct SwitchArgs {
     /// than ggml's, so output can move. Off by default.
     #[arg(long, help_heading = HEADING)]
     shexp_side: bool,
+    /// With --shexp-side: steps of up to TOKENS tokens (9-32, default 9) run the shared expert beside
+    /// the routed ones. A verify step of 4 users has 24-32 rows. Past 9 tokens it runs the kernels it
+    /// runs without this, only at another time: the same output.
+    #[arg(long, help_heading = HEADING, value_name = "TOKENS",
+          value_parser = clap::value_parser!(u8).range(9..=32))]
+    shexp_side_max: Option<u8>,
     /// Read a decode step's dense weights into L2 ahead of their matvecs (#1427, after
     /// NInfer-all's weight read-ahead): at each layer's start a small grid on a lane beside the
     /// compute stream reads the layer's output projection, mixers, router and shared expert and
@@ -2154,6 +2168,7 @@ impl SwitchArgs {
             tp_sum_bf16: self.tp_sum_bf16.then_some(true),
             hc_fp8_mma: self.hc_fp8_mma.map(i64::from),
             hc_fp8_mma_max: self.hc_fp8_mma_max.map(i64::from),
+            hc_bf16_steps: self.hc_bf16_steps.map(i64::from),
             gdn: self.gdn_ggml.then_some(false),
             gdn_decode: self.gdn_decode_ggml.then_some(false),
             gdn_replay_staged: self.gdn_replay_smem.then_some(true),
@@ -2220,6 +2235,7 @@ impl SwitchArgs {
                 self.no_router_side.then_some(false)
             },
             shexp_side: self.shexp_side.then_some(true),
+            shexp_side_max: self.shexp_side_max.map(i64::from),
             read_ahead: if self.read_ahead {
                 Some(true)
             } else {

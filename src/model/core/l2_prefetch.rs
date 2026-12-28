@@ -322,6 +322,17 @@ pub(crate) fn on_forked(
     side::done(s)
 }
 
+/// Waits until the current device's side stream has run everything queued on it. A graph whose
+/// launch failed ends before the join that waits for the side stream, and with it the graph's claim
+/// on the memory that stream still reads and writes: the backend calls this before it reports
+/// the failure (#1456). A graph that fails while recorded has queued nothing.
+#[cfg(feature = "cuda")]
+pub(crate) fn drain() {
+    if let Err(e) = side::drain() {
+        tracing::error!("after a failed graph: {e}");
+    }
+}
+
 #[cfg(feature = "cuda")]
 unsafe fn cuda_side_join(
     _dst: &ffi::ggml_tensor,
@@ -389,6 +400,7 @@ mod side {
         fn cudaEventCreateWithFlags(e: *mut *mut c_void, flags: c_uint) -> c_int;
         fn cudaEventRecord(e: *mut c_void, s: *mut c_void) -> c_int;
         fn cudaStreamWaitEvent(s: *mut c_void, e: *mut c_void, flags: c_uint) -> c_int;
+        fn cudaStreamSynchronize(s: *mut c_void) -> c_int;
     }
 
     /// A device's side stream, its fork event (recorded on the compute stream) and its done
@@ -464,6 +476,22 @@ mod side {
         // SAFETY: a live event and stream of the current device.
         rt(unsafe { cudaStreamWaitEvent(s.stream, s.fork, 0) }, "fork")?;
         Ok(s.stream)
+    }
+
+    /// Waits for the current device's side stream, if it has one ([`super::drain`]).
+    pub(super) fn drain() -> Result<(), String> {
+        let mut dev = 0;
+        // SAFETY: an out pointer.
+        rt(unsafe { cudaGetDevice(&mut dev) }, "device")?;
+        let side = {
+            let sides = SIDES.lock().unwrap_or_else(|e| e.into_inner());
+            sides.iter().find(|s| s.dev == dev).copied()
+        };
+        match side {
+            // SAFETY: a live stream.
+            Some(s) => rt(unsafe { cudaStreamSynchronize(s.stream) }, "drain"),
+            None => Ok(()),
+        }
     }
 
     /// Records the done event on side stream `side` behind what it holds.

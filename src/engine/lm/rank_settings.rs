@@ -164,6 +164,10 @@ const VALUES: &[Compared] = &[
     }),
     ("--hc-fp8-mma", |r| mixer_mma(r).0),
     ("--hc-fp8-mma-max", |r| mixer_mma(r).1),
+    ("--hc-bf16-steps", |r| {
+        let from = r.cfg.switches.hc_bf16_steps;
+        (from.map_or("off".into(), |n| n.to_string()), from.is_some())
+    }),
     ("--nvfp4-expert-mv-max", |r| {
         let given = r.cfg.switches.nvfp4_expert_mv_max.is_some();
         (crate::model::nvfp4_mm::expert_mv_max().to_string(), given)

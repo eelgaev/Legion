@@ -6872,7 +6872,8 @@ impl Model {
         };
         // `--shexp-side` (#1456): the shared expert on a side stream from here on, beside the
         // router and then the routed experts; launched after those ([`shexp_side::start`]), and
-        // joined after them.
+        // joined after them. Several users' steps (`--shexp-side-max`) are launched here already:
+        // beside the routed experts their SwiGLU and down matmul waited until those had left.
         let mut shexp_side = None;
         let mut shexp_built = None;
         if shexp_side::on()
@@ -6881,10 +6882,10 @@ impl Model {
             && !df
             && !gate_op
             && !h.is_host()
-            && let Some((node, sh, g)) = self.shexp_side(ctx, il, h)?
+            && let Some((node, sh, g, rows)) = self.shexp_side(ctx, il, h, hq)?
         {
             graph.borrow_mut().expand(node);
-            shexp_side = Some(node);
+            shexp_side = Some((node, rows));
             shexp_built = Some((sh, g));
         }
         // The selection where `router_mv` made it with the logits.
@@ -7506,10 +7507,10 @@ impl Model {
                 Some(self.lmm_id(ctx, il, "ffn_down_exps.weight", act, selected)?)
             }
         };
-        if let (Some(node), Some(after)) = (shexp_side, summed.or(experts)) {
+        if let (Some((node, rows)), Some(after)) = (shexp_side, summed.or(experts)) {
             graph.borrow_mut().expand(after);
             let start = shexp_side::start(ctx, node, after);
-            let join = l2_prefetch::side_join(ctx, start, &[node, h]);
+            let join = l2_prefetch::side_join(ctx, start, &[node, rows]);
             graph.borrow_mut().expand(join);
         }
         if df
@@ -7568,13 +7569,15 @@ impl Model {
     }
 
     /// [`Self::shexp`] of `h` as one op on a side stream ([`shexp_side`]) where the FP8 copies of
-    /// the shared expert's matrices are read and the op takes them.
+    /// the shared expert's matrices are read and the op takes them: `(node, sh, g, the rows it reads)`.
+    #[allow(clippy::type_complexity)]
     fn shexp_side<'a>(
         &'a self,
         ctx: &'a Context,
         il: usize,
         h: Tensor<'a>,
-    ) -> Result<Option<(Tensor<'a>, Tensor<'a>, Tensor<'a>)>, ModelError> {
+        hq: Option<shared_q8::Shared<'a>>,
+    ) -> Result<Option<(Tensor<'a>, Tensor<'a>, Tensor<'a>, Tensor<'a>)>, ModelError> {
         let copy = |p: &str| self.mixer_twin(&format!("blk.{il}.ffn_{p}_shexp.weight"));
         // Without copies the checkpoint's own BF16 matrices (#1375; `fits` checks their type).
         let (gate, up, down) = match (copy("gate"), copy("up"), copy("down")) {
@@ -7588,8 +7591,18 @@ impl Model {
             }
         };
         let gi = self.lw(il, "ffn_gate_inp_shexp.weight")?;
-        Ok(shexp_side::fits(gate, up, down, gi, h)
-            .then(|| shexp_side::shexp(ctx, gate, up, down, gi, h)))
+        if shexp_side::fits(gate, up, down, gi, h) {
+            let (node, sh, g) = shexp_side::shexp(ctx, gate, up, down, gi, h);
+            return Ok(Some((node, sh, g, h)));
+        }
+        // Several users' steps (`--shexp-side-max`): the kernels of `shexp`, and its gate logit.
+        let small = crate::model::fp8::small_batch();
+        if h.ne()[1] > shexp_side::max() || !shexp_side::fits_wide(gate, up, down, h, small) {
+            return Ok(None);
+        }
+        let (node, sh, rows) = shexp_side::wide(ctx, gate, up, down, h, small);
+        let g = self.lmm_q(ctx, il, "ffn_gate_inp_shexp.weight", h, hq)?;
+        Ok(Some((node, sh, g, rows)))
     }
 
     /// Layer `il`'s shared expert of `h` (`hq`: `h` quantized for its projections) and its gate
