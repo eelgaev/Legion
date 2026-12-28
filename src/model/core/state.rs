@@ -1047,6 +1047,25 @@ impl KvPool {
         debug_assert_eq!(at, bytes.len(), "the dump and hydrate walks must agree");
     }
 
+    /// Every cache tensor whose rows are cells, each with whether its cells are the rings'.
+    /// A host tier's caches are one address range over both memories, so their cells are found
+    /// the same way. An error where a sequence's keys are not one cell a position in each of
+    /// them (sparse attention's pool keys) or not in one GPU's reach (a tensor-parallel tier).
+    pub(super) fn cell_tensors(&self) -> Result<Vec<(Tensor<'_>, bool)>, String> {
+        if self.idx_dim > 0 || (!self.tiers.is_empty() && self.arena.is_none()) {
+            return Err("this KV cache's keys cannot be moved one by one".into());
+        }
+        let mut all: Vec<_> = (self.block_walk().into_iter())
+            .flat_map(|(il, one)| {
+                let v = (!one).then(|| self.tensor("v", il));
+                std::iter::once(self.tensor("k", il)).chain(v)
+            })
+            .map(|t| (t, false))
+            .collect();
+        all.extend(self.ring_tensors().into_iter().map(|t| (t, true)));
+        Ok(all)
+    }
+
     /// Copies block `from` over block `to` for each pair, in every tensor of the pool that holds
     /// blocks ([`Self::block_walk`]'s), on `backend`; no block is in two pairs. Not with a host
     /// tier (false: nothing copied).

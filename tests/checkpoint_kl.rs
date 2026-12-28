@@ -77,6 +77,7 @@ fn checkpoints_against_reference() {
                             ring: 0,
                             logits,
                             media: None,
+                            tree: None,
                         }],
                         verify: false,
                     }])

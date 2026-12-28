@@ -218,6 +218,7 @@ fn group<'a>(
             ring: 0,
             logits,
             media: None,
+            tree: None,
         }],
         verify: false,
     }

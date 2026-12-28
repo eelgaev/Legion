@@ -281,7 +281,7 @@ fn lone_trusted(c: &Costs, rows: usize) -> Option<f64> {
 /// decayed by [`CHANCE_DECAY`] per draft. [`DepthModel::block_window`] prices a block's
 /// windows with it.
 #[derive(Debug, Clone, Default)]
-struct Chances {
+pub(super) struct Chances {
     accepted: [f32; CHANCE_BINS],
     judged: [f32; CHANCE_BINS],
 }
@@ -291,14 +291,14 @@ impl Chances {
         CHANCE_EDGES.iter().take_while(|&&e| chance >= e).count()
     }
 
-    fn record(&mut self, chance: f32, accepted: bool) {
+    pub(super) fn record(&mut self, chance: f32, accepted: bool) {
         let b = Self::bin(chance);
         self.accepted[b] = CHANCE_DECAY * self.accepted[b] + f32::from(u8::from(accepted));
         self.judged[b] = CHANCE_DECAY * self.judged[b] + 1.0;
     }
 
     /// The acceptance of a draft stated at `chance`.
-    fn rate(&self, chance: f32) -> f32 {
+    pub(super) fn rate(&self, chance: f32) -> f32 {
         let b = Self::bin(chance);
         let c = chance.clamp(0.0, 1.0);
         (self.accepted[b] + CHANCE_PRIOR * c) / (self.judged[b] + CHANCE_PRIOR)
@@ -603,16 +603,16 @@ pub fn context_bucket(span: usize) -> usize {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-struct Mean {
-    ms: f64,
-    n: u32,
+pub(super) struct Mean {
+    pub(super) ms: f64,
+    pub(super) n: u32,
 }
 
 impl Mean {
     /// A new shape's first step includes building its graph, and a shape the executor no longer
     /// keeps is rebuilt: the second sample replaces a higher first one, and later samples count
     /// at most [`SPIKE`] times the mean.
-    fn add(&mut self, ms: f64) {
+    pub(super) fn add(&mut self, ms: f64) {
         self.ms = match self.n {
             0 => ms,
             1 => self.ms.min(ms),

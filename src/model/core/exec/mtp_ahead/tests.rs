@@ -86,6 +86,7 @@ fn keys_tell_passes_apart_but_for_their_tokens() {
             ring: 0,
             logits: Logits::Last,
             media: None,
+            tree: None,
         }
     }
     fn group(seqs: Vec<SeqInput<'_>>) -> Vec<GroupKey> {

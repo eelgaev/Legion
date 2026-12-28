@@ -141,6 +141,7 @@ fn prompt_group(n_tok: usize, fold_at: usize) -> GroupShape {
         fold_at,
         steer: false,
         tail_apart: false,
+        tree: false,
     }
 }
 

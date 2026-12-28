@@ -22,6 +22,8 @@ const ALLOWED: &[(&str, &str)] = &[
     ("src/ggml/op_profile.rs", "LEGION_OP_PROFILE"),
     ("src/hf/deepseek41/hash/tests.rs", "LEGION_TEST_DS41_HF"),
     ("src/model/moe_ffn/tests.rs", "LEGION_MOE_SPEED_TYPES"),
+    ("src/model/muse/tree_tests.rs", "LEGION_TEST_KV_MODEL"),
+    ("src/model/muse/tree_tests.rs", "LEGION_TEST_KV_TEXT"),
     ("src/model/qwen4/qsa_attn/tests.rs", "LEGION_TINY"),
     ("src/residency/experts.rs", "LEGION_EXPERT_COUNTS"),
     ("src/residency/cuda.rs", "LEGION_COPY_RANGE_AUDIT"),

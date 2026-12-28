@@ -79,6 +79,7 @@ fn pair_outputs_against_f32() {
                         ring: 0,
                         logits: Logits::All,
                         media: None,
+                        tree: None,
                     }],
                     verify: false,
                 }])

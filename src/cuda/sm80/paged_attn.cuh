@@ -135,7 +135,12 @@ __device__ __forceinline__ int fixed_target(int f, int run, int first, int last)
     return run >= rc0 && run <= rc1 ? 2 : 0;
 }
 
-template <int D, int G, bool C = false, bool SPLIT = false>
+// TREE (legion_paged_attn::tree, #1494): the rows are draft trees'. A row's window counts from its
+// depth, and of the step's own keys it sees its ancestors' (a bit each). The depths need not rise
+// with the row, so the tile's first block and a warp's bounds are taken over its rows, and only
+// tiles before n_past count as seen whole. Everything else, the sums' order included, is the
+// line's: a tree that is a line gives its bits.
+template <int D, int G, bool C = false, bool SPLIT = false, bool TREE = false>
 __global__ void __launch_bounds__(Shape<D>::NW * 32, Shape<D>::MINB) paged_prefill_mma(const legion_paged_attn p) {
 #ifdef LEGION_PAGED_MMA
     using SH = Shape<D>;
@@ -159,11 +164,19 @@ __global__ void __launch_bounds__(Shape<D>::NW * 32, Shape<D>::MINB) paged_prefi
     // Column c's token. Columns past n_tok, and past QT * G when G does not divide 64 (12:
     // 5 tokens, 60 columns), repeat the tile's last token and are not written.
     auto tok_of = [&](int c) { return min(t0 + min(c / G, QT - 1), p.n_tok - 1); };
-    auto pos_of = [&](int c) { return n_past + tok_of(c); };
+    const int32_t * tree = TREE ? p.tree + (int64_t) seq * 2 * p.n_tok : nullptr;  // depths, masks
+    auto pos_of = [&](int c) { return n_past + (TREE ? tree[tok_of(c)] : tok_of(c)); };
     // Column c's last visible key: its position, or later for an image token (span_limit).
-    auto lim_of = [&](int c) { return span_limit(p, seq, tok_of(c), pos_of(c)); };
+    auto lim_of = [&](int c) { return TREE ? n_past + tok_of(c) : span_limit(p, seq, tok_of(c), pos_of(c)); };
     const int k_end   = lim_of(COLS - 1) + 1;  // keys at or past k_end are never visible
-    const int b_first = first_key(pos_of(0), p.window) / BLK;
+    int pos_min = pos_of(0);
+    if constexpr (TREE) {
+#pragma unroll 1
+        for (int t = 1; t < QT; t++) {
+            pos_min = min(pos_min, pos_of(t * G));
+        }
+    }
+    const int b_first = first_key(pos_min, p.window) / BLK;
     const int b_last  = (k_end - 1) / BLK;
     // SPLIT: this CTA's run of the tile's blocks (split_blocks).
     int ns = 1, w_b0 = b_first, w_b1 = b_last;
@@ -183,8 +196,11 @@ __global__ void __launch_bounds__(Shape<D>::NW * 32, Shape<D>::MINB) paged_prefi
     // the S^T / O^T fragments, 2 tq + {0, 1}.
     // (The limits rise with the column, as the positions do: an image's tokens see up to its
     // last one, the text after it is past that.)
-    const int w_pos_lo = lim_of(warp * 8), w_pos_hi = lim_of(warp * 8 + 7);
+    // TREE: 8 columns are heads of one row (launch_tree: G a multiple of 8), so both ends of the
+    // warp have its depth.
+    const int w_pos_lo = TREE ? n_past - 1 : lim_of(warp * 8), w_pos_hi = lim_of(warp * 8 + 7);
     const int w_first_lo = first_key(pos_of(warp * 8), p.window), w_first_hi = first_key(pos_of(warp * 8 + 7), p.window);
+    const uint32_t w_mask = TREE ? (uint32_t) tree[p.n_tok + tok_of(warp * 8)] : 0;
     int c_pos[2], c_first[2];
 #pragma unroll
     for (int j = 0; j < 2; j++) {
@@ -315,7 +331,12 @@ __global__ void __launch_bounds__(Shape<D>::NW * 32, Shape<D>::MINB) paged_prefi
                             float x = s[i][e] * scale;
                             if (!whole) {
                                 const int key = k0 + i * 16 + gq + 8 * (e / 2);
-                                x = key <= c_pos[e % 2] && key >= c_first[e % 2] ? x : -INFINITY;
+                                bool seen = key <= c_pos[e % 2] && key >= c_first[e % 2];
+                                if constexpr (TREE) {
+                                    // key - n_past <= the row's index < 32 where `seen`.
+                                    seen = seen && (key < n_past || (w_mask >> ((key - n_past) & 31) & 1));
+                                }
+                                x = seen ? x : -INFINITY;
                             }
                             s[i][e] = x;
                             mx[e % 2] = fmaxf(mx[e % 2], x);
@@ -487,6 +508,23 @@ int launch(const legion_paged_attn & p, cudaStream_t st) {
     constexpr int QT = Shape<D>::COLS / G;
     paged_prefill_mma<D, G, C><<<dim3((p.n_tok + QT - 1) / QT, p.n_head_kv, p.n_seqs), Shape<D>::NW * 32, Shape<D>::SMEM, st>>>(p);
     t_oq_launches += p.oq != nullptr && !p.ml;
+    return cudaGetLastError() == cudaSuccess ? 0 : 2;
+}
+
+// A group of draft trees (TREE above), up to 32 rows a sequence.
+template <int D, int G>
+int launch_tree(const legion_paged_attn & p, cudaStream_t st) {
+    static_assert(G % 8 == 0 && Shape<D>::COLS % G == 0, "a warp's columns are one row's heads");
+    if (p.n_tok > 32) {
+        return 1;
+    }
+    static std::atomic<int8_t> opted_in[GGML_CUDA_MAX_DEVICES];
+    if (!legion_device::smem_opt_in(opted_in, paged_prefill_mma<D, G, false, false, true>, (int) Shape<D>::SMEM)) {
+        return 2;
+    }
+    constexpr int QT = Shape<D>::COLS / G;
+    paged_prefill_mma<D, G, false, false, true>
+        <<<dim3((p.n_tok + QT - 1) / QT, p.n_head_kv, p.n_seqs), Shape<D>::NW * 32, Shape<D>::SMEM, st>>>(p);
     return cudaGetLastError() == cudaSuccess ? 0 : 2;
 }
 

@@ -529,6 +529,88 @@ fn ties_resolve_by_logit_then_token() {
     assert!((p.iter().find(|x| x.0 == 1).unwrap().1 - want).abs() < 1e-6);
 }
 
+/// The tree's best child of the best child and so on is the greedy line, with its chances, and
+/// every node's chance is its share of the scores behind its own parent.
+#[test]
+fn the_tree_holds_the_greedy_line_and_scores_each_branch_behind_its_parent() {
+    let (vocab, rank, k, n) = (40usize, 4usize, 4usize, 6usize);
+    let mut rng = crate::engine::sampling::Rng::new(9);
+    let mut floats = |n: usize| -> Vec<f32> {
+        (0..n)
+            .map(|_| 3.0 * (rng.next_f64() as f32 - 0.5))
+            .collect()
+    };
+    let bytes = |v: Vec<f32>| v.iter().flat_map(|x| x.to_ne_bytes()).collect::<Vec<u8>>();
+    let (pred, succ) = (bytes(floats(vocab * rank)), bytes(floats(vocab * rank)));
+    let (unary, proj) = (floats(n * k), floats(n * rank));
+    let candidates: Vec<u32> = (0..n * k).map(|i| (i * 7 % vocab) as u32).collect();
+    let s = Selector::new(rank, k, types::F32, pred, succ);
+    let mut draws = crate::engine::sampling::Rng::new(1);
+    let line = s.walk(3, &candidates, &unary, &proj, 0.0, &mut draws);
+    let block = v2::Block {
+        candidates: &candidates,
+        unary: &unary,
+        proj: &proj,
+    };
+    let t = s.grow(3, block, 31, n);
+    assert_eq!(t.len(), 31);
+    let mut row = 0;
+    let mut deep = 0;
+    while let Some(i) = (0..t.len()).find(|&i| t.parents[i] == row) {
+        assert_eq!(t.tokens[i], line.tokens[deep]);
+        assert!((t.chance[i] - line.confidence[deep]).abs() < 1e-6);
+        (row, deep) = (i + 1, deep + 1);
+    }
+    assert!(deep >= 2, "{t:?}");
+    // One node off the line, by hand: behind its own parent, not the line's token.
+    let depth = |mut row: usize| {
+        let mut d = 0;
+        while row > 0 {
+            (row, d) = (t.parents[row - 1], d + 1);
+        }
+        d
+    };
+    for i in 0..t.len() {
+        let p = depth(t.parents[i]);
+        let prev = match t.parents[i] {
+            0 => 3,
+            row => t.tokens[row - 1],
+        };
+        let cand = &candidates[p * k..(p + 1) * k];
+        let pair = s.pair_scores(prev, &proj[p * rank..(p + 1) * rank], cand, &mut Vec::new());
+        let e: Vec<f32> = (pair.iter().zip(&unary[p * k..]))
+            .map(|(a, b)| (a + b).exp())
+            .collect();
+        let at = cand.iter().position(|&c| c == t.tokens[i]).unwrap();
+        let want = e[at] / e.iter().sum::<f32>();
+        assert!((t.chance[i] - want).abs() < 1e-5, "node {i}");
+    }
+    // Cut to two positions.
+    let short = s.grow(3, block, 31, 2);
+    assert!(
+        (0..short.len()).all(|i| short.parents[i] == 0 || short.parents[short.parents[i] - 1] == 0)
+    );
+}
+
+/// Scores so close that their chances round equal still order the tree as the walk does.
+#[test]
+fn a_tie_of_rounded_chances_goes_to_the_better_score() {
+    let bytes = |v: &[f32]| v.iter().flat_map(|x| x.to_ne_bytes()).collect::<Vec<u8>>();
+    // Token 2 scores 1e-8 behind any token, token 1 nothing.
+    let s = Selector::new(1, 2, types::F32, bytes(&[1.0; 3]), bytes(&[0.0, 0.0, 1e-8]));
+    let (candidates, unary, proj) = ([1, 2], [0.0; 2], [1.0]);
+    let mut draws = crate::engine::sampling::Rng::new(1);
+    let line = s.walk(0, &candidates, &unary, &proj, 0.0, &mut draws);
+    let block = v2::Block {
+        candidates: &candidates,
+        unary: &unary,
+        proj: &proj,
+    };
+    let t = s.grow(0, block, 2, 1);
+    assert_eq!(t.chance[0], t.chance[1]);
+    assert_eq!((line.tokens, t.tokens), (vec![2], vec![2, 1]));
+}
+
 #[test]
 fn incomplete_or_misplaced_dflash2_settings_are_refused() {
     let fx = Fixture::new();

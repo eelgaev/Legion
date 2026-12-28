@@ -360,6 +360,7 @@ fn pair(m: Model, b: Backend, steer: [f32; 2]) -> [Vec<Vec<f32>>; 2] {
                 ring: 0,
                 logits: Logits::Last,
                 media: None,
+                tree: None,
             })
             .collect();
         let r = exec

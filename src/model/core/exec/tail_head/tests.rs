@@ -94,6 +94,7 @@ fn seq<'a>(tokens: &'a [u32], blocks: &'a [u32], logits: Logits) -> SeqInput<'a>
         ring: 0,
         logits,
         media: None,
+        tree: None,
     }
 }
 

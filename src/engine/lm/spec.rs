@@ -83,6 +83,7 @@ impl Drafting {
         if cfg.kind == SpecKind::Dflash {
             let mut opts = DflashOptions {
                 temperature: cfg.draft_temperature,
+                tree: cfg.draft_tree,
                 min_confidence: cfg.min_confidence.unwrap_or(0.0),
                 weights: cfg.draft_weights,
                 draft_vocab: dflash_vocab.first,
@@ -588,6 +589,7 @@ impl MtpDrafter {
                             ring: rings[i],
                             logits: Logits::None,
                             media: self.media.get(&r.seq).map(|m| &**m),
+                            tree: None,
                         }],
                         verify: false,
                     };
@@ -640,6 +642,7 @@ impl MtpDrafter {
                         ring: rings[i],
                         logits: Logits::None,
                         media: self.media.get(&r.seq).map(|m| &**m),
+                        tree: None,
                     }],
                     verify: false,
                 };
@@ -738,6 +741,7 @@ impl MtpDrafter {
                             Logits::None
                         },
                         media: media[i].as_deref(),
+                        tree: None,
                     }],
                     verify: false,
                 }
@@ -815,6 +819,7 @@ impl MtpDrafter {
                             ring: rings[*i],
                             logits: Logits::Last,
                             media: self.media.get(&r.seq).map(|m| &**m),
+                            tree: None,
                         }
                     })
                     .collect(),
@@ -1015,6 +1020,7 @@ impl MtpDrafter {
                             ring: rings[*i],
                             logits: Logits::Last,
                             media: self.media.get(&r.seq).map(|m| &**m),
+                            tree: None,
                         }
                     })
                     .collect(),

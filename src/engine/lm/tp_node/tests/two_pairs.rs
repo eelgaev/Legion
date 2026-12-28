@@ -50,6 +50,7 @@ fn run(exec: &mut Executor) -> Vec<Vec<f32>> {
         ring: s,
         logits,
         media: None,
+        tree: None,
     };
     let (a, b, long) = (text(40, 3), text(40, 5), text(3 * KV_BLOCK, 11));
     let next = [[[21u32], [90]], [[22], [91]]];

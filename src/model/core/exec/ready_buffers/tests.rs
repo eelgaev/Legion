@@ -242,6 +242,7 @@ fn leaving_the_lanes_keeps_no_more_buffers_than_charged() {
                         ring: 0,
                         logits: Logits::Greedy,
                         media: None,
+                        tree: None,
                     }],
                 }])
                 .unwrap();
@@ -338,6 +339,7 @@ fn an_image_leaves_the_reserved_buffers_as_the_load_made_them() {
                         ring: 0,
                         logits: Logits::Greedy,
                         media: None,
+                        tree: None,
                     }],
                 }])
                 .unwrap();

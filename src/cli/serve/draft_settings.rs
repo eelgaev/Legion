@@ -11,6 +11,16 @@ pub(super) struct DraftSettings {
         value_parser = temperature
     )]
     pub spec_draft_temperature: f32,
+    /// DFlash 2 on Muse Glimmer 1.5, one GPU of compute capability 8.0 or newer: where the drafter
+    /// is unsure, verify its next best tokens too, as a tree of at most this many rows a sequence
+    /// (2 to 32) instead of one line of drafts. Each round takes the rows, and tree or line, that
+    /// promise the most tokens for the step times measured. Up to 8 decoding sequences; more, and
+    /// sequences under a grammar, draft lines. Not given: lines only. Sampling keeps the model's
+    /// distribution. Greedy text is the model's own picks, but it can differ from the line's: a
+    /// step's rounding depends on its rows, so close calls can go the other way, as they already
+    /// can between two line widths. The idea is Sneo's (github.com/oscarsantanaarias/Sneo, MIT).
+    #[arg(long, value_name = "ROWS", value_parser = clap::value_parser!(u8).range(2..=32))]
+    pub spec_draft_tree: Option<u8>,
     /// DSpark confidence threshold in [0, 1]; stop before a draft below it (unset: no cut).
     #[arg(
         long,

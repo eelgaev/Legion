@@ -76,6 +76,7 @@ fn image_rows_replace_the_token_embeddings() {
                 ring: 0,
                 logits: Logits::All,
                 media,
+                tree: None,
             }],
             verify: false,
         };

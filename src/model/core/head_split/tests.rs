@@ -10,6 +10,7 @@ fn seq(tokens: &[u32], logits: Logits) -> SeqInput<'_> {
         ring: 0,
         logits,
         media: None,
+        tree: None,
     }
 }
 

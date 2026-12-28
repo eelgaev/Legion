@@ -91,6 +91,7 @@ pub mod mtp_ngram;
 pub mod ngram;
 pub(crate) mod q4_head;
 pub mod suffix;
+pub mod tree;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -155,6 +156,9 @@ pub struct Draft {
     /// `confidence[i]`: the drafter's probability for `tokens[i]`, when it reports one (MTP
     /// heads; the depth policy calibrates its confidence floor on them, [`depth`]).
     pub confidence: Vec<f32>,
+    /// The same block's candidates as a tree ([`tree`], `--spec-draft-tree`), when asked for. In
+    /// a verify step's drafts: `tokens` are its nodes, not a line.
+    pub tree: Option<tree::DraftTree>,
 }
 
 /// One sequence's part of a [`ModelDrafter`] call.
@@ -183,6 +187,17 @@ pub struct DraftRequest<'a> {
 pub struct DeviceHidden<'a> {
     pub layers: &'a [crate::ggml::RowsAt],
     pub first: &'a [usize],
+    /// Per request, the rows of its positions counted from `first[i]`, where they are not the
+    /// next `ran` ones (a kept path of a draft tree, #1494); empty, or left out: they are.
+    pub paths: &'a [Vec<usize>],
+}
+
+impl DeviceHidden<'_> {
+    /// The step's row of request `i`'s position `j`.
+    pub fn row(&self, i: usize, j: usize) -> usize {
+        let path = self.paths.get(i).filter(|p| !p.is_empty());
+        self.first[i] + path.map_or(j, |p| p[j])
+    }
 }
 
 /// A drafter with a forward pass of its own (MTP #38, draft model #184, EAGLE-3 #185, DFlash
@@ -501,6 +516,9 @@ pub struct SpecConfig {
     pub p_min: f32,
     /// DFlash/DSpark draft temperature (`--spec-draft-temperature`; 0: greedy point masses).
     pub draft_temperature: f32,
+    /// DFlash 2: the most rows of a draft tree a sequence verifies (`--spec-draft-tree`,
+    /// [`tree`]; 0: lines only).
+    pub draft_tree: usize,
     /// DSpark confidence threshold (`--spec-min-confidence`; None: never cut a block).
     pub min_confidence: Option<f32>,
     /// DFlash/DSpark: positions of context a sequence keeps for drafting
@@ -569,6 +587,7 @@ impl std::fmt::Debug for SpecConfig {
             .field("model_drafter", &self.model_drafter.is_some())
             .field("p_min", &self.p_min)
             .field("draft_temperature", &self.draft_temperature)
+            .field("draft_tree", &self.draft_tree)
             .field("min_confidence", &self.min_confidence)
             .field("draft_window", &self.draft_window)
             .field("draft_weights", &self.draft_weights)
@@ -603,13 +622,15 @@ impl SpecConfig {
         }
     }
 
-    /// The most drafts a verify step takes: `k`, or the n-gram's ceiling if that is deeper.
+    /// The most drafts a verify step takes: `k`, or the n-gram's ceiling if that is deeper, or a
+    /// draft tree's nodes.
     pub fn verify_k(&self) -> usize {
-        if self.mtp_ngram > 0 {
+        let k = if self.mtp_ngram > 0 {
             self.k.max(self.ngram_k())
         } else {
             self.k
-        }
+        };
+        k.max(self.draft_tree.saturating_sub(1))
     }
 }
 

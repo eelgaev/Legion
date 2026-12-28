@@ -1,0 +1,67 @@
+//
+// The key moves after a draft tree's verify step (#1494, src/model/core/tree.rs): the kept rows'
+// K and V cells moved together, in every cache tensor of a sequence with one launch. Loaded at run
+// time by src/ptx.rs, launched by src/model/core/exec/tree_moves.rs.
+//
+// CTA x: the tensor (B: its address, bit 0 set if its cells are the sequence's ring cells), CTA y
+// and thread: a 16-byte unit of the cell (`row` bytes). Each thread does its unit's `n` moves in
+// order (M: from, to, ring from, ring to; cells): a move's source is never an earlier move's
+// target, and no other thread touches the unit, so the copies may overlap as they do.
+
+.version 7.0
+.target sm_70
+.address_size 64
+
+.visible .entry legion_kv_moves(
+	.param .align 8 .b8 B[1024],
+	.param .align 4 .b8 M[512],
+	.param .u32 p_n,
+	.param .u32 p_row
+)
+{
+	.reg .pred %p<4>;
+	.reg .b32 %r<20>;
+	.reg .b64 %rd<20>;
+
+	ld.param.u32 %r1, [p_n];
+	ld.param.u32 %r2, [p_row];
+	// The unit's offset in the cell.
+	mov.u32 %r3, %ctaid.y;
+	mov.u32 %r4, %ntid.x;
+	mov.u32 %r5, %tid.x;
+	mad.lo.u32 %r3, %r3, %r4, %r5;
+	shl.b32 %r3, %r3, 4;
+	setp.ge.u32 %p1, %r3, %r2;
+	@%p1 bra $DONE;
+	setp.eq.u32 %p2, %r1, 0;
+	@%p2 bra $DONE;
+	// The tensor, and its cells' place in a move (+8: ring).
+	mov.u32 %r6, %ctaid.x;
+	mul.wide.u32 %rd1, %r6, 8;
+	mov.b64 %rd2, B;
+	add.u64 %rd2, %rd2, %rd1;
+	ld.param.u64 %rd3, [%rd2];
+	and.b64 %rd4, %rd3, 1;
+	sub.u64 %rd3, %rd3, %rd4;
+	shl.b64 %rd4, %rd4, 3;
+	cvta.to.global.u64 %rd3, %rd3;
+	cvt.u64.u32 %rd5, %r3;
+	add.u64 %rd3, %rd3, %rd5;
+	mov.b64 %rd6, M;
+	add.u64 %rd6, %rd6, %rd4;
+$MOVE:
+	ld.param.u32 %r7, [%rd6];
+	ld.param.u32 %r8, [%rd6+4];
+	mul.wide.u32 %rd7, %r7, %r2;
+	add.u64 %rd7, %rd7, %rd3;
+	mul.wide.u32 %rd8, %r8, %r2;
+	add.u64 %rd8, %rd8, %rd3;
+	ld.global.v4.u32 {%r10, %r11, %r12, %r13}, [%rd7];
+	st.global.v4.u32 [%rd8], {%r10, %r11, %r12, %r13};
+	add.u64 %rd6, %rd6, 16;
+	sub.u32 %r1, %r1, 1;
+	setp.ne.u32 %p3, %r1, 0;
+	@%p3 bra $MOVE;
+$DONE:
+	ret;
+}

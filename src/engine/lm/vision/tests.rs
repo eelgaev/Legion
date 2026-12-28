@@ -175,6 +175,7 @@ fn gemma_image_tokens_with_one_and_two_images() {
             ring: 0,
             logits: Logits::Last,
             media: Some(&media),
+            tree: None,
         };
         let rows: Vec<usize> = crate::model::gemma4::ple_rows(&seq(0)).collect();
         for (i, (&t, &r)) in tokens.iter().zip(&rows).enumerate() {

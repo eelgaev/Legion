@@ -522,6 +522,7 @@ fn batched_decode_matches_alone() {
         ring: 0,
         logits: Logits::Last,
         media: None,
+        tree: None,
     };
     let row = |out: &legion::model::core::StepOutput, k: usize| {
         assert_eq!(out.rows[k].len(), n_vocab);
@@ -566,6 +567,7 @@ fn batched_decode_matches_alone() {
                     ring: 0,
                     logits: Logits::Last,
                     media: None,
+                    tree: None,
                 })
                 .collect(),
             verify: false,

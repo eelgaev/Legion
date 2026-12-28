@@ -117,6 +117,7 @@ fn rows_gathered_ahead_change_no_bit() {
                         ring: 0,
                         logits: Logits::Last,
                         media: None,
+                        tree: None,
                     }],
                 }])
                 .unwrap();
@@ -190,6 +191,7 @@ fn a_stopped_prompt_step_resumes_with_the_same_bits() {
                         ring: 0,
                         logits: Logits::Last,
                         media: None,
+                        tree: None,
                     }],
                 }])
                 .unwrap();

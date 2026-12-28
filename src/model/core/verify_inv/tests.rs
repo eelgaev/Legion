@@ -26,6 +26,7 @@ fn group(n_tok: usize, verify: bool) -> GroupShape {
         fold_at: 0,
         steer: false,
         tail_apart: false,
+        tree: false,
     }
 }
 

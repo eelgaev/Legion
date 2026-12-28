@@ -79,6 +79,7 @@ fn hc_norm_fma_against_default() {
                                 ring: 0,
                                 logits: Logits::All,
                                 media: None,
+                                tree: None,
                             }],
                             verify: false,
                         }])

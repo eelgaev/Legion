@@ -678,6 +678,7 @@ pub const PLAIN: &[&str] = &[
     "no-mmap",
     "load-page-cache",
     "spec-draft-temperature",
+    "spec-draft-tree",
     "spec-min-confidence",
     "spec-draft-window",
     "spec-draft-weights",

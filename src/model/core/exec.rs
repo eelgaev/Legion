@@ -70,6 +70,7 @@ mod taper;
 mod tp_lead;
 mod tp_media;
 mod tp_spill;
+pub(super) mod tree_moves;
 mod verify_ahead;
 mod verify_kept;
 mod verify_lane;
@@ -932,6 +933,7 @@ fn fake_groups<'b>(
                         ring: 0,
                         logits,
                         media: None,
+                        tree: None,
                     })
                     .collect(),
                 verify: p.verify,
@@ -5105,6 +5107,7 @@ impl Executor {
                         ring: seq.ring,
                         logits: taper::micro_logits(seq.logits, n, at, end),
                         media: seq.media,
+                        tree: None,
                     }],
                     verify: false,
                 }]

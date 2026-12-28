@@ -67,6 +67,7 @@ fn a_pass_counts_the_rows_its_experts_run_on() {
         fold_at: 0,
         steer: false,
         tail_apart: false,
+        tree: false,
     };
     // A take-in piece without outputs reads no expert, however many tokens it has.
     let piece = [group(1, 1024, &[0])];

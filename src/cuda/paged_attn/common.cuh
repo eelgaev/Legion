@@ -172,6 +172,13 @@ struct legion_paged_attn {
     // one-token kernel picks its own count up to it (launch_decode_filled). Everything else uses
     // max_split.
     int32_t split_room;
+    // Non-null (a verify group of draft trees, src/model/core/tree.rs, #1494): [n_tok, 2, n_seqs],
+    // per sequence each row's depth, then its ancestors (bit j: the row sees row j's key; its own
+    // bit set). Row t's key is at position n_past[seq] + t as ever, but the row itself is at
+    // n_past[seq] + depth: its window starts from there, and of the keys from n_past[seq] on it
+    // sees its ancestors' only. The window is at least the tree's depth. paged_prefill_mma's TREE
+    // instance alone reads it (n_tok > 1, max_split 1, no pieces).
+    const int32_t * tree;
 };
 
 enum { LEGION_KV_F16 = 0, LEGION_KV_Q8_0 = 1, LEGION_KV_Q4_0 = 2 };
@@ -1707,6 +1714,15 @@ int launch_decode_filled(legion_paged_attn p, cudaStream_t st) {
 
 template <int D, int G, bool C = false>
 int launch(const legion_paged_attn & p, cudaStream_t st) {
+    if (p.tree) {
+        // Draft trees (#1494): the one shape that drafts them, Muse Glimmer's.
+        if constexpr (D == 128 && G == 16 && !C) {
+            if (p.n_tok > 1 && !p.piece_blk && !p.ml && fa::available()) {
+                return fa::launch_tree<D, G>(p, st);
+            }
+        }
+        return 1;
+    }
     if (p.n_tok == 1 && device_is_sm70() && t_decode_f16 < 0 && p.k_type == LEGION_KV_F16 && p.v_type == LEGION_KV_F16) {
         return launch_decode_filled<D, G, C, G >= 16 ? 4 : G >= 4 ? 2 : 1>(p, st);
     }

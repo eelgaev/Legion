@@ -90,6 +90,7 @@ fn ple_ops_kl_against_chain() {
                         ring: 0,
                         logits: Logits::All,
                         media: None,
+                        tree: None,
                     }],
                     verify: false,
                 }])

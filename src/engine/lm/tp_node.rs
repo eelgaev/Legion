@@ -1023,6 +1023,7 @@ fn run_draft(
     let rows = crate::spec::DeviceHidden {
         layers: dev,
         first: &first,
+        paths: &[],
     };
     d.step_device(&mut batch, &rows)
 }

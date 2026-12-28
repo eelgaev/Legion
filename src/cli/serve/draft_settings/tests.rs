@@ -85,3 +85,44 @@ fn serve_help_documents_draft_flags() {
         assert!(help.contains(text), "missing {text} in {help}");
     }
 }
+
+#[test]
+fn draft_trees_are_off_until_asked_for_and_refuse_what_they_cannot_do() {
+    fn args<'a>(extra: &[&'a str]) -> Vec<&'a str> {
+        [&["--spec", "dflash", "--spec-draft", "draft.gguf"], extra].concat()
+    }
+    assert_eq!(parse(&args(&[])).unwrap().draft_tree, 0);
+    let on = parse(&args(&["--spec-draft-tree", "24"])).unwrap();
+    assert_eq!(on.draft_tree, 24);
+    for rows in ["0", "1", "33", "x"] {
+        assert!(
+            parse(&args(&["--spec-draft-tree", rows])).is_err(),
+            "{rows}"
+        );
+    }
+    let refused = |extra: &[&str]| {
+        let args = ["legion", "serve"].into_iter().chain(extra.iter().copied());
+        let Command::Serve(args) = crate::cli::try_parse(args).unwrap().command else {
+            unreachable!()
+        };
+        args.engine.spec().unwrap_err().to_string()
+    };
+    for extra in [
+        &["--spec-fixed"][..],
+        &["--deterministic"],
+        &["--spec-draft-temperature=0.8"],
+        &["--spec-block-window=on"],
+    ] {
+        let why = refused(&[&args(&["--spec-draft-tree", "24"]), extra].concat());
+        assert!(why.contains("--spec-draft-tree"), "{extra:?}: {why}");
+    }
+    let mtp = refused(&["--spec", "mtp", "--spec-draft-tree", "24"]);
+    assert!(mtp.contains("--spec dflash"), "{mtp}");
+    for spec in [&[][..], &["--spec", "none"]] {
+        let why = refused(&[spec, &["--spec-draft-tree", "24"]].concat());
+        assert!(
+            why.contains("--spec-draft-tree needs --spec dflash"),
+            "{why}"
+        );
+    }
+}

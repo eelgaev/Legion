@@ -392,6 +392,8 @@ pub struct EngineStats {
     pub preemptions: u64,
     /// Speculative decoding's draft and acceptance counts since start.
     pub spec: crate::spec::SpecCounters,
+    /// Draft trees verified (`--spec-draft-tree`).
+    pub spec_tree: crate::spec::tree::TreeCounters,
     /// Mean policy-selected depth over decoding sequences in the last drafting step.
     pub spec_mean_k: f64,
     /// The conversation cold tier's row (`--conv-disk`): its counters and quota gauges, read

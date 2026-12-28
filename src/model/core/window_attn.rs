@@ -124,6 +124,20 @@ impl Model {
                     // token's last key follows the sequences' first positions in `n_past`.
                     let spans = (sh.spans && swa && !pass.exclusive)
                         .then(|| ctx.view_1d(n_past, nt * ns, ns as usize * 4));
+                    // A draft tree's rows (`GroupShape::tree`): their depths and masks there.
+                    let tree = sh
+                        .tree
+                        .then(|| ctx.view_1d(n_past, 2 * nt * ns, ns as usize * 4));
+                    if tree.is_some()
+                        && (spans.is_some()
+                            || pass.exclusive
+                            || pass.kv.tq(il).is_some()
+                            || pass.kv.compact(il) > 0)
+                    {
+                        return Err(ModelError::Node(
+                            "draft trees need a plain KV cache and text rows".into(),
+                        ));
+                    }
                     if spans.is_some() && (pass.kv.tq(il).is_some() || pass.kv.compact(il) > 0) {
                         static CAUSAL: std::sync::Once = std::sync::Once::new();
                         CAUSAL.call_once(|| {
@@ -151,6 +165,9 @@ impl Model {
                             ring,
                             pass.kv.paged_tier(il),
                             spans.unwrap(),
+                        ),
+                        (None, 0) if let Some(tree) = tree => paged::attention_tree(
+                            ctx, q, k, v, table, n_past, scratch, scale, window, ring, tree,
                         ),
                         (None, 0) => paged::attention_tiered(
                             ctx,

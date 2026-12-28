@@ -33,6 +33,7 @@ mod captures;
 mod chat_format;
 pub mod conv_tier;
 mod draft_defer;
+mod draft_tree;
 mod early_commit;
 mod even;
 mod first_rows;
@@ -7509,6 +7510,21 @@ impl LmEngine {
                  it pays (--spec-gate-cost-model on: gated as elsewhere)"
             );
         }
+        // `--spec-draft-tree`: refused where a tree would not run, never a silent line.
+        if cfg.spec.draft_tree > 1 {
+            let volta = device.is_some() && any_volta(&crate::ggml::devices());
+            let volta = volta && cfg.attention != crate::model::core::Attention::Gather;
+            let arch = hp.arch.name();
+            if let Some(why) = draft_tree::unsupported(arch, &cfg, &drafting, one_gpu, volta) {
+                return Err(LoadError::Device(why));
+            }
+            tracing::info!(
+                max_rows = cfg.spec.draft_tree,
+                max_seqs = crate::spec::tree::MAX_SEQS,
+                "draft trees: up to max_rows rows a sequence, plain lines past max_seqs decoding \
+                 sequences and under a grammar"
+            );
+        }
         let spec_k = if drafting.is_on() {
             cfg.spec.verify_k()
         } else {
@@ -10013,6 +10029,8 @@ impl LmEngine {
             // `--spec-draft-shared-prior`).
             seq_prior: (block && depth.is_some() && cfg.spec.draft_shared_prior == Some(true))
                 .then(Default::default),
+            trees: (cfg.spec.draft_tree > 1)
+                .then(|| crate::spec::tree::TreePolicy::new(cfg.spec.draft_tree)),
             depth,
             mtp_k: spec_k.min(cfg.spec.k),
             drafting,
@@ -10775,6 +10793,8 @@ struct Worker {
     /// draft 7 deep for their first ~30 steps where the drafter's recent sequences settled at 4,
     /// each of those verify steps ~8% dearer for nothing.
     seq_prior: Option<crate::spec::adaptive::AdaptiveState>,
+    /// `--spec-draft-tree`: what trees and lines are worth, and what their steps took.
+    trees: Option<crate::spec::tree::TreePolicy>,
     /// The depth the drafts in flight were made for: verify steps take `1 +` this many rows per
     /// sequence (with `depth`; otherwise `1 + spec_k`).
     mtp_k: usize,
@@ -13914,6 +13934,7 @@ impl Worker {
                     ring: s.ring,
                     logits: s.chunk_logits(len, end),
                     media: s.media(),
+                    tree: None,
                 }],
                 verify: false,
             });
@@ -14162,6 +14183,7 @@ impl Worker {
                 }
                 seq.active.cut_at_trigger(&mut seq.draft.tokens);
                 seq.active.cut_at_budget(&mut seq.draft.tokens);
+                seq.cut_tree(cap);
                 let mut n = seq.draft.tokens.len();
                 // `--spec-block-window`: a lone sequence's block, verified only as far as its
                 // drafts' stated chances pay for their rows.
@@ -14192,8 +14214,17 @@ impl Worker {
                 n_tok = n_tok.max(1 + seq.draft.tokens.len());
             }
         }
+        // `--spec-draft-tree`: trees or lines, of as many rows as their chances pay for.
+        let tree_rows =
+            if self.trees_at(batch) && self.warm_depths.as_ref().is_none_or(|w| w.now.is_none()) {
+                self.plan_trees(decoding)
+            } else {
+                decoding.iter_mut().for_each(|s| s.draft.tree = None);
+                None
+            };
+        n_tok = tree_rows.unwrap_or(n_tok);
         let verify = n_tok > 1;
-        if verify {
+        if verify && tree_rows.is_none() {
             n_tok = verify_rows(
                 n_tok - 1,
                 self.depth.is_some().then_some(self.mtp_k),
@@ -14638,6 +14669,7 @@ impl Worker {
             n_tok,
             verify,
             depths,
+            trees: decoding.iter().map(|s| s.tree_rows(n_tok)).collect(),
             chunks,
             cuts,
             fold,
@@ -14699,6 +14731,9 @@ impl Worker {
         let mut step_spec = SpecCounters::default();
         // Per decoding sequence: (first position run, positions kept).
         let mut ran = Vec::with_capacity(decoding.len());
+        // And the rows they are, for a tree's kept path with gaps between its rows (else empty).
+        let mut paths = Vec::with_capacity(decoding.len());
+        let mut step_trees = crate::spec::tree::TreeCounters::default();
         // Tokens sampled this step, a sequence's last (its stop, or the length cap) included,
         // as for the prompts that end on their first token below.
         let mut sampled = 0u64;
@@ -14734,6 +14769,8 @@ impl Worker {
             let start = seq.n_past;
             let mut appended = Vec::new();
             let mut finished = false;
+            // A tree's rows it keeps, where they are not the first ones.
+            let mut path = Vec::new();
             if !verify || seq.active.constrained() {
                 seq.n_past += 1;
                 let (t, mut row) = rows.next().expect("a logits row per decoding sequence");
@@ -14758,24 +14795,33 @@ impl Worker {
                     self.trim(seq, seq.n_past);
                 }
             } else {
-                let Verified { drafts, o, mut raw } = match verified_early.next() {
+                let v = match verified_early.next() {
                     Some(v) => v,
                     None => verify_drafts(seq, &mut rows, n_tok, exact, &self.stop_tokens),
                 };
                 // Drafts after an accepted end-of-generation token were never verified (the
                 // step ended on an accepted draft: no token was picked after it).
-                let verified = if o.appended.len() == o.accepted {
-                    o.accepted
+                let verified = if v.o.appended.len() == v.o.accepted {
+                    v.o.accepted
                 } else {
-                    drafts.tokens.len()
+                    v.drafts.tokens.len()
                 };
+                self.learn_trees(&v, verified, n_tok, &mut step_trees);
+                let Verified {
+                    drafts,
+                    o,
+                    mut raw,
+                    path: walked,
+                } = v;
+                let tree = drafts.tree.is_some();
                 if let Some(c) = &mut seq.active.spec {
                     c.record(verified, o.accepted);
                 }
                 step_spec.record(verified, o.accepted);
                 crate::dashboard::hub::record_spec(verified, o.accepted);
                 // The n-gram's drafts teach the n-gram's estimates, not the head's.
-                let head = !seq.ngram_verified(drafts.tokens.len(), o.accepted);
+                // A tree's teach only its own policy: they are no chain of one depth.
+                let head = !seq.ngram_verified(drafts.tokens.len(), o.accepted) && !tree;
                 if head {
                     seq.adaptive.record(drafts.tokens.len(), o.accepted);
                     seq.adaptive
@@ -14784,7 +14830,7 @@ impl Worker {
                         p.record_chain(seq.draft_cap, drafts.tokens.len(), o.accepted);
                     }
                 }
-                if let Some(d) = &mut self.depth {
+                if let (Some(d), false) = (&mut self.depth, tree) {
                     // How far the head drafts: its own drafts only (cap 0 records none).
                     let cap = if head { seq.draft_cap } else { 0 };
                     d.record_drafts_judged(
@@ -14826,6 +14872,10 @@ impl Worker {
                         }
                     }
                 }
+                if tree {
+                    path = walked;
+                    self.keep_tree(seq, start, &mut path)?;
+                }
                 if !finished {
                     commits.push((base + i, appended.len()));
                     let n_past = seq.n_past;
@@ -14855,6 +14905,10 @@ impl Worker {
                 ));
             }
             sampled += appended.len() as u64 + u64::from(finished);
+            if path.iter().enumerate().all(|(j, &row)| j == row) {
+                path.clear();
+            }
+            paths.push(path);
             ran.push((start, appended.len()));
         }
         let mut joined = Vec::new();
@@ -15097,6 +15151,7 @@ impl Worker {
                 sampled + (joined.len() - rejoined) as u64 + (ended.len() - tail_failed) as u64;
             if verify {
                 s.spec.add(&step_spec);
+                s.spec_tree.add(&step_trees);
             }
         }
         if verify {
@@ -15127,6 +15182,9 @@ impl Worker {
             if let (Some(d), Some(rows)) = (&mut self.depth, timed_rows) {
                 d.set_context(span);
                 let ms = step_ms + commit_ms + sample_ms;
+                if let Some(t) = &mut self.trees {
+                    t.record_step(span, decoding.len(), n_tok, ms);
+                }
                 let built = crate::ggml::stage_graph::stats::step_work() != self.work_before;
                 let priced = d.record_step_timed(rows, ms, built);
                 // One sequence decoding in the whole batch (with groups in flight, of every
@@ -15178,6 +15236,7 @@ impl Worker {
             // Decoding groups in flight over two machines (#560): no drafts ([`groups_drafts`]).
             let piped_remote = self.exec.has_remote() && self.exec.pipe_in_flight() > 0;
             let warm = self.warm_pair(draft_batch);
+            let trees = self.trees_at(draft_batch);
             let chosen = self.depth.as_mut().map(|d| {
                 // `--verify-warmup`'s depth, every draft made whatever its chance.
                 if let Some((depth, _)) = warm {
@@ -15221,7 +15280,8 @@ impl Worker {
                 let window = self.spec_config.block_window
                     && d.is_block()
                     && draft_batch == 1
-                    && drafting.len() == 1;
+                    && drafting.len() == 1
+                    || trees;
                 let runs = |s: &&Seq<'_>| s.runs_depth(crate::spec::depth::FIRST_TIMED, max_ctx);
                 d.set_runs_choice(!fixed && !window && drafting.iter().all(runs));
                 // A MTP head's fixed depth, or no drafts where they are measured to lose (a
@@ -15251,7 +15311,8 @@ impl Worker {
                 // `--spec-block-window`: one sequence drafts the whole block; the next step's
                 // plan verifies as much of it as its drafts' chances pay for
                 // ([`DepthModel::block_window`]). The policy still chooses, so its depth follows
-                // the measured steps for when several sequences decode again.
+                // the measured steps for when several sequences decode again. With
+                // `--spec-draft-tree` the plan cuts every sequence's block or tree itself.
                 if window {
                     return (k_max, p_min, p_min, None);
                 }
@@ -15372,6 +15433,17 @@ impl Worker {
                 shape: chosen.unwrap_or(self.spec_config.k.min(k)),
                 max_ctx,
             };
+            // A tree's kept rows lie apart: gathered here, or named to a drafter that reads them on
+            // the device.
+            let gathered: Vec<Vec<Vec<f32>>> = (paths.iter().enumerate())
+                .map(|(i, path)| {
+                    if path.is_empty() || !hidden_dev.is_empty() || done.contains(&i) {
+                        return Vec::new();
+                    }
+                    draft_tree::gather(&rows_of(i * n_tok, n_tok), n_tok, &path[..ran[i].1])
+                })
+                .collect();
+            let mut dev_paths: Vec<Vec<usize>> = Vec::new();
             // Whether any sequence drafts from the n-gram (its head request only takes in).
             let mut ngram_drafts = false;
             let mut batch = Vec::new();
@@ -15397,12 +15469,17 @@ impl Worker {
                 blocks.push(&seq.blocks);
                 rings.push(seq.ring);
                 offs.push(i * n_tok);
+                dev_paths.push(std::mem::take(&mut paths[i]));
                 batch.push(DraftRequest {
                     seq: seq.id,
                     tokens: &seq.history,
                     start,
                     ran: n,
-                    hidden: rows_of(i * n_tok, n),
+                    hidden: if gathered[i].is_empty() {
+                        rows_of(i * n_tok, n)
+                    } else {
+                        gathered[i].iter().map(Vec::as_slice).collect()
+                    },
                     max,
                     out: &mut seq.draft,
                 });
@@ -15544,6 +15621,7 @@ impl Worker {
                                 let rows = DeviceHidden {
                                     layers: &hidden_dev,
                                     first: &offs,
+                                    paths: &dev_paths,
                                 };
                                 d.step_device(&mut batch, &rows)
                             };
@@ -15582,6 +15660,7 @@ impl Worker {
                             let rows = DeviceHidden {
                                 layers: &hidden_dev,
                                 first: &offs,
+                                paths: &[],
                             };
                             let dev = (!hidden_dev.is_empty()).then_some(&rows);
                             d.step_rows(&mut self.exec, &mut batch, &blocks, &rings, dev)?
@@ -15772,6 +15851,8 @@ struct StepPlan {
     depths: adaptive::StepDepth,
     /// Prompt chunks: (index in `prefilling`, tokens).
     chunks: Vec<(usize, usize)>,
+    /// Per decoding sequence, its rows where they are a draft tree's (`--spec-draft-tree`).
+    trees: Vec<Option<crate::model::core::tree::TreeRows>>,
     /// A lone prompt chunk's ends of the steps it stands for ([`Worker::anchor_cuts`]): offsets
     /// into the chunk, for [`Executor::set_prompt_cuts`].
     cuts: Vec<usize>,
@@ -15868,7 +15949,7 @@ fn fed_tokens(decoding: &[Seq<'_>], plan: &StepPlan) -> Vec<Vec<u32>> {
 fn decode_group<'a>(
     decoding: &'a [Seq<'_>],
     fed: &'a [Vec<u32>],
-    plan: &StepPlan,
+    plan: &'a StepPlan,
     slot: usize,
 ) -> Group<'a> {
     let (verify, n_tok) = (plan.verify, plan.n_tok);
@@ -15894,6 +15975,7 @@ fn decode_group<'a>(
                     s.active.logits_kind()
                 },
                 media: s.media(),
+                tree: plan.trees.get(i).and_then(Option::as_ref),
             })
             .collect(),
         verify,
@@ -15959,6 +16041,8 @@ struct Verified {
     o: accept::Outcome,
     /// Per appended token, its row's raw logits when kept (log probabilities).
     raw: Vec<Option<Vec<f32>>>,
+    /// A tree's rows walked ([`crate::spec::tree::verify_tree`]); a line's: empty.
+    path: Vec<usize>,
 }
 
 /// Verifies `seq`'s drafts (taken from it) against its `n_tok` rows of a verify step, the next
@@ -15985,11 +16069,21 @@ fn verify_drafts(
         stop_tokens,
     };
     let ignore_eos = a.ignore_eos;
-    let o = accept::verify(&mut target, &drafts.tokens, &drafts.probs, |t| {
-        !ignore_eos && stop_tokens.contains(&t)
-    });
+    let stop = |t| !ignore_eos && stop_tokens.contains(&t);
+    let (o, path) = match &drafts.tree {
+        Some(tree) => crate::spec::tree::verify_tree(&mut target, tree, stop),
+        None => {
+            let o = accept::verify(&mut target, &drafts.tokens, &drafts.probs, stop);
+            (o, Vec::new())
+        }
+    };
     let raw = target.raw;
-    Verified { drafts, o, raw }
+    Verified {
+        drafts,
+        o,
+        raw,
+        path,
+    }
 }
 
 /// One sequence being generated: everything but the model state.

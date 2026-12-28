@@ -124,6 +124,7 @@ pub fn from_wire_with<'a>(
                             ring: s.ring as usize,
                             logits: logits_of(s.logits)?,
                             media: media(s.media)?,
+                            tree: None,
                         })
                     })
                     .collect::<Result<_, String>>()?,

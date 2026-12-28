@@ -219,6 +219,7 @@ fn run_stashed(
         let dev = DeviceHidden {
             layers: &layers,
             first: &[0],
+            paths: &[],
         };
         d.step_rows(exec, &mut one, &[&seq.blocks], &[seq.ring], Some(&dev))?;
     }

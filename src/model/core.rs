@@ -141,6 +141,7 @@ mod step_ops;
 pub mod tp;
 pub(crate) mod tp_ep;
 pub mod traffic;
+pub mod tree;
 pub mod turboquant;
 pub(crate) mod verify_inv;
 mod window_attn;
@@ -730,6 +731,9 @@ pub struct SeqInput<'b> {
     /// The sequence's images ([`Media`]): their tokens' input rows and the positions of every
     /// token. `None`: text only, positions `[p, p, p, 0]`.
     pub media: Option<&'b Media>,
+    /// The tokens are a draft tree's rows, not a line ([`tree`]). A verify group over paged
+    /// attention or the gather path; the group's other sequences may be lines.
+    pub tree: Option<&'b tree::TreeRows>,
 }
 
 /// Sequences of a batch step that run their DeltaNet layers together: the same number of
@@ -817,6 +821,9 @@ pub struct GroupShape {
     /// (#1468): the graph ends in their head input, and the executor computes their logits
     /// after the step, a few rows at a time (`exec/tail_head.rs`).
     pub(crate) tail_apart: bool,
+    /// Some sequence's tokens are a draft tree ([`tree`]): the paged attention's `n_past` input
+    /// also holds every row's depth and ancestors ([`AttnInputs::Paged`]).
+    pub(crate) tree: bool,
 }
 
 impl GroupShape {
@@ -828,6 +835,10 @@ impl GroupShape {
         assert!(
             g.seqs.iter().all(|s| s.tokens.len() == n_tok),
             "sequences of a group need the same number of tokens"
+        );
+        assert!(
+            (g.seqs.iter()).all(|s| s.tree.is_none_or(|t| t.len() == n_tok)),
+            "a tree has a row per token"
         );
         let end = g.seqs.iter().map(|s| s.n_past + n_tok).max().unwrap_or(0);
         if let Some(width) = table {
@@ -871,6 +882,7 @@ impl GroupShape {
             fold_at: 0,
             steer: false,
             tail_apart: false,
+            tree: n_tok > 1 && g.seqs.iter().any(|s| s.tree.is_some()),
         }
     }
 
@@ -1024,6 +1036,8 @@ pub(crate) enum AttnInputs<'a> {
     /// sliding-window layers ([`KvRing`]). With [`GroupShape::spans`], `n_past` is
     /// `[n_seqs + n_tok × n_seqs]`: after the first positions, each token's last key on the
     /// sliding-window layers ([`paged::attention_spans`]; the kernels read the first part only).
+    /// With [`GroupShape::tree`] `[n_seqs + 2 × n_tok × n_seqs]`: per sequence its rows' depths,
+    /// then their masks ([`paged::attention_tree`]).
     Paged {
         table: Tensor<'a>,
         n_past: Tensor<'a>,
@@ -1498,14 +1512,16 @@ impl<'a> Inputs<'a> {
             for s in &g.seqs {
                 for (i, &t) in s.tokens.iter().enumerate() {
                     let p = s.n_past + i;
+                    // A tree's row: its own slot, its depth's position ([`tree`]).
+                    let at = s.n_past + s.tree.map_or(i, |t| t.depth(i));
                     if let Some(row) = s.media.and_then(|m| m.row(p)) {
                         img_idx.push(ids.len() as i32);
                         img_rows.extend_from_slice(row);
                     }
                     ids.push(t as i32);
                     positions.push(match s.media {
-                        Some(m) => m.rope(p),
-                        None => [p as i32, p as i32, p as i32, 0],
+                        Some(m) => m.rope(at),
+                        None => [at as i32, at as i32, at as i32, 0],
                     });
                     let b = s.blocks[p / KV_BLOCK] as usize;
                     cells.push((b * KV_BLOCK + p % KV_BLOCK) as i32);
@@ -1595,6 +1611,12 @@ impl<'a> Inputs<'a> {
                             }));
                         }
                     }
+                    if sh.tree {
+                        let line = tree::TreeRows::line(sh.n_tok).expect("a tree's rows");
+                        for s in &g.seqs {
+                            p.extend(s.tree.unwrap_or(&line).data());
+                        }
+                    }
                     sink.i32(n_past, &p);
                     continue;
                 }
@@ -1608,6 +1630,18 @@ impl<'a> Inputs<'a> {
                     .min(s.n_past + sh.n_tok - 1)
                     .max(p),
                 _ => p,
+            };
+            // A tree's row does not see the step's rows off its own path ([`tree`]); key `j` of
+            // `row` is position `first + j`.
+            let hide_others = |s: &SeqInput<'_>, q: usize, first: usize, row: &mut [f32]| {
+                for j in (0..q).filter(|&j| s.tree.is_some_and(|t| !t.sees(q, j))) {
+                    if let Some(x) = (s.n_past + j)
+                        .checked_sub(first)
+                        .and_then(|k| row.get_mut(k))
+                    {
+                        *x = f32::NEG_INFINITY;
+                    }
+                }
             };
             // The sliding-window masks in their own tensor (rings), else a second half.
             let halves = if self.swa > 0 && swa_mask.is_none() {
@@ -1629,6 +1663,7 @@ impl<'a> Inputs<'a> {
                 for q in 0..sh.n_tok {
                     let row = &mut m[(si * sh.n_tok + q) * n_kv..][..n_kv];
                     row[end(s.n_past + q)..].fill(f32::NEG_INFINITY);
+                    hide_others(s, q, 0, row);
                 }
                 // Sliding window: also keys `window` or more positions back (llama.cpp's
                 // `is_masked_swa`, standard type); an image token sees its whole image
@@ -1637,9 +1672,11 @@ impl<'a> Inputs<'a> {
                     let half = n_kv * sh.n_tok * sh.n_seqs;
                     for q in 0..sh.n_tok {
                         let p = s.n_past + q;
+                        let at = s.n_past + s.tree.map_or(q, |t| t.depth(q));
                         let row = &mut m[half + (si * sh.n_tok + q) * n_kv..][..n_kv];
                         row[end(swa_limit(s, p))..].fill(f32::NEG_INFINITY);
-                        row[..(p + 1).saturating_sub(self.swa)].fill(f32::NEG_INFINITY);
+                        row[..(at + 1).saturating_sub(self.swa)].fill(f32::NEG_INFINITY);
+                        hide_others(s, q, 0, row);
                     }
                 }
                 let used = (s.n_past + sh.n_tok).div_ceil(KV_BLOCK);
@@ -1690,11 +1727,13 @@ impl<'a> Inputs<'a> {
                         let row = &mut sm_rows[(si * sh.n_tok + q) * n_swa..][..n_swa];
                         // Positions in (p - window, p] (or before p, exclusive) are seen, and
                         // an image token's whole image.
-                        let lo = (p + 1).saturating_sub(self.swa).max(first);
+                        let at = s.n_past + s.tree.map_or(q, |t| t.depth(q));
+                        let lo = (at + 1).saturating_sub(self.swa).max(first);
                         let hi = end(swa_limit(s, p)).min(first + n_swa);
                         if lo < hi {
                             row[lo - first..hi - first].fill(0.0);
                         }
+                        hide_others(s, q, first, row);
                     }
                 }
                 sink.i32(rt, &list);
@@ -4386,6 +4425,7 @@ impl Model {
                     Logits::Last
                 },
                 media: None,
+                tree: None,
             }],
             verify: false,
         }];
@@ -4511,7 +4551,9 @@ impl Model {
                             ),
                             n_past: input(
                                 types::I32,
-                                &[ns + if g.spans { g.n_tok as i64 * ns } else { 0 }],
+                                &[ns + g.n_tok as i64
+                                    * ns
+                                    * (i64::from(g.spans) + 2 * i64::from(g.tree))],
                                 &format!("kv_n_past-{i}"),
                             ),
                             scratch: input(types::F32, &scratch, &format!("attn_scratch-{i}")),

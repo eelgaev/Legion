@@ -172,8 +172,10 @@ fn reference(seed: u64, tokens: &[u32]) -> Vec<f32> {
     out
 }
 
-fn max_diff(a: &[f32], b: &[f32]) -> (f32, f32) {
+pub(super) fn max_diff(a: &[f32], b: &[f32]) -> (f32, f32) {
     assert_eq!(a.len(), b.len());
+    // `f32::max` passes over a NaN.
+    assert!(a.iter().chain(b).all(|x| x.is_finite()), "not finite");
     let diff = a
         .iter()
         .zip(b)
@@ -275,6 +277,7 @@ fn windowed_ring_gather_matches_whole_span() {
                         ring: 0,
                         logits: Logits::Greedy,
                         media: None,
+                        tree: None,
                     }],
                 }])
                 .unwrap();
@@ -343,6 +346,7 @@ fn captures_span_pipeline_stages() {
                     ring: 0,
                     logits: Logits::Greedy,
                     media: None,
+                    tree: None,
                 }],
             }])
             .unwrap();

@@ -26,6 +26,7 @@ fn group(slot: usize, n_seqs: usize) -> GroupShape {
         fold_at: 0,
         steer: false,
         tail_apart: false,
+        tree: false,
     }
 }
 

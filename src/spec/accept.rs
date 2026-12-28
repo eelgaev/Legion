@@ -102,7 +102,7 @@ fn residual(p: &[(u32, f64)], q: Option<&[f32]>, d: u32, u: f64) -> u32 {
 
 /// The token at which the cumulative probability passes `u` (the last one with weight on
 /// rounding).
-fn draw(p: impl Iterator<Item = (u32, f64)>, u: f64) -> u32 {
+pub(super) fn draw(p: impl Iterator<Item = (u32, f64)>, u: f64) -> u32 {
     let mut last = None;
     let mut r = u;
     for (id, pr) in p {

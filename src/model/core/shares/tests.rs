@@ -39,6 +39,7 @@ fn chats(m: Model, attention: Attention, steps: &[Step], steer: [f32; 2]) -> Vec
                     ring: 0,
                     logits: Logits::All,
                     media: None,
+                    tree: None,
                 }],
             })
             .collect();

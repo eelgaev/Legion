@@ -91,6 +91,7 @@ fn view(groups: &[OwnedGroup]) -> Vec<Group<'_>> {
                     ring: s.ring,
                     logits: s.logits,
                     media: s.media.as_ref(),
+                    tree: None,
                 })
                 .collect(),
             verify: g.verify,

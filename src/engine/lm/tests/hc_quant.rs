@@ -83,6 +83,7 @@ fn hc_quant_against_ggml_quantization() {
                         ring: 0,
                         logits: Logits::All,
                         media: None,
+                        tree: None,
                     }],
                     verify: false,
                 }])

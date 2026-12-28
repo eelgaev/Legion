@@ -518,7 +518,7 @@ pub fn attention_last<'a>(
 /// The op's node. Parameters: scale, window, ring, the tier's (hbm_blocks, stage_blocks) (0 and
 /// 0 without), the `src` index of the split scratch (0 without), with a compact cache the head
 /// stride (0 or absent: the head size), and the `src` index of the image spans (0 or absent:
-/// none, [`attention_spans`]).
+/// none, [`attention_spans`]), or minus that of a draft tree's rows ([`attention_tree`]).
 #[allow(clippy::too_many_arguments)]
 fn build<'a>(
     ctx: &'a Context,
@@ -553,6 +553,8 @@ fn build<'a>(
     ctx.external_with(&PAGED_ATTN, types::F32, q.ne(), &args, &params)
 }
 
+/// Parameter index of the image spans' source, or minus a draft tree's ([`build`]).
+const P_SPAN: usize = 7;
 /// Parameter index of a part's cut ([`attention_parts`]).
 const P_CUT: usize = 8;
 /// Parameter index of the part: 1 or 2 ([`attention_parts`]); 0 for every other node.
@@ -679,6 +681,35 @@ pub fn attention_spans<'a>(
         0,
         Some(span),
     )
+}
+
+/// Attention of a verify group whose sequences' rows are draft trees ([`super::tree`], #1494):
+/// `tree` (I32 `[2 × n_tok × n_seqs]`) gives per sequence its rows' depths, then their ancestor
+/// masks. Row `t` is at position `n_past + depth`, from which its window counts; it sees the
+/// keys before `n_past` in its window and those at `n_past + j` for the bits `j` of its mask.
+/// The window is at least as long as the tree is deep. On CUDA: sm_80+, heads of 128 at 16 query
+/// heads a kv head (Muse Glimmer), no host tier; the plain prefill kernel with that mask.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_tree<'a>(
+    ctx: &'a Context,
+    q: Tensor<'a>,
+    k: Tensor<'a>,
+    v: Tensor<'a>,
+    table: Tensor<'a>,
+    n_past: Tensor<'a>,
+    scratch: Tensor<'a>,
+    scale: f32,
+    window: usize,
+    ring: usize,
+    tree: Tensor<'a>,
+) -> Tensor<'a> {
+    let args = [q, k, v, table, n_past, scratch, tree];
+    let mut params = [0i32; P_SPAN + 1];
+    params[0] = scale.to_bits() as i32;
+    params[1] = window as i32;
+    params[2] = ring as i32;
+    params[P_SPAN] = -(args.len() as i32 - 1);
+    ctx.external_with(&PAGED_ATTN, types::F32, q.ne(), &args, &params)
 }
 
 /// Rows of a split scratch's query tile (sm70/paged_split.cuh): the last token's query heads of
@@ -969,6 +1000,8 @@ struct Operands {
     split: Option<(*mut f32, usize)>,
     /// The image spans ([`attention_spans`]): `[n_tok, n_seqs]`.
     span: Option<*const i32>,
+    /// A draft tree's rows ([`attention_tree`]): `[n_tok, 2, n_seqs]`.
+    tree: Option<*const i32>,
     /// A part of a group in two nodes ([`attention_parts`]): 1 or 2, 0 for the whole op.
     part: usize,
     /// The part's cut ([`attention_parts`]'s `n0`).
@@ -1042,7 +1075,9 @@ impl Operands {
                     let t = src(params[5] as usize);
                     (t.data as *mut f32, t.ne.iter().product::<i64>() as usize)
                 }),
-                span: (params[7] > 0).then(|| src(params[7] as usize).data as *const i32),
+                span: (params[P_SPAN] > 0).then(|| src(params[P_SPAN] as usize).data as *const i32),
+                tree: (params[P_SPAN] < 0)
+                    .then(|| src(-params[P_SPAN] as usize).data as *const i32),
                 part,
                 cut: if part > 0 {
                     params[P_CUT].max(0) as usize
@@ -1111,7 +1146,13 @@ unsafe fn cpu_paged_attn(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                 o.d,
             ));
             round_f16(&mut q);
-            let pos = *o.n_past.add(s) as usize + t;
+            let n_past = *o.n_past.add(s) as usize;
+            // A draft tree's row ([`attention_tree`]): its depth and its ancestors.
+            let node = (o.tree).map(|x| {
+                let at = x.add(2 * s * o.n_tok + t);
+                (*at as usize, *at.add(o.n_tok) as u32)
+            });
+            let pos = n_past + node.map_or(t, |n| n.0);
             let first = if o.window > 0 {
                 (pos + 1).saturating_sub(o.window)
             } else {
@@ -1120,8 +1161,12 @@ unsafe fn cpu_paged_attn(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
             // An image token sees on to its image's last token ([`attention_spans`]).
             let visible = match o.span {
                 Some(sp) => pos.max(*sp.add(s * o.n_tok + t) as usize) + 1,
+                None if node.is_some() => n_past + t + 1,
                 None => pos + 1,
             };
+            // The step's own keys off a tree row's path are not seen.
+            let sees =
+                |p: usize| node.is_none_or(|(_, m)| p < n_past || m >> (p - n_past) & 1 == 1);
             let cell = |p: usize| {
                 let entry = if o.ring > 0 {
                     p / KV_BLOCK % o.ring
@@ -1147,7 +1192,7 @@ unsafe fn cpu_paged_attn(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                 }
             };
             scores.clear();
-            for p in first..visible {
+            for p in (first..visible).filter(|&p| sees(p)) {
                 head(o.k, o.k_ty, o.k_cell, cell(p), &mut kf);
                 let dot: f32 = q.iter().zip(&kf).map(|(a, b)| a * b).sum();
                 scores.push(dot * scale);
@@ -1163,7 +1208,7 @@ unsafe fn cpu_paged_attn(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
             }
             round_f16(&mut scores);
             out.fill(0.0);
-            for (p, w) in (first..visible).zip(&scores) {
+            for (p, w) in (first..visible).filter(|&p| sees(p)).zip(&scores) {
                 head(o.v, o.v_ty, o.v_cell, cell(p), &mut kf);
                 for (acc, x) in out.iter_mut().zip(&kf) {
                     *acc += w * x;
@@ -1256,6 +1301,8 @@ struct LaunchParams {
     /// Its padded columns ([`crate::model::q40_mm::n_padded`]).
     oq_npad: i32,
     split_room: i32,
+    /// A draft tree's rows ([`attention_tree`]); null: lines.
+    tree: *const i32,
 }
 
 /// The kernels' code for a cache type (`LEGION_KV_*` in paged_attn.cu), if they read it.
@@ -1656,6 +1703,7 @@ unsafe fn cuda_paged_attn_launches(
         oq_npad: 0,
         split_room: (o.scratch_len / ((o.d + 2) * o.n_head * o.n_tok * o.n_seqs).max(1))
             .max(o.max_split) as i32,
+        tree: o.tree.unwrap_or(std::ptr::null()),
     };
     if let Some(buf) = o.quant {
         // The blocks (32 bytes a block of 32 values), then the scales (4 bytes a block).
@@ -1670,6 +1718,19 @@ unsafe fn cuda_paged_attn_launches(
     let spans = o.span.is_some() && o.n_tok > 1;
     if spans {
         p.max_split = 1;
+    }
+    // A draft tree: its own instance of the plain prefill kernel, whatever else is chosen.
+    if o.tree.is_some() {
+        p.max_split = 1;
+        // SAFETY: the op's parameters and pools, on the stream's device.
+        return match unsafe { legion_paged_attn_launch(&p, stream) } {
+            0 => Ok(()),
+            1 => Err(format!(
+                "draft trees: no kernel for head size {}, {} heads over {} kv heads here",
+                o.d, o.n_head, o.n_head_kv
+            )),
+            e => Err(format!("CUDA launch failed ({e})")),
+        };
     }
     // A multi-token group runs split over the key blocks (sm_80+) only with a scratch made for
     // it (split_scratch_shape); the placeholder and a tier's scratch have one split.
@@ -1988,6 +2049,8 @@ mod tests;
 #[cfg(all(test, feature = "cuda"))]
 mod tier_tests;
 pub mod tq;
+#[cfg(test)]
+mod tree_tests;
 #[cfg(test)]
 mod vsplit_tests;
 pub mod wmma_bench;

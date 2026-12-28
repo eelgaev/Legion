@@ -2277,6 +2277,10 @@ impl EngineArgs {
             !self.draft_settings.spec_draft_batched_attn || kind == SpecKind::Dflash,
             "--spec-draft-batched-attn needs --spec dflash"
         );
+        anyhow::ensure!(
+            self.draft_settings.spec_draft_tree.is_none() || kind == SpecKind::Dflash,
+            "--spec-draft-tree needs --spec dflash with a DFlash 2 drafter"
+        );
         if kind == SpecKind::None {
             anyhow::ensure!(
                 self.spec_draft.is_none(),
@@ -2285,6 +2289,23 @@ impl EngineArgs {
             return Ok(SpecConfig::default());
         }
         anyhow::ensure!(self.spec_k != Some(0), "--spec-k must be at least 1");
+        if self.draft_settings.spec_draft_tree.is_some() {
+            let fixed = self.adaptive_settings.spec_fixed || self.deterministic;
+            anyhow::ensure!(
+                !fixed,
+                "--spec-draft-tree picks its rows from measured step times: not with --spec-fixed \
+                 or --deterministic"
+            );
+            anyhow::ensure!(
+                self.draft_settings.spec_draft_temperature <= 0.0,
+                "--spec-draft-tree needs --spec-draft-temperature 0: its candidates are picked, \
+                 not drawn"
+            );
+            anyhow::ensure!(
+                !self.adaptive_settings.spec_block_window,
+                "--spec-draft-tree picks a line's rows too: not with --spec-block-window"
+            );
+        }
         // A Basalt pack carries its DFlash 2 drafter: the pack itself is the default drafter.
         let pack_drafter = (kind == SpecKind::Dflash && self.spec_draft.is_none())
             .then(|| self.model.model.clone())
@@ -2323,6 +2344,7 @@ impl EngineArgs {
             p_floor: self.adaptive_settings.spec_p_floor,
             draft: spec_draft,
             draft_temperature: self.draft_settings.spec_draft_temperature,
+            draft_tree: self.draft_settings.spec_draft_tree.map_or(0, usize::from),
             min_confidence: self.draft_settings.spec_min_confidence,
             // 0: the drafter's default
             draft_window: self

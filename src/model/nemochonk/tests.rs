@@ -199,6 +199,7 @@ fn sparse_listing_and_chunks() {
                 ring: 0,
                 logits: Logits::Last,
                 media: None,
+                tree: None,
             })
             .collect();
         Group {
@@ -290,6 +291,7 @@ pub(super) fn two_sequences_of(
                     ring: 0,
                     logits: Logits::All,
                     media: None,
+                    tree: None,
                 }],
             }];
             let r = exec.step(&groups).unwrap();
@@ -308,6 +310,7 @@ pub(super) fn two_sequences_of(
                 ring: 0,
                 logits: Logits::Last,
                 media: None,
+                tree: None,
             })
             .collect();
         let r = exec
@@ -557,6 +560,7 @@ fn one_seq_step(
             ring: 0,
             logits,
             media: None,
+            tree: None,
         }],
     }])
     .unwrap()
@@ -688,6 +692,7 @@ fn slots_step(
                 ring: 0,
                 logits: Logits::All,
                 media: None,
+                tree: None,
             }],
         })
         .collect();
@@ -857,6 +862,7 @@ fn mtp_group<'a>(
             ring: 0,
             logits,
             media: None,
+            tree: None,
         }],
     }
 }

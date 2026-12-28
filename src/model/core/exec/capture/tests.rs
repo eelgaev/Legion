@@ -36,6 +36,7 @@ fn step(e: &mut Executor, slot: usize, prompt: &[u32], from: usize, to: usize) -
                 ring: 0,
                 logits: Logits::Last,
                 media: None,
+                tree: None,
             }],
         }])
         .unwrap();
@@ -153,6 +154,7 @@ fn states_saved_between_micro_chunks_are_those_of_steps_that_end_there() {
                 ring: 0,
                 logits: Logits::Last,
                 media: None,
+                tree: None,
             }],
         }
     }
@@ -259,6 +261,7 @@ fn states_saved_in_a_dataflow_step_resume_as_a_fresh_prompt() {
                 ring: 0,
                 logits: Logits::Last,
                 media: None,
+                tree: None,
             }],
         }]);
         assert_eq!(starts, [64, 128, 192, 256]);

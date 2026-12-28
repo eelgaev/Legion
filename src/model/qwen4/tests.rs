@@ -158,6 +158,7 @@ fn pool_group(tokens: &[u32], n_seqs: usize, n_past: usize) -> Group<'_> {
                 ring: 0,
                 logits: Logits::All,
                 media: None,
+                tree: None,
             })
             .collect(),
         verify: true,
@@ -738,6 +739,7 @@ fn mean_taps_are_the_layers_stream_means() {
                 ring: 0,
                 logits: Logits::Last,
                 media: None,
+                tree: None,
             }],
         };
         runs.push(exec.step(&[group]).unwrap());

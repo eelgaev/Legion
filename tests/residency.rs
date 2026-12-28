@@ -115,6 +115,7 @@ fn run(e: &mut Executor) -> Vec<Vec<f32>> {
                     ring: 0,
                     logits: Logits::Last,
                     media: None,
+                    tree: None,
                 }],
                 verify: false,
             };
@@ -137,6 +138,7 @@ fn run(e: &mut Executor) -> Vec<Vec<f32>> {
                     ring: 0,
                     logits: Logits::Last,
                     media: None,
+                    tree: None,
                 })
                 .collect(),
             verify: false,
@@ -160,6 +162,7 @@ fn run(e: &mut Executor) -> Vec<Vec<f32>> {
                     ring: 0,
                     logits: Logits::Last,
                     media: None,
+                    tree: None,
                 })
                 .collect(),
             verify: false,
@@ -296,6 +299,7 @@ fn run_riders(e: &mut Executor) -> Vec<Vec<f32>> {
             ring: 0,
             logits: Logits::Last,
             media: None,
+            tree: None,
         }],
         verify: false,
     };
@@ -310,6 +314,7 @@ fn run_riders(e: &mut Executor) -> Vec<Vec<f32>> {
             ring: 0,
             logits: Logits::Last,
             media: None,
+            tree: None,
         }],
         verify: false,
     };
@@ -1012,6 +1017,7 @@ fn verify_run(e: &mut Executor) -> Vec<Vec<f32>> {
             ring: 0,
             logits: Logits::Last,
             media: None,
+            tree: None,
         }],
         verify: false,
     };
@@ -1029,6 +1035,7 @@ fn verify_run(e: &mut Executor) -> Vec<Vec<f32>> {
                 ring: 0,
                 logits: Logits::All,
                 media: None,
+                tree: None,
             }],
             verify: true,
         };
@@ -1084,6 +1091,7 @@ fn prefill(e: &mut Executor, n: usize) {
             ring: 0,
             logits: Logits::Last,
             media: None,
+            tree: None,
         }],
         verify: false,
     };

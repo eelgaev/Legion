@@ -95,6 +95,7 @@ fn run(e: &mut Executor, mtp: bool) -> Vec<Vec<u32>> {
                 ring: 0,
                 logits: Logits::Last,
                 media: None,
+                tree: None,
             }],
             verify: false,
         };
@@ -114,6 +115,7 @@ fn run(e: &mut Executor, mtp: bool) -> Vec<Vec<u32>> {
                     ring: 0,
                     logits: Logits::Last,
                     media: None,
+                    tree: None,
                 })
                 .collect(),
             verify: false,
@@ -136,6 +138,7 @@ fn run(e: &mut Executor, mtp: bool) -> Vec<Vec<u32>> {
                         ring: 0,
                         logits: Logits::Last,
                         media: None,
+                        tree: None,
                     })
                     .collect(),
                 verify: false,

@@ -148,6 +148,56 @@ fn tiered_pool_reads_like_device_memory() {
     }
 }
 
+/// A draft tree's key moves (#1494) inside either memory and from one to the other: the same
+/// cells as in a pool in device memory.
+#[test]
+#[ignore = "needs a GPU; note: the driver must map host NUMA memory"]
+fn moved_keys_cross_the_tiers() {
+    let mut backend = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    let caps = crate::residency::cuda::caps(0).expect("CUDA0");
+    if !caps.host_numa_vmm || caps.host_numa_id < 0 {
+        eprintln!("skipped: no host NUMA memory through cuMemCreate on this driver");
+        return;
+    }
+    let hp = hparams(256, 16, 8);
+    let tier = KvTier {
+        device: 0,
+        node: caps.host_numa_id as u32,
+        hbm_blocks: 4,
+        stage_blocks: 0,
+        split: None,
+        alias: None,
+    };
+    let buft = backend.buffer_type();
+    let plain = KvPool::new(&hp, buft, 12).unwrap();
+    let types = Default::default();
+    let tiered = KvPool::new_tiered(&hp, buft, 12, &[0], None, types, Some(tier)).unwrap();
+    let cell = |block: usize, at: usize| (block * KV_BLOCK + at) as u32;
+    // Host to VRAM, VRAM to host, and within each.
+    let moves = [
+        [cell(9, 2), cell(1, KV_BLOCK - 1), 0, 0],
+        [cell(3, 1), cell(6, 0), 0, 0],
+        [cell(11, 7), cell(11, 3), 0, 0],
+        [cell(0, 9), cell(0, 8), 0, 0],
+    ];
+    let mut all = Vec::new();
+    for kv in [&plain, &tiered] {
+        let (kp, vp) = kv.pools(0);
+        kp.set_bytes(&f16_bytes(&noise(kp.elements(), 31)));
+        vp.set_bytes(&f16_bytes(&noise(vp.elements(), 32)));
+        let before = kp.bytes();
+        kv.move_cells(&backend, &moves).unwrap();
+        backend.synchronize();
+        assert_ne!(kp.bytes(), before);
+        all.push((kp.bytes(), vp.bytes()));
+    }
+    assert!(all[0] == all[1], "a tiered pool's moved keys differ");
+}
+
 /// Prefill over a tiered pool through staging slots: one piece (every host block of the step
 /// staged at once) matches the device pool bit for bit; pieces of 3 and of 1 host block (the
 /// rows merged across launches) match it to the F16 rounding of the weights. On the device's default prefill

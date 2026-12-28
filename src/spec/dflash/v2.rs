@@ -160,6 +160,14 @@ pub struct Walk {
     pub confidence: Vec<f32>,
 }
 
+/// A block pass's candidates, as [`Selector::walk`] takes them.
+#[derive(Clone, Copy)]
+pub struct Block<'a> {
+    pub candidates: &'a [u32],
+    pub unary: &'a [f32],
+    pub proj: &'a [f32],
+}
+
 impl Selector {
     /// Codebooks `[rank, vocab]` (ggml order) of type `ty` as their raw bytes.
     pub fn new(
@@ -235,6 +243,48 @@ impl Selector {
             scores.extend_from_slice(&acc[..group.len()]);
         }
         scores
+    }
+
+    /// The block's candidates as a tree of at most `nodes` nodes and `depth` positions behind
+    /// `anchor` ([`crate::spec::tree::grow`]): a candidate's chance is its share of
+    /// `softmax(scores)` behind its own parent. The best child of the best child and so on is
+    /// [`Self::walk`]'s greedy line.
+    pub fn grow(
+        &self,
+        anchor: u32,
+        block: Block<'_>,
+        nodes: usize,
+        depth: usize,
+    ) -> crate::spec::tree::DraftTree {
+        let k = self.top_k;
+        let depth = depth.min(block.candidates.len() / k);
+        // Per position, its candidates in the walk's order.
+        let mut sorted: Vec<Option<(Vec<u32>, Vec<f32>)>> = vec![None; depth];
+        let mut succ = Vec::with_capacity(self.rank);
+        crate::spec::tree::grow(anchor, nodes, depth, |p, prev| {
+            let (cand, unary) = sorted[p].get_or_insert_with(|| {
+                let at = p * k..(p + 1) * k;
+                let mut c: Vec<(u32, f32)> = (block.candidates[at.clone()].iter().copied())
+                    .zip(block.unary[at].iter().copied())
+                    .collect();
+                c.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                c.into_iter().unzip()
+            });
+            let proj = &block.proj[p * self.rank..(p + 1) * self.rank];
+            let mut s = self.pair_scores(prev, proj, cand, &mut succ);
+            s.iter_mut().zip(unary.iter()).for_each(|(s, u)| *s += u);
+            let max = s.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let sum: f32 = s.iter().map(|s| (s - max).exp()).sum();
+            if sum.is_nan() || sum <= 0.0 {
+                return Vec::new();
+            }
+            // Best score first: chances can round equal where the scores do not. Stable, so
+            // equal scores keep the walk's order.
+            let mut c: Vec<(u32, f32)> = cand.iter().copied().zip(s).collect();
+            c.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            c.iter_mut().for_each(|(_, s)| *s = (*s - max).exp() / sum);
+            c
+        })
     }
 
     /// Chooses the drafts of `n` positions in order, from the last token `anchor`:

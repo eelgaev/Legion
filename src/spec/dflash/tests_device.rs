@@ -96,6 +96,7 @@ fn run(d: &mut DflashDrafter, reqs: &[Req<'_>], in_place: bool) -> Vec<Draft> {
         let at = DeviceHidden {
             layers: &rows.layers,
             first: &rows.first,
+            paths: &[],
         };
         d.step_device(&mut batch, &at).unwrap();
     } else {
@@ -145,6 +146,70 @@ fn drafts_from_rows_in_place_are_those_from_the_host() {
     }
 }
 
+/// Positions 0 to 3 of `tokens`, four drafts asked for.
+fn kept_request<'a>(
+    tokens: &'a [u32],
+    hidden: Vec<&'a [f32]>,
+    out: &'a mut Draft,
+) -> DraftRequest<'a> {
+    DraftRequest {
+        seq: 1,
+        tokens: &tokens[..5],
+        start: 0,
+        ran: 4,
+        hidden,
+        max: 4,
+        out,
+    }
+}
+
+/// A kept path of a draft tree (#1494): its rows lie apart in the step, and the drafter reads
+/// those, not the ones between.
+#[test]
+fn rows_of_a_path_in_place_are_those_rows_from_the_host() {
+    let fx = Fixture::new();
+    let path = fx.gguf("d.gguf", &v2_draft());
+    let a = tokens_to(9);
+    let backend = Backend::cpu().unwrap();
+    let mut host = fx.load(&path, DflashOptions::default());
+    let mut in_place = fx.load(&path, DflashOptions::default());
+    // A verify step of 9 rows, of which rows 0, 2, 3 and 7 stay: positions 0 to 3.
+    let rows = step_rows(&backend, host.hidden_layers().len(), &[(1, &a, 0, 9, 4, 0)]);
+    let kept = vec![0, 2, 3, 7];
+    let gathered: Vec<Vec<f32>> = (rows.host[0].iter())
+        .map(|h| {
+            let w = h.len() / 9;
+            kept.iter()
+                .flat_map(|&r| &h[r * w..(r + 1) * w])
+                .copied()
+                .collect()
+        })
+        .collect();
+    let (mut want, mut got) = (Draft::default(), Draft::default());
+    let from_host = gathered.iter().map(Vec::as_slice).collect();
+    host.step(&mut [kept_request(&a, from_host, &mut want)])
+        .unwrap();
+    let mut at = DeviceHidden {
+        layers: &rows.layers,
+        first: &rows.first,
+        paths: &[kept],
+    };
+    in_place
+        .step_device(&mut [kept_request(&a, Vec::new(), &mut got)], &at)
+        .unwrap();
+    assert!(!want.tokens.is_empty());
+    assert_eq!(got, want);
+    // A row past the step's.
+    let far = [vec![0, 2, 3, 99]];
+    at.paths = &far;
+    let mut out = Draft::default();
+    assert!(
+        in_place
+            .step_device(&mut [kept_request(&a, Vec::new(), &mut out)], &at)
+            .is_err()
+    );
+}
+
 #[test]
 fn rows_in_place_must_cover_every_request() {
     let fx = Fixture::new();
@@ -167,17 +232,20 @@ fn rows_in_place_must_cover_every_request() {
     let late = DeviceHidden {
         layers: &rows.layers,
         first: &[2],
+        paths: &[],
     };
     assert!(d.step_device(&mut batch, &late).is_err());
     // A first row per request.
     let none = DeviceHidden {
         layers: &rows.layers,
         first: &[],
+        paths: &[],
     };
     assert!(d.step_device(&mut batch, &none).is_err());
     let at = DeviceHidden {
         layers: &rows.layers,
         first: &rows.first,
+        paths: &[],
     };
     d.step_device(&mut batch, &at).unwrap();
 }

@@ -299,6 +299,7 @@ fn ranks_roll_back_steered_drafts() {
                 ring: 0,
                 logits: Logits::All,
                 media: None,
+                tree: None,
             }],
         }])
         .unwrap()

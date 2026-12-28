@@ -134,6 +134,7 @@ fn a_returning_chat_mixes_with_others() {
                         ring: 0,
                         logits: Logits::Last,
                         media: None,
+                        tree: None,
                     }],
                 })
                 .collect();
