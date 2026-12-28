@@ -1,8 +1,8 @@
 ---
-title: Gemma 4 31B QAT (UD-Q4_K_XL) on an AC922: image support that doesn't slow down long chats
-page-title: Gemma 4 31B: image support without slower long chats
+title: Image support that doesn't slow down long chats: the image model now waits in RAM, for every model
+page-title: Image support without slower long chats
 time: 2026-12-28T21:56Z
-description: Turning on image support cut the speed of a 38K-token Gemma 4 31B chat from 94 to 46 tok/s, without anyone sending an image. The new --mmproj-mode keeps the image model in RAM until it is needed.
+description: The new --mmproj-mode keeps the image model in RAM until it is needed, for every model with image support. In our test with Gemma 4 31B, image support had cut a 38K-token chat from 94 to 46 tok/s without anyone sending an image.
 prs: 742
 tags: ac922, v100, sm70, gemma4, kv
 ---
@@ -11,6 +11,8 @@ We turned on image support for Gemma 4 31B, and long chats dropped to half their
 The image model (the "mmproj" file) was sitting in GPU memory, waiting. So was extra buffer space for the largest image Gemma can take. Together they pushed the chat history out of GPU memory and into RAM, where every step had to read it over the link again.
 
 Most chats never see an image. GPU memory should go to what every request uses, not to what might be used once a day. That's what [#742](https://github.com/eelgaev/Legion/pull/742) changes: the image model now waits in RAM, and `--mmproj-mode` lets you pick how it gets used.
+
+This works for every model with image support in Legion. The numbers here are from Gemma 4 31B, where we noticed the problem and where it was worst.
 
 ## What it cost
 
@@ -218,4 +220,4 @@ legion serve \
   --device cuda --tp 2
 ```
 
-Leave `--mmproj-mode` out and you get `swap`. It works for every model with image support, not just Gemma, although the bigger buffers were only a problem with the larger Gemma 4 models.
+Leave `--mmproj-mode` out and you get `swap`. The bigger buffers were only a problem with the larger Gemma 4 models. Other models get back the space their image model took.
