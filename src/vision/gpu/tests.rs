@@ -452,7 +452,9 @@ fn gpu_pixtral_tower_matches_the_cpu_tower() {
 /// A real `pixtral` file (`LEGION_TEST_MMPROJ=<file>`) on the GPU against the CPU tower, on the
 /// pictures of `LEGION_TEST_VISION_IMAGES=<dir>`: every stage's largest error and smallest row
 /// cosine printed; the rows out must be finite and agree as
-/// [`crate::vision::glm5v::rows_agree`] asks.
+/// [`crate::vision::glm5v::rows_agree`] asks. With `LEGION_TEST_VISION_ROWS=<dir>` the CPU and
+/// GPU rows, breaks included, against llama.cpp's too: `<picture's name>.bin` there is what its
+/// `MTMD_DEBUG_EMBEDDINGS=<file>` wrote for the picture (rows and width as i32, the values F32).
 #[test]
 #[ignore = "needs a GPU; needs a model (a pixtral mmproj)"]
 fn gpu_pixtral_tower_on_a_real_file() {
@@ -479,7 +481,7 @@ fn gpu_pixtral_tower_on_a_real_file() {
         let p = super::super::preprocess(enc.hparams(), &std::fs::read(&f).unwrap()).unwrap();
         let n = (p.grid_w * p.grid_h) as usize;
         let t = std::time::Instant::now();
-        let (_, want) = enc.encode_stages(&p).unwrap();
+        let (cpu_rows, want) = enc.encode_stages(&p).unwrap();
         let t_cpu = t.elapsed().as_secs_f64();
         let (rows, got) = gpu.encode_stages(&p).unwrap();
         let t = std::time::Instant::now();
@@ -500,6 +502,28 @@ fn gpu_pixtral_tower_on_a_real_file() {
             let finite = a.iter().chain(b).all(|v| v.is_finite());
             if !finite || name == "out" && !rows_agree(&d) {
                 failed.push(format!("{f:?} {name}: {d}"));
+            }
+        }
+        let Some(dir) = std::env::var_os("LEGION_TEST_VISION_ROWS") else {
+            continue;
+        };
+        let name = std::path::Path::new(f.file_stem().unwrap()).with_extension("bin");
+        let bytes = std::fs::read(std::path::Path::new(&dir).join(&name)).unwrap();
+        let head = |i: usize| i32::from_ne_bytes(bytes[4 * i..][..4].try_into().unwrap()) as usize;
+        assert_eq!(
+            (head(0), head(1)),
+            (rows.n_tokens(), rows.n_embd),
+            "{name:?}"
+        );
+        let theirs: Vec<f32> = bytes[8..]
+            .chunks_exact(4)
+            .map(|b| f32::from_ne_bytes(b.try_into().unwrap()))
+            .collect();
+        for (who, ours) in [("CPU", &cpu_rows), ("GPU", &rows)] {
+            let d = Diff::new(&ours.data, &theirs, rows.n_tokens());
+            println!("  llama.cpp's rows, {who}: {d}");
+            if !rows_agree(&d) {
+                failed.push(format!("{name:?}, {who} and llama.cpp: {d}"));
             }
         }
     }
