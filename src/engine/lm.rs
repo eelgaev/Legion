@@ -14982,6 +14982,7 @@ impl Worker {
                 "verify step"
             );
             if let (Some(d), Some(rows)) = (&mut self.depth, timed_rows) {
+                d.set_batch(batch);
                 d.set_context(span);
                 let ms = step_ms + commit_ms + sample_ms;
                 let built = crate::ggml::stage_graph::stats::step_work() != self.work_before;
@@ -14996,6 +14997,7 @@ impl Worker {
                 }
             }
         } else if let (Some(d), Some(rows)) = (&mut self.depth, timed_rows) {
+            d.set_batch(batch);
             d.set_context(span);
             let ms = step_ms + sample_ms;
             let built = crate::ggml::stage_graph::stats::step_work() != self.work_before;
@@ -15072,6 +15074,7 @@ impl Worker {
                     .map(|s| (0..=k_max).map(|j| gain(&s.adaptive, j)).collect())
                     .collect();
                 // The next step reads about this step's span, and the prompts joining it.
+                d.set_batch(drafting.len());
                 d.set_context(draft_span);
                 // The two rules below replace the choice.
                 let fixed =

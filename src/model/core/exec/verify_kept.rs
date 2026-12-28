@@ -40,6 +40,19 @@ pub(super) fn is_verify(shape: &[GroupShape]) -> bool {
     shape.iter().all(|g| g.verify || g.n_tok == 1) && shape.iter().any(|g| g.verify)
 }
 
+/// What one sequence's decode and verify graphs share whatever the draft depth
+/// ([`crate::ggml::Backend::pin_kept`]): where its history is and how far it reaches, padded.
+/// A longer context or another slot is another family (#1491).
+pub(super) fn depth_family(shape: &[GroupShape]) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    for g in shape {
+        (g.slot, g.n_kv, g.table, g.ring, &g.kv_slots).hash(&mut h);
+        (g.n_pool, g.pick_all, g.depth, g.steer).hash(&mut h);
+    }
+    h.finish()
+}
+
 /// Before a new mixed graph is kept (a verify step's when `verify`): the index of the kept
 /// one to evict (`kept` says, oldest first, which are verify graphs), if any. With
 /// `verify_kept` 0 the oldest goes once `mixed_kept` are kept; otherwise the oldest of the new

@@ -5131,7 +5131,7 @@ impl Executor {
             if shape.iter().map(|g| g.n_seqs).sum::<usize>() == 1
                 && shape.iter().all(|g| g.verify || g.n_tok == 1)
             {
-                backend.pin_kept(kept);
+                backend.pin_kept(kept, verify_kept::depth_family(shape));
             }
             // A prompt step's graph: initialized alone, the step's graphs behind its launch.
             if shape.iter().any(|g| !g.verify && g.n_tok > 1) {
