@@ -110,6 +110,7 @@ pub(crate) const PURE: &[&str] = &[
     // The shared expert on the side stream (#1456): its fork here, its `side_join` after the routed
     // experts of the same layer. Captured only together ([`super::l2_prefetch::fork_of`]).
     "shexp_side",
+    "shexp_start",
     "gate_q8",
     "shared_q8",
     // Q8_0 projections of 9-255 tokens sharing one quantization (#836): ggml's quantization (if
@@ -132,6 +133,15 @@ pub(crate) const PURE: &[&str] = &[
     // the shapes and by settings fixed at startup, an expert op's plan kept in its own node
     // (#836). Left out, each one cut a decode step's capture in two (~2 us a cut on a GB10).
     "dense_mv",
+    // The int8 projections of small steps (`--dense-int8`, #1375): one kernel, picked by the
+    // node's tokens and row length.
+    "dense_i8",
+    "dense_i8_gemm",
+    "dense_i8_quant",
+    // The same matmuls, and one-token ones, on packed copies of the BF16 weights (`--bf16-pack`,
+    // #1422): one kernel picked by the row length and the token count.
+    "bf16_pack",
+    "bf16_pack_mm",
     // The same on BF16 values stored as FP8 (a Basalt pack's mixers, #1392).
     "dense_mv_w8",
     // Q8_0 matvecs of one input quantized once (#819): the quantization and the matvec (with
@@ -147,6 +157,9 @@ pub(crate) const PURE: &[&str] = &[
     // Left out, each one cut a draft pass's capture: 21 cuts a pass, ~1 ms of a C=1 cycle on a
     // DGX Spark (GB10).
     "q4k_mv",
+    // Q4_K matmuls of 9-32 columns with ggml's MMQ bits (#1460): one or two kernels on the
+    // compute stream, scratch kept per stream from its first launch.
+    "q4k_mmq",
     // Q8_0 matmuls of 9-255 tokens with ggml's MMQ bits and no fixup launch (#836): two
     // kernels on the compute stream, scratch kept per stream from its first launch.
     "q8_mmq",

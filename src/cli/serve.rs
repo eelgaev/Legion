@@ -23,6 +23,7 @@ use legion::server::fair_share::FairShare;
 use legion::server::registry::{self, RegistryConfig};
 use legion::server::{self, AppState, ServerConfig, TlsConfig};
 use legion::spec::{SpecConfig, SpecKind};
+use legion::vision::hold::MmprojMode;
 use legion::weights::WeightsFp16;
 
 use super::control_vector::ControlVectorServe;
@@ -144,10 +145,22 @@ pub(super) struct ModelArgs {
     /// whose own vision tower is taken (a GGUF model with its safetensors snapshot's tower):
     /// requests may then carry images (all three APIs and the web UI), and the model advertises
     /// vision. Its tower runs on the model's first GPU (sm_70 or newer), else on the CPU (up to
-    /// 8 threads, seconds per image). Default: an HF checkpoint's own vision tower
+    /// 8 threads, seconds to minutes per image). Default: an HF checkpoint's own vision tower
     /// (`model.visual.*`, `model.vision_tower.*`) when it ships one, else none (text only).
     #[arg(long, value_name = "GGUF|DIR", conflicts_with = "no_mmproj")]
     pub mmproj: Option<PathBuf>,
+    /// Where the vision tower's weights are kept and what reads an image, for `--mmproj` and for
+    /// a checkpoint's own tower. `swap`: in pinned host memory; an image brings them to the GPU,
+    /// which computes, and the GPU memory is free again after the last image. `ram`: in pinned
+    /// host memory for good; the GPU computes and reads each weight over the link once per image,
+    /// so its speed depends on the link (NVLink or PCIe). `cpu`: in host memory, and the CPU
+    /// computes on up to 8 threads: no GPU memory at all, seconds to minutes per image. `vram`: in
+    /// GPU memory all the time, and the load counts them. `swap`, `ram` and `vram` give the same bits; with `cpu` an answer
+    /// about an image may differ slightly. A GPU that shares the host's memory has one copy, never
+    /// moved, in all three. `ram` and `vram` never fall back to the CPU: what does not fit, or
+    /// no CUDA GPU, is an error at load.
+    #[arg(long, value_enum, value_name = "MODE", default_value_t)]
+    pub mmproj_mode: MmprojMode,
     /// Text only: do not load the vision tower an HF checkpoint ships.
     #[arg(long)]
     pub no_mmproj: bool,
@@ -303,6 +316,16 @@ pub(super) struct ModelArgs {
     /// faster decode, and moves the output further than FP8. Other models ignore it.
     #[arg(long, requires = "dense_fp8", conflicts_with = "dense_fp8_prompt")]
     pub dense_nvfp4: bool,
+    /// Qwen3.8-Flash-Next and Qwen4-35B-A3B safetensors checkpoints, CUDA sm_80+ (the load refuses
+    /// an older GPU): as --dense-fp8, with int8 copies of the attention and DeltaNet projections
+    /// instead (one F32 scale per 64 values of a row, made at load), which decode and verify steps
+    /// of up to 16 tokens read with 16-bit activations. As fast as FP8 copies there and closer to
+    /// the shipped weights: about an eighth of FP8's squared rounding error. The shared experts
+    /// keep BF16 (see --shexp-side). Faster decode for a few users; moves the decoded text. The
+    /// copies take about half the projections' memory again. Not with --tp-rank or a model split
+    /// over machines. Other models ignore it.
+    #[arg(long, conflicts_with_all = ["dense_fp8", "dense_nvfp4", "dense_fp8_prompt", "fp8_all"])]
+    pub dense_int8: bool,
     /// With --dense-fp8: prompt steps read the FP8 copies too, as W8A8 GEMMs with one FP8
     /// scale per token on FP8 tensor cores (sm_89+; elsewhere ignored), the copies of
     /// query/key/value and of the shared expert's gate/up each one GEMM as their BF16 weights
@@ -314,26 +337,28 @@ pub(super) struct ModelArgs {
     /// --dense-fp8 alone. With --tp-rank, give every rank both flags.
     #[arg(long, requires = "dense_fp8")]
     pub dense_fp8_prompt: bool,
-    /// With --dense-fp8, Qwen3.8-Flash-Next and Qwen4-35B-A3B safetensors checkpoints only: an
-    /// FP8 E4M3 copy of the BF16 output head too (one scale per vocabulary row, made at load),
-    /// which the steps that read the dense copies multiply instead of the BF16 head (decode
-    /// and verify steps; with --dense-fp8-prompt, the prompt steps' last rows too). Half the
+    /// Qwen3.8-Flash-Next and Qwen4-35B-A3B safetensors checkpoints only: an FP8 E4M3 copy of
+    /// the BF16 output head (one scale per vocabulary row, made at load), which steps multiply
+    /// instead of the BF16 head: every step, or with --dense-fp8 the steps that read the dense
+    /// copies (decode and verify; with --dense-fp8-prompt, the prompt steps' last rows too).
+    /// With --dense-fp8 or without it. Half the
     /// head's bytes per step (Qwen4-35B-A3B: ~0.5 of its ~0.95 GiB). The BF16 head stays
     /// loaded for everything else that reads it (MTP and DFlash drafting, the 4-bit draft
     /// head), so the copy takes ~0.5 GiB more memory. Faster decode; moves the decoded text.
     /// With --tp-rank every rank must pass it, and with --tp-head-split each reads its half of
     /// the copy. Not with a model split over machines. Other models ignore it.
-    #[arg(long, requires = "dense_fp8", conflicts_with = "dense_nvfp4")]
+    #[arg(long, conflicts_with = "dense_nvfp4")]
     pub head_fp8: bool,
-    /// With --dense-fp8, Qwen3.8-Flash-Next and Qwen4-35B-A3B safetensors checkpoints only: FP8
-    /// E4M3 copies of the hyper-connection mixers' BF16 down and up matrices too (one scale per
-    /// row, made at load), which steps of 1 to 8 tokens that read the dense copies (decode,
-    /// verify, a few users) multiply in a few-token mixer op instead of the BF16 matrices. Half
+    /// Qwen3.8-Flash-Next and Qwen4-35B-A3B safetensors checkpoints only: FP8 E4M3 copies of the
+    /// hyper-connection mixers' BF16 down and up matrices (one scale per row, made at load),
+    /// which steps of 1 to 8 tokens (decode, verify, a few users; --hc-fp8-mma takes larger
+    /// ones) multiply in a few-token mixer op instead of the BF16 matrices. With --dense-fp8 or
+    /// without it; with it, only the steps that read the dense copies. Half
     /// the mixers' bytes per step (Qwen4-35B-A3B: ~0.32 of ~0.64 GiB). The BF16 matrices stay
     /// loaded for the prompt steps, so the copies take ~0.32 GiB more memory. Faster decode;
     /// moves the decoded text. With --tp-rank every rank must pass it. Not with a model split
     /// over machines. Other models ignore it.
-    #[arg(long, requires = "dense_fp8", conflicts_with = "dense_nvfp4")]
+    #[arg(long, conflicts_with = "dense_nvfp4")]
     pub hc_fp8: bool,
     /// Qwen3.8-Flash-Next and Qwen4-35B-A3B safetensors checkpoints, CUDA: every 16-bit weight that has
     /// an FP8 copy is read from it, on the kernels made for small steps. The same as --dense-fp8
@@ -596,13 +621,18 @@ pub(super) struct ModelArgs {
     #[arg(long)]
     pub no_prefill_learn: bool,
     /// With --device cuda: split the layers over this many GPUs (CUDA0, CUDA1, ...), one
-    /// pipeline stage each.
+    /// pipeline stage each. With --tp 2, --gpus 4 is two pairs of GPUs (Qwen3.8-Flash-Next): see --tp.
     #[arg(long, env = "LEGION_GPUS", default_value_t = 1)]
     pub gpus: usize,
     /// With --device cuda: tensor parallelism over this many GPUs (CUDA0, CUDA1, ...): every
     /// layer's heads and FFN rows split across them, one all-reduce after attention and one
     /// after the FFN (dense models; not with --gpus or --layer-split). A dense Qwen3.5+ model
     /// (Qwen3.8-27B), NemoChonk, Qwen4-35B-A3B and Muse Glimmer run --tp 2 as --tp-per-gpu does.
+    ///
+    /// --tp 2 --gpus 4 (a Qwen3.8-Flash-Next GGUF): GPUs 0,1 and 2,3 are two pairs with half of the
+    /// layers each, and the two GPUs of a pair share every layer of it. For machines whose GPUs are
+    /// linked in pairs. --layer-split N picks the first layer of the second pair. With --spec mtp,
+    /// prefix caching and --control-vector; not with --pipeline-groups.
     #[arg(long, env = "LEGION_TP", default_value_t = 1)]
     pub tp: usize,
     /// With --tp 2 (dense Gemma 4; always on for the other models --tp 2 runs): run CUDA0 and
@@ -1244,6 +1274,16 @@ impl ModelArgs {
             .is_some_and(|a| archs.contains(&a.as_str()))
     }
 
+    /// Whether the model is Qwen3.8-Flash-Next, as a GGUF or a checkpoint: `qwen4exp` like
+    /// Qwen4-35B-A3B, but several times its size.
+    fn is_flash_next(&self) -> bool {
+        (self.resolve_model().ok())
+            .and_then(|p| legion::gguf::GgufFile::open(p).ok())
+            .filter(|g| g.architecture().as_deref() == Some("qwen4exp"))
+            .and_then(|g| legion::model::core::Hparams::from_gguf(&g).ok())
+            .is_some_and(|hp| legion::model::qwen4::is_flash_next(&hp))
+    }
+
     /// `--dense-fp8`, `--dense-fp8-prompt`, `--head-fp8` and `--hc-fp8`, each given or part of
     /// `--fp8-all`.
     pub(super) fn fp8_copies(&self) -> [bool; 4] {
@@ -1538,7 +1578,8 @@ struct EngineArgs {
     /// Model engine, on a GPU that shares memory with the host (a DGX Spark's GB10): GiB the
     /// automatic KV pool leaves free for the OS and other programs, on top of what it keeps
     /// for the step buffers (default 16). The pool takes the rest, up to max(--ctx-size,
-    /// 262144) tokens, and a --ctx-size that does not fit is refused at load. Lower it on a
+    /// 262144) tokens, and a --ctx-size that does not fit is refused at load. Prefix caching's
+    /// ring copies (--ring-checkpoints) then get what is left beside it. Lower it on a
     /// machine that runs nothing else when the weights leave no room for the context (e.g. 8
     /// for GLM-5.3-Flash Maya-S with MTP and 16 sequences at 131072 on one Spark); below
     /// ~4 GiB the box may swap. No effect on other GPUs or on the output.
@@ -1901,7 +1942,9 @@ struct EngineArgs {
     /// sequences' rings (context checkpoints) kept in pinned host memory, so a new prompt
     /// resumes a cached conversation where it leaves it, not only near the end of its last
     /// prompt. Each copy holds one ring (~1.2 GiB on Gemma 4 31B with --tp 2). Default: 3 per
-    /// --max-seqs where a third of the free host memory holds them, at least 1 per sequence.
+    /// --max-seqs where a third of the free host memory holds them, at least 1 per sequence. On
+    /// a GPU that shares memory with the host 1 per --max-seqs, and never more (given or not)
+    /// than fit beside --uma-free-gib and the step buffers: the log says how many there are.
     /// 0: off, prefix caching as before checkpoints (one copy per sequence at its last prompt's
     /// end, no --ring-checkpoint-every copies, a side request may take over a chat's cache, no
     /// host KV tier memory taken).
@@ -2270,13 +2313,13 @@ impl EngineArgs {
             gate_cost_model_given: self.adaptive_settings.spec_gate_cost_model.is_some(),
             gate_queued: self.adaptive_settings.spec_gate_queued,
             gated_depth: self.adaptive_settings.spec_gated_depth,
+            fixed_from: (self.adaptive_settings.spec_fixed_from).map_or(0, usize::from),
             row_cost: self.adaptive_settings.spec_row_cost,
             pad_longest: self.adaptive_settings.spec_pad_longest,
             chain_stop: self.adaptive_settings.spec_chain_stop,
             fast_climb: self.adaptive_settings.spec_fast_climb,
             block_window: self.adaptive_settings.spec_block_window,
             max_rows: self.adaptive_settings.spec_max_rows.unwrap_or(0),
-            max_rows_given: self.adaptive_settings.spec_max_rows.is_some(),
             p_floor: self.adaptive_settings.spec_p_floor,
             draft: spec_draft,
             draft_temperature: self.draft_settings.spec_draft_temperature,
@@ -2292,7 +2335,8 @@ impl EngineArgs {
             draft_batched_attn: self.draft_settings.spec_draft_batched_attn,
             draft_hold_take_ins: self.draft_settings.spec_draft_hold_take_ins,
             draft_one_pass: self.draft_settings.spec_draft_one_pass,
-            draft_short_block: self.draft_settings.spec_draft_short_block == Some(true),
+            draft_short_block_from: (self.draft_settings.spec_draft_short_block)
+                .map(|on| if on { 1 } else { usize::MAX }),
             draft_shared_prior: self.draft_settings.spec_draft_shared_prior,
             // --deterministic (#1261): every draft of the fixed depth, so the verify steps'
             // contents do not follow the draft head's probabilities.
@@ -2322,7 +2366,8 @@ struct ServerArgs {
     #[arg(long, env = "LEGION_API_KEY")]
     api_key: Vec<String>,
     /// Require this admin key on the admin routes: /v1/stats, /v1/stats/stream and
-    /// /v1/logs/stream (the live dashboard of `legion top` and the web UI). May be given several
+    /// /v1/logs/stream (the live dashboard of `legion top` and the web UI), /v1/setup and
+    /// /v1/control_vector. May be given several
     /// times; any key matches. An admin key also works wherever an --api-key does; an --api-key
     /// gets 403 on the admin routes. Without an admin key the admin routes answer callers on
     /// this machine only (not through a reverse proxy that sends Forwarded, X-Forwarded-For or
@@ -2347,7 +2392,9 @@ struct ServerArgs {
     #[arg(long, default_value_t = 64)]
     max_request_mb: usize,
     /// On SIGINT/SIGTERM, wait this many seconds for in-flight requests, then end the responses
-    /// still streaming (cleanly, so clients see the stream end) and exit.
+    /// still streaming (cleanly, so clients see the stream end) and exit. `--conv-disk` writes
+    /// what it has queued until the same limit. A second signal, a second or more later, ends the
+    /// process at once.
     #[arg(long, default_value_t = 30)]
     shutdown_timeout_secs: u64,
     /// Name to serve the model under; repeatable. Replaces the engine id in `/v1/models`.
@@ -2663,6 +2710,11 @@ pub async fn run(
         control_vector.is_none() || matches!(kind, EngineKind::Model),
         "--control-vector needs a model"
     );
+    let warm_sizes = (e.warmup_shapes.clone())
+        .unwrap_or_else(|| warmup::default_shapes(e.model.nvfp4_a4 != Nvfp4A4::Off));
+    // Whether the engine is still to be warmed up (replicas are, each on its own, before the
+    // wrapper).
+    let mut warm = true;
     let engine: Arc<dyn Engine> = match kind {
         EngineKind::Mock => Arc::new(MockEngine::new(MockConfig {
             model: e.model_name.unwrap_or_else(|| "mock".into()),
@@ -2723,8 +2775,8 @@ pub async fn run(
                      --node-rank"
                 );
                 anyhow::ensure!(
-                    !e.model.is_arch(&["qwen4exp"]),
-                    "--tp-replicas is not supported for qwen4exp (Qwen4-35B-A3B) yet: one \
+                    !e.model.is_flash_next(),
+                    "--tp-replicas is not supported for Qwen3.8-Flash-Next yet (not tested): one \
                      --tp 2 pair"
                 );
             }
@@ -2764,7 +2816,7 @@ pub async fn run(
                 model_path,
                 mmproj: e.model.mmproj.clone(),
                 no_mmproj: e.model.no_mmproj,
-                vision_cpu: false,
+                mmproj_mode: e.model.mmproj_mode,
                 chat_template_file: e.model.chat_template_file.clone(),
                 model_name: e
                     .model_name
@@ -2836,7 +2888,8 @@ pub async fn run(
                     hc_inject_f32: e.model.hc_inject_f32,
                 },
                 nvfp4_a4: e.model.nvfp4_a4,
-                dense_fp8: e.model.fp8_copies()[0],
+                dense_fp8: e.model.fp8_copies()[0] || e.model.dense_int8,
+                dense_int8: e.model.dense_int8,
                 dense_fp8_prompt: e.model.fp8_copies()[1],
                 head_fp8: e.model.fp8_copies()[2],
                 hc_fp8: e.model.fp8_copies()[3],
@@ -2983,13 +3036,13 @@ pub async fn run(
             if engines.len() == 1 {
                 Arc::new(engines.remove(0))
             } else {
-                // `--verify-warmup` on each replica: through the wrapper its requests would go to
-                // whichever is free.
+                // Each replica on its own: the wrapper would send every warmup prompt to one.
                 for engine in &engines {
-                    if let Some(w) = engine.verify_warmup() {
-                        warmup::verify(engine, &w).await;
-                    }
+                    let warmed = warmup::startup(engine, &warm_sizes, e.warmup_prompt).await;
+                    engine.set_warming(false);
+                    warmed?;
                 }
+                warm = false;
                 Arc::new(legion::engine::replicas::ReplicaEngine::new(
                     engines,
                     max_seqs,
@@ -2998,21 +3051,13 @@ pub async fn run(
             }
         }
     };
-    engine.set_warming(true);
-    if kind == EngineKind::Model {
-        let sizes = e
-            .warmup_shapes
-            .clone()
-            .unwrap_or_else(|| warmup::default_shapes(e.model.nvfp4_a4 != Nvfp4A4::Off));
-        warmup::shapes(engine.as_ref(), &sizes).await;
-        if let Some(w) = engine.verify_warmup() {
-            warmup::verify(engine.as_ref(), &w).await;
-        }
-    }
-    let warmed = if e.warmup_prompt > 0 {
-        warmup::run(engine.as_ref(), e.warmup_prompt)
-            .await
-            .map(drop)
+    let warmed = if warm {
+        let sizes: &[usize] = if kind == EngineKind::Model {
+            &warm_sizes
+        } else {
+            &[]
+        };
+        warmup::startup(engine.as_ref(), sizes, e.warmup_prompt).await
     } else {
         Ok(())
     };
@@ -3279,7 +3324,7 @@ fn startup_report_for_model(cfg: &LmConfig, server: &ServerConfig) -> StartupRep
     if cfg.nvfp4_a4 != Default::default() {
         moving.push(format!("--nvfp4-a4 {}", value_name(&cfg.nvfp4_a4)));
     }
-    if cfg.dense_fp8 {
+    if cfg.dense_fp8 && !cfg.dense_int8 {
         moving.push("--dense-fp8".into());
     }
     if cfg.dense_fp8_prompt {
@@ -3290,6 +3335,9 @@ fn startup_report_for_model(cfg: &LmConfig, server: &ServerConfig) -> StartupRep
     }
     if cfg.hc_fp8 {
         moving.push("--hc-fp8".into());
+    }
+    if cfg.dense_int8 {
+        moving.push("--dense-int8".into());
     }
     if cfg.dense_nvfp4 {
         moving.push("--dense-nvfp4".into());

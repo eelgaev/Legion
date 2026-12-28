@@ -2391,8 +2391,9 @@ int legion_hc_norm_launch(const legion_hc_norm * p, void * stream) {
         return -1;
     }
     const cudaStream_t st = (cudaStream_t) stream;
-    // The pinned variant only where nvcc rounds the two kernels differently (sm_7x); on sm_80+
-    // they already agree.
+    // The pinned variant on sm_7x only. On 12.x the two kernels already agree; on 8.x and 9.x
+    // they are an ulp apart too, but hc_post_norm's kernels there add each square with FMUL and
+    // FADD, so this variant is not theirs.
     bool fma = t_hc_norm_fma || __atomic_load_n(&g_hc_norm_fma, __ATOMIC_RELAXED) != 0;
     if (fma) {
         int dev = 0, major = 0;

@@ -47,6 +47,8 @@ jobs:
         run: python3 scripts/check_kernel_traps.py
       - name: every ignored test says in known words why
         run: scripts/gpu-tests --check-reasons
+      - name: scripts/determinism.py's own tests
+        run: python3 tests/determinism_test.py
   build:
     name: aarch64 (GB10-like) CUDA13.0 ci
     # Self-hosted aarch64 box with the CUDA 13.0 toolkit and no GPU. Pull requests from forks

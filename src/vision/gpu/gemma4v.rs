@@ -1,7 +1,7 @@
 //! Gemma 4's vision tower on a CUDA GPU (#1217): [`crate::vision::Encoder`]'s `gemma4v` graph
 //! on the kernels of `src/cuda/vision.cu`, as [`super::QwenGpu`] runs Qwen3-VL's.
 //!
-//! The weights are uploaded once from the CPU tower's, matrices F16: `q`, `k` and `v` stacked
+//! The weights are taken once from the CPU tower's ([`Weights`]), matrices F16: `q`, `k` and `v` stacked
 //! into one matrix, the gate and up matrices into another, so each is one GEMM. An image then
 //! runs on the encoder's stream: patches (scaled to [-1, 1]) to rows, the column and row tables
 //! added; per block an RMS norm, the `qkv` GEMM, the per-head norms and the half-and-half
@@ -19,26 +19,26 @@
 use std::os::raw::{c_int, c_void};
 
 use super::{
-    ATTN_BUDGET, CC_MAJOR, Clamp, D2H, DevBuf, Gemm, H2D, Kernel, NON_BLOCKING, OUT_F16, Op,
-    Pinned, TILE, cudaDeviceGetAttribute, cudaFreeAsync, cudaMallocAsync, cudaMemcpyAsync,
-    cudaMemsetAsync, cudaSetDevice, cudaStreamCreateWithFlags, cudaStreamDestroy,
-    cudaStreamSynchronize, gemm_on, launch, ok, sm_count, values, vector,
+    ATTN_BUDGET, Build, CC_MAJOR, Clamp, Gemm, Kernel, Matrix, OUT_F16, Op, Pinned, Rooms, Stream,
+    TILE, Vector, Weights, cudaDeviceGetAttribute, cudaSetDevice, cudaStreamDestroy, gemm_on,
+    launch, ok, sm_count, values, vector,
 };
 use crate::vision::gemma4v::{Clip, ROPE_THETA, UNCLAMPED, clip, standardizes};
+use crate::vision::hold::MmprojMode;
 use crate::vision::qwen3vl::{Encoder, EncoderConfig, ImageEmbedding};
 use crate::vision::share::{Caps, Turns};
 use crate::vision::{Preprocessed, VisionError, VisionHparams};
 
-/// A bias-free matrix as F16 rows on the device: `n` rows of `k`.
+/// A bias-free matrix as F16 rows: `n` rows of `k`.
 struct Mat {
-    w: DevBuf,
+    w: Matrix,
     n: usize,
     k: usize,
 }
 
 impl Mat {
     /// The tensors `names` (each `[k, n_i]`) stacked row-wise into one matrix.
-    fn stacked(enc: &Encoder, names: &[String]) -> Result<Self, VisionError> {
+    fn stacked(b: &mut Build, enc: &Encoder, names: &[String]) -> Result<Self, VisionError> {
         let mut rows = Vec::new();
         let (mut n, mut k) = (0, 0);
         for name in names {
@@ -52,24 +52,24 @@ impl Mat {
             rows.extend(values(t)?);
         }
         Ok(Self {
-            w: DevBuf::f16s(&rows)?,
+            w: b.matrix(&rows),
             n,
             k,
         })
     }
 
-    fn one(enc: &Encoder, name: &str) -> Result<Self, VisionError> {
-        Self::stacked(enc, &[name.to_string()])
+    fn one(b: &mut Build, enc: &Encoder, name: &str) -> Result<Self, VisionError> {
+        Self::stacked(b, enc, &[name.to_string()])
     }
 }
 
 struct Block {
-    ln1: DevBuf,
-    ln2: DevBuf,
-    attn_post: DevBuf,
-    ffn_post: DevBuf,
-    q_norm: DevBuf,
-    k_norm: DevBuf,
+    ln1: Vector,
+    ln2: Vector,
+    attn_post: Vector,
+    ffn_post: Vector,
+    q_norm: Vector,
+    k_norm: Vector,
     qkv: Mat,
     out: Mat,
     gate_up: Mat,
@@ -143,17 +143,19 @@ pub struct GemmaGpu {
     pub(super) hp: VisionHparams,
     pub(super) device: i32,
     stream: *mut c_void,
+    pub(super) weights: Weights,
     patch: Mat,
     /// The column table's first `pos_rows` rows, then the row table's.
-    pos: DevBuf,
+    pos: Vector,
     pos_rows: usize,
     blocks: Vec<Block>,
-    std_bias: DevBuf,
-    std_scale: DevBuf,
+    std_bias: Vector,
+    std_scale: Vector,
     proj: Mat,
     n_ff: usize,
     pin_in: Pinned,
     pin_out: Pinned,
+    pub(super) rooms: Rooms,
     /// The shares of the GPU to encode with, in turn ([`crate::vision::share`]).
     pub(super) turns: Turns,
     /// The share of the encode under way.
@@ -165,7 +167,11 @@ pub struct GemmaGpu {
 unsafe impl Send for GemmaGpu {}
 
 impl GemmaGpu {
-    pub(super) fn new(enc: &Encoder, device: usize) -> Result<Option<Self>, VisionError> {
+    pub(super) fn new(
+        enc: &Encoder,
+        device: usize,
+        mode: MmprojMode,
+    ) -> Result<Option<Self>, VisionError> {
         let c = enc.config().clone();
         let d = c.d_head();
         let pp3 = 3 * c.patch_size * c.patch_size;
@@ -192,9 +198,10 @@ impl GemmaGpu {
             return Ok(None);
         }
         let mut blocks = Vec::with_capacity(c.n_layer);
+        let mut b = Build::default();
         for il in 0..c.n_layer {
             let t = |s: &str| format!("v.blk.{il}.{s}.weight");
-            let v = |s: &str| -> Result<DevBuf, VisionError> { vector(enc.weight(&t(s))?) };
+            let mut v = |s: &str| vector(&mut b, enc.weight(&t(s))?);
             blocks.push(Block {
                 ln1: v("ln1")?,
                 ln2: v("ln2")?,
@@ -202,23 +209,23 @@ impl GemmaGpu {
                 ffn_post: v("ffn_post_norm")?,
                 q_norm: v("attn_q_norm")?,
                 k_norm: v("attn_k_norm")?,
-                qkv: Mat::stacked(enc, &[t("attn_q"), t("attn_k"), t("attn_v")])?,
-                out: Mat::one(enc, &t("attn_out"))?,
-                gate_up: Mat::stacked(enc, &[t("ffn_gate"), t("ffn_up")])?,
-                down: Mat::one(enc, &t("ffn_down"))?,
+                qkv: Mat::stacked(&mut b, enc, &[t("attn_q"), t("attn_k"), t("attn_v")])?,
+                out: Mat::one(&mut b, enc, &t("attn_out"))?,
+                gate_up: Mat::stacked(&mut b, enc, &[t("ffn_gate"), t("ffn_up")])?,
+                down: Mat::one(&mut b, enc, &t("ffn_down"))?,
                 clips: Clips::of(enc, il)?,
             });
         }
         // Without the standardization (the smaller towers): `(x - 0) * 1`, the same bits.
         let (std_bias, std_scale) = if standardizes(&enc.weights) {
             (
-                vector(enc.weight("v.std_bias")?)?,
-                vector(enc.weight("v.std_scale")?)?,
+                vector(&mut b, enc.weight("v.std_bias")?)?,
+                vector(&mut b, enc.weight("v.std_scale")?)?,
             )
         } else {
             (
-                DevBuf::f32s(&vec![0.0; c.n_embd])?,
-                DevBuf::f32s(&vec![1.0; c.n_embd])?,
+                b.vector(&vec![0.0; c.n_embd]),
+                b.vector(&vec![1.0; c.n_embd]),
             )
         };
         // The tables' rows a grid within the pixel budget can reach (a 48-pixel-wide image
@@ -240,34 +247,34 @@ impl GemmaGpu {
         let mut pin_out = Pinned(std::ptr::null_mut(), 0);
         pin_in.reserve((3 * max_px + max_side * d / 2) * 4)?;
         pin_out.reserve(max_patches / (c.merge * c.merge) * c.n_out * 4)?;
-        let mut stream = std::ptr::null_mut();
-        // SAFETY: a stream of the current device, owned by the encoder.
-        unsafe {
-            ok(
-                cudaStreamCreateWithFlags(&mut stream, NON_BLOCKING),
-                "cudaStreamCreateWithFlags",
-            )?
+        let stream = Stream::new()?;
+        let rooms = Rooms::new(device as c_int, stream.0)?;
+        let patch = Mat {
+            // The kernel [p, p, 3, e]: e rows of 3 p p.
+            n: e,
+            k: pp3,
+            w: Mat::one(&mut b, enc, "v.patch_embd.weight")?.w,
         };
+        let pos = b.vector(&pos);
+        let proj = Mat::one(&mut b, enc, "mm.input_projection.weight")?;
+        let weights = Weights::new(b, mode, device, rooms.integrated, stream.0)?;
         Ok(Some(Self {
-            patch: Mat::one(enc, "v.patch_embd.weight").map(|m| Mat {
-                // The kernel [p, p, 3, e]: e rows of 3 p p.
-                n: e,
-                k: pp3,
-                w: m.w,
-            })?,
-            pos: DevBuf::f32s(&pos)?,
+            weights,
+            patch,
+            pos,
             pos_rows,
             blocks,
             std_bias,
             std_scale,
-            proj: Mat::one(enc, "mm.input_projection.weight")?,
+            proj,
             n_ff,
             cfg: c,
             hp,
             device: device as i32,
-            stream,
+            stream: stream.keep(),
             pin_in,
             pin_out,
+            rooms,
             turns: Turns::new(sms),
             caps: Caps::default(),
         }))
@@ -301,7 +308,7 @@ impl GemmaGpu {
         self.gemm(
             Gemm {
                 a: x,
-                b: w.w.0,
+                b: self.weights.matrix(w.w)?,
                 c: y,
                 bias: std::ptr::null(),
                 res: std::ptr::null(),
@@ -410,6 +417,14 @@ impl GemmaGpu {
         }
     }
 
+    /// The scratch image `p` takes.
+    pub(super) fn scratch_of(&self, p: &Preprocessed) -> usize {
+        let (gx, gy) = (p.grid_w as usize, p.grid_h as usize);
+        let q4 = self.cfg.d_head() / 4;
+        self.scratch(gx * gy, p.pixels.len(), gx.max(gy) * q4 * 2)
+            .total
+    }
+
     pub(super) fn scratch_bytes(&self) -> usize {
         let c = &self.cfg;
         let px = self.hp.image_max_pixels as usize;
@@ -494,36 +509,20 @@ impl GemmaGpu {
             );
         }
 
-        let st = self.stream;
-        let mut base = std::ptr::null_mut::<c_void>();
-        // SAFETY: the encoder's device and stream; `base` is freed on the stream below.
-        unsafe { ok(cudaMallocAsync(&mut base, total, st), "cudaMallocAsync")? };
-        let ptr = |o: usize| -> *mut c_void {
-            // SAFETY: offsets within the allocation.
-            unsafe { base.cast::<u8>().add(o).cast() }
-        };
+        // The scores and probabilities are one range, up to the rows' offset.
+        let largest = self.scratch_bytes();
+        self.weights.bring(total, &self.rooms)?;
+        let room = self.rooms.take(total, o_s..o_out, largest)?;
+        let ptr = |o: usize| room.at(o);
         let result = (|| -> Result<(), VisionError> {
-            // SAFETY: copies into the scratch from the pinned buffers, on the stream.
+            // SAFETY: into the scratch from the pinned buffers, the pixels and the rotation
+            // table each to their own (aligned) offset; the padded values start as zeros.
             unsafe {
                 let px_bytes = p.pixels.len() * 4;
-                ok(
-                    cudaMemcpyAsync(ptr(o_pix), pin_in, px_bytes, H2D, st),
-                    "cudaMemcpyAsync",
-                )?;
-                ok(
-                    cudaMemcpyAsync(
-                        ptr(o_cs),
-                        pin_in.cast::<u8>().add(px_bytes).cast(),
-                        in_bytes - px_bytes,
-                        H2D,
-                        st,
-                    ),
-                    "cudaMemcpyAsync",
-                )?;
-                ok(
-                    cudaMemsetAsync(ptr(o_vt), 0, heads * d * kpad * 2, st),
-                    "cudaMemsetAsync",
-                )?;
+                room.put(o_pix, pin_in, px_bytes)?;
+                let table = pin_in.cast::<u8>().add(px_bytes).cast();
+                room.put(o_cs, table, in_bytes - px_bytes)?;
+                room.zero(o_vt, heads * d * kpad * 2)?;
             }
             let x = ptr(o_x).cast::<f32>();
             let h = ptr(o_h).cast::<u16>();
@@ -562,7 +561,7 @@ impl GemmaGpu {
             self.linear(&self.patch, bigp, n, x.cast(), 0)?;
             let mut o = Op {
                 y: x,
-                w: self.pos.0.cast(),
+                w: self.weights.vector(self.pos),
                 ..geo
             };
             self.launch(Kernel::G4Pos, n, 256, &mut o)?;
@@ -570,7 +569,7 @@ impl GemmaGpu {
             for blk in &self.blocks {
                 let mut o = Op {
                     x,
-                    w: blk.ln1.0.cast(),
+                    w: self.weights.vector(blk.ln1),
                     h0: h,
                     ..geo
                 };
@@ -585,8 +584,8 @@ impl GemmaGpu {
                 }
                 let mut o = Op {
                     x: bigp.cast(),
-                    w: blk.q_norm.0.cast(),
-                    b: blk.k_norm.0.cast(),
+                    w: self.weights.vector(blk.q_norm),
+                    b: self.weights.vector(blk.k_norm),
                     cs: ptr(o_cs).cast(),
                     h0: q,
                     h1: k,
@@ -666,13 +665,13 @@ impl GemmaGpu {
                 let mut o = Op {
                     x: bigp.cast(),
                     y: x,
-                    w: blk.attn_post.0.cast(),
+                    w: self.weights.vector(blk.attn_post),
                     ..geo
                 };
                 self.rows(Kernel::RmsAdd, n, &mut o)?;
                 let mut o = Op {
                     x,
-                    w: blk.ln2.0.cast(),
+                    w: self.weights.vector(blk.ln2),
                     h0: h,
                     ..geo
                 };
@@ -701,7 +700,7 @@ impl GemmaGpu {
                 let mut o = Op {
                     x: bigp.cast(),
                     y: x,
-                    w: blk.ffn_post.0.cast(),
+                    w: self.weights.vector(blk.ffn_post),
                     ..geo
                 };
                 self.rows(Kernel::RmsAdd, n, &mut o)?;
@@ -710,27 +709,17 @@ impl GemmaGpu {
             let mut o = Op {
                 x,
                 y: bigp.cast(),
-                w: self.std_scale.0.cast(),
-                b: self.std_bias.0.cast(),
+                w: self.weights.vector(self.std_scale),
+                b: self.weights.vector(self.std_bias),
                 h0: h,
                 ..geo
             };
             self.launch(Kernel::G4Pool, n_tok, 256, &mut o)?;
             self.linear(&self.proj, h.cast(), n_tok, ptr(o_out), 0)?;
-            // SAFETY: into the pinned output buffer, on the stream.
-            unsafe {
-                ok(
-                    cudaMemcpyAsync(pin_out, ptr(o_out), out_bytes, D2H, st),
-                    "cudaMemcpyAsync",
-                )
-            }
+            // SAFETY: into the pinned output buffer, which holds the rows.
+            unsafe { room.fetch(pin_out, o_out, out_bytes) }
         })();
-        // SAFETY: the scratch is freed in stream order; the stream is then drained so the
-        // pinned buffers are free to reuse.
-        let done = unsafe {
-            cudaFreeAsync(base, st);
-            cudaStreamSynchronize(st)
-        };
+        let done = room.release();
         result?;
         ok(done, "the vision tower's stream")?;
         let mut data = vec![0f32; n_tok * n_out];
@@ -752,6 +741,7 @@ impl Drop for GemmaGpu {
         // SAFETY: our own stream, idle after every encode.
         unsafe {
             cudaSetDevice(self.device);
+            let _ = self.weights.give_back();
             cudaStreamDestroy(self.stream);
         }
     }

@@ -31,7 +31,7 @@ fn config(dir: &Path, spec: SpecConfig, tp_net: Option<TpNetConfig>) -> LmConfig
         model_name: Some("tiny".into()),
         mmproj: Some(dir.join("mmproj.gguf")),
         ctx_size: 512,
-        threads: 2,
+        threads: 1,
         max_seqs: 2,
         max_batch_tokens: 40,
         prefill_chunk: 16,

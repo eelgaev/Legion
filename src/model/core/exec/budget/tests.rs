@@ -64,7 +64,7 @@ fn a_budget_bounds_the_kept_graphs_not_the_tokens() {
     let gguf = crate::gguf::GgufFile::open(&path).unwrap();
     let run = |budget: usize| -> (Vec<u32>, Vec<usize>) {
         let mut b = Backend::cpu().unwrap();
-        b.set_threads(2);
+        b.set_threads(1);
         let host = Backend::cpu().unwrap().buffer_type();
         let mut m = Model::load(&gguf, |info| match Model::placement(&info.name, false) {
             Placement::Host => host,

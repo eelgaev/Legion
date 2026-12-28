@@ -140,6 +140,15 @@ impl<T> Spares<T> {
         self.list.remove(i).map(|(_, _, _, x)| x)
     }
 
+    /// Takes every spare of `dev` out, for the caller to destroy (outside its lock).
+    pub(crate) fn take_dev(&mut self, dev: i32) -> Vec<T> {
+        let (mine, rest) = std::mem::take(&mut self.list)
+            .into_iter()
+            .partition::<VecDeque<_>, _>(|(d, _, _, _)| *d == dev);
+        self.list = rest;
+        mine.into_iter().map(|(_, _, _, x)| x).collect()
+    }
+
     /// Spares kept on `dev`.
     #[cfg(test)]
     pub(crate) fn len(&self, dev: i32) -> usize {

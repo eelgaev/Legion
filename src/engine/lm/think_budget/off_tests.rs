@@ -209,7 +209,7 @@ fn load(
     LmEngine::load(LmConfig {
         model_name: Some("tiny".into()),
         ctx_size: 1024,
-        threads: 2,
+        threads: 1,
         max_seqs: 2,
         use_ref: true,
         tool_grammar: true,

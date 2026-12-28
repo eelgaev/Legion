@@ -478,11 +478,11 @@ impl TpLead {
 
 impl Executor {
     /// Makes this executor rank 0 of tensor parallelism over machines: the other ranks run its
-    /// steps from now on.
+    /// steps from now on. Each rank has one stage, or over two GPU pairs (`--tp 2 --gpus 4`) the same
+    /// stages as this one.
     pub fn set_tp_lead(&mut self, lead: TpLead) {
-        assert_eq!(
-            self.stages.len(),
-            1,
+        assert!(
+            self.stages.len() == 1 || lead.comm.is_pair(),
             "tensor parallelism over machines: one stage per rank"
         );
         self.tp = Some(lead);
@@ -548,6 +548,7 @@ impl Executor {
             groups: wire,
             micro: self.pipeline_micro as u32,
             taper: self.micro_taper as u32,
+            riders: self.pipeline_riders,
             gather_budget: self.gather_budget as u64,
             head: if split { 2 } else { 0 },
             rows_dev,
@@ -934,15 +935,34 @@ impl Executor {
         }
     }
 
-    /// The other ranks' [`Self::enable_ring_saves`], before this rank's: all of them or none.
-    pub(super) fn tp_enable_ring_saves(&mut self, slots: usize) -> Result<(), ModelError> {
+    /// The other ranks' [`Self::enable_ring_saves`], before this rank's: the copies every rank
+    /// makes, at most `slots` ([`agree_ring_copies`]).
+    pub(super) fn tp_enable_ring_saves(&mut self, slots: usize) -> Result<usize, ModelError> {
         match self.tp.as_mut() {
-            Some(lead) => lead
-                .call(&Request::EnableRingSaves {
-                    slots: slots as u32,
-                })
-                .map(|_| ()),
-            None => Ok(()),
+            Some(lead) => agree_ring_copies(slots, |req| lead.call(req)),
+            None => Ok(slots),
         }
     }
+}
+
+/// Of `slots` copies of rings, those every rank `call` asks has room for: agreed on before any
+/// rank makes one, so none holds more than are used (#1490). The other ranks then make them;
+/// none where one has no room.
+fn agree_ring_copies(
+    slots: usize,
+    mut call: impl FnMut(&Request) -> Result<Vec<Reply>, ModelError>,
+) -> Result<usize, ModelError> {
+    let room = call(&Request::RingRoom {
+        slots: slots as u32,
+    })?;
+    let agreed = room.into_iter().try_fold(slots, |least, r| match r {
+        Reply::RingRoom { slots } => Ok(least.min(slots as usize)),
+        r => Err(err(format!("a rank answered its ring room with {r:?}"))),
+    })?;
+    if agreed > 0 {
+        call(&Request::EnableRingSaves {
+            slots: agreed as u32,
+        })?;
+    }
+    Ok(agreed)
 }

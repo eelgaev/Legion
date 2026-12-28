@@ -35,6 +35,7 @@ pub fn inspect(cfg: &LmConfig) -> Result<ModelFacts, LoadError> {
         head_fp8: cfg.head_fp8,
         hc_fp8: cfg.hc_fp8,
         dense_nvfp4: cfg.dense_nvfp4,
+        dense_int8: cfg.dense_int8,
         ..Default::default()
     };
     let gguf = GgufFile::open_with(&cfg.model_path, &hf)?;

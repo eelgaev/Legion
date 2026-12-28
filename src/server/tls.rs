@@ -8,7 +8,7 @@ use axum_server::Handle;
 use axum_server::accept::NoDelayAcceptor;
 use axum_server::tls_rustls::RustlsConfig;
 
-use super::{AppState, TlsConfig, router, shutdown_signal};
+use super::{AppState, StopSignals, TlsConfig, router};
 
 pub(super) async fn serve(addr: SocketAddr, state: AppState, tls: TlsConfig) -> anyhow::Result<()> {
     let config = RustlsConfig::from_pem_file(&tls.cert, &tls.key)
@@ -20,6 +20,7 @@ pub(super) async fn serve(addr: SocketAddr, state: AppState, tls: TlsConfig) -> 
                 tls.key.display()
             )
         })?;
+    let mut stop = StopSignals::install()?;
     let listener = std::net::TcpListener::bind(addr)?;
     listener.set_nonblocking(true)?;
     tracing::info!("listening on https://{}", listener.local_addr()?);
@@ -27,6 +28,7 @@ pub(super) async fn serve(addr: SocketAddr, state: AppState, tls: TlsConfig) -> 
 
     let timeout = Duration::from_secs(state.config.shutdown_timeout_secs);
     let in_flight = state.in_flight.clone();
+    let engine = state.engine.clone();
     let handle = Handle::new();
     // TCP_NODELAY on every accepted connection, as on plain HTTP (`listener.rs`).
     let server = axum_server::from_tcp_rustls(listener, config)?
@@ -37,8 +39,9 @@ pub(super) async fn serve(addr: SocketAddr, state: AppState, tls: TlsConfig) -> 
     tokio::pin!(server);
     tokio::select! {
         result = &mut server => result?,
-        _ = shutdown_signal() => {
+        _ = stop.recv() => {
             tracing::info!("shutting down, {} requests in flight", in_flight.count());
+            super::stop_by(engine.as_ref(), timeout);
             // Past the timeout, end the bodies still streaming so their responses finish
             // properly; the connections are dropped a moment later (as on plain HTTP).
             handle.graceful_shutdown(Some(timeout + super::CLOSE_GRACE));

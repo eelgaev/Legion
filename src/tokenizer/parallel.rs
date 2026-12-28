@@ -9,7 +9,7 @@
 //! are the same. Anything else (a cut inside a pre-token, an empty match, a regex error) gives
 //! `None` and the caller encodes the text on one thread, as before.
 
-use super::{Scratch, Tokenizer};
+use super::{Scratch, Tokenizer, ascii};
 
 #[cfg(test)]
 mod tests;
@@ -62,6 +62,16 @@ impl Tokenizer {
         let mut out = Vec::with_capacity((end - start) / 2);
         let mut pos = start;
         while pos < end {
+            if self.ascii_words
+                && let Some(e) = ascii::word_end(text.as_bytes(), pos)
+            {
+                if e > end {
+                    return None;
+                }
+                self.encode_word(&text[pos..e], &mut scratch, &mut out);
+                pos = e;
+                continue;
+            }
             let m = self.regex.find_from_pos(text, pos).ok()??;
             if m.start() == m.end() || m.end() > end {
                 return None;

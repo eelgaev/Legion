@@ -503,6 +503,10 @@ impl Engine for MeteredEngine {
         self.inner.stopped()
     }
 
+    fn stop_by(&self, by: Instant) {
+        self.inner.stop_by(by);
+    }
+
     fn stats(&self) -> EngineStats {
         self.inner.stats()
     }

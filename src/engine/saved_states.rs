@@ -20,7 +20,12 @@
 //!   with its end edited resumes there, not at the turn before it (#1434). Over several GPUs a
 //!   long prompt is one step of micro-chunks: then between its last ones ([`inside_saves`]),
 //!   each stage copying its own layers' state as it gets there. No step is cut for them, so the steps and their output stay as they were. They have [`STEP_SLOTS`] slots of
-//!   their own and push out no chat's state.
+//!   their own and push out no chat's state;
+//! - where the latest user message starts ([`message_save_due`], [`message_save_inside`]), if the
+//!   prompt was read from far before it: an edit anywhere in a long message reads only that
+//!   message again (#1434). In a chat the server answered itself, the turn before was saved
+//!   already; this is for a history or a system prompt it reads in the same prompt as the
+//!   message. At a step's or micro-chunk's end too, in slots of their own ([`MESSAGE_SLOTS`]).
 //!
 //! Slots are few (one state is tens of MB), so they are recycled least recently used first; but
 //! a request saves two (its prompt's end and its reply's), and a reply's goes before any
@@ -37,8 +42,10 @@ use crate::kv::BlockId;
 #[derive(Debug)]
 pub struct SavedStates {
     slots: Vec<Option<Saved>>,
-    /// The first slot of those for [`Kind::Step`] (the last ones).
+    /// The first slot of those for [`Kind::Step`], after the chats'.
     steps_from: usize,
+    /// The first slot of those for [`Kind::Message`] (the last ones).
+    messages_from: usize,
     tick: u64,
 }
 
@@ -83,15 +90,22 @@ pub enum Kind {
     Spaced,
     /// The end of a prompt step ([`step_save_due`]), or of a micro-chunk ([`inside_saves`]).
     Step,
+    /// The last step's or micro-chunk's end before the latest user message.
+    Message,
 }
 
 /// Slots for [`Kind::Step`] beside `--prefix-cache-states`.
 pub const STEP_SLOTS: usize = 2;
 
+/// Slots for [`Kind::Message`] beside those, where the model asks for it
+/// ([`crate::model::core::Arch::saves_messages`]): that many chats whose users edit in turn.
+/// With one, each user's prompt pushed out the state the user before would have resumed from.
+pub const MESSAGE_SLOTS: usize = 8;
+
 /// Positions less than this past where the prompt resumed (0: read from its start) are not worth
 /// a [`Kind::Step`] save: reading so little again is quick, and the small steps of an edited
 /// end would push out the states farther back, which the next edit may need.
-const STEP_SAVE_MIN: usize = 2048;
+pub const STEP_SAVE_MIN: usize = 2048;
 
 /// Whether the state is saved where a prompt step of `ran` tokens just ended, after `n_past` of
 /// `prompt_len` tokens, the first `resumed` of them from the cache: at whole blocks, and near the prompt's end (its rest fits in
@@ -132,6 +146,35 @@ pub fn inside_saves(
     points
 }
 
+/// Whether the state is saved where a prompt step of `ran` tokens just ended, after `n_past`
+/// tokens, for the latest user message, which starts after `message` tokens: the last whole
+/// block a step like this one ends at before the message, if far enough past `resumed`, where
+/// the prompt resumed from the cache.
+pub fn message_save_due(
+    n_past: usize,
+    message: usize,
+    resumed: usize,
+    ran: usize,
+    block: usize,
+) -> bool {
+    (resumed + STEP_SAVE_MIN..=message).contains(&n_past)
+        && n_past.is_multiple_of(block)
+        && message - n_past < ran
+}
+
+/// [`message_save_due`] for a step that holds the message's start (`message`) inside it: the last
+/// of `starts`, the positions where its micro-chunks start (ascending), before the message.
+pub fn message_save_inside(
+    starts: &[usize],
+    message: usize,
+    resumed: usize,
+    block: usize,
+) -> Option<usize> {
+    (starts.iter().copied())
+        .filter(|p| (resumed + STEP_SAVE_MIN..=message).contains(p) && p.is_multiple_of(block))
+        .next_back()
+}
+
 /// Where to save the states wanted at `points` (`--prefix-cache-interval`'s, ascending) inside a
 /// prompt step that saves them only where a micro-chunk starts (`starts`, ascending): each at the
 /// nearest start at a whole block (the earlier of two as near), each start once. Fewer than
@@ -160,21 +203,28 @@ pub struct Stored {
 
 impl SavedStates {
     pub fn new(slots: usize) -> Self {
-        Self::with_steps(slots, 0)
+        Self::with_steps(slots, 0, 0)
     }
 
-    /// `slots` slots and `steps` more for [`Kind::Step`] saves.
-    pub fn with_steps(slots: usize, steps: usize) -> Self {
+    /// `slots` slots, `steps` more for [`Kind::Step`] saves and `messages` for
+    /// [`Kind::Message`]'s.
+    pub fn with_steps(slots: usize, steps: usize, messages: usize) -> Self {
         Self {
-            slots: (0..slots + steps).map(|_| None).collect(),
+            slots: (0..slots + steps + messages).map(|_| None).collect(),
             steps_from: slots,
+            messages_from: slots + steps,
             tick: 0,
         }
     }
 
     /// Whether there are slots for [`Kind::Step`].
     pub fn saves_steps(&self) -> bool {
-        self.steps_from < self.slots.len()
+        self.steps_from < self.messages_from
+    }
+
+    /// Whether there are slots for [`Kind::Message`].
+    pub fn saves_messages(&self) -> bool {
+        self.messages_from < self.slots.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -323,15 +373,16 @@ impl SavedStates {
     /// [`Saved::tail`]): a free one, else the least recently used reply's whose prompt's end is
     /// saved too, else the least recently used. A spaced save replaces the
     /// least recently used spaced save once those fill half the slots. `None` if that prefix
-    /// is already saved or there are no slots (the caller keeps `tail`). A step's end takes one
-    /// of its own slots, the least recently used; nothing else does.
+    /// is already saved or there are no slots (the caller keeps `tail`). A step's end and a
+    /// message's start take one of their own slots, the least recently used; nothing else does.
     pub fn store(&mut self, prefix: &[u32], kind: Kind, tail: Option<BlockId>) -> Option<Stored> {
         if self.slots.is_empty() || self.contains(prefix) {
             return None;
         }
         self.tick += 1;
         let own = match kind {
-            Kind::Step => self.steps_from..self.slots.len(),
+            Kind::Step => self.steps_from..self.messages_from,
+            Kind::Message => self.messages_from..self.slots.len(),
             _ => 0..self.steps_from,
         };
         if own.is_empty() {
@@ -352,7 +403,7 @@ impl SavedStates {
         let spaced = self.slots.iter().flatten().filter(|s| s.spaced).count();
         let slot = match own.clone().find(|&i| self.slots[i].is_none()).or(spent) {
             Some(i) => i,
-            None if kind == Kind::Step => lru(false).unwrap(),
+            None if matches!(kind, Kind::Step | Kind::Message) => lru(false).unwrap(),
             None if kind == Kind::Spaced && spaced >= (self.steps_from / 2).max(1) => {
                 lru(true).unwrap()
             }

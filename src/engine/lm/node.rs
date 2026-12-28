@@ -652,6 +652,7 @@ impl Follower {
             Request::TpHello { .. }
             | Request::TpStep { .. }
             | Request::SaveRing { .. }
+            | Request::RingRoom { .. }
             | Request::EnableRingSaves { .. }
             | Request::TpMtp { .. }
             | Request::TpMtpChain { .. }
@@ -664,7 +665,8 @@ impl Follower {
             | Request::TpExperts(_)
             | Request::TpKvGrow { .. }
             | Request::TpKvShrink { .. }
-            | Request::TpKvCopy { .. } => {
+            | Request::TpKvCopy { .. }
+            | Request::TpSettings(_) => {
                 return Err(
                     "a request of tensor parallelism over machines (--tp-rank): this rank \
                         runs a model split by layers (--node-rank)"

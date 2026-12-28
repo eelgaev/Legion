@@ -166,7 +166,7 @@ namespace {
 // GGML_TYPE_*
 constexpr int T_Q5_1 = 7, T_Q8_0 = 8, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14;
 constexpr int T_IQ2_XXS = 16, T_IQ2_XS = 17, T_IQ2_S = 22, T_IQ1_S = 19, T_IQ1_M = 29, T_Q2_0 = 42;
-constexpr int T_Q2_K = 10, T_Q3_K = 11, T_IQ3_XXS = 18, T_IQ3_S = 21, T_IQ4_XS = 23;
+constexpr int T_Q2_K = 10, T_Q3_K = 11, T_IQ3_XXS = 18, T_IQ3_S = 21, T_IQ4_XS = 23, T_IQ4_NL = 20;
 // GGML_TYPE_NVFP4: the AC922 pack's routed experts (docs/ac922-nvfp4-phase4.md).
 constexpr int T_NVFP4 = 40;
 
@@ -1097,6 +1097,31 @@ template <> struct Piece<T_IQ4_XS> {
     }
 };
 
+// IQ4_NL: 18 bytes per 32 (2-byte aligned): d (F16), qs[16]. Value l < 16 is kvalues_iq4nl[low
+// nibble of qs[l]], l + 16 the high nibble's, times d (dequantize_row_iq4_nl's arithmetic, MIT).
+template <> struct Piece<T_IQ4_NL> {
+    uint32_t q[4];
+    float d;
+    __device__ __forceinline__ void fetch(const uint8_t * row, int64_t k) {
+        const uint16_t * b = (const uint16_t *) (row + (k / 32) * 18);
+        d = __half2float(__ushort_as_half(b[0]));
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            q[i] = (uint32_t) b[1 + 2 * i] | ((uint32_t) b[2 + 2 * i] << 16);
+        }
+    }
+    __device__ __forceinline__ void prepare(int64_t) {}
+    __device__ __forceinline__ void part(int i, uint32_t * o) const {
+        const uint32_t x = (q[i & 3] >> (i < 4 ? 0 : 4)) & 0x0F0F0F0Fu;
+        float v[4];
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            v[j] = d * kvalues_iq4nl[(x >> (8 * j)) & 0xF];
+        }
+        put4(v, o);
+    }
+};
+
 // ---- the tile GEMM --------------------------------------------------------------------------
 
 // The X tile is [rows][BK] halves, its 16-byte chunks XOR-swizzled by row so that a quarter
@@ -1631,6 +1656,29 @@ bool use_mma16() {
     return s == 1;
 }
 
+// How gemm_kernel wants an SM's memory split between L1 and shared memory on an Ada GPU (compute
+// capability 8.9), in percent of shared memory; -1: no wish. Without one the driver makes room for
+// as many blocks an SM as fit: two of this kernel's, which leaves the least L1. Gate and up of the
+// types that look their values up in tables, or unpack them at length, want L1 (one block an SM);
+// down wants two blocks an SM. Measured on an L40S: up to 1.5x between the two (IQ1_S gate/up).
+// Other GPUs were not measured.
+template <int WT, Kind K> constexpr int ada_carveout() {
+    constexpr bool l1 = WT == T_IQ1_S || WT == T_IQ2_XS || WT == T_IQ3_XXS || WT == T_IQ3_S || WT == T_IQ4_XS ||
+                        WT == T_IQ4_NL || WT == T_Q3_K;
+    if (K == GU) {
+        return l1 || WT == T_Q5_K ? (int) cudaSharedmemCarveoutMaxL1 : -1;
+    }
+    return l1 || WT == T_Q2_K ? (int) cudaSharedmemCarveoutMaxShared : -1;
+}
+
+// Whether CUDA device `dev` has compute capability 8.9.
+bool is_ada(int dev) {
+    int major = 0, minor = 0;
+    return cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+           cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && major == 8 &&
+           minor == 9;
+}
+
 template <int WT, Kind K, bool M16>
 int launch_gemm_as(const legion_moe_args & a, dim3 grid, cudaStream_t st) {
     using S = Shape<TM, BN, WM, WN>;
@@ -1648,6 +1696,16 @@ int launch_gemm_as(const legion_moe_args & a, dim3 grid, cudaStream_t st) {
                                                    cudaFuncAttributeMaxDynamicSharedMemorySize, S::SMEM);
         if (e != cudaSuccess) {
             return (int) e;
+        }
+        if constexpr (ada_carveout<WT, K>() >= 0) {
+            if (is_ada(dev)) {
+                const cudaError_t c = cudaFuncSetAttribute(gemm_kernel<TM, BN, WM, WN, WT, K, M16>,
+                                                           cudaFuncAttributePreferredSharedMemoryCarveout,
+                                                           ada_carveout<WT, K>());
+                if (c != cudaSuccess) {
+                    return (int) c;
+                }
+            }
         }
         set[dev].store(true, std::memory_order_release);
     }
@@ -1814,6 +1872,7 @@ int launch_typed(const legion_moe_args & a, int wtype, dim3 grid, cudaStream_t s
         case T_IQ3_XXS: return launch_gemm<T_IQ3_XXS, K>(a, grid, st);
         case T_IQ3_S: return launch_gemm<T_IQ3_S, K>(a, grid, st);
         case T_IQ4_XS: return launch_gemm<T_IQ4_XS, K>(a, grid, st);
+        case T_IQ4_NL: return launch_gemm<T_IQ4_NL, K>(a, grid, st);
         default: return -1;
     }
 }

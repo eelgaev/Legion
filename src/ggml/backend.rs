@@ -434,10 +434,21 @@ impl Backend {
         )
     }
 
-    /// Worker threads for the CPU backend. No effect on other backends.
+    /// Worker threads for the CPU backend, or for each CPU backend a meta backend runs on (as in
+    /// the tests). No effect on other backends.
     pub fn set_threads(&mut self, n: usize) {
-        if self.device.kind() == DeviceKind::Cpu {
-            unsafe { ffi::ggml_backend_cpu_set_n_threads(self.raw.as_ptr(), n.max(1) as i32) }
+        // SAFETY: a live backend; a meta backend's simple backends live as long as it.
+        unsafe {
+            if self.is_meta() {
+                for j in 0..self.n_devices() {
+                    let b = ffi::ggml_backend_meta_simple_backend(self.raw.as_ptr(), j);
+                    if ffi::ggml_backend_is_cpu(b) {
+                        ffi::ggml_backend_cpu_set_n_threads(b, n.max(1) as i32);
+                    }
+                }
+            } else if self.device.kind() == DeviceKind::Cpu {
+                ffi::ggml_backend_cpu_set_n_threads(self.raw.as_ptr(), n.max(1) as i32);
+            }
         }
     }
 
@@ -807,6 +818,17 @@ impl Backend {
         unsafe { ffi::ggml_backend_synchronize(self.raw.as_ptr()) }
     }
 
+    /// Destroys the captured CUDA graphs no kept graph holds ([`super::stage_graph`]'s store and
+    /// spares) on a CUDA backend, so their device memory goes back to the device; how many sets
+    /// of captures and spares went.
+    pub fn release_captures(&self) -> (usize, usize) {
+        #[cfg(feature = "cuda")]
+        if let Some(dev) = (self.name().strip_prefix("CUDA")).and_then(|n| n.parse().ok()) {
+            return super::stage_graph::release_unheld(self.raw.as_ptr() as usize, dev);
+        }
+        (0, 0)
+    }
+
     /// The `cudaStream_t` this backend computes on, if it is a CUDA backend (not a meta one).
     #[cfg(feature = "cuda")]
     pub fn cuda_stream(&self) -> Option<*mut std::ffi::c_void> {
@@ -1152,6 +1174,31 @@ pub struct LateInput<'f> {
 /// `raw` is a live backend, `g` a graph allocated in memory it computes in, and nothing else
 /// uses either until this returns. With `kept`, `g` is that kept graph's.
 unsafe fn run_graph(
+    raw: *mut ffi::ggml_backend,
+    g: *mut ffi::ggml_cgraph,
+    sync: bool,
+    late: Option<LateInput<'_>>,
+    kept: Option<super::stage_graph::kept_words::KeptRun<'_>>,
+) -> Result<(), GgmlError> {
+    // SAFETY: the caller's.
+    let done = unsafe { launch_graph(raw, g, sync, late, kept) };
+    #[cfg(feature = "cuda")]
+    // SAFETY: the caller's.
+    if done.is_err() && unsafe { ffi::ggml_backend_is_cuda(raw) } {
+        // What the graph put on the device's side stream may still run, its join not reached.
+        // (A meta backend's devices do this themselves, `meta_ext`.)
+        // SAFETY: a CUDA backend.
+        unsafe { super::external::cuda::legion_cuda_set_device(raw) };
+        crate::model::core::l2_prefetch::drain();
+    }
+    done
+}
+
+/// [`run_graph`], a failed graph's side stream left running.
+///
+/// # Safety
+/// As for [`run_graph`].
+unsafe fn launch_graph(
     raw: *mut ffi::ggml_backend,
     g: *mut ffi::ggml_cgraph,
     sync: bool,

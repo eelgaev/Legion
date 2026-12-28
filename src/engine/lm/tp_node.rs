@@ -10,13 +10,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::kv_vmm::KvLend;
+use super::ring_room::RingRoom;
 use super::tp_pair::{End, Halves};
-use super::{LmConfig, LoadError};
-use crate::ggml::BufferType;
+use super::{LmConfig, LoadError, rank_settings};
 use crate::gguf::GgufFile;
 use crate::model::core::pair::sum::PairSum;
 use crate::model::core::{Executor, MediaTable, Model, Pool, TpLead, from_wire_with};
-use crate::node::{ExpertsOp, Link, Reply, Request, RowsPart};
+use crate::node::{ExpertsOp, Link, Reply, Request, RowsPart, Setting};
 use crate::tp_net::{self, CommHandle, ControlListener, StepLaps, StepProfile, TpNetConfig};
 
 #[cfg(test)]
@@ -121,6 +121,8 @@ fn take_rows(table: &Arc<crate::residency::lookup_table::LookupTable>, s: std::n
 pub(super) struct Start {
     rank: usize,
     via: Via,
+    /// What the ranks compare over machines ([`rank_settings`], #1484).
+    settings: Vec<Setting>,
 }
 
 /// How the ranks reach each other.
@@ -177,8 +179,15 @@ impl Start {
         self.rank
     }
 
-    /// Makes `model` sum its layers' partial outputs over the ranks.
-    pub fn set_sums(&self, model: &mut Model) {
+    /// This rank's `settings`, which rank 0 has compared on every rank.
+    pub fn compare(&mut self, settings: Vec<Setting>) {
+        self.settings = settings;
+    }
+
+    /// Makes `model` sum its layers' partial outputs over the ranks. `stages`: the first layer of
+    /// each of this rank's stages, one per GPU pair.
+    pub fn set_sums(&self, model: &mut Model, stages: Vec<usize>) {
+        model.set_tp_pair_layers(stages);
         match &self.via {
             Via::Net { comm, .. } => model.set_tp_comm(Some(comm.id())),
             Via::Pair { sum, .. } => model.set_tp_pair(Some((sum.clone(), self.rank))),
@@ -294,7 +303,14 @@ pub(super) fn start(
             end,
             halves: (cfg.tp_prefill == super::TpPrefill::Experts).then(|| p.halves.clone()),
         };
-        return Ok((share, Some(Start { rank: p.rank, via })));
+        return Ok((
+            share,
+            Some(Start {
+                rank: p.rank,
+                via,
+                settings: Vec::new(),
+            }),
+        ));
     }
     let Some(t) = &cfg.tp_net else {
         return Ok((gguf, None));
@@ -359,6 +375,7 @@ pub(super) fn start(
                 comm: tp_net::register(comm),
                 control: mesh.control,
             },
+            settings: Vec::new(),
         }),
     ))
 }
@@ -508,10 +525,11 @@ pub(super) fn draft_share(
 }
 
 /// What every rank's executor must be (checked after the load).
-pub(super) fn check_exec(exec: &Executor, host_tier: bool) -> Result<(), LoadError> {
-    if exec.n_stages() != 1 {
+/// `stages`: the GPUs of this rank, one or (over two GPU pairs) two.
+pub(super) fn check_exec(exec: &Executor, stages: usize, host_tier: bool) -> Result<(), LoadError> {
+    if exec.n_stages() != stages {
         return Err(device(format!(
-            "{} stages on this rank: one GPU per rank",
+            "{} stages on this rank, {stages} expected",
             exec.n_stages()
         )));
     }
@@ -590,6 +608,11 @@ pub(super) fn lead(
                 hello(link.wait(), to, &mut blocks)?;
             }
             presized = made.map_err(device)?;
+            // Every rank must run rank 0's kernels (#1484).
+            for (link, to) in links.iter_mut().zip(1..) {
+                link.call(Request::TpSettings(start.settings.clone()))
+                    .map_err(|e| device(format!("rank {to}: {e}")))?;
+            }
             serve_rows(exec, &cfg);
             let mut lead = TpLead::new(links, comm, cfg.profile);
             lead.set_mtp_chains(cfg.mtp_chain);
@@ -670,14 +693,14 @@ fn presize(comm: &tp_net::Comm) -> Result<Option<tp_net::Presized>, String> {
 }
 
 /// A rank above 0: answers rank 0's requests with `exec` until rank 0 disconnects (the
-/// connections are made once: the rank then stops). `ring_bufts`: where its rings are saved.
+/// connections are made once: the rank then stops). `rings`: where its rings are saved.
 /// `drafter`: its share of the DFlash drafter under `--tp-draft-split`. `gpus`: its GPUs, the
 /// ones a dashboard watching rank 0 shows.
 pub(super) fn follow(
     mut exec: Executor,
     start: Start,
     n_blocks: usize,
-    ring_bufts: Vec<BufferType>,
+    rings: RingRoom,
     mut drafter: Option<Box<dyn crate::spec::ModelDrafter>>,
     mut kv: Option<KvLend>,
     gpus: usize,
@@ -726,7 +749,7 @@ pub(super) fn follow(
                         | Request::EnableRingSaves { .. }
                         | Request::TpExperts(ExpertsOp::Whole)
                 );
-                let answer = handle(&mut exec, req, mine, state, &ring_bufts, &Sums::Pair(&sum));
+                let answer = handle(&mut exec, req, mine, state, &rings, &Sums::Pair(&sum));
                 if let Err(e) = &answer
                     && !handled
                 {
@@ -751,6 +774,9 @@ pub(super) fn follow(
     let mut rows = Default::default();
     let mut media = MediaTable::default();
     let r = crate::node::serve_one(stream, &mut |req| {
+        if let Request::TpSettings(theirs) = &req {
+            return same_settings(theirs, &start.settings);
+        }
         let state = (
             &mut blocks,
             &mut profile,
@@ -759,8 +785,7 @@ pub(super) fn follow(
             &mut drafter,
             &mut kv,
         );
-        handle(&mut exec, req, mine, state, &ring_bufts, &Sums::Net(&comm))
-            .unwrap_or_else(Reply::Error)
+        handle(&mut exec, req, mine, state, &rings, &Sums::Net(&comm)).unwrap_or_else(Reply::Error)
     });
     device(format!(
         "rank {rank}: rank 0 disconnected ({})",
@@ -1059,12 +1084,31 @@ fn follow_experts(exec: &mut Executor, kv: Option<&KvLend>, op: ExpertsOp) {
     }
 }
 
+/// This rank's answer to rank 0's settings `theirs`, its own being `mine` (#1484).
+fn same_settings(theirs: &[Setting], mine: &[Setting]) -> Reply {
+    match rank_settings::check(theirs, mine) {
+        Ok(differ) => {
+            if let Some(differ) = differ {
+                tracing::warn!(
+                    "tensor parallelism over machines: the ranks' GPUs pick different kernels, so \
+                     their hidden states can drift apart: {differ}"
+                );
+            }
+            Reply::Done
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "tensor parallelism over machines: rank 0 is refused");
+            Reply::Error(e)
+        }
+    }
+}
+
 fn handle(
     exec: &mut Executor,
     req: Request,
     mine: (usize, usize, usize),
     (blocks, profile, rows, media, drafter, kv): FollowState<'_>,
-    ring_bufts: &[BufferType],
+    rings: &RingRoom,
     comm: &Sums<'_>,
 ) -> Result<Reply, String> {
     Ok(match req {
@@ -1113,6 +1157,7 @@ fn handle(
             groups,
             micro,
             taper,
+            riders,
             gather_budget,
             head,
             rows_dev,
@@ -1121,6 +1166,7 @@ fn handle(
         } => {
             exec.set_pipeline_micro(micro as usize);
             exec.set_micro_taper(taper as usize);
+            exec.set_pipeline_riders(riders);
             exec.set_gather_budget(gather_budget as usize);
             // Rank 0 reads a long scored tail's logits itself (#1468).
             exec.set_tail_use(crate::model::core::TailUse::Unread);
@@ -1140,8 +1186,12 @@ fn handle(
             // the layers run on all rows anyway (#1176), rank 0's too: not where the last layer
             // keeps the output rows only (#1418).
             if !split && exec.captures_run_all_rows() {
-                for s in groups.iter_mut().flat_map(|g| &mut g.seqs) {
-                    s.logits = crate::model::core::Logits::None;
+                for g in &mut groups {
+                    for s in &mut g.seqs {
+                        if exec.may_skip_logits(g.verify, s.logits) {
+                            s.logits = crate::model::core::Logits::None;
+                        }
+                    }
                 }
             }
             let t0 = std::time::Instant::now();
@@ -1331,12 +1381,25 @@ fn handle(
             exec.save_ring(ring as usize, slot as usize, n as usize, restore);
             Reply::Done
         }
+        // This rank's memory may hold fewer than rank 0's (#1490).
+        Request::RingRoom { slots } => {
+            let room = rings.fit(slots as usize, exec.ring_copy_bytes());
+            if room < slots as usize {
+                tracing::info!(
+                    room,
+                    asked = slots,
+                    "tensor parallelism over machines: this rank has room for fewer ring copies"
+                );
+            }
+            Reply::RingRoom { slots: room as u32 }
+        }
         Request::EnableRingSaves { slots } => {
             let bytes = exec
-                .enable_ring_saves(ring_bufts, slots as usize)
+                .enable_ring_saves(&rings.bufts, slots as usize)
                 .map_err(|e| e.to_string())?;
             tracing::info!(
                 gib = bytes as f64 / (1u64 << 30) as f64,
+                checkpoints = slots,
                 "tensor parallelism over machines: rings saved for prefix caching"
             );
             Reply::Done
@@ -1443,6 +1506,8 @@ fn handle(
             }
             Reply::Done
         }
+        // Over machines the caller answers it; the ranks of one process share their settings.
+        Request::TpSettings(_) => return Err("the ranks of one process compare no settings".into()),
         Request::TpDraftRelease { seq } => {
             drafter.as_mut().ok_or(NO_DRAFT_SPLIT)?.release(seq);
             release_held(&mut rows.held, seq);

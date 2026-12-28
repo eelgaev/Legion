@@ -147,6 +147,23 @@ pub fn down_sum() -> bool {
     DOWN_SUM.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether every model's low-bit expert stacks take the op ([`set_low_bit`]; `legion serve
+/// --moe-low-bit`).
+static LOW_BIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets whether [`supported`] takes [`supported_glm`]'s low-bit types (Q2_K, Q3_K, IQ1_S, IQ2_XS,
+/// IQ3_XXS, IQ3_S, IQ4_XS, IQ4_NL) for every model (#1431; off by default), so that their prompt
+/// steps run on the op instead of ggml's `mul_mat_id`. The op rounds its activations to F16 where
+/// ggml quantizes them to Q8_1: other output bits. Set before a model is loaded.
+pub fn set_low_bit(on: bool) {
+    LOW_BIT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether every model's low-bit expert stacks take the op ([`set_low_bit`]).
+pub fn low_bit() -> bool {
+    LOW_BIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether a model adds its gated shared expert in the op ([`Shexp`]): switched on, on a
 /// compute capability 12.x GPU (GB10), where it was measured.
 pub fn shexp_sum() -> bool {
@@ -232,16 +249,108 @@ const TILE_K: i64 = 64;
 
 /// Whether the CUDA kernels take these expert weights (types and shapes).
 pub fn supported(e: &ExpertRefs<'_>) -> bool {
-    supported_as(e, false)
+    supported_as(e, low_bit())
 }
 
 /// [`supported`] for GLM-5.3-Flash and DeepSeek-V4.1-Flash, which also take Project Maya's quants
 /// ([`crate::model::core::expert_mv::maya_type`]: Q2_K, Q3_K, IQ3_XXS, IQ3_S and IQ4_XS on top of
 /// the IQ2 formats, #559) and IQ2_XS (DeepSeek-V4.1-Flash GSQ-RCO GGUFs mix it into their
-/// IQ2_XXS / IQ1_M experts, #584) and IQ1_S (the unsloth DeepSeek-V4.1-Flash-1214 GGUFs, #1408).
-/// Other models keep their checks as before.
+/// IQ2_XXS / IQ1_M experts, #584), IQ1_S (the unsloth DeepSeek-V4.1-Flash-1214 GGUFs, #1408) and
+/// IQ4_NL (the down stacks of Qwen3.8-Flash-Next's IQ3 GGUFs, whose rows of 640 values hold no
+/// whole 256-value blocks, #1431). Other models take these with [`set_low_bit`] only.
 pub fn supported_glm(e: &ExpertRefs<'_>) -> bool {
     supported_as(e, true)
+}
+
+/// The fewest tokens of a step from which experts of `e`'s types, in GPU memory, are faster on the
+/// op than on ggml's `mul_mat_id`, where that is above
+/// [`crate::model::core::MOE_FFN_MIN_TOKENS`] (#1431, `--moe-low-bit`), on the GPU that holds
+/// them ([`min_tokens_on`]).
+pub fn min_tokens(e: &ExpertRefs<'_>) -> i64 {
+    min_tokens_at(e, e.up.cuda_device())
+}
+
+/// [`min_tokens`] where CUDA device `gpu` runs the step, for experts it reads from host memory or
+/// from staged copies.
+pub fn min_tokens_at(e: &ExpertRefs<'_>, gpu: Option<usize>) -> i64 {
+    let cc = gpu.and_then(crate::hw::per_device::cc);
+    min_tokens_on(cc, e.up.ty(), e.down.ty())
+}
+
+/// Whether experts of these types stay on ggml in every step on one of `gpus` (compute
+/// capabilities), though the op takes them ([`min_tokens_on`]).
+fn never_fused(gpus: &[Option<(i32, i32)>], gate_up: ffi::ggml_type, down: ffi::ggml_type) -> bool {
+    (gpus.iter()).any(|&cc| min_tokens_on(cc, gate_up, down) == i64::MAX)
+}
+
+/// [`min_tokens`] of gate/up and down types on a GPU of compute capability `cc`: the later of
+/// their two limits decides. From sweeps of 8 to 4,096 tokens with even and uneven routing
+/// (`cuda_low_bit_speed_flash_next` and `cuda_low_bit_speed_a3b` in this module's tests) on an
+/// L40S (8.9) and on a GB10 (12.1), whose limits every other GPU gets.
+fn min_tokens_on(cc: Option<(i32, i32)>, gate_up: ffi::ggml_type, down: ffi::ggml_type) -> i64 {
+    if cc == Some((8, 9)) {
+        // ggml is faster at 160 tokens than at 128 there, so the op first wins at 128 and then
+        // loses again up to about 200: these are the steps from which it stays ahead, at both
+        // models' experts.
+        let gate_up = match gate_up {
+            types::IQ1_S => 192,
+            types::IQ2_XS => 96,
+            types::IQ3_XXS | types::IQ3_S => 256,
+            types::IQ4_XS => 1536,
+            types::IQ4_NL => 4096,
+            // Slower in every step measured, up to 16,384 tokens.
+            types::Q3_K => i64::MAX,
+            _ => 0,
+        };
+        // Q3_K down is slower too, but Q2_K gate and up gain more than it loses.
+        let down = if down == types::Q3_K { 192 } else { 0 };
+        return gate_up.max(down);
+    }
+    let gate_up = match gate_up {
+        types::IQ1_S | types::IQ3_XXS | types::IQ3_S | types::Q2_K => 128,
+        types::IQ4_XS | types::IQ4_NL => 1024,
+        types::Q3_K => 4096,
+        _ => 0,
+    };
+    let down = match down {
+        types::IQ3_XXS | types::IQ3_S | types::IQ4_XS | types::Q2_K | types::Q3_K => 128,
+        _ => 0,
+    };
+    gate_up.max(down)
+}
+
+/// Most tokens of a step whose gate and up [`few_tokens`] sends to Legion's few-token matmul, on
+/// any GPU ([`few_max_on`]).
+pub const FEW_MAX_TOKENS: i64 = 64;
+
+/// Most tokens of a step [`few_tokens`] takes on a GPU of compute capability `cc`: 32 on 12.x
+/// (measured on a GB10), 64 on 8.9 (an L40S); 0, none, on GPUs where it was not measured.
+fn few_max_on(cc: Option<(i32, i32)>) -> i64 {
+    match cc {
+        Some((12, _)) => 32,
+        Some((8, 9)) => FEW_MAX_TOKENS,
+        _ => 0,
+    }
+}
+
+/// Whether a step of `n` tokens runs gate and up of `e`, in GPU memory, on Legion's few-token
+/// matmul ([`crate::model::core::expert_mv`]) with ggml's down (#1431, `--moe-low-bit`): from 9
+/// tokens (many users' decode steps) to [`few_max_on`]'s, where ggml leaves its matrix-vector
+/// kernels for MMQ, which is slower for these types. Up to 8 tokens ggml keeps them.
+pub fn few_tokens(e: &ExpertRefs<'_>, n: i64) -> bool {
+    low_bit()
+        && (9..=FEW_MAX_TOKENS).contains(&n)
+        && matches!(
+            e.up.ty(),
+            types::IQ1_S
+                | types::IQ2_XXS
+                | types::IQ2_XS
+                | types::IQ2_S
+                | types::IQ3_XXS
+                | types::IQ3_S
+        )
+        && !e.up.is_host()
+        && n <= few_max_on(e.up.cuda_device().and_then(crate::hw::per_device::cc))
 }
 
 /// Whether GGUF architecture `arch` runs its routed experts through its own dispatch, which has
@@ -268,8 +377,15 @@ pub fn own_expert_dispatch(arch: &str) -> bool {
 /// its types: the fused op is a gated one, so its graph calls `mul_mat_id`. ggml's MMQ and
 /// MMF paths group a step's tokens by expert in shared memory, 4 bytes a token, and abort past
 /// what a block may opt into. Stacks with per-expert scales or of NVFP4 are left out: they take
-/// Legion's FP8 and NVFP4 kernels.
-pub fn ggml_layers(g: &crate::gguf::GgufFile, own: bool, graph: bool) -> Vec<usize> {
+/// Legion's FP8 and NVFP4 kernels. `gpus`: the compute capabilities of the GPUs whose limits
+/// ([`min_tokens`]) keep types the op takes on ggml at any step; none with `--moe-kernel fused`,
+/// which has no limits.
+pub fn ggml_layers(
+    g: &crate::gguf::GgufFile,
+    own: bool,
+    graph: bool,
+    gpus: &[Option<(i32, i32)>],
+) -> Vec<usize> {
     let mut out = Vec::new();
     for t in g.tensors() {
         let Some(il) = t
@@ -292,7 +408,10 @@ pub fn ggml_layers(g: &crate::gguf::GgufFile, own: bool, graph: bool) -> Vec<usi
             (t.ggml_type, t.shape.iter().map(|&d| d as i64).collect())
         };
         let on = match gate {
-            Some(gate) => on_ggml([stack(&t), stack(&gate), stack(&down)], own, graph),
+            Some(gate) => {
+                on_ggml([stack(&t), stack(&gate), stack(&down)], own, graph)
+                    || !own && never_fused(gpus, t.ggml_type, down.ggml_type)
+            }
             None => gateless_on_ggml([t.ggml_type, down.ggml_type], own),
         };
         if !scaled && on {
@@ -332,15 +451,17 @@ pub(crate) fn on_ggml(stacks: [(ffi::ggml_type, Vec<i64>); 3], own: bool, graph:
     !supported(&refs)
 }
 
-fn supported_as(e: &ExpertRefs<'_>, glm: bool) -> bool {
+fn supported_as(e: &ExpertRefs<'_>, low_bit: bool) -> bool {
     let [n_embd, n_ff, _, _] = e.up.ne();
     let maya = |t| {
-        glm && (crate::model::core::expert_mv::maya_type(t)
-            || t == types::IQ2_XS
-            || t == types::IQ1_S)
+        low_bit
+            && (crate::model::core::expert_mv::maya_type(t)
+                || t == types::IQ2_XS
+                || t == types::IQ1_S)
     };
     let ok_type = |t| {
         maya(t)
+            || (low_bit && t == types::IQ4_NL)
             || matches!(
                 t,
                 types::Q4_K
@@ -357,7 +478,7 @@ fn supported_as(e: &ExpertRefs<'_>, glm: bool) -> bool {
                     | types::NVFP4
             )
     };
-    // Formats of 256-value blocks (Q2_0's are 64 values: a K step holds whole ones).
+    // Formats of 256-value blocks (Q2_0's are 64 values, IQ4_NL's 32: a K step holds whole ones).
     let kquant = |t| {
         maya(t)
             || matches!(

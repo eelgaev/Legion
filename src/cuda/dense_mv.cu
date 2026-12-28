@@ -403,7 +403,7 @@ int legion_dense_mv_force(int nta, int d) {
 }
 
 int legion_dense_mv_supported(void) {
-    return legion_device::compute_capability() >= 90 && mma_code() ? 1 : 0;
+    return legion_device::compute_capability() >= 89 && mma_code() ? 1 : 0;
 }
 
 int legion_dense_mv_wide_supported(void) {

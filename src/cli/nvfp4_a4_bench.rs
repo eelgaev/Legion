@@ -133,6 +133,7 @@ fn weights(k: usize, m: usize, seed: u64) -> Vec<u8> {
 pub fn run(args: Nvfp4A4BenchArgs) -> anyhow::Result<()> {
     use legion::ggml::{ComputeAllocator, Context, types};
     use legion::model::nvfp4_a4 as a4;
+    super::bench_gpu::require("nvfp4-a4-bench", super::bench_gpu::Needs::Cc12)?;
     anyhow::ensure!(
         args.reps > 0 && args.rounds > 0,
         "--reps and --rounds take 1 or more"

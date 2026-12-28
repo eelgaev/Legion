@@ -152,6 +152,34 @@ fn gathered(step: &[StepPart]) -> usize {
         .sum()
 }
 
+/// An image's step (#1488): the others' verify group first, the image whole at the end of the
+/// context; slots measure it apart, so it is none of their corners.
+#[test]
+fn an_image_step_ends_at_the_context() {
+    let mut s = Sched {
+        max_seqs: 4,
+        spec_k: 3,
+        chunk: 512,
+        max_batch: 1024,
+        prefill_slots: 4,
+    };
+    let step = image_step(&s, 32768, 1120, 32768);
+    let part = |n_seqs, n_tok, n_past, verify| StepPart {
+        n_seqs,
+        n_tok,
+        n_past,
+        verify,
+    };
+    let image = part(1, 1120, 32768 - 1120, false);
+    assert_eq!(step, vec![part(3, 4, 32764, true), image]);
+    let c = slot_corners(&s, 32768);
+    assert!(c.mixed.iter().flatten().all(|p| p.n_tok <= 512));
+    // Alone, and longer than the context.
+    s.max_seqs = 1;
+    assert_eq!(image_step(&s, 32768, 1120, 256), vec![image]);
+    assert_eq!(image_step(&s, 512, 1120, 256), vec![part(1, 512, 0, false)]);
+}
+
 /// The steps measured cover what the scheduler can run: several prompt chunks at once (one
 /// per prefilling sequence, as many as the batch and the prefill slots take), beside the
 /// other sequences' verify group, which comes first; every corner within the gather budget.
@@ -208,6 +236,16 @@ fn corners_cover_several_prompt_chunks() {
             n_past: b - 1,
             verify: false
         }]));
+    // One long sequence decoding or verifying beside the others at their shortest (#1381).
+    for (steps, n_tok, verify) in [(&c.decode, 1, false), (&c.mixed, 4, true)] {
+        let part = |n_seqs, span: usize| StepPart {
+            n_seqs,
+            n_tok,
+            n_past: span - n_tok,
+            verify,
+        };
+        assert!(steps.contains(&vec![part(1, b - 3 * 256), part(3, 256)]));
+    }
     // Two prompt chunks with two sequences verifying beside them.
     let two = Sched {
         max_batch: 1024,
@@ -259,4 +297,89 @@ fn slot_corners_put_every_decoding_sequence_at_the_full_context() {
         // 1024-token window plus a step.
         assert!(corners(&s, ctx).decode[0][0].n_past < b / 8);
     }
+}
+
+/// One sequence as long as the pool and the context allow, the others sharing the rest in whole
+/// blocks, at least one each (#1381).
+#[test]
+fn beside_fills_the_pool_with_one_long_sequence() {
+    let spans = |n_seqs, pool, ctx| {
+        beside(n_seqs, 4, pool, ctx, true).map(|parts| {
+            assert!(parts.iter().all(|p| p.n_tok == 4 && p.verify));
+            assert_eq!([parts[0].n_seqs, parts[1].n_seqs], [1, n_seqs - 1]);
+            [parts[0].n_past + 4, parts[1].n_past + 4]
+        })
+    };
+    assert_eq!(spans(1, 8192, 8192), None);
+    assert_eq!(spans(8, 8192, 8192), Some([8192 - 7 * 64, 64]));
+    // The context stops the long one: the others have the rest.
+    assert_eq!(spans(8, 65536, 33280), Some([33280, 4608]));
+    assert_eq!(spans(3, 65536, 16384), Some([16384, 16384]));
+    // A pool too small for a block each.
+    assert_eq!(spans(8, 256, 8192), Some([4, 64]));
+}
+
+/// 16 sequences of a 4,096-token prompt and 256 written tokens at a 16K context (Gemma 4 31B on
+/// two L40S): the least budget holds three of them, so a token for all took six steps. The widest
+/// budget holds them all, and every budget tried is wider than the least.
+#[test]
+fn wide_budgets_hold_every_sequence() {
+    let s = Sched {
+        max_seqs: 16,
+        spec_k: 8,
+        chunk: 512,
+        max_batch: 2048,
+        prefill_slots: 4,
+    };
+    let (ctx, one) = (16384, budget(16384, 8));
+    let span = Executor::gather_span(4096 + 256);
+    assert_eq!(one / span, 3);
+    let full = 16 * (ctx + 8usize).div_ceil(KV_BLOCK);
+    let wide = wide_budgets(&s, ctx, full);
+    assert_eq!(wide[0], 16 * one);
+    assert!(wide.windows(2).all(|w| w[1] < w[0]) && wide.iter().all(|&b| b > one));
+    // A smaller cache: never more than it holds and each span's padding.
+    let wide = wide_budgets(&s, ctx, 1200);
+    assert_eq!(wide[0], 1200 * KV_BLOCK + 16 * 256);
+    assert!(wide[0] >= 16 * span);
+    // One sequence, or a cache of one context: nothing to widen.
+    assert!(wide_budgets(&Sched { max_seqs: 1, ..s }, ctx, full).is_empty());
+}
+
+/// Under a wider budget the corners stay within it, no sequence reads past the context, and with
+/// room for all, every kind of step is measured with every sequence at the full context.
+#[test]
+fn wide_corners_stay_within_budget_and_context() {
+    let s = Sched {
+        max_seqs: 16,
+        spec_k: 3,
+        chunk: 512,
+        max_batch: 2048,
+        prefill_slots: 4,
+    };
+    let ctx = 16384;
+    let one = budget(ctx, 3);
+    assert_eq!(corners_within(&s, ctx, one), corners(&s, ctx));
+    for b in [2 * one, 5 * one, 16 * one] {
+        let c = corners_within(&s, ctx, b);
+        for step in c.mixed.iter().chain(&c.decode) {
+            assert!(gathered(step) <= b, "{step:?} over {b}");
+            assert!(step.iter().all(|p| p.n_past + p.n_tok <= one), "{step:?}");
+        }
+        assert!(
+            c.drafts
+                .iter()
+                .all(|&(n, span)| n * span <= b && span <= one)
+        );
+    }
+    let c = corners_within(&s, ctx, 16 * one);
+    let all = |steps: &[Vec<StepPart>]| steps.iter().any(|st| gathered(st) == 16 * one);
+    assert!(all(&c.mixed) && all(&c.decode));
+    assert!(c.drafts.contains(&(16, one)));
+    // Four prompt chunks at the end of the context beside twelve full verify sequences.
+    assert!(
+        c.mixed
+            .iter()
+            .any(|st| st.len() == 5 && gathered(st) == 16 * one)
+    );
 }

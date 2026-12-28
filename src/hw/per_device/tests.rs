@@ -115,6 +115,15 @@ fn ada_takes_the_prompt_kernels_only_when_told() {
     assert_eq!(on, [false, false, false, true, false]);
 }
 
+/// The clock and the bus width as the driver reports them.
+#[test]
+fn peak_memory_bandwidth_of_a_clock_and_a_bus() {
+    // An L40S as its driver reports it, and an RTX 4090's 10,501 MHz.
+    assert_eq!(peak_gb_s(9_001_000, 384), 864);
+    assert_eq!(peak_gb_s(10_501_000, 384), 1008);
+    assert_eq!((peak_gb_s(0, 384), peak_gb_s(-1, -1)), (0, 0));
+}
+
 /// The scored tails count GPUs by asking for one more than there is, and ggml-cuda aborts on an
 /// error it finds pending after its next op.
 #[test]

@@ -98,7 +98,7 @@ async fn two_chats_end_together(states: usize) -> Vec<u32> {
             model_name: Some("tiny".into()),
             ctx_size: 4096,
             kv_cache_tokens: Some(4096),
-            threads: 2,
+            threads: 1,
             max_seqs: 2,
             use_ref: true,
             ..LmConfig::new(&model, DeviceChoice::Cpu)
@@ -185,7 +185,7 @@ async fn ranks_revive_no_chat_from_rank_0s_half() {
             model_name: Some("tiny".into()),
             ctx_size: 4096,
             kv_cache_tokens: Some(4096),
-            threads: 2,
+            threads: 1,
             max_seqs: 2,
             use_ref: true,
             ..LmConfig::new(&model, DeviceChoice::Cpu)

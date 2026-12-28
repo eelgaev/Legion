@@ -1,7 +1,8 @@
 //! The vision tower on a CUDA GPU (#1195): [`super::Encoder`]'s graph on Legion's own kernels
 //! (`src/cuda/vision.cu`, launched from here with `cudaLaunchKernel`), no ggml-cuda compute.
 //!
-//! The weights are uploaded once from the CPU tower's: matrices as F16 (as ggml's CPU rounds an
+//! The weights are taken once from the CPU tower's, into VRAM or pinned host memory
+//! (`--mmproj-mode`, [`weights`]): matrices as F16 (as ggml's CPU rounds an
 //! F16 matrix's activations, every product here is F16 x F16 into F32), the two temporal patch
 //! kernels added into one, vectors and the position table F32. An image then runs on a stream
 //! of its own, so the language model's steps on other streams go on meanwhile, its kernels on
@@ -9,21 +10,30 @@
 //! (one GEMM), positions added, each block's LayerNorm, `qkv` GEMM, the 2-D rotation, full
 //! attention per head in chunks of queries (scores GEMM, softmax, values GEMM), output GEMM
 //! with the residual, LayerNorm and the GELU MLP; then the merger. Its scratch memory is
-//! stream-ordered (`cudaMallocAsync`), freed when the image is done.
+//! stream-ordered (`cudaMallocAsync`), freed when the image is done; what does not fit in VRAM
+//! goes to pinned host memory ([`super::place`], #1487).
 //!
 //! The CPU tower is the oracle: the rows are close to its rows, not the same bits
 //! (`LEGION_DEBUG_VISION_CPU=1` runs the CPU tower instead, for A/B runs).
 
 use std::os::raw::{c_int, c_void};
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::time::Duration;
 
-use crate::cpu::gpu_exact::{f16_to_f32, f32_to_f16};
+use crate::cpu::gpu_exact::f16_to_f32;
 use crate::ggml::{Tensor, types};
 
+use super::hold::{MmprojMode, Reach};
+#[cfg(test)]
+use super::place::Place;
 use super::qwen3vl::{Encoder, EncoderConfig, ImageEmbedding};
 #[cfg(test)]
 use super::share::Share;
 use super::share::{Caps, Turns};
 use super::{Preprocessed, VisionError, VisionHparams};
+use room::Rooms;
+use weights::{Build, Matrix, Vector, Weights};
 
 /// Scores and probabilities of one chunk of queries (all heads) take at most this much.
 const ATTN_BUDGET: usize = 128 << 20;
@@ -204,6 +214,8 @@ unsafe extern "C" {
         kind: c_int,
         s: *mut c_void,
     ) -> c_int;
+    fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> c_int;
+    fn cudaGetLastError() -> c_int;
     fn cudaMemsetAsync(p: *mut c_void, v: c_int, n: usize, s: *mut c_void) -> c_int;
 }
 
@@ -227,7 +239,9 @@ struct DevBuf(*mut c_void);
 impl DevBuf {
     fn upload(bytes: &[u8]) -> Result<Self, VisionError> {
         let mut p = std::ptr::null_mut();
-        // SAFETY: a fresh allocation of `bytes.len()` bytes, filled from `bytes`.
+        // SAFETY: a fresh allocation of `bytes.len()` bytes, filled from `bytes`. The copy from
+        // pageable memory may return before the last bytes are on the device, and the encoder's
+        // stream does not wait for the default one: drained here.
         unsafe {
             ok(cudaMalloc(&mut p, bytes.len().max(1)), "cudaMalloc")?;
             let buf = Self(p);
@@ -235,26 +249,12 @@ impl DevBuf {
                 cudaMemcpy(p, bytes.as_ptr().cast(), bytes.len(), H2D),
                 "cudaMemcpy",
             )?;
+            ok(
+                cudaStreamSynchronize(std::ptr::null_mut()),
+                "cudaStreamSynchronize(upload)",
+            )?;
             Ok(buf)
         }
-    }
-
-    fn f32s(values: &[f32]) -> Result<Self, VisionError> {
-        Self::upload(
-            &values
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect::<Vec<_>>(),
-        )
-    }
-
-    fn f16s(values: &[f32]) -> Result<Self, VisionError> {
-        Self::upload(
-            &values
-                .iter()
-                .flat_map(|&v| f32_to_f16(v).to_le_bytes())
-                .collect::<Vec<_>>(),
-        )
     }
 }
 
@@ -262,6 +262,31 @@ impl Drop for DevBuf {
     fn drop(&mut self) {
         // SAFETY: our own allocation; the encoder's stream is synchronized after every image.
         unsafe { cudaFree(self.0) };
+    }
+}
+
+/// A stream of the current device while an encoder is made: destroyed if that fails, the
+/// encoder's (whose drop destroys it) once kept.
+struct Stream(*mut c_void);
+
+impl Stream {
+    fn new() -> Result<Self, VisionError> {
+        let mut s = std::ptr::null_mut();
+        // SAFETY: a new stream of the current device.
+        let e = unsafe { cudaStreamCreateWithFlags(&mut s, NON_BLOCKING) };
+        ok(e, "cudaStreamCreateWithFlags")?;
+        Ok(Self(s))
+    }
+
+    fn keep(self) -> *mut c_void {
+        std::mem::ManuallyDrop::new(self).0
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        // SAFETY: our own stream; what ran on it reads nothing that is freed before it ends.
+        unsafe { cudaStreamDestroy(self.0) };
     }
 }
 
@@ -318,17 +343,17 @@ fn values(t: Tensor<'_>) -> Result<Vec<f32>, VisionError> {
     }
 }
 
-/// A matrix as F16 on the device: an F16 tensor's bytes as they are.
-fn matrix(t: Tensor<'_>) -> Result<DevBuf, VisionError> {
-    if t.ty() == types::F16 {
-        DevBuf::upload(&t.bytes())
+/// A matrix as F16: an F16 tensor's bytes as they are.
+fn matrix(b: &mut Build, t: Tensor<'_>) -> Result<Matrix, VisionError> {
+    Ok(if t.ty() == types::F16 {
+        b.halves(&t.bytes())
     } else {
-        DevBuf::f16s(&values(t)?)
-    }
+        b.matrix(&values(t)?)
+    })
 }
 
-fn vector(t: Tensor<'_>) -> Result<DevBuf, VisionError> {
-    DevBuf::f32s(&values(t)?)
+fn vector(b: &mut Build, t: Tensor<'_>) -> Result<Vector, VisionError> {
+    Ok(b.vector(&values(t)?))
 }
 
 /// Byte offsets into an image's scratch, its size and the queries per attention chunk.
@@ -349,19 +374,19 @@ struct Scratch {
 }
 
 struct Linear {
-    w: DevBuf,
-    b: DevBuf,
+    w: Matrix,
+    b: Vector,
     n: usize,
     k: usize,
 }
 
 impl Linear {
-    fn load(enc: &Encoder, name: &str) -> Result<Self, VisionError> {
+    fn load(b: &mut Build, enc: &Encoder, name: &str) -> Result<Self, VisionError> {
         let w = enc.weight(&format!("{name}.weight"))?;
         let shape = w.shape();
         Ok(Self {
-            w: matrix(w)?,
-            b: vector(enc.weight(&format!("{name}.bias"))?)?,
+            w: matrix(b, w)?,
+            b: vector(b, enc.weight(&format!("{name}.bias"))?)?,
             n: shape[1] as usize,
             k: shape[0] as usize,
         })
@@ -369,15 +394,15 @@ impl Linear {
 }
 
 struct Norm {
-    w: DevBuf,
-    b: DevBuf,
+    w: Vector,
+    b: Vector,
 }
 
 impl Norm {
-    fn load(enc: &Encoder, name: &str) -> Result<Self, VisionError> {
+    fn load(b: &mut Build, enc: &Encoder, name: &str) -> Result<Self, VisionError> {
         Ok(Self {
-            w: vector(enc.weight(&format!("{name}.weight"))?)?,
-            b: vector(enc.weight(&format!("{name}.bias"))?)?,
+            w: vector(b, enc.weight(&format!("{name}.weight"))?)?,
+            b: vector(b, enc.weight(&format!("{name}.bias"))?)?,
         })
     }
 }
@@ -400,14 +425,93 @@ pub enum GpuEncoder {
 }
 
 impl GpuEncoder {
-    /// The CPU tower `enc`'s weights on CUDA device `device`. `Ok(None)`: the device or the
-    /// tower's shapes do not fit the kernels (the CPU tower runs then).
+    /// The CPU tower `enc`'s weights in the VRAM of CUDA device `device`. `Ok(None)`: the device
+    /// or the tower's shapes do not fit the kernels (the CPU tower runs then).
     pub fn new(enc: &Encoder, device: usize) -> Result<Option<Self>, VisionError> {
+        Self::new_in(enc, device, MmprojMode::Vram)
+    }
+
+    /// [`Self::new`] with the weights where `mode` keeps them (#1488).
+    pub fn new_in(
+        enc: &Encoder,
+        device: usize,
+        mode: MmprojMode,
+    ) -> Result<Option<Self>, VisionError> {
         Ok(match enc.hparams().projector {
-            super::Projector::Gemma4v => gemma4v::GemmaGpu::new(enc, device)?.map(Self::Gemma),
-            super::Projector::Glm5v => glm5v::GlmGpu::new(enc, device)?.map(Self::Glm),
-            super::Projector::Qwen3vl => QwenGpu::new(enc, device)?.map(Self::Qwen),
+            super::Projector::Gemma4v => {
+                gemma4v::GemmaGpu::new(enc, device, mode)?.map(Self::Gemma)
+            }
+            super::Projector::Glm5v => glm5v::GlmGpu::new(enc, device, mode)?.map(Self::Glm),
+            super::Projector::Qwen3vl => QwenGpu::new(enc, device, mode)?.map(Self::Qwen),
         })
+    }
+
+    fn weights(&self) -> &Weights {
+        match self {
+            Self::Qwen(g) => &g.weights,
+            Self::Gemma(g) => &g.weights,
+            Self::Glm(g) => &g.weights,
+        }
+    }
+
+    fn rooms(&self) -> &Rooms {
+        match self {
+            Self::Qwen(g) => &g.rooms,
+            Self::Gemma(g) => &g.rooms,
+            Self::Glm(g) => &g.rooms,
+        }
+    }
+
+    /// The mode the weights are kept in.
+    pub fn mode(&self) -> MmprojMode {
+        self.weights().mode()
+    }
+
+    /// Where the weights are between images, and their bytes.
+    pub fn weights_at(&self) -> (&'static str, usize) {
+        (self.weights().place(), self.weights().sizes().all)
+    }
+
+    /// The last image's copies ahead of its first kernel, and how its kernels reached weights
+    /// kept in host memory (`None`: they are in GPU memory).
+    pub fn last_reach(&self) -> (Duration, Option<Reach>) {
+        self.weights().last()
+    }
+
+    /// The free VRAM image `p` needs to be read at full speed, when the GPU has less
+    /// ([`super::hold::wanted`]; `several`: other images follow it).
+    pub fn short_of(&self, p: &Preprocessed, several: bool) -> Option<usize> {
+        let w = self.weights();
+        let scratch = match self {
+            Self::Qwen(g) => g.scratch_of(p),
+            Self::Gemma(g) => g.scratch_of(p),
+            Self::Glm(g) => g.scratch_of(p),
+        };
+        // SAFETY: the calling thread's current device, whose free memory is asked.
+        if unsafe { cudaSetDevice(self.device() as c_int) } != 0 {
+            return None;
+        }
+        let rooms = self.rooms();
+        let need = super::hold::wanted(
+            w.mode(),
+            w.sizes(),
+            w.on_loan(),
+            scratch,
+            several,
+            rooms.steps_now(),
+        );
+        rooms.known_free().filter(|&f| f < need).map(|_| need)
+    }
+
+    /// After the last image for now: the VRAM its weights were copied to goes back.
+    pub fn settle(&mut self) -> Result<(), VisionError> {
+        // SAFETY: the calling thread's current device.
+        unsafe { ok(cudaSetDevice(self.device() as c_int), "cudaSetDevice")? };
+        match self {
+            Self::Qwen(g) => g.weights.give_back(),
+            Self::Gemma(g) => g.weights.give_back(),
+            Self::Glm(g) => g.weights.give_back(),
+        }
     }
 
     pub fn config(&self) -> &EncoderConfig {
@@ -434,14 +538,32 @@ impl GpuEncoder {
         }
     }
 
-    /// Device memory the largest image's scratch takes (`image_max_pixels`), beside the
-    /// weights: for the language model's budgets.
+    /// Device memory the largest image takes (`image_max_pixels`) while it is read: its scratch
+    /// and the slot weights kept in host memory pass through ([`Reach::Slot`]). For the language
+    /// model's budgets.
     pub fn scratch_bytes(&self) -> usize {
+        self.weights().slot_bytes()
+            + match self {
+                Self::Qwen(g) => g.scratch_bytes(),
+                Self::Gemma(g) => g.scratch_bytes(),
+                Self::Glm(g) => g.scratch_bytes(),
+            }
+    }
+
+    /// The VRAM an image's scratch leaves the language model's step buffers to grow into, past
+    /// the least room they always get: 0 until the engine stores more ([`super::place`]).
+    pub fn steps_room(&self) -> Arc<AtomicUsize> {
         match self {
-            Self::Qwen(g) => g.scratch_bytes(),
-            Self::Gemma(g) => g.scratch_bytes(),
-            Self::Glm(g) => g.scratch_bytes(),
+            Self::Qwen(g) => g.rooms.steps.clone(),
+            Self::Gemma(g) => g.rooms.steps.clone(),
+            Self::Glm(g) => g.rooms.steps.clone(),
         }
+    }
+
+    /// The VRAM a copy of the whole tower leaves free beside [`Self::steps_room`]: 0 until the
+    /// engine stores what it kept free for step buffers it has not made yet.
+    pub fn whole_leaves(&self) -> Arc<AtomicUsize> {
+        self.rooms().beside.clone()
     }
 
     /// The tower's output for `p`, as [`Encoder::encode`] gives it, on the share of the GPU
@@ -481,6 +603,37 @@ impl GpuEncoder {
                 "stage rows: GLM-5.3-Flash's tower only".into(),
             )),
         }
+    }
+
+    /// Puts the scratch at `place` from now on, as if VRAM were short (tests).
+    #[cfg(test)]
+    pub(crate) fn set_place(&mut self, place: Place) {
+        match self {
+            Self::Qwen(g) => g.rooms.force = Some(place),
+            Self::Gemma(g) => g.rooms.force = Some(place),
+            Self::Glm(g) => g.rooms.force = Some(place),
+        }
+    }
+
+    /// Reaches weights kept in host memory this way from now on (tests).
+    #[cfg(test)]
+    pub(crate) fn set_reach(&mut self, reach: Reach) {
+        match self {
+            Self::Qwen(g) => g.rooms.force_reach = Some(reach),
+            Self::Gemma(g) => g.rooms.force_reach = Some(reach),
+            Self::Glm(g) => g.rooms.force_reach = Some(reach),
+        }
+    }
+
+    /// Undoes [`Self::set_place`] and [`Self::set_reach`] (tests).
+    #[cfg(test)]
+    pub(crate) fn clear_forced(&mut self) {
+        let rooms = match self {
+            Self::Qwen(g) => &mut g.rooms,
+            Self::Gemma(g) => &mut g.rooms,
+            Self::Glm(g) => &mut g.rooms,
+        };
+        (rooms.force, rooms.force_reach) = (None, None);
     }
 
     /// Encodes with `share` from now on (tests).
@@ -565,9 +718,10 @@ pub struct QwenGpu {
     hp: VisionHparams,
     device: i32,
     stream: *mut c_void,
-    patch: DevBuf,
-    patch_bias: DevBuf,
-    pos: DevBuf,
+    weights: Weights,
+    patch: Matrix,
+    patch_bias: Vector,
+    pos: Vector,
     blocks: Vec<Block>,
     post_ln: Norm,
     mm0: Linear,
@@ -575,6 +729,7 @@ pub struct QwenGpu {
     n_ff: usize,
     pin_in: Pinned,
     pin_out: Pinned,
+    rooms: Rooms,
     /// The shares of the GPU to encode with, in turn ([`super::share`]).
     turns: Turns,
     /// The share of the encode under way.
@@ -586,7 +741,7 @@ pub struct QwenGpu {
 unsafe impl Send for QwenGpu {}
 
 impl QwenGpu {
-    fn new(enc: &Encoder, device: usize) -> Result<Option<Self>, VisionError> {
+    fn new(enc: &Encoder, device: usize, mode: MmprojMode) -> Result<Option<Self>, VisionError> {
         let c = enc.config().clone();
         let d_head = c.n_embd / c.n_head;
         let pp3 = 3 * c.patch_size * c.patch_size;
@@ -626,23 +781,24 @@ impl QwenGpu {
         let w1 = values(enc.weight("v.patch_embd.weight.1")?)?;
         let patch: Vec<f32> = w0.iter().zip(&w1).map(|(a, b)| a + b).collect();
         let mut blocks = Vec::with_capacity(c.n_layer);
+        let mut b = Build::default();
         for il in 0..c.n_layer {
             let blk = format!("v.blk.{il}");
             blocks.push(Block {
-                ln1: Norm::load(enc, &format!("{blk}.ln1"))?,
-                qkv: Linear::load(enc, &format!("{blk}.attn_qkv"))?,
-                out: Linear::load(enc, &format!("{blk}.attn_out"))?,
-                ln2: Norm::load(enc, &format!("{blk}.ln2"))?,
-                up: Linear::load(enc, &format!("{blk}.ffn_up"))?,
-                down: Linear::load(enc, &format!("{blk}.ffn_down"))?,
+                ln1: Norm::load(&mut b, enc, &format!("{blk}.ln1"))?,
+                qkv: Linear::load(&mut b, enc, &format!("{blk}.attn_qkv"))?,
+                out: Linear::load(&mut b, enc, &format!("{blk}.attn_out"))?,
+                ln2: Norm::load(&mut b, enc, &format!("{blk}.ln2"))?,
+                up: Linear::load(&mut b, enc, &format!("{blk}.ffn_up"))?,
+                down: Linear::load(&mut b, enc, &format!("{blk}.ffn_down"))?,
             });
         }
-        let patch = DevBuf::f16s(&patch)?;
-        let patch_bias = vector(enc.weight("v.patch_embd.bias")?)?;
-        let pos = vector(enc.weight("v.position_embd.weight")?)?;
-        let post_ln = Norm::load(enc, "v.post_ln")?;
-        let mm0 = Linear::load(enc, "mm.0")?;
-        let mm2 = Linear::load(enc, "mm.2")?;
+        let patch = b.matrix(&patch);
+        let patch_bias = vector(&mut b, enc.weight("v.patch_embd.bias")?)?;
+        let pos = vector(&mut b, enc.weight("v.position_embd.weight")?)?;
+        let post_ln = Norm::load(&mut b, enc, "v.post_ln")?;
+        let mm0 = Linear::load(&mut b, enc, "mm.0")?;
+        let mm2 = Linear::load(&mut b, enc, "mm.2")?;
         // Pinned copies of the largest image's pixels (and rotation table) and rows, now:
         // growing them later (cudaFreeHost) would wait for the whole device, the language
         // model's work too.
@@ -652,18 +808,14 @@ impl QwenGpu {
         let mut pin_out = Pinned(std::ptr::null_mut(), 0);
         pin_in.reserve((3 * max_px + max_patches * (c.n_embd / c.n_head) / 2) * 4)?;
         pin_out.reserve(max_patches / (c.merge * c.merge) * c.n_out * 4)?;
-        let mut stream = std::ptr::null_mut();
-        // SAFETY: a stream of the current device, owned by the encoder.
-        unsafe {
-            ok(
-                cudaStreamCreateWithFlags(&mut stream, NON_BLOCKING),
-                "cudaStreamCreateWithFlags",
-            )?
-        };
+        let stream = Stream::new()?;
+        let rooms = Rooms::new(device as c_int, stream.0)?;
+        let weights = Weights::new(b, mode, device, rooms.integrated, stream.0)?;
         Ok(Some(Self {
             hp: enc.hparams().clone(),
             device: device as i32,
-            stream,
+            stream: stream.keep(),
+            weights,
             patch,
             patch_bias,
             pos,
@@ -675,6 +827,7 @@ impl QwenGpu {
             cfg: c,
             pin_in,
             pin_out,
+            rooms,
             turns: Turns::new(sms),
             caps: Caps::default(),
         }))
@@ -707,9 +860,9 @@ impl QwenGpu {
         self.gemm(
             Gemm {
                 a: x.cast(),
-                b: lin.w.0,
+                b: self.weights.matrix(lin.w)?,
                 c: y,
-                bias: lin.b.0.cast(),
+                bias: self.weights.vector(lin.b),
                 res,
                 lda: lin.k as i64,
                 ldb: lin.k as i64,
@@ -732,8 +885,8 @@ impl QwenGpu {
     fn norm(&self, n: &Norm, x: *const f32, rows: usize, out: *mut u16) -> Result<(), VisionError> {
         let mut o = Op {
             x,
-            w: n.w.0.cast(),
-            b: n.b.0.cast(),
+            w: self.weights.vector(n.w),
+            b: self.weights.vector(n.b),
             h0: out,
             n: rows as i32,
             e: self.cfg.n_embd as i32,
@@ -798,6 +951,14 @@ impl QwenGpu {
             total: at,
             chunk,
         }
+    }
+
+    /// The scratch image `p` takes.
+    fn scratch_of(&self, p: &Preprocessed) -> usize {
+        let (gx, gy) = (p.grid_w as usize, p.grid_h as usize);
+        let quarter = self.cfg.n_embd / self.cfg.n_head / 4;
+        self.scratch(gx * gy, p.pixels.len(), gx.max(gy) * quarter * 2)
+            .total
     }
 
     /// Device memory the largest image's scratch takes (`image_max_pixels`), beside the
@@ -883,37 +1044,20 @@ impl QwenGpu {
             );
         }
 
-        let st = self.stream;
-        let mut base = std::ptr::null_mut::<c_void>();
-        // SAFETY: the encoder's device and stream; `base` is freed on the stream below.
-        unsafe { ok(cudaMallocAsync(&mut base, total, st), "cudaMallocAsync")? };
-        let ptr = |o: usize| -> *mut c_void {
-            // SAFETY: offsets within the allocation.
-            unsafe { base.cast::<u8>().add(o).cast() }
-        };
+        // The scores and probabilities are one range, up to the rows' offset.
+        let largest = self.scratch_bytes();
+        self.weights.bring(total, &self.rooms)?;
+        let room = self.rooms.take(total, o_s..o_out, largest)?;
+        let ptr = |o: usize| room.at(o);
         let result = (|| -> Result<(), VisionError> {
-            // SAFETY: copies into the scratch from the pinned buffers, on the stream; the
-            // pixels and the rotation table each to their own (aligned) offset.
+            // SAFETY: into the scratch from the pinned buffers, the pixels and the rotation
+            // table each to their own (aligned) offset; the padded values start as zeros.
             unsafe {
                 let px_bytes = p.pixels.len() * 4;
-                ok(
-                    cudaMemcpyAsync(ptr(o_pix), pin_in, px_bytes, H2D, st),
-                    "cudaMemcpyAsync",
-                )?;
-                ok(
-                    cudaMemcpyAsync(
-                        ptr(o_cs),
-                        pin_in.cast::<u8>().add(px_bytes).cast(),
-                        in_bytes - px_bytes,
-                        H2D,
-                        st,
-                    ),
-                    "cudaMemcpyAsync",
-                )?;
-                ok(
-                    cudaMemsetAsync(ptr(o_vt), 0, heads * d * kpad * 2, st),
-                    "cudaMemsetAsync",
-                )?;
+                room.put(o_pix, pin_in, px_bytes)?;
+                let table = pin_in.cast::<u8>().add(px_bytes).cast();
+                room.put(o_cs, table, in_bytes - px_bytes)?;
+                room.zero(o_vt, heads * d * kpad * 2)?;
             }
             let x = ptr(o_x).cast::<f32>();
             let h = ptr(o_h).cast::<u16>();
@@ -949,7 +1093,7 @@ impl QwenGpu {
             self.gemm(
                 Gemm {
                     a: bigp,
-                    b: self.patch.0,
+                    b: self.weights.matrix(self.patch)?,
                     c: x.cast(),
                     bias: std::ptr::null(),
                     res: std::ptr::null(),
@@ -979,8 +1123,8 @@ impl QwenGpu {
             };
             let mut o = Op {
                 y: x,
-                w: self.pos.0.cast(),
-                b: self.patch_bias.0.cast(),
+                w: self.weights.vector(self.pos),
+                b: self.weights.vector(self.patch_bias),
                 sfx: sf(gx, c.pos_side),
                 sfy: sf(gy, c.pos_side),
                 ..geo
@@ -1078,20 +1222,10 @@ impl QwenGpu {
                 std::ptr::null(),
                 0,
             )?;
-            // SAFETY: into the pinned output buffer, on the stream.
-            unsafe {
-                ok(
-                    cudaMemcpyAsync(pin_out, ptr(o_out), out_bytes, D2H, st),
-                    "cudaMemcpyAsync",
-                )
-            }
+            // SAFETY: into the pinned output buffer, which holds the rows.
+            unsafe { room.fetch(pin_out, o_out, out_bytes) }
         })();
-        // SAFETY: the scratch is freed in stream order; the stream is then drained so the
-        // pinned buffers are free to reuse.
-        let done = unsafe {
-            cudaFreeAsync(base, st);
-            cudaStreamSynchronize(st)
-        };
+        let done = room.release();
         result?;
         ok(done, "the vision tower's stream")?;
         let mut data = vec![0f32; n_tok * n_out];
@@ -1113,6 +1247,7 @@ impl Drop for QwenGpu {
         // SAFETY: our own stream, idle after every encode.
         unsafe {
             cudaSetDevice(self.device);
+            let _ = self.weights.give_back();
             cudaStreamDestroy(self.stream);
         }
     }
@@ -1120,6 +1255,8 @@ impl Drop for QwenGpu {
 
 mod gemma4v;
 mod glm5v;
+mod room;
+mod weights;
 
 #[cfg(test)]
 mod tests;

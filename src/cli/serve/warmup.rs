@@ -128,6 +128,25 @@ pub(super) async fn shapes(engine: &dyn Engine, sizes: &[usize]) {
     );
 }
 
+/// An engine's startup warmup: [`shapes`] of `sizes`, [`verify`] and `--warmup-prompt`'s
+/// `prompt` tokens (0: none), the only part whose failure is the caller's. The engine is left
+/// warming ([`Engine::set_warming`]): the caller ends it.
+pub(super) async fn startup(
+    engine: &dyn Engine,
+    sizes: &[usize],
+    prompt: usize,
+) -> anyhow::Result<()> {
+    engine.set_warming(true);
+    shapes(engine, sizes).await;
+    if let Some(w) = engine.verify_warmup() {
+        verify(engine, &w).await;
+    }
+    if prompt > 0 {
+        run(engine, prompt).await?;
+    }
+    Ok(())
+}
+
 /// `--verify-warmup` (#1467): the requests that build one sequence's verify graphs, one after the
 /// other. A failure only logs a warning.
 pub(super) async fn verify(engine: &dyn Engine, w: &VerifyWarmup) {

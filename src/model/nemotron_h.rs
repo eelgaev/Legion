@@ -26,7 +26,7 @@ use crate::model::core::mtp::MtpGraph;
 use crate::model::core::state::KvPool;
 use crate::model::core::{
     Arch, ArchRef, GRAPH_SIZE, GroupShape, Hparams, Model, ModelError, Pass, Recurrent, StatePool,
-    Tap, cols, concat_cols, stable_fusions,
+    Tap, cols, stable_fusions,
 };
 
 /// What one layer of a Nemotron-H stack is.
@@ -471,7 +471,7 @@ impl Model {
             tap.tap("mamba2_y_add_d", il, y);
             ys.push(ctx.reshape_2d(y, d_inner, ng));
         }
-        let y = concat_cols(ctx, ys);
+        let y = self.concat_cols(ctx, ys);
         let z = ctx.view_2d(zxbcdt, [d_inner, n], row, 0);
         let y = ctx.swiglu_split(ctx.cont(z), y);
         // Grouped RMS norm.
@@ -731,6 +731,7 @@ impl Model {
             split: None,
             mtp: false,
             final_norm: Default::default(),
+            early: Default::default(),
             steer: None,
         };
         // No RoPE reads the positions; keep them in the graph so the input gets memory.

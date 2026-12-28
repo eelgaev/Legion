@@ -217,6 +217,12 @@ pub fn set_mix_bf16(on: bool) {
     MIX_BF16.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether graphs built now take [`mix`] with BF16 matrices ([`set_mix_bf16`]).
+pub(super) fn mix_bf16() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    MIX_OP.load(Relaxed) && MIX_BF16.load(Relaxed)
+}
+
 /// Whether [`fits`] also takes a Q8_0 inject matrix (off by default).
 static INJECT_Q8: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 

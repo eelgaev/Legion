@@ -191,7 +191,7 @@ fn prompt_matches_reference() {
     tiny::write(&path, 3).unwrap();
     let gguf = GgufFile::open(&path).unwrap();
     let mut b = Backend::cpu().unwrap();
-    b.set_threads(2);
+    b.set_threads(1);
     let m = Model::load(&gguf, |_| b.buffer_type()).unwrap();
     let prompt: Vec<u32> = (0..24).map(|i| (i * 7 + 3) % 50).collect();
     let got = m.prompt_logits_all(&mut b, &prompt).unwrap();
@@ -212,7 +212,7 @@ fn decode_matches_reference() {
     tiny::write(&path, 5).unwrap();
     let gguf = GgufFile::open(&path).unwrap();
     let mut b = Backend::cpu().unwrap();
-    b.set_threads(2);
+    b.set_threads(1);
     let m = Model::load(&gguf, |_| b.buffer_type()).unwrap();
     let toks: Vec<u32> = (0..20).map(|i| (i * 11 + 5) % 60).collect();
     let mut st = m.new_state(b.buffer_type(), 64).unwrap();
@@ -242,7 +242,7 @@ fn windowed_ring_gather_matches_whole_span() {
     let gguf = GgufFile::open(&path).unwrap();
     let run = |windowed: bool| -> (Vec<u32>, Vec<f32>) {
         let mut b = Backend::cpu().unwrap();
-        b.set_threads(2);
+        b.set_threads(1);
         let host = Backend::cpu().unwrap().buffer_type();
         let mut m = Model::load(&gguf, |info| match Model::placement(&info.name, false) {
             crate::model::core::Placement::Host => host,
@@ -315,7 +315,7 @@ fn captures_span_pipeline_stages() {
     let run = |split: bool| -> (Vec<u32>, Vec<Vec<f32>>) {
         let cpu = || {
             let mut b = Backend::cpu().unwrap();
-            b.set_threads(2);
+            b.set_threads(1);
             b
         };
         let b = cpu();
@@ -429,7 +429,7 @@ fn head_shares_with_a_tensor_scale_are_the_whole_head() {
     let path = dir.path().join("tiny.gguf");
     tiny::write_with_head(&path, 3, Some(&head)).unwrap();
     let mut b = Backend::cpu().unwrap();
-    b.set_threads(2);
+    b.set_threads(1);
     let m = Model::load(&GgufFile::open(&path).unwrap(), |_| b.buffer_type()).unwrap();
     let w = crate::ggml::dequantize(types::NVFP4, &head.blocks, n * k);
 

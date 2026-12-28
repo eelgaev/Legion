@@ -105,6 +105,7 @@ impl Model {
             split: None,
             mtp: false,
             final_norm: Default::default(),
+            early: Default::default(),
             steer: None,
         };
         // No RoPE reads the positions; keep them in the graph so the input gets memory.

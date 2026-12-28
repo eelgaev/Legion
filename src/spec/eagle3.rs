@@ -82,6 +82,9 @@ pub struct Eagle3Drafter {
     layers: Vec<usize>,
     n_vocab: usize,
     threads: usize,
+    /// The longest sequence, and the most sequences at once ([`TargetInfo`]).
+    ctx_size: usize,
+    max_seqs: usize,
     mode: DraftMode,
     rng: Rng,
     seqs: HashMap<SeqId, SeqState>,
@@ -122,6 +125,8 @@ impl Eagle3Drafter {
             layers,
             n_vocab: info.n_vocab,
             threads: info.threads,
+            ctx_size: info.ctx_size,
+            max_seqs: info.max_seqs,
             mode: opts.mode,
             rng: Rng::new(seed),
             seqs: HashMap::new(),
@@ -193,8 +198,8 @@ impl Eagle3Drafter {
         if n == 0 {
             return Ok(());
         }
-        st.kv
-            .reserve(self.head.backend(), st.len + n + r.max, st.len)?;
+        let need = st.len + n + r.max;
+        (st.kv).reserve(self.head.backend(), need, st.len, self.ctx_size)?;
 
         // The `ran` positions in one pass: embeddings of tokens[p + 1], fused hidden rows.
         let mut emb = Vec::with_capacity(n * h);
@@ -303,6 +308,19 @@ fn softmax(logits: &[f32]) -> Vec<f32> {
 impl ModelDrafter for Eagle3Drafter {
     fn hidden_layers(&self) -> Vec<usize> {
         self.layers.clone()
+    }
+
+    /// A cache starts at its first call's size and grows with its sequence, up to `ctx_size`
+    /// cells. Growing makes the larger cache beside the old one, so while any has room to grow
+    /// one more is counted.
+    fn later_bytes(&self) -> usize {
+        let cfg = self.head.cfg();
+        let full = KvCache::bytes_for(cfg.n_kv_head * cfg.head_dim, self.ctx_size);
+        let held: usize = self.seqs.values().map(|s| s.kv.held()).sum();
+        match (full * self.max_seqs).saturating_sub(held) {
+            0 => 0,
+            left => left + full,
+        }
     }
 
     fn step(&mut self, batch: &mut [DraftRequest<'_>]) -> Result<(), String> {

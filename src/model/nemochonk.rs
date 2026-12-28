@@ -81,9 +81,9 @@ use crate::model::core::mtp::MtpGraph;
 use crate::model::core::state::KvPool;
 use crate::model::core::{
     Arch, ArchRef, AttnInputs, Group, GroupShape, Hparams, InputSink, Inputs, KV_BLOCK, Model,
-    ModelError, Pass, Recurrent, Replay, SpecPool, StatePool, cols, concat_cols,
+    ModelError, Pass, Recurrent, Replay, SpecPool, StatePool, cols,
 };
-use crate::model::core::{fused, gdn};
+use crate::model::core::{fused, gdn, gdn_scan, stable_fusions};
 use crate::model::qwen4::qsa_attn;
 
 /// The GGUF architecture (llama.cpp's).
@@ -497,6 +497,10 @@ impl Arch for NemoChonkParams {
         Ok(w)
     }
 
+    fn saves_messages(&self) -> bool {
+        true
+    }
+
     fn is_recurrent(&self, _hp: &Hparams, il: usize) -> bool {
         self.mixers.get(il) == Some(&Mixer::Gdp)
     }
@@ -695,6 +699,14 @@ impl Arch for NemoChonkParams {
 }
 
 impl Model {
+    /// For a NemoChonk model, checks the hyper-connection op against the linked cuBLAS where its
+    /// sums follow that ([`hc::check_cublas`]), once at load.
+    pub fn prepare_nc_hc(&self, gpus: &mut [crate::ggml::Backend]) {
+        if params(&self.hp).is_some() {
+            hc::check_cublas(gpus, self.hp.n_embd, self.hp.rms_eps);
+        }
+    }
+
     fn nemochonk(&self) -> &NemoChonkParams {
         params(&self.hp).expect("a NemoChonk model")
     }
@@ -1004,6 +1016,10 @@ impl Model {
             for v in &views[1..] {
                 sum = ctx.add(sum, *v);
                 pass.graph.borrow_mut().expand(sum);
+            }
+            // Unpinned, any other change of the graph can move this sum's rounding.
+            if used > 1 {
+                stable_fusions::pin_weighted_sum(&pass.graph, weighted, sum);
             }
             if used == 1 {
                 sum = ctx.cont(sum);
@@ -1386,7 +1402,7 @@ impl Model {
                     .into_iter()
                     .map(|o| ctx.cont_2d(o, v * heads, o.ne()[2]))
                     .collect();
-                let o = concat_cols(ctx, outs);
+                let o = self.concat_cols(ctx, outs);
                 let o = ctx.mul(o, ctx.silu(gate));
                 let o = ctx.rms_norm(ctx.reshape_3d(o, v, heads, n), hp.rms_eps);
                 ctx.mul(ctx.reshape_2d(o, v * heads, n), norm_w)
@@ -1490,6 +1506,13 @@ impl Model {
             // Steps of up to 63 delta-rule steps on a GPU: ggml's rows and bits, the final
             // states written over the slots by the op itself (no copy from its tail, #1414).
             let out = gdn::rows_in_place(ctx, q, k, value, gg, beta, state);
+            expand(out);
+            out
+        } else if advance && v % 32 == 0 && gdn_scan::fits(q, value, gg, state, steps, true) {
+            // Prompt groups on the GPUs ggml-cuda runs token after token at these head counts:
+            // Legion's kernel with ggml's bits, over the value's own dims only (the padding's
+            // state columns are zeros and stay so), the final states written over the slots.
+            let out = gdn_scan::gdn_scan_in_place(ctx, [q, k, value, gg, beta, state], v);
             expand(out);
             out
         } else {

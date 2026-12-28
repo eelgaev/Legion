@@ -316,7 +316,7 @@ pub fn dense_mv_max_n() -> i64 {
 /// Whether `w · x` can take these ops on `w`'s device: an NVFP4 weight (one matrix, or stacked
 /// experts) with `k` a multiple of 64, on the CPU or on a GPU with BF16 tensor cores (sm_80+).
 pub fn supports(w: Tensor<'_>) -> bool {
-    supports_layout(w) && (w.is_host() || device_supported())
+    supports_layout(w) && (w.is_host_view() || device_supported())
 }
 
 /// Whether this process's GPU runs the kernels on device-resident weights (BF16 tensor cores,
@@ -1944,6 +1944,9 @@ pub fn gemm_tune_fits(mi: i32, nt: i32, tune: GemmTune) -> bool {
     if tune.warps != 0 {
         return false;
     }
+    if tune == GEMM_GLU_RUN4 {
+        return mi == 2 && nt == 8;
+    }
     // One stage: 48 bytes per weight row, 144 per token row; then x_off/d_off and the CTA's
     // reserved KiB.
     let smem = tune.stages * (128 * mi * 48 + 8 * nt * 144);
@@ -2079,6 +2082,29 @@ pub const GEMM_GLU_SHORT: GemmTune = GemmTune {
     warps: 0,
 };
 
+/// The grouped SwiGLU GEMM's 64-token tile with its weights copied four blocks of a row (144
+/// bytes) at a time, two such stages in flight (variant 51, `RUN4` in
+/// `src/cuda/nvfp4_mm/common.cuh`, #1375): rows of whole such stages (k a multiple of 256). The
+/// same bits.
+pub const GEMM_GLU_RUN4: GemmTune = GemmTune {
+    stages: 5,
+    ctas: 1,
+    warps: 0,
+};
+
+/// The most pairs per expert [`GEMM_GLU_RUN4`] takes; above, 128-token tiles read the weights
+/// less often.
+pub const RUN4_MAX_PAIRS: i64 = 128;
+
+/// The SwiGLU GEMM's tile and variant on Ada under [`set_ada_prefetch`], in place of
+/// [`glu_gemm_tile`]'s. L40S, Qwen4-35B-A3B's gate/up (256 experts, k = 2048) with a skewed
+/// routing, us: 1,978 tokens 618 (three stages with the L2 prefetch 675-695, without 936), 4,096
+/// tokens 982 (987, 1,046), 8,192 tokens 1,766 (1,658, 1,700).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn ada_glu_tile(k: i64, per: i64) -> Option<(i32, GemmTune)> {
+    (k % 256 == 0 && per <= RUN4_MAX_PAIRS).then_some((8, GEMM_GLU_RUN4))
+}
+
 /// The grouped SwiGLU GEMM's token tile (`8 * nt` tokens) and its variant at `per` pairs per
 /// expert. Up to [`MV_MAX_N`] pairs (short prompt steps, on the GEMM only under
 /// [`set_expert_mv_max`]): 64-token tiles in four stages. GB10, Qwen3.8-Flash-Next's gate/up at
@@ -2107,7 +2133,7 @@ pub const GLU_WST: i32 = WST_WIDE;
 pub fn grouped_glu_wst(nt: i32, tune: GemmTune) -> i32 {
     use std::sync::atomic::Ordering::Relaxed;
     let tile = (nt == 16 && tune == GEMM_DEFAULT)
-        || (nt == 8 && (tune == GEMM_DEFAULT || tune == GEMM_GLU_SHORT));
+        || (nt == 8 && (tune == GEMM_DEFAULT || tune == GEMM_GLU_SHORT || tune == GEMM_GLU_RUN4));
     if !tile || !GLU_WIDE_STORE.load(Relaxed) {
         0
     } else if GLU_EVICT_FIRST.load(Relaxed) {
@@ -2508,8 +2534,13 @@ mod cuda {
         let (sg, su) = unsafe { swiglu_scales(dst, 3) };
         let ptr =
             |s: Option<&ffi::ggml_tensor>| s.map_or(std::ptr::null(), |s| s.data as *const f32);
-        // Decode batches: the mv kernel; more: the GEMM, 128 output rows per CTA.
-        let max = if ada() { MV_MAX_N } else { dense_mv_max_n() };
+        // Decode batches: the mv kernel; more: the GEMM, 128 output rows per CTA. Ada: the
+        // streaming GEMM is the faster one on the big matrices, as in `mul_mat`.
+        let max = if ada() && m >= STREAM_MIN_M {
+            MV_MAX_N
+        } else {
+            dense_mv_max_n()
+        };
         let (mv, nt) = if n <= max {
             (true, tokens_tile(n, 8))
         } else {
@@ -2840,7 +2871,11 @@ mod cuda {
         }
         let per = pairs / pairs.min(n_expert).max(1);
         let forced_nt = FORCED_GLU_NT.load(Ordering::Relaxed) as i32;
-        let (gemm_nt, gemm_tune) = glu_gemm_tile(k, n_expert, per);
+        let ada = ada_xpf(0) != 0 && (wg.data as usize | wu.data as usize).is_multiple_of(16);
+        let (gemm_nt, gemm_tune) = ada
+            .then(|| super::ada_glu_tile(k, per))
+            .flatten()
+            .unwrap_or_else(|| glu_gemm_tile(k, n_expert, per));
         let g_nt = if forced_nt != 0 { forced_nt } else { gemm_nt };
         let nt = mv.unwrap_or(g_nt);
         let cols = 8 * nt as i64;

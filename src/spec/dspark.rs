@@ -107,4 +107,8 @@ impl ModelDrafter for DsparkDrafter {
     fn release(&mut self, seq: SeqId) {
         self.0.release(seq)
     }
+
+    fn later_bytes(&self) -> usize {
+        self.0.later_bytes()
+    }
 }

@@ -41,6 +41,7 @@ pub mod cond;
 pub(crate) mod copy_kernel;
 pub mod kept_words;
 pub(crate) mod prio;
+pub(crate) mod room;
 pub(crate) mod spare;
 pub mod stats;
 pub(crate) mod store;
@@ -749,12 +750,17 @@ impl Drop for EarlyScope {
 
 /// Sets the calling thread's mark, or the process's; the one before.
 fn set_small_step(small: bool) -> bool {
-    match OWN_SMALL_STEP.get() {
+    OWN_SMALL_STEP.with(|own| set_mark(own, &SMALL_STEP, small))
+}
+
+/// Sets the mark `own`, where the thread has one, or `process`; the one before.
+fn set_mark(own: &std::cell::Cell<Option<bool>>, process: &AtomicBool, small: bool) -> bool {
+    match own.get() {
         Some(before) => {
-            OWN_SMALL_STEP.set(Some(small));
+            own.set(Some(small));
             before
         }
-        None => SMALL_STEP.swap(small, Ordering::Relaxed),
+        None => process.swap(small, Ordering::Relaxed),
     }
 }
 
@@ -820,23 +826,37 @@ static REUSE_STEP: AtomicBool = AtomicBool::new(false);
 /// take-in pass of several sequences: its rows follow each one's accepted count), or not; the
 /// mark before it comes back when it is dropped. A marked graph is captured behind its second
 /// run rather than its first ([`capture_on_reuse`]).
-pub struct ReuseScope(bool);
+pub struct ReuseScope {
+    mark: &'static AtomicBool,
+    before: bool,
+}
 
 impl ReuseScope {
     pub fn enter(marked: bool) -> Self {
-        Self(REUSE_STEP.swap(marked, Ordering::Relaxed))
+        Self::enter_on(&REUSE_STEP, marked)
+    }
+
+    /// [`Self::enter`] on the mark `mark`.
+    fn enter_on(mark: &'static AtomicBool, marked: bool) -> Self {
+        let before = mark.swap(marked, Ordering::Relaxed);
+        Self { mark, before }
     }
 }
 
 impl Drop for ReuseScope {
     fn drop(&mut self) {
-        REUSE_STEP.store(self.0, Ordering::Relaxed);
+        self.mark.store(self.before, Ordering::Relaxed);
     }
 }
 
 /// The setting on and the graphs computed now marked ([`ReuseScope`]).
 fn reuse_marked() -> bool {
-    REUSE.load(Ordering::Relaxed) && REUSE_STEP.load(Ordering::Relaxed)
+    marked_by(&REUSE, &REUSE_STEP)
+}
+
+/// [`reuse_marked`] by the setting `on` and the mark `mark`.
+fn marked_by(on: &AtomicBool, mark: &AtomicBool) -> bool {
+    on.load(Ordering::Relaxed) && mark.load(Ordering::Relaxed)
 }
 
 /// Whether a graph that runs again unchanged without captures is run directly and captured
@@ -977,7 +997,7 @@ fn first_refusal(shape: RefusalShape) -> bool {
 }
 
 #[cfg(feature = "cuda")]
-pub(super) use run::{compute, precapture};
+pub(super) use run::{compute, precapture, release_unheld};
 
 #[cfg(feature = "cuda")]
 mod run;

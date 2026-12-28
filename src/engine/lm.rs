@@ -40,6 +40,7 @@ mod fit;
 mod grid;
 mod host_tier;
 mod host_time;
+mod image_room;
 mod kv_fit;
 mod kv_vmm;
 mod layout;
@@ -53,9 +54,11 @@ pub mod pipe_split;
 mod plan;
 mod preempt;
 mod prompt_lp;
+pub mod rank_settings;
 mod reasoning_stop;
 pub mod report;
 mod response_format;
+mod ring_room;
 mod slo;
 mod slot_backing;
 mod spec;
@@ -87,7 +90,9 @@ use super::model_meta::ModelMeta;
 use super::queue::{Scheduling, SchedulingPolicy, Ticket, WaitQueue};
 use super::ring_checkpoints::{self, RingCheckpoints};
 use super::sampling::Sampler;
-use super::saved_states::{Kind as SaveKind, SavedStates, save_points, step_save_due};
+use super::saved_states::{
+    Kind as SaveKind, SavedStates, message_save_due, save_points, step_save_due,
+};
 use super::stop::StopMatcher;
 use super::{
     Engine, EngineError, EngineStats, FinishReason, GenerateRequest, ModelInfo, Prompt, Role,
@@ -108,6 +113,7 @@ use crate::spec::{
     DeviceHidden, Draft, DraftRequest, SeqId, SpecConfig, SpecCounters, TargetInfo, TokenDrafter,
 };
 use crate::tokenizer::Tokenizer;
+use crate::vision::hold::MmprojMode;
 pub use pipe::DEFAULT_MIN_GROUP as DEFAULT_PIPELINE_MIN_GROUP;
 pub use preempt::KvAdmission;
 use preempt::Waiting;
@@ -119,6 +125,19 @@ pub use take_in_later::set_take_in_later as set_mtp_take_in_later;
 
 /// Default [`LmConfig::pipeline_prompt`]: eight 512-token micro-chunks per step.
 pub const PIPELINE_PROMPT: usize = 4096;
+
+/// With no ring and KV slot free, a prompt that shares this many tokens with a warm sequence
+/// takes it over however long that one is: reading them again costs more than a template's
+/// first tokens do ([`Worker::warm_match`]).
+const SHARED_WORTH_TAKING: usize = 2048;
+
+/// Whether a prompt that shares less than half of a warm sequence, and would resume `resumed`
+/// tokens from it, leaves it alone ([`Worker::warm_match`]): with a ring and KV slot to `spare`
+/// always, else unless the sequence is the `oldest`, which goes anyway, or the prompt would have
+/// [`SHARED_WORTH_TAKING`] tokens to read again.
+fn leaves_alone(resumed: usize, spare: bool, oldest: bool) -> bool {
+    spare || !oldest && resumed < SHARED_WORTH_TAKING
+}
 
 /// Prompt tokens per prefill graph. Bounds the attention scores buffer
 /// (`n_kv × chunk × n_head` floats) for long prompts.
@@ -191,6 +210,15 @@ pub fn default_prefill_chunk(
 pub fn integrated_gpu() -> bool {
     use crate::ggml::{DeviceKind, device_by_kind};
     device_by_kind(DeviceKind::Gpu).is_none() && device_by_kind(DeviceKind::IntegratedGpu).is_some()
+}
+
+/// Whether a drafter on the target's one GPU reads a prompt step's captured rows where the step
+/// left them ([`crate::spec::ModelDrafter::step_device`], #1375): on discrete GPUs but V100s, whose
+/// NVLink copies to the host were not measured against it. The executor still reads them back
+/// where a step runs in parts or stages.
+fn drafts_beside_prompts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !integrated_gpu() && !any_volta(&crate::ggml::devices()))
 }
 
 /// Whether the load drops the model files' pages from the page cache (#836): on an integrated
@@ -268,6 +296,21 @@ fn check_gpu_code(layout: &layout::Layout) -> Result<(), LoadError> {
     Ok(())
 }
 
+/// Refuses `--dense-int8`'s copies on a layout with a GPU their kernel does not run on
+/// ([`crate::model::dense_i8::refused`]); the code for it is [`check_gpu_code`]'s to check.
+#[cfg(feature = "cuda")]
+fn check_dense_int8(layout: &layout::Layout) -> Result<(), LoadError> {
+    for dev in layout_gpus(layout) {
+        if let Some(index) = cuda_index(dev)
+            && let Some(cc) = crate::hw::per_device::compute_capability(index)
+            && let Some(e) = crate::model::dense_i8::refused(index, &dev.description(), cc)
+        {
+            return Err(LoadError::Device(e));
+        }
+    }
+    Ok(())
+}
+
 /// The layout's GPUs: the stages' devices and tensor parallelism's.
 #[cfg(feature = "cuda")]
 fn layout_gpus(layout: &layout::Layout) -> impl Iterator<Item = crate::ggml::Device> + '_ {
@@ -299,6 +342,19 @@ fn warn_nvfp4_a4(layout: &layout::Layout, a4: crate::model::core::Nvfp4A4) {
             );
         }
     }
+}
+
+/// What the log says when the expert cache leaves out `layers` MoE layers of an NVFP4 checkpoint
+/// (experts with a scale each) because `--nvfp4-cache` is not given (#1486); `None`: it leaves
+/// none out.
+fn nvfp4_uncached(layers: usize, slots: usize) -> Option<String> {
+    (layers > 0).then(|| {
+        format!(
+            "expert cache: {layers} layers of NVFP4 experts stay out of it ({slots} slots in all), \
+             so every step reads them from host memory. --nvfp4-cache caches them in VRAM; add \
+             --nvfp4-stage for faster long prompts"
+        )
+    })
 }
 
 /// Whether any of `devs` (a meta device's GPUs) is a V100 (compute capability 7.0).
@@ -360,15 +416,23 @@ fn state_spill(
     let buft = spill_buft(layout, hp, &gpus, keep)?;
     let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
     let free = layout.free_for_split(si, 0) / n_dev;
+    let stay = free.saturating_sub(keep).min(rings / n_dev);
     tracing::warn!(
         state_gib_per_gpu = gib(state / n_dev),
         rings_gib_per_gpu = gib(rings / n_dev),
         free_gib_per_gpu = gib(free),
         reserve_gib = gib(reserve),
-        "the decode state does not fit in GPU memory beside the weights and the reserve: the \
-         sliding-window rings past {:.2} GiB per GPU go to pinned host memory, read over the \
-         link (slower decode); fewer --max-seqs keep them in VRAM",
-        gib(free.saturating_sub(keep))
+        "the decode state does not fit in GPU memory beside the weights and the reserve: {:.2} \
+         GiB per GPU of the sliding-window rings go to pinned host memory, read over the link \
+         (slower decode), {:.2} GiB stay in VRAM{}; fewer --max-seqs keep them there",
+        gib(rings / n_dev - stay),
+        gib(stay),
+        if layout.tp_devices.is_empty() {
+            ""
+        } else {
+            " (the cache fit below measures the steps, may bring them back, and says where the \
+             chats' history goes)"
+        }
     );
     Ok(Some(buft))
 }
@@ -402,6 +466,48 @@ fn spill_buft(
         .ok_or("cannot create the tensor-parallel decode state's device")?
         .buffer_type()
     })
+}
+
+/// What a tensor-parallel step that does not fit in VRAM is allocated in instead of failing
+/// (#1488, [`crate::model::core::TpSpill`]); `above`: the most tokens of a step the fit counted
+/// besides the images'. `None` where a driver cannot map host memory: such a step then fails
+/// its requests, as before.
+#[cfg(feature = "cuda")]
+fn tp_step_spill(
+    layout: &layout::Layout,
+    hp: &crate::model::core::Hparams,
+    above: usize,
+) -> Option<crate::model::core::TpSpill> {
+    let gpus = layout.tp_devices.clone();
+    let idx: Vec<usize> = gpus.iter().filter_map(|d| cuda_index(*d)).collect();
+    // Each GPU's part is reachable by the others, as ggml's own buffers are (the sums' copies).
+    let pairs: Vec<(usize, usize)> = (0..idx.len())
+        .flat_map(|j| (0..j).map(move |i| (i, j)))
+        .map(|(i, j)| (idx[i], idx[j]))
+        .collect();
+    crate::residency::cuda::share_lent_steps(&pairs);
+    match spill_buft(layout, hp, &gpus, 0) {
+        Ok(buft) => Some(crate::model::core::TpSpill {
+            buft,
+            gpus,
+            above,
+            always: (idx.iter()).any(|&i| crate::residency::step_copy::forced_host(i).is_some()),
+            looked: None,
+        }),
+        Err(e) => {
+            tracing::warn!("a step that does not fit in GPU memory fails its requests: {e}");
+            None
+        }
+    }
+}
+
+#[cfg(not(feature = "cuda"))]
+fn tp_step_spill(
+    _: &layout::Layout,
+    _: &crate::model::core::Hparams,
+    _: usize,
+) -> Option<crate::model::core::TpSpill> {
+    None
 }
 
 #[cfg(not(feature = "cuda"))]
@@ -706,7 +812,10 @@ pub(crate) fn default_mtp_ungated(
 /// machine, #1373). There a verify step's rows cost little next to the weights it reads, so a
 /// few drafts still pay at 16 users; the depth policy drafts nothing where they do not. Also
 /// for Muse Glimmer with `--tp 2` on two GPUs without peer access (`far_pair`): on two L40S the
-/// gate cut 6 users' 1,265 tok/s to 321 at 8 on text the drafter copies. Other
+/// gate cut 6 users' 1,265 tok/s to 321 at 8 on text the drafter copies. And for Muse Glimmer on
+/// one integrated GPU (#1460), with the short passes of [`default_short_block_from`], where
+/// `one_muse` says so: a Q4_K target ([`mostly_q4k`]; the NVFP4 one's prose at 16 users was a
+/// little slower drafting) without `--spec-max-batch`, as a gate the user set holds. Other
 /// targets' existing DFlash commands stay gated (`--spec-gate-cost-model off` ungates them).
 pub(crate) fn default_block_ungated(
     arch: &str,
@@ -715,9 +824,38 @@ pub(crate) fn default_block_ungated(
     integrated: bool,
     single: bool,
     far_pair: bool,
+    one_muse: bool,
 ) -> bool {
-    let one_integrated = integrated && single && arch == "qwen4exp";
-    block && !fixed && (one_integrated || far_pair && arch == crate::model::muse::ARCH)
+    let muse = arch == crate::model::muse::ARCH;
+    let one_integrated = integrated && single && (arch == "qwen4exp" || muse && one_muse);
+    block && !fixed && (one_integrated || far_pair && muse)
+}
+
+/// `--spec-draft-short-block` where it is not given: the fewest drafting sequences whose pass
+/// runs only the positions asked for, if any. For a Muse Glimmer target's DFlash 2 drafter
+/// (`dflash`; DFlash's passes are short anyway) without a fixed depth, with a Q4_K target
+/// (`q4k`) on one integrated GPU (`single`), the batches from [`MUSE_DFLASH_MAX_BATCH`] on
+/// (#1460): with whole blocks of 16 for every user, prose at 16 users gained little over not
+/// drafting. Smaller batches run whole blocks, as the drafter was trained.
+pub(crate) fn default_short_block_from(
+    arch: &str,
+    dflash: bool,
+    fixed: bool,
+    single: bool,
+    q4k: bool,
+) -> Option<usize> {
+    (arch == crate::model::muse::ARCH && dflash && !fixed && single && q4k)
+        .then_some(MUSE_DFLASH_MAX_BATCH)
+}
+
+/// Whether more than half of the layers' weights `ty` finds are Q4_K (a UD-Q4_K_XL file keeps
+/// some layers in other types).
+pub(crate) fn mostly_q4k(
+    layers: usize,
+    ty: impl Fn(usize) -> Option<crate::ggml::ffi::ggml_type>,
+) -> bool {
+    let q4k = (0..layers).filter(|&il| ty(il) == Some(crate::ggml::types::Q4_K));
+    q4k.count() * 2 > layers
 }
 
 /// `--spec-draft-hold-take-ins` where it is not given: for a qwen4exp target (#1373) and for Muse
@@ -1105,9 +1243,21 @@ fn hf_options(cfg: &LmConfig) -> crate::hf::OpenOptions {
         head_fp8: cfg.head_fp8,
         hc_fp8: cfg.hc_fp8,
         dense_nvfp4: cfg.dense_nvfp4,
+        dense_int8: cfg.dense_int8,
         mtp_sparse_head: cfg.mtp_sparse_head,
         glm_hc_f32: cfg.glm_hc_f32,
     }
+}
+
+/// The first of `--dense-fp8`, `--head-fp8` and `--hc-fp8` in `cfg`, for an error's text.
+fn fp8_copy_flag(cfg: &LmConfig) -> Option<&'static str> {
+    [
+        (cfg.dense_fp8, "--dense-fp8"),
+        (cfg.head_fp8, "--head-fp8"),
+        (cfg.hc_fp8, "--hc-fp8"),
+    ]
+    .into_iter()
+    .find_map(|(on, flag)| on.then_some(flag))
 }
 
 /// `--dense-fp8` runs on one device per layer, or under tensor parallelism over machines
@@ -1115,13 +1265,19 @@ fn hf_options(cfg: &LmConfig) -> crate::hf::OpenOptions {
 /// scales ([`crate::tp_net::shard::qwen4::copy_piece`]), or `--tp-per-gpu` (the same shares in
 /// one process, #1467), whose check says for which models. Not on `--tp`'s meta device: it
 /// splits weights by its own rules, which would cut the copies' rows from their per-row scales.
+/// The same for `--head-fp8` and `--hc-fp8`, given with it or by themselves.
 fn check_dense_fp8(cfg: &LmConfig) -> Result<(), String> {
-    if cfg.dense_fp8 && cfg.tp > 1 {
-        return Err(
-            "--dense-fp8 does not run under tensor parallelism over one machine's GPUs yet \
+    if let Some(flag) = fp8_copy_flag(cfg)
+        && cfg.tp > 1
+    {
+        return Err(format!(
+            "{flag} does not run under tensor parallelism over one machine's GPUs yet \
              (--tp; over machines, --tp-rank, it does)"
-                .into(),
-        );
+        ));
+    }
+    // `--dense-int8`: the ranks' shares are cut with the FP8 copies' row scales.
+    if cfg.dense_int8 && (cfg.node.is_some() || cfg.tp_net.is_some()) {
+        return Err("--dense-int8 runs on one machine without tensor parallelism only".into());
     }
     // `--head-fp8`: a model split over machines checks only the dense copies' mode between
     // ranks. Under tensor parallelism over machines every rank holds the head, and so its copy,
@@ -1816,12 +1972,12 @@ pub(crate) fn tp_fit_error(e: fit::FitError<LoadError>) -> LoadError {
 
 /// Whether [`LmEngine::load`] may load `cfg` a second time with the vision tower on the CPU
 /// after the KV fit's [`LoadError::NoRoom`]: a tower that would run on the GPU (`--mmproj`, or
-/// an HF checkpoint's own), one CUDA process (no tensor-parallel ranks over GPUs or machines,
+/// an HF checkpoint's own) in the default `--mmproj-mode` (any other was asked for), one CUDA process (no tensor-parallel ranks over GPUs or machines,
 /// no node split). Local tensor parallelism (`--tp N` on the meta device) is one process: its
 /// tower takes the first GPU (#1217), and the retry puts it back on the CPU.
 pub(crate) fn vision_cpu_retry(cfg: &LmConfig) -> bool {
     matches!(cfg.device, DeviceChoice::Cuda)
-        && !cfg.vision_cpu
+        && cfg.mmproj_mode == MmprojMode::Swap
         && (cfg.mmproj.is_some() || (!cfg.no_mmproj && cfg.model_path.is_dir()))
         && cfg.node.is_none()
         && !cfg.tp_per_gpu
@@ -1845,6 +2001,7 @@ fn load_vision(
     if follower {
         return Ok(None);
     }
+    let mode = cfg.mmproj_mode;
     Ok(match &cfg.mmproj {
         Some(_) if cfg.node.is_some() => {
             return Err(LoadError::Device(
@@ -1858,6 +2015,7 @@ fn load_vision(
             tokenizer,
             cfg.threads,
             gpu,
+            mode,
         )?)),
         None if cfg.no_mmproj || !cfg.model_path.is_dir() => None,
         None if cfg.node.is_some() => {
@@ -1874,8 +2032,14 @@ fn load_vision(
             tokenizer,
             cfg.threads,
             gpu,
+            mode,
         ) {
             Ok(v) => v.map(Arc::new),
+            Err(e) if mode.insists() => {
+                return Err(LoadError::Device(format!(
+                    "the checkpoint's vision tower: {e} (--no-mmproj serves text only)"
+                )));
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "vision: the checkpoint's vision tower did not load; text only");
                 None
@@ -1913,6 +2077,27 @@ pub(crate) fn ring_hold(ring_step: usize, spec_k: usize, image: usize) -> usize 
     ring_step.max(spec_k + 1).max(image)
 }
 
+/// Whether an image's step reads its window ahead of its writes: tensor parallelism on this
+/// machine's GPUs (`local_tp`) with plain caches (not `compact` ones). It always gathers cells,
+/// so `paged`, what `--attention` gives one GPU (`auto`: paged), says nothing about it.
+pub(crate) fn reads_window_early(local_tp: bool, paged: bool, compact: bool) -> bool {
+    let gathers = local_tp || !paged;
+    local_tp && gathers && !compact
+}
+
+/// The image step the rings are sized for ([`ring_hold`]'s `image`), of images of up to `image`
+/// tokens and a sliding window of `window` positions. `early`: an image's step reads the window
+/// before it writes over it ([`crate::model::core::GroupShape::early`]), so the rings need a
+/// cell for each of the image's tokens, not for the window beside them (#1488: with the 1,600
+/// positions of 512-token steps Gemma 4 31B's rings take what they take without images).
+pub(crate) fn ring_image(window: usize, image: usize, early: bool) -> usize {
+    if early {
+        KvRing::early_step(window, image)
+    } else {
+        image
+    }
+}
+
 /// With the expert cache, the default KV pool: at least `--ctx-size`, at most this many tokens
 /// (Strata's `--kv-resident` default). Sequences wait for KV blocks when it is full; the VRAM
 /// goes to expert slots, which every step reads. `--kv-cache-tokens` overrides it.
@@ -1936,10 +2121,10 @@ pub struct LmConfig {
     pub mmproj: Option<std::path::PathBuf>,
     /// `--no-mmproj`: text only, an HF checkpoint's vision tower is not loaded.
     pub no_mmproj: bool,
-    /// The vision tower on the CPU whatever the device: [`LmEngine::load`]'s second attempt
-    /// where a GPU tower (its weights and largest image's scratch) left the context no room on
-    /// a small GPU (#1214).
-    pub vision_cpu: bool,
+    /// `--mmproj-mode`: where the tower's weights are and what computes an image (#1488).
+    /// [`LmEngine::load`]'s second attempt takes the CPU where a GPU tower in the default mode
+    /// left the context no room on a small GPU (#1214).
+    pub mmproj_mode: MmprojMode,
     /// `--chat-template-file`: a Jinja chat template used instead of the model's
     /// (`tokenizer.chat_template`), e.g. for a Basalt pack, which ships none for Qwen4.
     pub chat_template_file: Option<std::path::PathBuf>,
@@ -2119,17 +2304,20 @@ pub struct LmConfig {
     /// ([`crate::model::core::Model::set_dense_fp8_prompt`]); the BF16 weights they copy are
     /// then not loaded ([`crate::hf::dense_fp8::left_out`]).
     pub dense_fp8_prompt: bool,
-    /// `--head-fp8`: with `dense_fp8`, a qwen4exp checkpoint's BF16 output head gets an FP8
-    /// copy too, read by the steps that read the dense copies
+    /// `--head-fp8`: a qwen4exp checkpoint's BF16 output head gets an FP8 copy, read by the
+    /// steps that read the dense copies, or by every step without `dense_fp8`
     /// ([`crate::hf::OpenOptions::head_fp8`]).
     pub head_fp8: bool,
-    /// `--hc-fp8`: with `dense_fp8`, a qwen4exp checkpoint's BF16 hyper-connection mixer
-    /// matrices get FP8 copies too, read by the few-token mixer op in the steps that read the
-    /// dense copies ([`crate::hf::OpenOptions::hc_fp8`]).
+    /// `--hc-fp8`: a qwen4exp checkpoint's BF16 hyper-connection mixer matrices get FP8 copies,
+    /// read by the few-token mixer op in the steps that read the dense copies, or in every step
+    /// it takes without `dense_fp8` ([`crate::hf::OpenOptions::hc_fp8`]).
     pub hc_fp8: bool,
     /// `--dense-nvfp4`: with `dense_fp8`, a GLM-5.3-Flash checkpoint's copies are NVFP4
     /// ([`crate::hf::OpenOptions::dense_nvfp4`]).
     pub dense_nvfp4: bool,
+    /// `--dense-int8`: with `dense_fp8`, a qwen4exp checkpoint's copies are int8
+    /// ([`crate::hf::OpenOptions::dense_int8`]).
+    pub dense_int8: bool,
     /// `--glm-hc-f32`: a GLM-5.3-Flash checkpoint's hyper-connection mixer rows widened to F32
     /// at load ([`crate::hf::OpenOptions::glm_hc_f32`]).
     pub glm_hc_f32: bool,
@@ -2625,7 +2813,7 @@ impl LmConfig {
             model_path: model_path.into(),
             mmproj: None,
             no_mmproj: false,
-            vision_cpu: false,
+            mmproj_mode: MmprojMode::default(),
             chat_template_file: None,
             model_name: None,
             device,
@@ -2690,6 +2878,7 @@ impl LmConfig {
             head_fp8: false,
             hc_fp8: false,
             dense_nvfp4: false,
+            dense_int8: false,
             glm_hc_f32: false,
             residency: Default::default(),
             gpus: 1,
@@ -2791,6 +2980,9 @@ pub struct LmEngine {
     chat_format: ChatFormat,
     /// How the template takes `reasoning_effort` ([`think_budget::Switch`]).
     effort_switch: think_budget::Switch,
+    /// Whether the worker saves a state where a chat's latest user message starts
+    /// ([`Self::message_start`]).
+    saves_messages: bool,
     grammars: Mutex<GrammarCache>,
     /// `--undeclared-tool-calls call` (the strict-call grammar and the reply's parser).
     undeclared_tool_calls: bool,
@@ -2814,6 +3006,8 @@ pub struct LmEngine {
     submit: Option<std::sync::mpsc::Sender<Job>>,
     /// Requests sent and taken in (`--pipeline-auto`'s steps end early when one waits).
     arrived: Arc<arrivals::Arrivals>,
+    /// Requests being checked and tokenized ([`waves::gather_burst`]).
+    coming: Arc<waves::Coming>,
     worker: Option<std::thread::JoinHandle<()>>,
     /// `--tp 2` with one rank per GPU: what the ranks sum through, the worker's.
     pair: Option<std::sync::Weak<crate::model::core::pair::sum::PairSum>>,
@@ -2856,6 +3050,9 @@ struct Job {
     /// The call grammar of strict tools ([`LmEngine::compile_strict_tools`]).
     tool_grammar: Option<crate::grammar::Grammar>,
     prompt: Vec<u32>,
+    /// Its tokens before the latest user message's text; 0 where nothing is saved there
+    /// ([`LmEngine::message_start`]).
+    message: usize,
     /// The prompt's images ([`vision`]).
     media: Option<Arc<Media>>,
     /// What the prefix cache knows the prompt by, when not its tokens ([`Seq::cache_key`]).
@@ -2981,7 +3178,15 @@ fn mmid_cap(cfg: &LmConfig, gguf: &GgufFile, layout: &layout::Layout) -> Option<
     let arch = gguf.architecture().unwrap_or_default();
     let own = crate::model::moe_ffn::own_expert_dispatch(&arch);
     let graph = cfg.moe_kernel == crate::model::core::MoeKernel::Graph;
-    let layers = crate::model::moe_ffn::ggml_layers(gguf, own, graph).len();
+    // (`--moe-low-bit`'s types which the fused op never takes on one of the GPUs stay there too.)
+    let gpus: Vec<_> = match cfg.moe_kernel {
+        crate::model::core::MoeKernel::Fused => Vec::new(),
+        _ => layout_gpus(layout)
+            .filter_map(cuda_index)
+            .map(crate::hw::per_device::cc)
+            .collect(),
+    };
+    let layers = crate::model::moe_ffn::ggml_layers(gguf, own, graph, &gpus).len();
     let cap = mmid_token_cap(smem as usize);
     (layers > 0 && cap > 0).then_some((cap, layers))
 }
@@ -3012,14 +3217,17 @@ fn tp_margin(max_batch_tokens: usize) -> usize {
 /// buffers of the steps the engine keeps graphs of (on a meta backend the graphs of a kind
 /// share one buffer: the mixed steps, i.e. prompt chunks, verify batches or both batched
 /// together; the decode batches; with `mtp`, the MTP head's passes), all on each GPU at once,
-/// and give the KV cache what is left on the fullest GPU, minus a margin ([`tp_margin`]). No
-/// step gathers more keys than one sequence at the full context (the executor's gather budget
-/// splits the others), so the steps measured are the corners of that budget. Nothing then
-/// allocates while serving except within those buffers. A context that does not fit is an
+/// and give the KV cache what is left on the fullest GPU, minus a margin ([`tp_margin`]). The
+/// cache is sized for steps that gather no more keys than one sequence at the full context (the
+/// executor's gather budget splits the others), so the steps measured are the corners of that
+/// budget; what the cache then leaves free widens the budget ([`fit::wide_budgets`], measured
+/// too), up to every sequence in one step. Nothing then allocates while serving except within
+/// those buffers. A context that does not fit is an
 /// error naming what it needs and the largest one whose own buffers leave room for its cache
 /// ([`fit::fit_context`]); `native`: the context is the model's own (no --ctx-size).
-/// `head_pool`: ggml's pool copy of the mirrored LM head that steps of 64+ rows on a V100 take
-/// (`vram::head_pool_bytes`), kept free with the margin. Returns the KV blocks.
+/// `image_step`: the tokens of the largest image that runs whole (0: none), whose step is
+/// measured too; `step_room`: set to the step buffers' room as planned.
+/// Returns the KV blocks.
 #[allow(clippy::too_many_arguments)]
 fn fit_tp_cache(
     exec: &mut Executor,
@@ -3029,20 +3237,15 @@ fn fit_tp_cache(
     mtp: bool,
     native: bool,
     tier: TpTier,
-    head_pool: usize,
     vision_scratch: usize,
+    image_step: usize,
+    step_room: &mut Option<image_room::StepRoom>,
 ) -> Result<(usize, usize), LoadError> {
-    if head_pool > 0 {
-        tracing::info!(
-            head_pool_mib = head_pool >> 20,
-            "ggml's F16 copy of the LM head (cuBLAS at 64+ rows), kept free beside the compute \
-             buffers on each GPU"
-        );
-    }
     // The GPU tower's largest image (#1217) runs on the first GPU beside the steps: its scratch
-    // stays free (on every GPU, as the cache splits evenly; 0 without a GPU tower).
+    // stays free (on every GPU, as the cache splits evenly; 0 without a GPU tower, or where it
+    // takes what is free when it comes: `image_room::scratch_held`).
     // `--keep-vram-free` stays free on every GPU beside them.
-    let margin = tp_margin(sched.max_batch) + head_pool + vision_scratch + cfg.keep_vram_free;
+    let margin = tp_margin(sched.max_batch) + vision_scratch + cfg.keep_vram_free;
     let spec_k = sched.spec_k;
     let err = |what: String| {
         move |e: crate::model::core::ModelError| {
@@ -3057,7 +3260,11 @@ fn fit_tp_cache(
     let mut at_asked = 0;
     // Free bytes per GPU now, with the probe cache allocated.
     let free = layout.free_for_split(0, 0) / layout.tp_devices.len().max(1);
-    let measure_raw = |exec: &mut Executor, ctx: usize| -> Result<[usize; 4], LoadError> {
+    // `keys`: the gather budget of the steps measured (sequence slots gather nothing).
+    let measure_keys = |exec: &mut Executor,
+                        ctx: usize,
+                        keys: usize|
+     -> Result<[usize; 4], LoadError> {
         // A meta buffer keeps the per-device views that graphs make of its tensors (the
         // cache's) until a compute rotates them out; allocating graph after graph without
         // computing would fill its room for them (a ggml abort). Each measurement starts on
@@ -3083,7 +3290,7 @@ fn fit_tp_cache(
         let c = if slots {
             fit::slot_corners(&sched, ctx)
         } else {
-            fit::corners(&sched, ctx)
+            fit::corners_within(&sched, ctx, keys)
         };
         let mut most = |steps: &[Vec<crate::model::core::StepPart>]| -> Result<usize, LoadError> {
             let mut most = 0;
@@ -3139,10 +3346,13 @@ fn fit_tp_cache(
             decode_mib = decode >> 20,
             mtp_decode_mib = mtp_decode >> 20,
             mtp_mixed_mib = mtp_mixed >> 20,
+            keys,
             "tensor-parallel compute buffers measured"
         );
         Ok([mixed, decode, mtp_decode, mtp_mixed])
     };
+    let measure_raw =
+        |exec: &mut Executor, ctx: usize| measure_keys(exec, ctx, fit::budget(ctx, spec_k));
     // The buffers grow about linearly with the context: from two small measurements, a
     // context whose buffers alone would not fit is never measured (allocating them would abort
     // in ggml's meta backend).
@@ -3184,10 +3394,14 @@ fn fit_tp_cache(
         // and only the masks still grow with the context (decode steps and drafts with every
         // sequence at that span, `fit::slot_corners`).
         let at = (asked.min(16384), asked.min(32768));
-        return fit_tp_slots(exec, layout, cfg, sched, tier, margin, at, |exec| {
+        let images = (image_step, step_room);
+        return fit_tp_slots(exec, layout, cfg, sched, tier, margin, at, images, |exec| {
             line(exec, at)
         });
     }
+    // The contexts measured: each one's buffers, and what of the largest image's step it leaves
+    // no room for.
+    let mut tried: Vec<(usize, [usize; 4], usize)> = Vec::new();
     let mut measure = |ctx: usize| -> Result<usize, LoadError> {
         let compute = if estimate(ctx) + margin > free {
             tracing::debug!(
@@ -3197,8 +3411,25 @@ fn fit_tp_cache(
             );
             estimate(ctx)
         } else {
-            let m = measure_raw(exec, ctx)?;
-            last = m;
+            let mut m = measure_raw(exec, ctx)?;
+            let mut short = 0;
+            // An image's step (#1488; slots plan it apart), as far as the context fits beside it.
+            if image_step > 0 {
+                let parts = fit::image_step(&sched, ctx, image_step, Executor::gather_span(1));
+                let image = (exec.plan_groups(&parts))
+                    .map_err(err(format!("an image's step at context {ctx}")))?;
+                let n_dev = layout.tp_devices.len().max(1);
+                let kv = ((ctx + spec_k).div_ceil(KV_BLOCK) * per).div_ceil(n_dev);
+                let extra = image.saturating_sub(m[0]);
+                let compute = m.iter().sum::<usize>() + margin;
+                // Free as the fit reads it next: an older figure a few MiB higher would hold
+                // more than there is and turn the context down.
+                let now = layout.free_for_split(0, 0) / n_dev;
+                let held = image_room::image_held(extra, now, compute, kv);
+                short = extra - held;
+                m[0] += held;
+            }
+            tried.push((ctx, m, short));
             m.iter().sum()
         };
         if ctx == asked {
@@ -3283,11 +3514,51 @@ fn fit_tp_cache(
     }
     let n_blocks = fitted.n_blocks;
     cfg.ctx_size = fitted.ctx;
+    // The search may have ended on a context that did not fit.
+    let mut image_short = 0;
+    if let Some(&(_, m, short)) = tried.iter().rfind(|t| t.0 == fitted.ctx) {
+        (last, image_short) = (m, short);
+    }
+    if image_short > 0 {
+        tracing::warn!(
+            ctx_size = fitted.ctx,
+            short_mib = image_short >> 20,
+            "the largest image's step does not fit in GPU memory beside this context: such a \
+             step then takes host memory too (slower)"
+        );
+    }
+    // One sequence's span per step is what the cache was sized beside. Several long sequences
+    // over it run as several steps, each reading all the weights: where the cache leaves room,
+    // steps gather more, up to all sequences' spans. The cache and the context stay as fitted.
+    let mut keys = fit::budget(cfg.ctx_size, spec_k);
+    let mut compute = fitted.compute;
+    if host == 0 {
+        for wide in fit::wide_budgets(&sched, cfg.ctx_size, n_blocks) {
+            // Too big to allocate even without the cache: never measured (see above).
+            if estimate(wide) + margin > free {
+                continue;
+            }
+            // Only a wider step is lost where one can't be measured: the cache is fitted already.
+            let m = match measure_keys(exec, cfg.ctx_size, wide) {
+                // The room held for an image's step stays.
+                Ok([mixed, rest @ ..]) => [mixed.max(last[0]), rest[0], rest[1], rest[2]],
+                Err(e) => {
+                    tracing::warn!(keys = wide, "steps that gather more not measured: {e}");
+                    continue;
+                }
+            };
+            let with = m.iter().sum::<usize>() + margin;
+            if layout.free_for_split(0, with) / per.max(1) >= n_blocks {
+                (keys, compute, last) = (wide, with, m);
+                break;
+            }
+        }
+    }
     exec.resize_kv(n_blocks)
         .map_err(|e| LoadError::Device(format!("cannot allocate {n_blocks} KV blocks: {e}")))?;
     exec.set_max_seq_tokens(cfg.ctx_size + spec_k);
-    // What the buffers were measured for: no step gathers more than one full sequence.
-    exec.set_gather_budget(fit::budget(cfg.ctx_size, spec_k));
+    // What the buffers were measured for.
+    exec.set_gather_budget(keys);
     let least_free = layout
         .tp_devices
         .iter()
@@ -3295,6 +3566,12 @@ fn fit_tp_cache(
         .min()
         .unwrap_or(0);
     let [mixed, decode, mtp_decode, mtp_mixed] = last;
+    *step_room = Some(image_room::StepRoom {
+        compute: compute.saturating_sub(margin),
+        mixed,
+        image: None,
+        given: 0,
+    });
     tracing::info!(
         ctx_size = cfg.ctx_size,
         kv_cache_tokens = n_blocks * KV_BLOCK,
@@ -3303,7 +3580,8 @@ fn fit_tp_cache(
         decode_mib = decode >> 20,
         mtp_decode_mib = mtp_decode >> 20,
         mtp_mixed_mib = mtp_mixed >> 20,
-        headroom_mib = least_free.saturating_sub(fitted.compute - margin) >> 20,
+        headroom_mib = least_free.saturating_sub(compute - margin) >> 20,
+        step_gathers_tokens = keys,
         gpus = layout.tp_devices.len().max(1),
         host_tier_tokens = host * KV_BLOCK,
         "tensor-parallel cache fitted"
@@ -3331,6 +3609,7 @@ fn fit_tp_slots(
     tier: TpTier,
     margin: usize,
     (c0, c1): (usize, usize),
+    (image_step, step_room): (usize, &mut Option<image_room::StepRoom>),
     mut line: impl FnMut(&mut Executor) -> Result<Line, LoadError>,
 ) -> Result<(usize, usize), LoadError> {
     const ROUND: usize = 64;
@@ -3341,6 +3620,38 @@ fn fit_tp_slots(
     exec.set_kv_slot_blocks(slot_blocks);
     let (small, slope, last, slopes) = line(exec)?;
     let compute = small + (slope * asked.saturating_sub(c0) as f64) as usize;
+    // The largest image's step (#1488), at the same two contexts, the others' slots as full.
+    let image = if image_step > 0 {
+        let mut at = |ctx: usize| -> Result<(usize, usize), LoadError> {
+            let probe = (ctx + spec_k).next_multiple_of(256).div_ceil(KV_BLOCK) + 1;
+            exec.resize_kv(probe).map_err(|e| {
+                LoadError::Device(format!("cannot allocate the probe KV cache: {e}"))
+            })?;
+            let parts = fit::image_step(&sched, ctx, image_step, ctx);
+            // Planned, not allocated: a server whose text fits starts, and such a step takes
+            // host memory where VRAM is short.
+            let bytes = exec.plan_groups(&parts).map_err(|e| {
+                LoadError::Device(format!(
+                    "cannot build an image's step at context {ctx}: {e}"
+                ))
+            })?;
+            Ok((ctx, bytes))
+        };
+        let first = at(c0)?;
+        let second = if c1 > c0 { at(c1)? } else { first };
+        Some(image_room::ImageLine::through(first, second))
+    } else {
+        None
+    };
+    let mut steps = image_room::StepRoom {
+        compute,
+        mixed: last[0] + (slopes[0] * asked.saturating_sub(c1) as f64) as usize,
+        image,
+        given: 0,
+    };
+    // What an image at the end of the context takes past the buffers planned: slots that share
+    // VRAM give it up when such an image comes, any others leave it free.
+    let image_extra = steps.extra(&[asked], false);
     // Prompt steps' copies of their spans (#1153): measured again with them, they are made
     // only up to the span whose buffers with them take no more than these buffers sized for
     // the asked context, so they never take room from the cache or the rings. Switched on
@@ -3361,37 +3672,97 @@ fn fit_tp_slots(
     let most = cfg
         .kv_cache_tokens
         .map_or(usize::MAX, |t| t.div_ceil(KV_BLOCK));
-    let room = || (layout.free_for_split(0, compute + margin) / per).min(most);
-    let mut device = room();
+    let shares = lend_fits(exec, layout);
+    let room = |more: usize| (layout.free_for_split(0, compute + margin + more) / per).min(most);
+    // Every slot in VRAM, with an image's room beside them: nothing to share. Else slots that
+    // can share take that room too.
+    let tiered = !matches!(tier, TpTier::Off);
+    let device_for = |all: usize| {
+        let fits = (room(image_extra), room(0));
+        image_room::slots_beside_image(fits, all, shares, tiered)
+    };
+    let all = n_seqs * slot_blocks;
+    let (mut device, mut image_free) = device_for(all);
     // A spilled decode state (#1131) kept the load's reserve free, short of these buffers: its
     // rings take less VRAM, the buffers all they need; the slots then live in the host tier.
-    let spilled = device / n_seqs < ROUND && exec.kv_spilled(0);
-    if spilled {
-        if respill_tp(exec, layout, compute + margin).map_err(LoadError::Device)? {
-            exec.resize_kv(1).map_err(|e| {
-                LoadError::Device(format!("cannot allocate the probe KV cache: {e}"))
-            })?;
+    let was_spilled = device / n_seqs < ROUND && exec.kv_spilled(0);
+    let mut spilled = was_spilled;
+    if was_spilled {
+        let probe = |exec: &mut Executor| {
+            exec.resize_kv(1)
+                .map_err(|e| LoadError::Device(format!("cannot allocate the probe KV cache: {e}")))
+        };
+        let respill = |exec: &mut Executor, keep: usize| -> Result<(), LoadError> {
+            if respill_tp(exec, layout, keep).map_err(LoadError::Device)? {
+                probe(exec)?;
+            }
+            Ok(())
+        };
+        respill(exec, compute + margin)?;
+        // The load's reserve may be more than the buffers take: rings that fit beside these
+        // are plain VRAM again, and the slots share what they leave (#1488).
+        spilled = !(shares && image_room::rings_fit(room(0), ROUND));
+        if spilled {
+            // Nothing the slots could give up: an image's room stays free too.
+            if image_extra > 0 {
+                respill(exec, compute + margin + image_extra)?;
+            }
+            (device, image_free) = (room(image_extra), true);
+            if !image_room::rings_fit(device, ROUND) {
+                tracing::warn!(
+                    keep_mib = (compute + margin + image_extra) >> 20,
+                    "the sliding-window rings leave no GPU memory beside the step buffers: what \
+                     does not fit of them and the chats' whole history go to pinned host memory, \
+                     read over the link (slower decode); fewer --max-seqs keep them in VRAM"
+                );
+            }
+        } else {
+            exec.clear_kv_spill(0);
+            probe(exec)?;
+            (device, image_free) = device_for(all);
+            tracing::info!(
+                history_tokens = device * KV_BLOCK,
+                "the sliding-window rings fit in GPU memory beside the measured step buffers: \
+                 the chats' history takes what they leave"
+            );
         }
-        device = room();
     }
-    let fixed = (device / n_seqs / ROUND * ROUND).min(slot_blocks);
     // #1159: where the slots do not all fit, the VRAM is not split into a fixed share per slot
     // (idle slots' shares left empty while a long sequence reads most of its context over the
     // link): the slots share it in whole chunks, the running sequences' first, idle warm ones
     // giving theirs up to the host tier. Only where blocks live changes, never what is read.
-    let lend = if !spilled && fixed < slot_blocks && lend_fits(exec, layout) {
-        (device / ROUND * ROUND).min(n_seqs * slot_blocks)
-    } else {
-        0
-    };
+    let (hbm_slot, lend) =
+        image_room::slot_share(device, n_seqs, slot_blocks, ROUND, spilled, shares);
     exec.set_kv_slot_lend(lend, compute + margin);
-    let hbm_slot = if lend > 0 { 0 } else { fixed };
+    if lend == 0 {
+        // The image's room is free already, or its step takes host memory.
+        steps.image = None;
+        if image_free {
+            steps.compute += image_extra;
+        } else if image_extra > 0 {
+            tracing::warn!(
+                image_mib = image_extra >> 20,
+                "no room in GPU memory for an image at the end of the context: its step then \
+                 takes host memory too (slower); a shorter --ctx-size leaves it enough"
+            );
+        }
+    } else if lend * per / layout.tp_devices.len().max(1) < image_extra {
+        tracing::warn!(
+            image_mib = image_extra >> 20,
+            history_tokens = lend * KV_BLOCK,
+            "an image at the end of the context needs more GPU memory than the chats' history \
+             can give up: its step then takes host memory too (slower); a shorter --ctx-size \
+             leaves it enough"
+        );
+    }
+    *step_room = Some(steps);
     let n_blocks = n_seqs * slot_blocks;
     let dev = n_seqs * hbm_slot;
     let host = n_blocks - dev;
     let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
     let n_dev = layout.tp_devices.len().max(1);
-    if hbm_slot == 0 && lend == 0 && !(spilled && matches!(tier, TpTier::Auto(_))) {
+    let auto = matches!(tier, TpTier::Auto(_));
+    if hbm_slot == 0 && lend == 0 && !image_room::host_only(auto, was_spilled, image_step) {
         return Err(LoadError::NoRoom(format!(
             "--kv-slots: no room for {ROUND} blocks of KV cache per sequence on the GPUs next to \
              {:.1} GiB of compute buffers per GPU; lower --max-seqs",
@@ -3470,6 +3841,7 @@ fn fit_tp_slots(
         mtp_decode_mib = mtp_decode >> 20,
         mtp_mixed_mib = mtp_mixed >> 20,
         compute_estimate_mib = compute >> 20,
+        deepest_image_extra_mib = image_extra >> 20,
         prompt_copy_tokens = exec.kv_slot_stage().2,
         gpus = n_dev,
         host_tier_tokens = host * KV_BLOCK,
@@ -3897,8 +4269,7 @@ fn tier_owner(cfg: &LmConfig) -> host_tier::Owner {
 /// node's memory as the first of them read it ([`host_tier::serve_node`]).
 fn pair_ranks_on(pair: Option<&tp_pair::TpPairRank>, node: u32) -> u64 {
     let Some(p) = pair else { return 1 };
-    let other = (p.cuda - p.rank) + (1 - p.rank);
-    1 + u64::from(tier_node(other) == Some(node))
+    1 + u64::from(p.other_gpus().any(|gpu| tier_node(gpu) == Some(node)))
 }
 
 /// The NUMA node a KV host tier of CUDA device `device` would use, if the driver can map one.
@@ -4006,7 +4377,7 @@ pub const RING_CHECKPOINTS_PER_RING: usize = 3;
 /// [`RING_CHECKPOINTS_PER_RING`] per ring where a third of the host memory left (`free`)
 /// holds them, never fewer than one per ring (a warm sequence's copy at its last prompt's end);
 /// one per ring where the free memory is unknown (an integrated GPU's memory is its KV
-/// cache's too).
+/// cache's too: [`ring_room::RingRoom::fit`] then takes those that do not fit away).
 pub fn ring_checkpoint_slots(
     given: Option<usize>,
     rings: usize,
@@ -4041,6 +4412,87 @@ pub fn ring_checkpoints_in_budget(
     let slots = slots.min(rings) + extra;
     let held = held - (extra * bytes).div_ceil(block_bytes.max(1));
     (slots, Some(held))
+}
+
+/// Prefix caching's copies of `rings` rings ([`RingCheckpoints`]), allocated and logged, no more
+/// than fit beside `reserve` ([`ring_room::RingRoom::reserve`]). Where they fill a lazily backed host tier's memory its budget shrinks.
+/// Returns the bytes taken; [`Executor::ring_save_slots`] says how many copies there are.
+fn save_rings(
+    exec: &mut Executor,
+    layout: &layout::Layout,
+    cfg: &LmConfig,
+    reserve: Option<u64>,
+    rings: usize,
+    max_seqs: usize,
+) -> u64 {
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    let bytes = exec.ring_copy_bytes();
+    // A host tier backed as it fills holds its budget's memory only later: the checkpoints get
+    // a third of what it leaves of the node, at most.
+    let budget = exec.kv_slot_host_budget();
+    let block_bytes = exec.kv_block_bytes();
+    let free = reserve.is_none().then(|| ring_save_free(layout)).flatten();
+    let free = free.map(|f| budget.map_or(f, |b| f.min((b * block_bytes) as u64)));
+    let slots = ring_checkpoint_slots(cfg.ring_checkpoints, rings, bytes, free);
+    let (slots, budget) = ring_checkpoints_in_budget(
+        slots,
+        rings,
+        bytes,
+        budget,
+        block_bytes,
+        exec.kv_slot_blocks() + max_seqs * LAZY_CHUNK_BLOCKS,
+    );
+    let room = ring_room::RingRoom {
+        bufts: ring_save_bufts(layout),
+        reserve,
+    };
+    let saved = match room.fit(slots, bytes) {
+        0 => Ok(0),
+        n => exec.enable_ring_saves(&room.bufts, n),
+    };
+    let saved = match saved {
+        Ok(saved) => saved as u64,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "prefix caching: no room to save the rings; a warm sequence resumes only while \
+                 its ring still holds the window"
+            );
+            return 0;
+        }
+    };
+    // Another rank may have had room for fewer.
+    let made = exec.ring_save_slots();
+    if made > 0 {
+        if budget.is_some() && budget != exec.kv_slot_host_budget() {
+            exec.set_kv_slot_host_budget(budget);
+        }
+        tracing::info!(
+            gib = gib(saved),
+            checkpoints = made,
+            every = cfg.ring_checkpoint_every,
+            span = cfg.ring_checkpoint_span,
+            host_tier_backed_tokens = budget.map(|b| b * KV_BLOCK),
+            "prefix caching: finished sequences stay warm, their rings saved at the end of each \
+             prompt and every `every` tokens over its last `span` (context checkpoints, in pinned \
+             host memory)"
+        );
+    }
+    if made < slots {
+        tracing::warn!(
+            made,
+            wanted = slots,
+            sequences = rings,
+            gib_each = gib(bytes as u64),
+            kept_free_gib = reserve.map(gib),
+            missing_gib = gib(((slots - made) * bytes) as u64),
+            "prefix caching: this GPU shares the host's memory, which holds fewer ring copies \
+             than wanted. A cached chat without one resumes only while its ring still holds the \
+             window, else its prompt is read again. For more copies lower --uma-free-gib (memory \
+             kept for the OS and other programs) or --max-seqs"
+        );
+    }
+    saved
 }
 
 /// Under tensor parallelism each GPU gathers its share of a cache row (its KV heads) by cells
@@ -4836,14 +5288,31 @@ fn build_expert_cache(
         profile = ?cfg.profile,
         "expert cache"
     );
+    if gpu && !cfg.nvfp4_cache {
+        let scaled = |il: &usize| {
+            let scale = |kind| format!("blk.{il}.ffn_{kind}_exps.scale");
+            ["gate", "up", "down"]
+                .iter()
+                .any(|k| model.tensor(&scale(k)).is_some())
+        };
+        // Once: both ranks of `--tp 2` load, and the warmup's refit builds the cache again.
+        static SAID: std::sync::Once = std::sync::Once::new();
+        // Expert parallelism lists a layer once per GPU.
+        let layers: std::collections::BTreeSet<_> = real.iter().filter(|il| scaled(il)).collect();
+        if let Some(what) = nvfp4_uncached(layers.len(), s.slots) {
+            SAID.call_once(|| tracing::warn!("{what}"));
+        }
+    }
     #[cfg(feature = "cuda")]
     if gpu {
         use crate::model::core::expert_mv::{self, peer};
-        let nodes = stage_numa_nodes(layout.stages.len());
+        let nodes = stage_numa_nodes(&stage_cuda);
         let paired = hp.arch.peer_decode_pairs();
         // Expert parallelism: each GPU reads its own experts' misses from its own node, no
         // peer fetch.
-        let on = if ep_cuda.is_some() {
+        // Nor for a rank over two GPU pairs, whose neighbours run the other rank.
+        let two_pairs = (exec.model().pair_sum_at(0)).is_some_and(|(s, _)| s.pairs() > 1);
+        let on = if ep_cuda.is_some() || two_pairs {
             peer::set_auto(false);
             false
         } else {
@@ -5047,11 +5516,18 @@ impl Refit {
     }
 }
 
-/// Each stage GPU's host NUMA node (`None` when unknown).
+/// By CUDA device, the host NUMA node of the stages' GPUs `stage_cuda` (`None` when unknown, and for
+/// a GPU that is no stage's: another rank of a pair may run there).
 #[cfg(feature = "cuda")]
-fn stage_numa_nodes(n_stages: usize) -> Vec<Option<u32>> {
-    (0..n_stages)
-        .map(|d| crate::residency::cuda::caps(d).and_then(|c| u32::try_from(c.host_numa_id).ok()))
+fn stage_numa_nodes(stage_cuda: &[usize]) -> Vec<Option<u32>> {
+    let n = stage_cuda.iter().max().map_or(0, |&d| d + 1);
+    (0..n)
+        .map(|d| {
+            let caps = stage_cuda
+                .contains(&d)
+                .then(|| crate::residency::cuda::caps(d))??;
+            u32::try_from(caps.host_numa_id).ok()
+        })
         .collect()
 }
 
@@ -5192,7 +5668,8 @@ struct LoadFacts<'a> {
     vision_scratch: usize,
     ngram: Option<report::NgramPlacement>,
     engram: Option<report::NgramPlacement>,
-    /// Saved prefix-cache states in pinned host memory, all stages.
+    /// Saved prefix-cache states in pinned host memory, all stages (and the rings' copies on a
+    /// GPU sharing that memory).
     saved_host_bytes: u64,
     /// Tensor parallelism over machines: the pinned exchange buffers made at load (#1133).
     tp_buffer_bytes: u64,
@@ -5728,8 +6205,20 @@ impl LmEngine {
     /// 12K q8_0 context fit then, #1214).
     pub fn load(cfg: LmConfig) -> Result<Self, LoadError> {
         let retry = vision_cpu_retry(&cfg).then(|| cfg.clone());
+        let mode = cfg.mmproj_mode;
         vision::clear_placed_on_gpu();
         match Self::load_once(cfg) {
+            // Asked for: no silent switch.
+            Err(LoadError::NoRoom(e)) if mode.insists() && vision::placed_on_gpu() => {
+                let less = match mode {
+                    MmprojMode::Vram => "ram or swap keep the vision tower's weights out of VRAM, ",
+                    _ => "",
+                };
+                Err(LoadError::NoRoom(format!(
+                    "{e} (with --mmproj-mode {}: {less}cpu takes no GPU memory for images)",
+                    mode.name()
+                )))
+            }
             Err(LoadError::NoRoom(e)) if retry.is_some() && vision::placed_on_gpu() => {
                 tracing::warn!(
                     error = %e,
@@ -5737,7 +6226,7 @@ impl LmEngine {
                      again with the tower on the CPU"
                 );
                 let mut cfg = retry.expect("checked above");
-                cfg.vision_cpu = true;
+                cfg.mmproj_mode = MmprojMode::Cpu;
                 Self::load_once(cfg)
             }
             r => r,
@@ -5765,14 +6254,12 @@ impl LmEngine {
             return Err(LoadError::Device(why));
         }
         // Tensor parallel ranks get every sequence's factor with the step
-        // ([`crate::node::WireSeq::steer`]); a GPU pair's meta device, the nodes of a model
-        // split by layers and GLM's shared experts of a decode step do not steer.
-        if cfg.control_vector.is_some()
-            && ((cfg.tp > 1 && !cfg.tp_per_gpu) || cfg.node.is_some() || cfg.glm_parallel_decode)
-        {
+        // ([`crate::node::WireSeq::steer`]); the nodes of a model split by layers and GLM's shared
+        // experts of a decode step do not steer.
+        if cfg.control_vector.is_some() && (cfg.node.is_some() || cfg.glm_parallel_decode) {
             return Err(LoadError::Device(
-                "--control-vector does not run with this architecture's --tp (one executor over \
-                 the GPUs), --glm-parallel-decode or a model split over machines by layers yet"
+                "--control-vector does not run with --glm-parallel-decode or a model split over \
+                 machines by layers yet"
                     .into(),
             ));
         }
@@ -5839,6 +6326,18 @@ impl LmEngine {
             );
         }
         let mut gguf = GgufFile::open_with(&cfg.model_path, &hf_options(&cfg))?;
+        // A GPU pair's meta device: Gemma 4 steers in its one graph.
+        if cfg.control_vector.is_some()
+            && cfg.tp > 1
+            && !cfg.tp_per_gpu
+            && gguf.architecture().as_deref() != Some("gemma4")
+        {
+            return Err(LoadError::Device(
+                "--control-vector does not run with this architecture's --tp (one executor over \
+                 the GPUs) yet"
+                    .into(),
+            ));
+        }
         if cfg.control_vector.is_some()
             && cfg.tp_net.is_some()
             && gguf.architecture().as_deref() == Some("glm5-next")
@@ -5979,9 +6478,12 @@ impl LmEngine {
             if cfg.tp_pair.is_some() {
                 cfg.long_prompts.pair_min_tokens();
             }
-        } else if cfg.tp_pair.is_some() && layout.mode == ExpertMode::Cache {
-            // A rank has one stage, so no pipeline micro-chunk bounds its steps (#1443): a 32K
-            // prompt's one step of Qwen4-35B-A3B took 9 GiB and spilled out of a 16 GB V100.
+        } else if cfg.tp_pair.is_some()
+            && layout.mode == ExpertMode::Cache
+            && layout.stages.len() == 1
+        {
+            // A rank with one stage has no pipeline micro-chunk to bound its steps (over two GPU
+            // pairs it has, #1438), so they are capped (#1443): a 32K prompt's one step of Qwen4-35B-A3B took 9 GiB and spilled out of a 16 GB V100.
             cfg.long_prompts.cap_lent_steps(PAIR_LENT_STEP);
         }
         // Routed experts on ggml-cuda's `mul_mat_id` (types the fused op does not take, such as
@@ -6002,6 +6504,10 @@ impl LmEngine {
         // is read, not mid-serve (#1201).
         #[cfg(feature = "cuda")]
         check_gpu_code(&layout)?;
+        #[cfg(feature = "cuda")]
+        if gguf.get(crate::hf::dense_fp8::INT8_KEY).is_some() {
+            check_dense_int8(&layout)?;
+        }
         let mode = layout.mode;
         // `--meta-co-init` on a meta device unless told otherwise (#1361), before any kept
         // graph is made (a graph registers itself only while it is on). A load without a meta
@@ -6017,6 +6523,10 @@ impl LmEngine {
             cfg.switches.meta_argmax,
             cfg.switches.meta_norm_add,
         );
+        // So does a control vector's.
+        if cfg.control_vector.is_some() {
+            crate::ggml::meta_ext::set_enabled(true);
+        }
         // Q4_0 matvecs of one input as one launch on a meta device unless told otherwise
         // (#1359): set before the meta backend is made, too.
         crate::model::core::q8_group::meta::apply_default(
@@ -6247,7 +6757,8 @@ impl LmEngine {
         });
         let mut model = Model::load_converted(&gguf, place, &opts, cfg.fp16)?;
         if let Some(s) = &tp_start {
-            s.set_sums(&mut model);
+            let first = layout.stages.iter().map(|(_, r)| r.start).collect();
+            s.set_sums(&mut model, first);
         }
         if cfg.tp_pair.is_some() && cfg.tp_prefill == TpPrefill::Tokens {
             model.set_pair_shares(crate::model::core::shares::PAIR_MIN_TOKENS);
@@ -6750,6 +7261,9 @@ impl LmEngine {
         };
         // The MoE routers' BF16 copies (#836) before the caches take the memory left.
         model.prepare_router_bf16(&mut backends);
+        // And `--bf16-pack`'s packed copies (#1422).
+        model.prepare_bf16_pack();
+        model.prepare_nc_hc(&mut backends);
         // What the load read out of the way of the KV cache and the step buffers.
         if drop_cache {
             gguf.release_page_cache();
@@ -6775,10 +7289,13 @@ impl LmEngine {
         // parallelism's one stage is the meta device: the tower takes its first GPU (#1217).
         let vision_dev = (layout.tp_devices.first().copied())
             .or_else(|| layout.stages.first().and_then(|(d, _)| *d));
-        let vision_gpu = vision_dev.and_then(cuda_index).filter(|_| !cfg.vision_cpu);
+        let vision_gpu = (vision_dev.and_then(cuda_index)).filter(|_| cfg.mmproj_mode.on_gpu());
         let vision_early = tower_before_kv(vision_dev.map(|d| d.kind()));
         // Under tensor parallelism only rank 0 loads it (#1195 stage D).
         let vision_follower = tp_start.as_ref().is_some_and(|s| s.rank() > 0);
+        // An image whose tokens see each other runs whole (#1217): steps and micro-chunks of
+        // up to this many tokens for it, and rings that hold them.
+        let image_step = largest_image(&cfg, hp.arch.image_tokens_bidirectional());
         let mut vision = if vision_early {
             load_vision(
                 &cfg,
@@ -6791,11 +7308,16 @@ impl LmEngine {
         } else {
             None
         };
+        // Tensor parallelism on this machine's GPUs (one meta device): what images need there
+        // comes out of the chat history's VRAM, so they keep as little of it as they can
+        // (#1488).
+        let local_tp =
+            !layout.tp_devices.is_empty() && cfg.tp_net.is_none() && cfg.tp_pair.is_none();
+        // The mode the tower runs in: one without a host copy keeps its weights in VRAM.
+        let vision_mode = vision.as_ref().map_or(cfg.mmproj_mode, |v| v.mode());
+        let vision_lean = image_room::lean(local_tp, vision_early, image_step, vision_mode);
         // The GPU tower's scratch at the largest image (0 on the CPU, or not loaded yet).
         let early_scratch = vision.as_ref().map_or(0, |v| v.gpu_scratch_bytes());
-        // An image whose tokens see each other runs whole (#1217): steps and micro-chunks of
-        // up to this many tokens for it, and rings that hold them.
-        let image_step = largest_image(&cfg, hp.arch.image_tokens_bidirectional());
         let max_seqs = cfg.max_seqs.max(1);
         let prefill_slots = cfg.prefill_slots.max(1);
         // And slots for the ends of a long prompt's last steps (#1434).
@@ -6804,7 +7326,13 @@ impl LmEngine {
             _ if !hp.has_slot_state() => 0,
             _ => super::saved_states::STEP_SLOTS,
         };
-        let saved_slots = cfg.prefix_cache_states + step_slots;
+        // And where the latest user message starts, for a model that asks for it.
+        let message_slots = match step_slots {
+            0 => 0,
+            _ if !hp.arch.saves_messages() => 0,
+            _ => super::saved_states::MESSAGE_SLOTS,
+        };
+        let saved_slots = cfg.prefix_cache_states + step_slots + message_slots;
         // With the expert cache on discrete GPUs the saved states live in pinned host memory:
         // their VRAM goes to expert slots (#441). Also when a context does not fit beside them
         // in VRAM (`saved_states_make_room`, below).
@@ -6854,6 +7382,21 @@ impl LmEngine {
         // read of the 202K-row head each.
         cfg.spec.draft_one_pass.get_or_insert(muse);
         cfg.spec.draft_shared_prior.get_or_insert(qwen4exp);
+        // And short draft passes for a Q4_K one's large batches on one integrated GPU (#1460).
+        let muse_q4k = muse
+            && mostly_q4k(hp.n_layer, |il| {
+                let gate = model.w(&format!("blk.{il}.ffn_gate.weight")).ok()?;
+                Some(gate.ty())
+            });
+        if cfg.spec.draft_short_block_from.is_none() {
+            cfg.spec.draft_short_block_from = default_short_block_from(
+                hp.arch.name(),
+                dflash,
+                cfg.spec.fixed,
+                integrated && one_gpu,
+                muse_q4k,
+            );
+        }
         // `--spec-max-batch` not given: the model's default where it has one (#1377).
         if !cfg.spec.max_batch_given
             && let Some(n) = default_max_batch(
@@ -6944,26 +7487,10 @@ impl LmEngine {
         if let (false, Some(n)) = (k_given, drafting.block_drafts()) {
             cfg.spec.k = n;
         }
-        // A rank of `--tp 2` on V100s with a split DFlash drafter: its sequences' blocks stay below the
-        // rows at which each GPU needs an F16 copy of the whole head (#1437).
-        if let Some(n) = rank_max_rows(
-            cfg.tp_pair.is_some()
-                && tp_node::splits_drafter(&cfg)
-                && any_volta(&crate::ggml::devices()),
-            drafting.block_drafts(),
-            &cfg.spec,
-            max_seqs,
-        ) {
-            cfg.spec.max_rows = n;
-            tracing::info!(
-                max_rows = n,
-                "verify steps stay below the rows a V100 runs over an F16 copy of the output \
-                 head, whose room goes to the KV cache (--spec-max-rows N sets it)"
-            );
-        }
         // `--spec-gate-cost-model` not given: a qwen4exp target's block drafter's cost model,
         // not the gate, decides its depth at many users on one integrated GPU (#1373), and
-        // Muse Glimmer's with `--tp 2` without peer access.
+        // Muse Glimmer's with `--tp 2` without peer access, or a Q4_K one on one integrated GPU
+        // (#1460).
         if !cfg.spec.gate_cost_model_given
             && default_block_ungated(
                 hp.arch.name(),
@@ -6972,6 +7499,7 @@ impl LmEngine {
                 integrated,
                 one_gpu,
                 cfg.tp_pair.as_ref().is_some_and(|p| p.sum.over_host()),
+                muse_q4k && !cfg.spec.max_batch_given,
             )
         {
             cfg.spec.gate_cost_model = false;
@@ -7068,12 +7596,17 @@ impl LmEngine {
             device.is_some_and(|d| d.kind() == crate::ggml::DeviceKind::IntegratedGpu),
         );
         let rings_on = use_rings(&hp, &cfg, paged);
+        // Tensor parallelism on this machine's GPUs reads the window ahead of an image's writes
+        // (`Pass::write_kv`: gathered cells of plain caches), so its rings stay the text's.
+        // Ranks keep rings that hold both: every rank checks them (`check_tp_image_step`).
+        let early_window = reads_window_early(local_tp, paged, cfg.gemma4_compact_global_kv);
+        let ring_image = ring_image(window, image_step, early_window);
         let ring_for = |step: usize| {
             rings_on
-                .then(|| KvRing::for_window(window, ring_hold(step, spec_k, image_step), max_seqs))
+                .then(|| KvRing::for_window(window, ring_hold(step, spec_k, ring_image), max_seqs))
         };
         let mut ring = ring_for(ring_step);
-        if rings_on && image_step > ring_hold(ring_step, spec_k, 0) {
+        if rings_on && ring_image > ring_hold(ring_step, spec_k, 0) {
             tracing::info!(
                 ring_step,
                 image_tokens = image_step,
@@ -7198,53 +7731,6 @@ impl LmEngine {
         } else {
             cfg.compute_headroom
         };
-        // `--tp-per-gpu` (#1131) and `--tp` over a meta device (the head mirrored, #1159): each
-        // GPU holds the whole LM head, which a step of 64+ rows on a V100 runs as cuBLAS over
-        // ggml's F16 copy of it (`vram::head_pool_bytes`, 2.6 GiB for Gemma 4's). A spilled
-        // decode state leaves that room beside the reserve (`--tp-per-gpu`) or beside the
-        // measured compute buffers (`fit_tp_cache`).
-        let head_pool = if cfg.tp_pair.is_some() || cfg.tp > 1 {
-            // A fixed depth (`--deterministic`) drafts at every batch size too.
-            let ungated = cfg.spec.fixed
-                || (crate::spec::adaptive::cost_model_ungated_large(max_seqs, &cfg.spec)
-                    && matches!(drafting, Drafting::Mtp(_) | Drafting::Model(_)));
-            let rows = vram::max_head_rows(
-                max_seqs,
-                spec_k,
-                ungated,
-                cfg.spec.max_batch,
-                depth_policy_max_rows(&cfg.spec, &drafting),
-            )
-            // `--spec-gated-depth`: every sequence may draft that deep past the gate (#1377).
-            .max(gated_depth_rows(&cfg.spec, &drafting, max_seqs, spec_k));
-            let head = ["output.weight", "token_embd.weight"]
-                .into_iter()
-                .find_map(|n| model.w(n).ok());
-            match head {
-                // A meta tensor's shape is each device's: the head is mirrored (`tp::split_of`),
-                // and the meta device's GPUs are what runs it.
-                Some(w) if !w.is_host() => vram::head_pool_bytes(
-                    volta || any_volta(&layout.tp_devices),
-                    // SAFETY: a type query.
-                    unsafe { crate::ggml::ffi::ggml_is_quantized(w.ty()) },
-                    w.elements(),
-                    w.ne()[0] as usize,
-                    rows,
-                ),
-                _ => 0,
-            }
-        } else {
-            0
-        };
-        let pair_head_pool = if cfg.tp_pair.is_some() { head_pool } else { 0 };
-        // The KV pool leaves that room too on a pair that splits its DFlash drafter: at a fixed
-        // depth (`--deterministic`) 4 sequences' blocks reach 64 rows, and the first such step ran
-        // out of memory (#1437).
-        let split_head_pool = if tp_node::splits_drafter(&cfg) {
-            pair_head_pool
-        } else {
-            0
-        };
         // `buffers`: the prompt graphs' compute buffers each stage is charged for, one per kept
         // graph ([`lean_prompt_graphs`]) or the shared ones (`charged`).
         let fit_with = |ring: Option<KvRing>, log: bool, buffers: usize| {
@@ -7264,8 +7750,7 @@ impl LmEngine {
                         chunked,
                     ) + ctx_step_reserve(dev.kind(), buffers, ctx_step())
                         + tower_kv_reserve(mode, dev.kind(), si, early_scratch)
-                        + reserve_on(dev.kind(), cfg.keep_vram_free)
-                        + split_head_pool;
+                        + reserve_on(dev.kind(), cfg.keep_vram_free);
                     let free = layout.free_for_split(si, 0);
                     let room = layout
                         .free_for_split(si, reserve)
@@ -7576,7 +8061,6 @@ impl LmEngine {
                     charged(prompt_graphs),
                     chunked,
                 ) + ctx_step_reserve(dev.kind(), charged(prompt_graphs), ctx_step())
-                    + pair_head_pool
                     + reserve_on(dev.kind(), cfg.keep_vram_free);
                 let spill = state_spill(
                     &layout,
@@ -7855,6 +8339,8 @@ impl LmEngine {
             n_blocks = blocks;
             cfg.compute_headroom = headroom;
         }
+        // The step buffers' room as a tensor-parallel fit plans it.
+        let mut step_room = None;
         if tp_fit {
             let mtp = matches!(drafting, Drafting::Mtp(_));
             let sched = fit::Sched {
@@ -7887,8 +8373,9 @@ impl LmEngine {
                         mtp,
                         native_ctx,
                         tier,
-                        head_pool,
-                        early_scratch,
+                        image_room::scratch_held(vision_lean, early_scratch),
+                        if local_tp { image_step } else { 0 },
+                        &mut step_room,
                     )?;
                     host_tokens = host * KV_BLOCK;
                     device
@@ -8140,19 +8627,31 @@ impl LmEngine {
                 // kept beside the prompt step's. With paged attention a batch's buffers grow
                 // with the context its sequences read together (sparse attention lists every
                 // sequence's pools), which the KV pool bounds: a full batch whose sequences share
-                // the pool. Gather attention pads every sequence to the longest: a full batch
-                // at the end of the context.
+                // the pool, or one long sequence beside short ones (`fit::beside`, #1381),
+                // whichever takes more. Gather attention pads every sequence to the longest: a
+                // full batch at the end of the context.
                 let past = if exec.steps_paged() {
                     let shared = (n_blocks * KV_BLOCK / max_seqs.max(1)).min(cfg.ctx_size);
                     shared.saturating_sub(spec_k + 1)
                 } else {
                     cfg.ctx_size.saturating_sub(spec_k + 1)
                 };
-                let decode = exec
-                    .measure_step(max_seqs, 1, past, false)
-                    .map_err(err(format!("a {max_seqs}-sequence decode step")))?;
+                let paged = exec.steps_paged();
+                let mut batch = |n_tok: usize, verify: bool| {
+                    let mut most = exec.measure_step(max_seqs, n_tok, past, verify)?;
+                    let pool = n_blocks * KV_BLOCK;
+                    let beside = fit::beside(max_seqs, n_tok, pool, cfg.ctx_size, verify);
+                    if let Some(parts) = beside.filter(|_| paged) {
+                        for (m, b) in most.iter_mut().zip(exec.measure_groups(&parts)?) {
+                            *m = b.max(*m);
+                        }
+                    }
+                    Ok(most)
+                };
+                let decode =
+                    batch(1, false).map_err(err(format!("a {max_seqs}-sequence decode step")))?;
                 let verify = if spec_k > 0 {
-                    exec.measure_step(max_seqs, spec_k + 1, past, true)
+                    batch(spec_k + 1, true)
                         .map_err(err(format!("a {max_seqs}-sequence verify step")))?
                 } else {
                     vec![0; prompt.len()]
@@ -8290,9 +8789,11 @@ impl LmEngine {
                 }
                 None => 0,
             };
-            // ggml-cuda's pool copy of the LM head at the most rows a step asks it for, on the
-            // last stage (`vram::head_pool_bytes`): kept free of the cache, and not counted as
-            // room a long prompt's lend finds free.
+            // Room for the LM head at the most rows a step asks it for, on the last stage
+            // (`vram::head_pool_bytes`): kept free of the cache, and not counted as room a long
+            // prompt's lend finds free. The head's F16 copy is made in parts since #1478, but
+            // the cache fills all it is given: without this room NemoChonk at 16 users and 3
+            // fixed drafts could not allocate a step's buffer on the last GPU.
             let head_pool = if gpu {
                 // A fixed depth drafts at every batch size: with `--spec-fixed --spec-k 3` at 16
                 // sequences a verify step asks for 64 rows (NemoChonk's head, 1.5 GiB in F16,
@@ -8326,8 +8827,8 @@ impl LmEngine {
             if head_pool > 0 {
                 tracing::info!(
                     head_pool_mib = head_pool >> 20,
-                    "ggml's F16 copy of the LM head (cuBLAS at 64+ rows), kept free of the \
-                     expert cache on the last GPU"
+                    "room for steps of 64+ LM head rows, kept free of the expert cache on the last \
+                     GPU"
                 );
             }
             // `--expert-cache-fill-prompt-room`: the prompt steps' room goes to the cache where
@@ -8409,8 +8910,6 @@ impl LmEngine {
                         n_blocks,
                         kv_tier,
                         cfg.keep_vram_free,
-                        // Each rank of a pair keeps the same blocks.
-                        if cfg.tp_pair.is_some() { 2 } else { 1 },
                     )? {
                         for (l, b) in long.iter_mut().zip(&bytes) {
                             *l += b;
@@ -8541,8 +9040,20 @@ impl LmEngine {
             }
             exec.set_pair_tp(true);
         }
+        if cfg.tp_pair.as_ref().is_some_and(|p| p.sum.pairs() > 1) {
+            let m = exec.model();
+            let on = (m.weights().tensors())
+                .chain(m.mtp_weights().into_iter().flat_map(|w| w.tensors()))
+                .map(|t| (t.name(), t.cuda_device()));
+            if let Some(e) = layout.misplaced(on, &stage_cuda(&layout)) {
+                return Err(LoadError::Device(format!("--tp 2 --gpus 4: {e}")));
+            }
+        }
         // Before the buffers below: one per kept prompt graph (#1183).
         exec.set_prompt_graphs(prompt_graphs);
+        // What the kept prompt graphs' buffers still take on a GPU sharing the host's memory
+        // where they are not reserved below (#1490).
+        let mut prompt_later = 0;
         // An integrated GPU's kept prompt graphs' compute buffers, allocated now at the size
         // of a full chunk at the end of the context, so the first long prompt does not grow
         // them chunk by chunk (#836; `--no-prompt-buffer-reserve`).
@@ -8565,11 +9076,13 @@ impl LmEngine {
                 shared.then(|| uma_step_graph_bytes(cfg.max_batch_tokens, chunked) + ctx_step());
             let room = charged.unwrap_or(0);
             let reserved = exec
-                .reserve_prompt_buffers(tokens, n_past, room)
+                .reserve_prompt_buffers(tokens, n_past, room, cfg.keep_vram_free)
                 .map_err(|e| {
                     LoadError::Device(format!("cannot build a {tokens}-token prompt step: {e}"))
                 })?;
-            if reserved.iter().any(|&(n, _)| n > 0) {
+            if reserved.iter().all(|&(n, _)| n == 0) {
+                prompt_later = prompt_graphs * room;
+            } else {
                 tracing::info!(
                     tokens,
                     n_past,
@@ -8778,10 +9291,32 @@ impl LmEngine {
             (p.halves.tell(&exec, p.rank, peer))
                 .map_err(|e| LoadError::Device(format!("--tp-prefill experts: {e}")))?;
         }
-        if let Some(start) = tp_start.take() {
+        // What the ring copies leave free where they share the GPU's memory (#1490): the OS's
+        // share, the headroom for the step buffers still to come, the prompt buffers the load
+        // did not reserve and the drafter's caches, made when a sequence first drafts.
+        let ring_reserve = integrated.then(|| {
+            let drafter = match &drafting {
+                Drafting::Model(d) => d.later_bytes(),
+                _ => 0,
+            };
+            (cfg.uma_free + cfg.compute_headroom + prompt_later + drafter) as u64
+        });
+        if let Some(mut start) = tp_start.take() {
+            if cfg.tp_net.is_some() {
+                start.compare(rank_settings::of(&rank_settings::Rank {
+                    cfg: &cfg,
+                    model: exec.model(),
+                    paged: exec.steps_paged(),
+                }));
+            }
             // `--tp-per-gpu`'s ranks keep host tiers of their own (#1131): each reads its own
             // blocks past the device's in its steps, as one GPU alone does.
-            tp_node::check_exec(&exec, cfg.tp_pair.is_none() && n_blocks > hbm_blocks)?;
+            let stages = cfg.tp_pair.as_ref().map_or(1, |p| p.sum.pairs());
+            tp_node::check_exec(
+                &exec,
+                stages,
+                cfg.tp_pair.is_none() && n_blocks > hbm_blocks,
+            )?;
             if start.rank() > 0 {
                 // `--tp-draft-split`: its share of the drafter runs rank 0's draft rounds.
                 let drafter = match std::mem::replace(&mut drafting, Drafting::Off) {
@@ -8795,7 +9330,10 @@ impl LmEngine {
                     exec,
                     start,
                     n_blocks,
-                    ring_save_bufts(&layout),
+                    ring_room::RingRoom {
+                        bufts: ring_save_bufts(&layout),
+                        reserve: ring_reserve,
+                    },
                     drafter,
                     kv_lend,
                     cfg.gpus,
@@ -8848,6 +9386,19 @@ impl LmEngine {
                 );
             }
         }
+        // Prefix caching where the radix tree cannot serve (rings, slots): warm sequences,
+        // each ring saved at the end of its prompt in pinned host memory.
+        let warm_on = saved_slots > 0
+            && (ring.is_some() || exec.kv_slot_blocks() > 0)
+            && !hp.has_slot_state();
+        // On a GPU sharing the host's memory before the plan below, which counts them (#1490).
+        let mut ring_saved_bytes = 0;
+        if warm_on
+            && integrated
+            && let Some(r) = ring
+        {
+            ring_saved_bytes = save_rings(&mut exec, &layout, &cfg, ring_reserve, r.sets, max_seqs);
+        }
         let load_report = load_report(
             &layout,
             &mut exec,
@@ -8874,7 +9425,7 @@ impl LmEngine {
                 vision_scratch,
                 ngram,
                 engram,
-                saved_host_bytes,
+                saved_host_bytes: saved_host_bytes + ring_saved_bytes,
                 tp_buffer_bytes,
             },
         );
@@ -8916,6 +9467,7 @@ impl LmEngine {
 
         let (submit, rx) = std::sync::mpsc::channel();
         let arrived = Arc::new(arrivals::Arrivals::default());
+        let coming = Arc::new(waves::Coming::default());
         let warming = Arc::new(AtomicBool::new(false));
         let refits_cache = refit.is_some();
         let refit_go = Arc::new(AtomicBool::new(false));
@@ -8941,7 +9493,7 @@ impl LmEngine {
             let (take_in, steady) = (!exec.mtp_shares_kv(), exec.meta_co_init());
             let pad_longest = cfg.spec.pad_longest && cfg.spec.row_cost;
             let fast_climb = cfg.spec.fast_climb;
-            let short_block = cfg.spec.draft_short_block;
+            let short_from = cfg.spec.draft_short_block_from;
             // Only where the problem was measured: `--tp 2` on two GPUs without peer access (#1467).
             let clean_prices = cfg.tp_pair.as_ref().is_some_and(|p| p.sum.over_host());
             // Batches the gate would stop, there: weighed against a plain step timed steady.
@@ -8959,7 +9511,7 @@ impl LmEngine {
                         } else {
                             crate::spec::depth::DepthModel::block()
                         }
-                        .pass_by_depth(short_block);
+                        .pass_by_depth(short_from);
                         if let Some(n) = plain_from {
                             d.time_plain_from(n);
                         }
@@ -9000,53 +9552,17 @@ impl LmEngine {
         let verify_warming = Arc::new(AtomicBool::new(false));
         // Sequence slots (`--kv-slots`): one per admitted sequence, its blocks in order.
         let slot_blocks = exec.kv_slot_blocks();
-        // Prefix caching where the radix tree cannot serve (rings, slots): warm sequences,
-        // each ring saved at the end of its prompt in pinned host memory.
-        let warm_on =
-            saved_slots > 0 && (ring.is_some() || slot_blocks > 0) && !hp.has_slot_state();
-        if warm_on && let Some(r) = ring {
-            let bytes = exec.ring_copy_bytes();
-            // A host tier backed as it fills holds its budget's memory only later: the
-            // checkpoints get a third of what it leaves of the node, at most.
+        if warm_on
+            && !integrated
+            && let Some(r) = ring
+        {
             let budget = exec.kv_slot_host_budget();
-            let block_bytes = exec.kv_block_bytes();
-            let free = (!integrated).then(|| ring_save_free(&layout)).flatten();
-            let free = free.map(|f| budget.map_or(f, |b| f.min((b * block_bytes) as u64)));
-            let slots = ring_checkpoint_slots(cfg.ring_checkpoints, r.sets, bytes, free);
-            let (slots, budget) = ring_checkpoints_in_budget(
-                slots,
-                r.sets,
-                bytes,
-                budget,
-                block_bytes,
-                slot_blocks + max_seqs * LAZY_CHUNK_BLOCKS,
-            );
-            match exec.enable_ring_saves(&ring_save_bufts(&layout), slots) {
-                Ok(saved) => {
-                    if let Some(held) = budget
-                        && budget != exec.kv_slot_host_budget()
-                    {
-                        exec.set_kv_slot_host_budget(budget);
-                        if let Ok(mut s) = stats.lock() {
-                            s.kv_blocks_total = lazy_slot_cap(held, max_seqs).min(n_blocks) as u32;
-                        }
-                    }
-                    tracing::info!(
-                        gib = saved as f64 / (1u64 << 30) as f64,
-                        checkpoints = slots,
-                        every = cfg.ring_checkpoint_every,
-                        span = cfg.ring_checkpoint_span,
-                        host_tier_backed_tokens = budget.map(|b| b * KV_BLOCK),
-                        "prefix caching: finished sequences stay warm, their rings saved at \
-                         the end of each prompt and every `every` tokens over its last `span` \
-                         (context checkpoints, in pinned host memory)"
-                    )
-                }
-                Err(e) => tracing::warn!(
-                    error = %e,
-                    "prefix caching: no room to save the rings; a warm sequence resumes only \
-                     while its ring still holds the window"
-                ),
+            save_rings(&mut exec, &layout, &cfg, ring_reserve, r.sets, max_seqs);
+            if let Some(held) = exec.kv_slot_host_budget()
+                && budget != Some(held)
+                && let Ok(mut s) = stats.lock()
+            {
+                s.kv_blocks_total = lazy_slot_cap(held, max_seqs).min(n_blocks) as u32;
             }
         }
         let kv_admission = preempt::resolve(cfg.kv_admission, pipeline_groups, slot_blocks);
@@ -9060,8 +9576,33 @@ impl LmEngine {
                 let layers = exec.stage_layers().iter().map(|r| r.len()).collect();
                 Arc::new(Mutex::new(pipe_split::Probe::new(layers)))
             });
+        // After every measurement: from now on a step runs, in VRAM or not.
+        if local_tp
+            && image_step > 0
+            && let Some(spill) = tp_step_spill(&layout, &hp, cfg.max_batch_tokens)
+        {
+            exec.set_tp_spill(spill);
+        }
         let slot_host_budget = exec.kv_slot_host_budget();
         let slot_lend = exec.kv_slot_lend();
+        let tower_leaves = (vision.as_ref())
+            .filter(|_| vision_lean)
+            .and_then(|v| v.steps_room());
+        if let (Some(room), Some(told)) = (&step_room, &tower_leaves) {
+            let kept = room.kept(exec.compute_bytes(0), cfg.max_batch_tokens.max(1));
+            told.store(kept, Ordering::Relaxed);
+        }
+        // Anywhere else the load kept room for the step buffers still to come: a tower copied
+        // whole (`--mmproj-mode swap`) does not take it, its scratch and one matrix have
+        // their own reserve.
+        if let Some(told) = (vision.as_ref()).filter(|_| !vision_lean)
+            && let Some(told) = told.whole_leaves()
+        {
+            told.store(cfg.compute_headroom, Ordering::Relaxed);
+        }
+        let image_desk = (vision.as_ref())
+            .filter(|_| tower_leaves.is_some() && slot_lend > 0)
+            .map(|v| v.open_desk());
         let ring_ckpt_slots = exec.ring_save_slots();
         // #1216: a lend caps the long prompt's micro-chunks to what each stage's GPU has left
         // free. GLM-5.3-Flash over a layer split only (not its parallel decode). Its step
@@ -9421,7 +9962,7 @@ impl LmEngine {
             ring_ckpt_span: cfg.ring_checkpoint_span,
             ring_ckpts_log: cfg.ring_checkpoint_log,
             call_undeclared: cfg.undeclared_tool_calls,
-            saved: SavedStates::with_steps(saved_slots - step_slots, step_slots),
+            saved: SavedStates::with_steps(cfg.prefix_cache_states, step_slots, message_slots),
             conv,
             conv_tmpl,
             conv_saves: Vec::new(),
@@ -9453,6 +9994,15 @@ impl LmEngine {
             prompt_shared_cell: cfg.prompt_shared_cell,
             ring_step,
             image_step,
+            step_room,
+            before_image: None,
+            drop_failed: None,
+            step_gpus: layout.tp_devices.clone(),
+            tower_leaves,
+            image_desk,
+            image_chunks: 0,
+            image_retry: None,
+            settle_retry: None,
             max_ctx: cfg.ctx_size,
             reserved: 0,
             stats: stats.clone(),
@@ -9476,6 +10026,7 @@ impl LmEngine {
             pipeline_prompt,
             pipe_auto,
             arrived: arrived.clone(),
+            coming: coming.clone(),
             steady_steps: cfg.residency.deterministic,
             pipeline_groups,
             pipeline_min_group: cfg.pipeline_min_group.max(1),
@@ -9551,6 +10102,7 @@ impl LmEngine {
             template,
             chat_format,
             effort_switch,
+            saves_messages: message_slots > 0,
             grammars: Mutex::new(GrammarCache::default()),
             undeclared_tool_calls: cfg.undeclared_tool_calls,
             tool_grammar: cfg.tool_grammar,
@@ -9564,6 +10116,7 @@ impl LmEngine {
             board,
             submit: Some(submit),
             arrived,
+            coming,
             worker: Some(worker),
             pair: cfg.tp_pair.as_ref().map(|p| Arc::downgrade(&p.sum)),
             load_report,
@@ -9615,12 +10168,12 @@ impl LmEngine {
 
     /// The request's prompt tokens (what `generate` runs and reports as `prompt_tokens`), for
     /// chats how the reply starts ([`ReplyStart`]), and its images, placed in the tokens but
-    /// not yet encoded ([`vision`]).
+    /// not yet encoded ([`vision`]); last [`Self::message_start`].
     #[allow(clippy::type_complexity)]
     fn prompt(
         &self,
         req: &GenerateRequest,
-    ) -> Result<(Vec<u32>, ReplyStart, Vec<vision::Pending>), EngineError> {
+    ) -> Result<(Vec<u32>, ReplyStart, Vec<vision::Pending>, usize), EngineError> {
         if req.model != self.info.id {
             return Err(EngineError::ModelNotFound(req.model.clone()));
         }
@@ -9635,82 +10188,110 @@ impl LmEngine {
                 && (self.chat_format.trims_content(&text)
                     || (self.engine_off(req) && close_space())),
         };
-        // A template that writes the BOS token itself (NemoChonk) gets no second one.
-        let bos_in_text = matches!(req.prompt, Prompt::Chat { .. })
-            && self.chat_format.template_bos()
-            && self.tokenizer.add_bos()
-            && self
-                .tokenizer
-                .bos_id()
-                .and_then(|b| self.tokenizer.token_text(b))
-                .is_some_and(|b| !b.is_empty() && text.starts_with(b));
-        let mut tokens = self.tokenizer.encode_with(&text, !bos_in_text, true);
-        // Only the BOS is dropped: a tokenizer that appends EOS still gets it.
-        if bos_in_text && self.tokenizer.add_eos() {
-            tokens.extend(self.tokenizer.eos_id());
-        }
+        let tokens = match &req.prompt {
+            Prompt::Chat { .. } => self.tokenizer.encode_chat(&text),
+            Prompt::Text(_) => self.tokenizer.encode_with(&text, true, true),
+        };
         let images: Vec<&super::ImageInput> = match &req.prompt {
             Prompt::Chat { messages, .. } => messages.iter().flat_map(|m| &m.images).collect(),
             Prompt::Text(_) => Vec::new(),
         };
         if images.is_empty() {
-            return Ok((tokens, start, Vec::new()));
+            let message = self.message_start(req, &text, &tokens);
+            return Ok((tokens, start, Vec::new(), message));
         }
         let vision = self.vision.as_ref().ok_or_else(|| {
             EngineError::InvalidRequest("this model does not take images (no --mmproj)".into())
         })?;
         let (tokens, pending) = vision.expand(tokens, &images)?;
-        Ok((tokens, start, pending))
+        Ok((tokens, start, pending, 0))
     }
 
     /// The prompt text, and for chats whether generation starts inside reasoning.
     fn render(&self, req: &GenerateRequest) -> Result<(String, Option<bool>), EngineError> {
-        match &req.prompt {
-            Prompt::Text(text) => Ok((text.clone(), None)),
-            Prompt::Chat {
-                system,
-                messages,
-                tools,
-            } => {
-                let template = self.template.as_ref().ok_or_else(|| {
-                    EngineError::InvalidRequest("this model has no chat template".into())
-                })?;
-                // The client's chat_template_kwargs, with `thinking` (already resolved from
-                // them and reasoning_effort) as the template's `enable_thinking`.
-                let mut kwargs = req.template_kwargs.clone();
-                if let Some(on) = req.response_format.as_ref().map(|_| false).or(req.thinking) {
-                    kwargs.insert("enable_thinking".into(), Value::Bool(on));
-                }
-                // The effort as the template's own `reasoning_effort`, if it reads one (#1421);
-                // the client's kwargs win, and an effort the template raises on is a 400.
-                let effort = kwargs.remove(super::EFFORT_KWARG);
-                kwargs.remove(super::BUDGET_KWARG);
-                let off = kwargs.remove(super::OFF_KWARG) == Some(Value::Bool(true));
-                kwargs.remove(super::CONTROL_VECTOR_KWARG);
-                kwargs.remove(super::TOOL_CHOICE_KWARG);
-                think_budget::effort_kwargs(&mut kwargs, effort, off, &self.effort_switch)
-                    .map_err(EngineError::InvalidRequest)?;
-                // Qwen templates only accept a system message first. Later ones (Claude Code
-                // sends system turns mid-conversation) become user turns at their position,
-                // which keeps the conversation's earlier prefix (and its cache) unchanged.
-                let messages: Vec<super::Message> = messages
-                    .iter()
-                    .enumerate()
-                    .map(|(i, m)| {
-                        let mut m = m.clone();
-                        if m.role == Some(Role::System) && (i > 0 || system.is_some()) {
-                            m.role = Some(Role::User);
-                        }
-                        m
-                    })
-                    .collect();
-                let text = template
-                    .render(system.as_deref(), &messages, tools, true, &kwargs)
-                    .map_err(|e| EngineError::InvalidRequest(e.to_string()))?;
-                let reasoning = self.chat_format.prompt_reasoning(&text);
-                Ok((text, reasoning.filter(|_| req.response_format.is_none())))
-            }
+        let (system, tools) = match &req.prompt {
+            Prompt::Text(text) => return Ok((text.clone(), None)),
+            Prompt::Chat { system, tools, .. } => (system.as_deref(), tools),
+        };
+        let (template, messages, kwargs) = self.template_args(req)?;
+        let text = template
+            .render(system, &messages, tools, true, &kwargs)
+            .map_err(|e| EngineError::InvalidRequest(e.to_string()))?;
+        let reasoning = self.chat_format.prompt_reasoning(&text);
+        Ok((text, reasoning.filter(|_| req.response_format.is_none())))
+    }
+
+    /// How many of `tokens`, a chat's prompt rendered as `text`, come before its latest user
+    /// message's text: where the state is saved for that message edited (#1434). 0 where
+    /// nothing is saved there: no slot for it, a prompt too short, or no such message.
+    fn message_start(&self, req: &GenerateRequest, text: &str, tokens: &[u32]) -> usize {
+        let Prompt::Chat { system, tools, .. } = &req.prompt else {
+            return 0;
+        };
+        if !self.saves_messages || tokens.len() <= super::saved_states::STEP_SAVE_MIN {
+            return 0;
         }
+        self.template_args(req)
+            .ok()
+            .and_then(|(template, messages, kwargs)| {
+                template.message_start(text, system.as_deref(), &messages, tools, &kwargs)
+            })
+            .map_or(0, |at| self.tokenizer.tokens_within(tokens, text, at))
+    }
+
+    /// The chat template, and the messages and variables it renders `req` with.
+    #[allow(clippy::type_complexity)]
+    fn template_args(
+        &self,
+        req: &GenerateRequest,
+    ) -> Result<
+        (
+            &ChatTemplate,
+            Vec<super::Message>,
+            serde_json::Map<String, Value>,
+        ),
+        EngineError,
+    > {
+        let template = self
+            .template
+            .as_ref()
+            .ok_or_else(|| EngineError::InvalidRequest("this model has no chat template".into()))?;
+        let (system, messages) = match &req.prompt {
+            Prompt::Chat {
+                system, messages, ..
+            } => (system, &messages[..]),
+            Prompt::Text(_) => (&None, &[][..]),
+        };
+        // The client's chat_template_kwargs, with `thinking` (already resolved from
+        // them and reasoning_effort) as the template's `enable_thinking`.
+        let mut kwargs = req.template_kwargs.clone();
+        if let Some(on) = req.response_format.as_ref().map(|_| false).or(req.thinking) {
+            kwargs.insert("enable_thinking".into(), Value::Bool(on));
+        }
+        // The effort as the template's own `reasoning_effort`, if it reads one (#1421);
+        // the client's kwargs win, and an effort the template raises on is a 400.
+        let effort = kwargs.remove(super::EFFORT_KWARG);
+        kwargs.remove(super::BUDGET_KWARG);
+        let off = kwargs.remove(super::OFF_KWARG) == Some(Value::Bool(true));
+        kwargs.remove(super::CONTROL_VECTOR_KWARG);
+        kwargs.remove(super::TOOL_CHOICE_KWARG);
+        think_budget::effort_kwargs(&mut kwargs, effort, off, &self.effort_switch)
+            .map_err(EngineError::InvalidRequest)?;
+        // Qwen templates only accept a system message first. Later ones (Claude Code
+        // sends system turns mid-conversation) become user turns at their position,
+        // which keeps the conversation's earlier prefix (and its cache) unchanged.
+        let messages: Vec<super::Message> = messages
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let mut m = m.clone();
+                if m.role == Some(Role::System) && (i > 0 || system.is_some()) {
+                    m.role = Some(Role::User);
+                }
+                m
+            })
+            .collect();
+        Ok((template, messages, kwargs))
     }
 
     /// Whether the request says no thinking and the template has no off, so the engine ends
@@ -9761,7 +10342,16 @@ impl LmEngine {
     /// `generate`'s first half: the request checked, its grammars compiled and its prompt
     /// tokenized, for [`Self::submit_prepared`] on this engine or on a replica of it
     /// (`--tp-replicas`: every replica loads the same model, so tokenizes alike).
-    pub fn prepare(&self, mut req: GenerateRequest) -> Result<Prepared, EngineError> {
+    pub fn prepare(&self, req: GenerateRequest) -> Result<Prepared, EngineError> {
+        let arriving = self.coming.enter();
+        let mut p = self.prepare_for_any(req)?;
+        p.arriving = Some(arriving);
+        Ok(p)
+    }
+
+    /// [`Self::prepare`] for whichever replica takes the request: it counts as arrived where it
+    /// is submitted, as it is, and not on the engine that only tokenizes it.
+    fn prepare_for_any(&self, mut req: GenerateRequest) -> Result<Prepared, EngineError> {
         let grammar = req
             .response_format
             .as_ref()
@@ -9777,7 +10367,7 @@ impl LmEngine {
             req.template_kwargs.get(super::CONTROL_VECTOR_KWARG),
         )
         .map_err(EngineError::InvalidRequest)?;
-        let (prompt, start, images) = self.prompt(&req)?;
+        let (prompt, start, images, message) = self.prompt(&req)?;
         if prompt.is_empty() {
             return Err(EngineError::InvalidRequest("the prompt is empty".into()));
         }
@@ -9822,10 +10412,12 @@ impl LmEngine {
             .then(|| self.compile_strict_tools(&tools, all_tools))
             .flatten();
         Ok(Prepared {
+            arriving: None,
             wave_key,
             grammar,
             tool_grammar,
             prompt,
+            message,
             media,
             key,
             steering,
@@ -9859,6 +10451,8 @@ impl LmEngine {
             return Err(Refused::Full(Box::new(p)));
         }
         let queued = QueueSlot(self.queued.clone());
+        // Counted until the job is in the queue: dropped earlier, a burst could close without it.
+        let arriving = p.arriving.unwrap_or_else(|| self.coming.enter());
         let (out, rx) = mpsc::unbounded_channel();
         self.submit
             .as_ref()
@@ -9870,6 +10464,7 @@ impl LmEngine {
                 grammar: p.grammar,
                 tool_grammar: p.tool_grammar,
                 prompt: p.prompt,
+                message: p.message,
                 media: p.media,
                 key: p.key,
                 steering: p.steering,
@@ -9892,6 +10487,7 @@ impl LmEngine {
             .map_err(|_| {
                 Refused::Failed(EngineError::Internal("the model worker stopped".into()))
             })?;
+        drop(arriving);
         self.arrived.sent();
         Ok(Box::pin(UnboundedReceiverStream::new(rx)))
     }
@@ -9899,10 +10495,15 @@ impl LmEngine {
 
 /// A request [`LmEngine::prepare`] checked and tokenized, not yet queued.
 pub struct Prepared {
+    /// Dropped once it is queued ([`waves::gather_burst`]); `None` until then for a request any
+    /// replica may take.
+    arriving: Option<waves::Arriving>,
     wave_key: Option<Box<waves::RequestKey>>,
     grammar: Option<crate::grammar::Grammar>,
     tool_grammar: Option<crate::grammar::Grammar>,
     prompt: Vec<u32>,
+    /// [`Job::message`].
+    message: usize,
     media: Option<Arc<Media>>,
     key: Option<Vec<u32>>,
     steering: steering::Steering,
@@ -9931,7 +10532,7 @@ impl super::replicas::Replica for LmEngine {
     type Prepared = Prepared;
 
     fn prepare(&self, req: GenerateRequest) -> Result<Prepared, EngineError> {
-        LmEngine::prepare(self, req)
+        self.prepare_for_any(req)
     }
 
     fn prompt(p: &Prepared) -> &[u32] {
@@ -9956,6 +10557,12 @@ impl Engine for LmEngine {
         match self.pair.as_ref()?.upgrade() {
             Some(sum) => sum.error(),
             None => Some("rank 0's thread ended".into()),
+        }
+    }
+
+    fn stop_by(&self, by: Instant) {
+        if let Some(t) = &self.conv_tier {
+            t.stop_by(by);
         }
     }
 
@@ -10098,6 +10705,22 @@ struct Worker {
     /// The most tokens one image whose tokens see each other takes ([`largest_image`]; 0
     /// without): a step holds such an image whole even past its room (the rings hold it).
     image_step: usize,
+    /// The step buffers' room under tensor parallelism on this machine's GPUs, how many of
+    /// them, and where a tower that takes what is free reads what to leave (#1488).
+    step_room: Option<image_room::StepRoom>,
+    /// The step buffers' bytes before the first image's step whose prompt still runs.
+    before_image: Option<usize>,
+    /// When dropping them after it last failed, until it works.
+    drop_failed: Option<Instant>,
+    step_gpus: Vec<crate::ggml::Device>,
+    tower_leaves: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    /// Where images ask for the slots' shared VRAM, and the chunks of it they have now.
+    image_desk: Option<Arc<image_room::Desk>>,
+    image_chunks: usize,
+    /// When they were last tried.
+    image_retry: Option<Instant>,
+    /// When a slot left in two places was last put right ([`Self::settle_slots`]).
+    settle_retry: Option<Instant>,
     /// Max tokens per sequence.
     max_ctx: usize,
     /// Blocks promised to admitted sequences and not yet allocated: admission only counts free
@@ -10167,6 +10790,8 @@ struct Worker {
     pipe_auto: usize,
     /// [`LmEngine::arrived`].
     arrived: Arc<arrivals::Arrivals>,
+    /// [`LmEngine::coming`].
+    coming: Arc<waves::Coming>,
     /// `--deterministic`: no step's size depends on when requests arrive.
     steady_steps: bool,
     /// Decoding groups in flight over the stages ([`LmConfig::pipeline_groups`]; below 2:
@@ -10317,6 +10942,8 @@ struct Seq<'t> {
     next: u32,
     /// Prompt positions at which to save the recurrent state for prefix caching, ascending.
     saves: Vec<(usize, SaveKind)>,
+    /// [`Job::message`].
+    message: usize,
     /// A resumed preemption's live cold-tier hydration ([`Job::hydrate`]): a preempted
     /// sequence re-places through [`Worker::resume`], which may still owe uploads.
     hydrate: Option<Arc<conv_tier::HydrateTask>>,
@@ -10504,6 +11131,10 @@ impl Worker {
             if self.lent && prefilling.is_empty() {
                 self.restore_cache();
             }
+            if prefilling.iter().all(|s| s.media().is_none()) {
+                self.take_image_room_back();
+            }
+            self.serve_images();
             // Block for work only when idle; otherwise take what arrived and keep stepping.
             if decoding.is_empty()
                 && prefilling.is_empty()
@@ -10561,7 +11192,7 @@ impl Worker {
                             // `--admit-gather-ms`: the rest of a burst, admitted with it.
                             if let Some(quiet) = self.admit_gather {
                                 let mut more = Vec::new();
-                                open &= waves::gather(&rx, quiet, &mut more);
+                                open &= waves::gather_burst(&rx, quiet, &self.coming, &mut more);
                                 for job in more {
                                     self.prefetch_first(&job.prompt);
                                     queue(&mut waiting, job);
@@ -10869,7 +11500,18 @@ impl Worker {
                 .and_then(|a| a.wait_left(idle_since.elapsed()));
             let refill_left =
                 refill.then(|| IDLE_REFILL_AFTER.saturating_sub(idle_since.elapsed()));
-            let Some(left) = release_left.into_iter().chain(refill_left).min() else {
+            // An image asks for the history's VRAM before its request is sent (#1488).
+            let look = self.image_desk.is_some().then_some(image_room::LOOK);
+            if self.drop_failed.is_some() {
+                self.take_image_room_back();
+            }
+            self.serve_images();
+            // Also for a tower on the CPU, which has no desk to look at.
+            let again = self.drop_failed.is_some().then_some(image_room::RETRY);
+            let waits = (release_left.into_iter().chain(refill_left))
+                .chain(look)
+                .chain(again);
+            let Some(left) = waits.min() else {
                 return rx.recv();
             };
             match rx.recv_timeout(left) {
@@ -11058,6 +11700,7 @@ impl Worker {
             } else {
                 save_points(len, matched, resumed, KV_BLOCK, self.prefix_interval)
             },
+            message: job.message,
             started: Instant::now(),
             bytes_at_start: self.exec.model_bytes(),
             history: if self.drafting.is_on() || self.warm_on || self.on_demand() || self.end_saves
@@ -11668,14 +12311,20 @@ impl Worker {
     /// (the longest common prefix, leaving one prompt token to compute) and, when its ring
     /// comes back from a checkpoint ([`RingCheckpoints`]), that copy's slot and length.
     ///
-    /// A warm sequence that would keep less than half its tokens is left alone while a ring
-    /// and KV slot are free: a request that shares only a template's first tokens with a chat
-    /// (a title or follow-up request, another chat) would otherwise take the chat's cache over
-    /// and cut it down to those tokens. Not with checkpoints off (`--ring-checkpoints 0`).
+    /// A warm sequence that would keep less than half its tokens is left alone: a request that
+    /// shares only a template's first tokens with a chat (a title or follow-up request, another
+    /// chat) would otherwise take the chat's cache over and cut it down to those tokens. It gets
+    /// a free ring and KV slot. Without one, a prompt that shares less than
+    /// [`SHARED_WORTH_TAKING`] gets those of the least recently finished sequence, the only one
+    /// it may cut: that one goes anyway (#1471). One that shares more (a long chat with an early
+    /// message edited) resumes there. Not with checkpoints off (`--ring-checkpoints 0`).
     fn warm_match(&self, prompt: &[u32]) -> Option<WarmMatch> {
         let ring = self.exec.kv_ring();
         let holds = |m: usize, end: usize| self.ring_holds(m, end);
-        let spare = !self.ring_ckpts.is_single() && self.spare_ring_and_slot();
+        let guard = !self.ring_ckpts.is_single();
+        let spare = self.spare_ring_and_slot();
+        // The one a new sequence would evict without a spare ring and slot.
+        let goes = self.oldest_warm();
         let mut best: Option<WarmMatch> = None;
         for (i, w) in self.warm.iter().enumerate() {
             let common = (w.tokens.iter().zip(prompt))
@@ -11690,13 +12339,14 @@ impl Worker {
                 None
             };
             // A prompt sharing little of a warm sequence (a side request sharing the chat
-            // template or a system prompt) takes a spare ring and slot rather than this
+            // template or a system prompt) takes another ring and slot rather than this
             // sequence's cache; one that covers its whole last prompt (the same question again)
             // resumes it.
-            let steals = spare && 2 * m < w.tokens.len() && m + 1 < w.prompt;
+            let little = 2 * m < w.tokens.len() && m + 1 < w.prompt;
+            let steals = |resumed| guard && little && leaves_alone(resumed, spare, goes == Some(i));
             if let Some((m, restore)) = got
                 && m > 0
-                && !steals
+                && !steals(m)
                 && best.is_none_or(|b| m > b.1)
             {
                 best = Some((i, m, restore));
@@ -11817,10 +12467,15 @@ impl Worker {
         self.board.publish(&entries);
     }
 
+    /// The least recently finished warm sequence's index.
+    fn oldest_warm(&self) -> Option<usize> {
+        (0..self.warm.len()).min_by_key(|&i| self.warm[i].stamp)
+    }
+
     /// Drops the least recently finished warm sequence: its blocks, ring and slot are free
     /// again. False when there is none.
     fn evict_warm(&mut self) -> bool {
-        let Some(i) = (0..self.warm.len()).min_by_key(|&i| self.warm[i].stamp) else {
+        let Some(i) = self.oldest_warm() else {
             return false;
         };
         let w = self.warm.swap_remove(i);
@@ -11918,11 +12573,12 @@ impl Worker {
                 break;
             };
             let (to, _) = b.held(w);
-            self.exec
-                .back_kv_slot(w as usize, to * KV_BLOCK, keep * KV_BLOCK)?;
-            if let Some(b) = &mut self.slot_backing {
-                b.backed(w, to, keep);
+            let moved = (self.exec).back_kv_slot(w as usize, to * KV_BLOCK, keep * KV_BLOCK);
+            match &moved {
+                Ok(()) => b.backed(w, to, keep),
+                Err(_) => b.half_moved(w, keep),
             }
+            moved?;
         }
         self.exec
             .back_kv_slot(slot as usize, plan.to * KV_BLOCK, plan.lent * KV_BLOCK)?;
@@ -11930,6 +12586,263 @@ impl Worker {
             b.backed(slot, plan.to, plan.lent);
         }
         Ok(())
+    }
+
+    /// Before a step that runs images ending at `depths` tokens of their chats (longer than a
+    /// prompt step; beside other prompt chunks: `others`): the slots' shared VRAM gives up what
+    /// its buffers need past the room planned for them (#1488), warm slots' blocks first. They
+    /// go on in the host tier, the same rows. [`Self::take_image_room_back`] ends it.
+    fn make_image_room(&mut self, depths: &[usize], others: bool) -> Result<(), String> {
+        let (Some(room), Some(b)) = (self.step_room, &self.slot_backing) else {
+            return Ok(());
+        };
+        if !b.lends() {
+            return Ok(());
+        }
+        let bytes = self.shared_chunk_bytes();
+        let extra = room.extra(depths, others);
+        let chunks = room.chunks(extra, bytes);
+        if chunks == 0 {
+            return Ok(());
+        }
+        let less = chunks * LAZY_CHUNK_BLOCKS;
+        let gone = self.give_up_shared(less)?;
+        if let Some(room) = &mut self.step_room {
+            room.given += gone / LAZY_CHUNK_BLOCKS * bytes;
+        }
+        self.tell_steps_room();
+        tracing::info!(
+            image_ends_at = ?depths,
+            extra_mib = extra >> 20,
+            given_tokens = gone * KV_BLOCK,
+            shared_device_tokens = self.exec.kv_slot_lend() * KV_BLOCK,
+            "an image deep in a chat: the chats' history gave up GPU memory for its step"
+        );
+        if gone < less {
+            tracing::warn!(
+                short_tokens = (less - gone) * KV_BLOCK,
+                "the chats' history has no more GPU memory to give up for this image's step: what \
+                 is short goes to host memory (slower)"
+            );
+        }
+        Ok(())
+    }
+
+    /// Between steps, once no prompt with an image is being read: the step buffer an image grew
+    /// is dropped (the next prompt or verify step allocates its own again), and the slots'
+    /// shared VRAM has back what [`Self::make_image_room`] took (#1488).
+    fn take_image_room_back(&mut self) {
+        let given = self.step_room.map_or(0, |r| r.given);
+        let before = self.before_image;
+        if before.is_none() && given == 0 {
+            return;
+        }
+        if !image_room::drops_steps(before, self.exec.compute_bytes_all(), given) {
+            self.before_image = None;
+            return;
+        }
+        if self
+            .drop_failed
+            .is_some_and(|t| t.elapsed() < image_room::RETRY)
+        {
+            return;
+        }
+        let t = Instant::now();
+        let freed = match self.exec.drop_prompt_steps() {
+            Ok(freed) => freed,
+            // Tried again until it works: nothing of an image stays in VRAM.
+            Err(e) => {
+                if self.drop_failed.replace(t).is_none() {
+                    tracing::error!("an image's step buffer stays, tried again: {e}");
+                }
+                return;
+            }
+        };
+        self.before_image = None;
+        self.drop_failed = None;
+        let Some(room) = self.step_room.filter(|r| r.given > 0) else {
+            self.tell_steps_room();
+            return tracing::info!(
+                freed_mib = freed >> 20,
+                ms = t.elapsed().as_secs_f64() * 1e3,
+                "the image's step is over: its step buffers are freed"
+            );
+        };
+        let chunk = self.shared_chunk_bytes();
+        let free = (self.step_gpus.iter()).map(|d| d.memory().0).min();
+        let held = self.exec.compute_bytes(0);
+        let back = room.back(free.unwrap_or(0), held, self.max_batch_tokens, chunk);
+        let added = self.exec.lend_kv_slots_more(back * LAZY_CHUNK_BLOCKS);
+        if let Some(b) = &mut self.slot_backing {
+            b.grown(added);
+        }
+        // What does not fit yet is tried again every `image_room::RETRY` ([`Self::serve_images`]).
+        self.image_chunks += room.given / chunk - added / LAZY_CHUNK_BLOCKS;
+        if let Some(room) = &mut self.step_room {
+            room.given = 0;
+        }
+        self.tell_steps_room();
+        tracing::info!(
+            freed_mib = freed >> 20,
+            back_tokens = added * KV_BLOCK,
+            shared_device_tokens = self.exec.kv_slot_lend() * KV_BLOCK,
+            ms = t.elapsed().as_secs_f64() * 1e3,
+            "the image's step is over: the chats' history has its GPU memory back"
+        );
+    }
+
+    /// Bytes per GPU of one chunk of the slots' shared VRAM.
+    fn shared_chunk_bytes(&self) -> usize {
+        (LAZY_CHUNK_BLOCKS * self.exec.kv_block_bytes() / self.step_gpus.len().max(1)).max(1)
+    }
+
+    /// The slots' shared VRAM gives up to `less` blocks back to the GPUs, warm slots' first;
+    /// their rows go on in the host tier. The blocks given up.
+    fn give_up_shared(&mut self, less: usize) -> Result<usize, String> {
+        let Some(b) = &self.slot_backing else {
+            return Ok(0);
+        };
+        let mut warm: Vec<(u64, u32)> = self.warm.iter().map(|w| (w.stamp, w.kv_slot)).collect();
+        warm.sort_unstable();
+        let warm: Vec<u32> = warm.into_iter().map(|w| w.1).collect();
+        for (slot, keep) in b.shrink(less, &warm) {
+            let Some(b) = &mut self.slot_backing else {
+                break;
+            };
+            let (to, _) = b.held(slot);
+            let moved = (self.exec).back_kv_slot(slot as usize, to * KV_BLOCK, keep * KV_BLOCK);
+            // Failed part-way: every row stays readable where it is, the chunks stay the slot's,
+            // and the move is tried again ([`Self::settle_slots`], or the next image's).
+            match &moved {
+                Ok(()) => b.backed(slot, to, keep),
+                Err(_) => b.half_moved(slot, keep),
+            }
+            moved?;
+        }
+        let spare = self.slot_backing.as_ref().map_or(0, |b| b.spare());
+        let gone = self.exec.unlend_kv_slots(less.min(spare));
+        if let Some(b) = &mut self.slot_backing {
+            b.shrunk(gone);
+        }
+        Ok(gone)
+    }
+
+    /// With no image that needs their VRAM: slots whose move to the host tier failed part-way
+    /// have their shared VRAM back whole, so none reads rows over the link that it has VRAM for.
+    fn settle_slots(&mut self, idle: bool) {
+        let Some(slot) = self.slot_backing.as_ref().and_then(|b| b.half()) else {
+            return;
+        };
+        let since = self.settle_retry.map(|t| t.elapsed());
+        if !image_room::tries_again(1, idle, since) {
+            return;
+        }
+        self.settle_retry = Some(Instant::now());
+        let Some(b) = &mut self.slot_backing else {
+            return;
+        };
+        let (to, lent) = b.held(slot);
+        match (self.exec).back_kv_slot(slot as usize, to * KV_BLOCK, lent * KV_BLOCK) {
+            Ok(()) => {
+                b.backed(slot, to, lent);
+                tracing::info!(
+                    slot,
+                    "a chat's history is whole again after a move that failed"
+                );
+            }
+            Err(e) => tracing::debug!(slot, "a chat's history is still in two places: {e}"),
+        }
+    }
+
+    /// What the tower leaves the language model's steps ([`image_room::StepRoom::kept`]).
+    fn steps_kept(&self) -> usize {
+        self.step_room.map_or(0, |r| {
+            r.kept(self.exec.compute_bytes(0), self.max_batch_tokens)
+        })
+    }
+
+    /// Tells the tower what the steps may still take: an image being read leaves it free.
+    fn tell_steps_room(&self) {
+        if let Some(told) = &self.tower_leaves {
+            told.store(self.steps_kept(), Ordering::Relaxed);
+        }
+    }
+
+    /// Gives the history back what fits now of the chunks images took: the blocks given back.
+    fn image_chunks_back(&mut self) -> usize {
+        self.image_retry = Some(Instant::now());
+        let chunk = self.shared_chunk_bytes();
+        let free = (self.step_gpus.iter()).map(|d| d.memory().0).min();
+        let back = image_room::chunks_back(
+            self.image_chunks,
+            free.unwrap_or(0),
+            self.steps_kept(),
+            chunk,
+        );
+        let added = self.exec.lend_kv_slots_more(back * LAZY_CHUNK_BLOCKS);
+        if let Some(b) = &mut self.slot_backing {
+            b.grown(added);
+        }
+        self.image_chunks -= added / LAZY_CHUNK_BLOCKS;
+        added
+    }
+
+    /// Between steps: an image about to be read gets the free VRAM it asked for from the slots'
+    /// shared chunks, and they get it back after the last one (#1488). Never fails a request:
+    /// what is not given, the image does without.
+    fn serve_images(&mut self) {
+        let Some(desk) = self.image_desk.clone() else {
+            return;
+        };
+        let Some((want, n)) = desk.order() else {
+            self.settle_slots(desk.idle());
+            // What did not fit when the images were done: tried again without another image.
+            let since = self.image_retry.map(|t| t.elapsed());
+            if image_room::tries_again(self.image_chunks, desk.idle(), since) {
+                let t = Instant::now();
+                let added = self.image_chunks_back();
+                if added > 0 {
+                    tracing::info!(
+                        back_tokens = added * KV_BLOCK,
+                        shared_device_tokens = self.exec.kv_slot_lend() * KV_BLOCK,
+                        ms = t.elapsed().as_secs_f64() * 1e3,
+                        "GPU memory is free again: the chats' history has back what images took"
+                    );
+                }
+            }
+            return;
+        };
+        let t = Instant::now();
+        let chunk = self.shared_chunk_bytes();
+        let free = |d: Option<&crate::ggml::Device>| d.map_or(0, |d| d.memory().0);
+        if want > 0 {
+            // The tower is on the first GPU; every GPU gives up the same blocks.
+            let chunks = image_room::chunks_for(want, free(self.step_gpus.first()), chunk);
+            if chunks > 0 {
+                match self.give_up_shared(chunks * LAZY_CHUNK_BLOCKS) {
+                    Ok(gone) => {
+                        self.image_chunks += gone / LAZY_CHUNK_BLOCKS;
+                        tracing::info!(
+                            want_mib = want >> 20,
+                            given_tokens = gone * KV_BLOCK,
+                            shared_device_tokens = self.exec.kv_slot_lend() * KV_BLOCK,
+                            ms = t.elapsed().as_secs_f64() * 1e3,
+                            "an image is read: the chats' history lent it GPU memory"
+                        );
+                    }
+                    Err(e) => tracing::error!("no GPU memory from the history for an image: {e}"),
+                }
+            }
+        } else if self.image_chunks > 0 {
+            let added = self.image_chunks_back();
+            tracing::info!(
+                back_tokens = added * KV_BLOCK,
+                shared_device_tokens = self.exec.kv_slot_lend() * KV_BLOCK,
+                ms = t.elapsed().as_secs_f64() * 1e3,
+                "the images are read: the chats' history has its GPU memory back"
+            );
+        }
+        desk.done(n);
     }
 
     /// Grows `seq`'s block table to hold `n` tokens, from its reservation.
@@ -13063,6 +13976,7 @@ impl Worker {
         self.exec.set_prompt_cuts(plan.cuts.clone());
         if let Some(&(i, len)) = plan.chunks.last() {
             self.ask_spaced_between(&prefilling[i], &spaced, &groups, &mut asked);
+            self.ask_message_save(&prefilling[i], len, &groups, &mut asked);
             self.ask_inside_saves(&prefilling[i], len, &groups, &mut asked);
         }
         self.exec.set_prompt_fold(plan.fold);
@@ -13084,9 +13998,14 @@ impl Worker {
         // (#1373): most likely the depth policy drafts nothing after it either.
         // On two GPUs that run as ranks without peer access a step with prompt chunks leaves its rows
         // there too: read back and uploaded again for the take-in they kept both GPUs idle for 11-18 ms
-        // a step (two L40S; pairs with NVLink were not measured and keep the host copy).
+        // a step (two L40S; pairs with NVLink were not measured and keep the host copy). So does one
+        // discrete GPU on PCIe: Qwen4-35B-A3B's five captured layers of an 8,192-token step are 336 MB,
+        // 46-94 ms of an L40S idle (#1375).
         let on_device = match &self.drafting {
-            Drafting::Model(d) if !plan.chunks.is_empty() && self.exec.is_far_pair() => {
+            Drafting::Model(d)
+                if !plan.chunks.is_empty()
+                    && (self.exec.is_far_pair() || drafts_beside_prompts()) =>
+            {
                 d.reads_device_rows()
             }
             Drafting::Model(d) if d.holds_take_ins() && !plan.verify => None,
@@ -13134,6 +14053,7 @@ impl Worker {
         // error (a draft model's step in `finish_step`) fails the requests.
         self.last_prompt_step = auto_recover::retry_step(prompt_step, out.is_err());
         self.settle_captures(asked, out.is_ok());
+        self.tell_steps_room();
         let out = out?;
         let step_ms = t_step.elapsed().as_secs_f64() * 1e3;
         self.clock.lap(host_time::Phase::Exec, &mut at);
@@ -13676,6 +14596,20 @@ impl Worker {
             }
             chunks.push((i, len));
         }
+        // Images longer than the prompt steps the cache was sized beside (#1488).
+        if self.image_step > self.ring_step {
+            let long = |&&(i, len): &&(usize, usize)| {
+                bidir && len > self.ring_step && prefilling[i].media().is_some()
+            };
+            let depths: Vec<usize> = (chunks.iter().filter(long))
+                .map(|&(i, len)| (prefilling[i].n_past + len).next_multiple_of(256))
+                .collect();
+            if !depths.is_empty() {
+                let bytes = self.exec.compute_bytes_all();
+                self.before_image.get_or_insert(bytes);
+                self.make_image_room(&depths, chunks.len() > depths.len())?;
+            }
+        }
         // The lead last: its micro-chunks follow the riders' (rows in the order of groups,
         // which are the chunks').
         if riders && chunks.len() > 1 {
@@ -14019,6 +14953,22 @@ impl Worker {
                     }
                 }
             }
+            // The last step's end before the latest user message: an edit anywhere in it reads
+            // only the message again (#1434). Before the tail save: that one would hold the same
+            // state in a slot the prompt's later ones take.
+            if self.radix.is_some()
+                && message_save_due(
+                    seq.n_past,
+                    seq.message,
+                    seq.active.cached as usize,
+                    len,
+                    KV_BLOCK,
+                )
+                && let Some(s) =
+                    (self.saved).store(&seq.cache_key()[..seq.n_past], SaveKind::Message, None)
+            {
+                copies.push((Pool::Seq, seq.slot, Pool::Saved, s.slot));
+            }
             // Where one of a long prompt's last steps ends anyway: the prompt sent again with
             // its end edited resumes there (#1434).
             if self.radix.is_some()
@@ -14267,26 +15217,36 @@ impl Worker {
                 // The next step reads about this step's span, and the prompts joining it.
                 d.set_context(draft_span);
                 // The two rules below replace the choice.
-                let fixed =
-                    self.spec_config.fixed_below_gate && draft_batch < self.spec_config.max_batch;
+                let fixed = crate::spec::adaptive::fixed_at(draft_batch, &self.spec_config);
                 let window = self.spec_config.block_window
                     && d.is_block()
                     && draft_batch == 1
                     && drafting.len() == 1;
                 let runs = |s: &&Seq<'_>| s.runs_depth(crate::spec::depth::FIRST_TIMED, max_ctx);
                 d.set_runs_choice(!fixed && !window && drafting.iter().all(runs));
-                let c = d.choose(&gains, k_max);
+                // A MTP head's fixed depth, or no drafts where they are measured to lose (a
+                // dense head in a long chat, #1479), unless `--spec-fixed-from` asks for them.
+                let whole = crate::spec::adaptive::whole_at(draft_batch, &self.spec_config);
+                let c = if whole && !d.is_block() {
+                    d.fixed_whole(&gains, k_max)
+                } else if fixed && !d.is_block() {
+                    d.fixed_or_none(&gains, k_max)
+                } else {
+                    d.choose(&gains, k_max)
+                };
                 if crate::ggml::stage_graph::stats::logging() {
                     tracing::info!("draft depth: {}", d.explain(&gains, c));
                 }
                 let p_min = self.spec_config.p_min;
                 // A model's fixed depth below the gate ([`nemochonk_mtp_fixed_below_gate`]):
                 // every drafting step below `--spec-max-batch` sequences drafts the ceiling, as
-                // `--spec-fixed` would (`AdaptiveState::select`'s rule). At or past it (only
+                // `--spec-fixed` would (`AdaptiveState::select`'s rule), but where a MTP head's
+                // passes cost more than they bring ([`DepthModel::fixed_or_none`]). At or past it (only
                 // where the gate lets drafts through, e.g. `--spec-gate-cost-model off`) the
                 // cost model picks as before.
                 if fixed {
-                    return (k_max, p_min, p_min, None);
+                    let k = if d.is_block() { k_max } else { c };
+                    return (k, p_min, p_min, None);
                 }
                 // `--spec-block-window`: one sequence drafts the whole block; the next step's
                 // plan verifies as much of it as its drafts' chances pay for
@@ -14594,12 +15554,12 @@ impl Worker {
                             // A block drafter's pass, timed without a prompt's take-in. One that
                             // holds take-ins back runs no pass in a round that drafts nothing.
                             // Any other's round that drafts nothing only takes in (#1436).
-                            let passed = batch.iter().any(|r| r.max > 0);
+                            let asking = batch.iter().filter(|r| r.max > 0).count();
                             if let (Some(depth), true) = (&mut self.depth, chunks.is_empty()) {
                                 depth.set_context(draft_span);
-                                if passed {
+                                if asking > 0 {
                                     let deepest = batch.iter().map(|r| r.max).max().unwrap_or(0);
-                                    depth.record_block_pass(batch.len(), deepest, ms);
+                                    depth.record_block_pass(batch.len(), asking, deepest, ms);
                                 } else if !d.holds_take_ins() {
                                     depth.record_take_in(batch.len(), ms);
                                 }
@@ -14634,7 +15594,12 @@ impl Worker {
                             (&mut self.depth, chunks.is_empty() && !ngram_drafts)
                         {
                             depth.set_context(draft_span);
-                            depth.record_passes(batch.len(), passes, ms);
+                            // A round without drafts only writes the head's K/V (#1479).
+                            if batch.iter().any(|r| r.max > 0) {
+                                depth.record_passes(batch.len(), passes, ms);
+                            } else {
+                                depth.record_take_in(batch.len(), ms);
+                            }
                         }
                     }
                     _ => unreachable!(),
@@ -14815,30 +15780,6 @@ struct StepPlan {
     fold: usize,
 }
 
-/// The rows each decoding sequence feeds in a verify step whose longest draft is `longest`
-/// (at least 1). By default one verify shape whatever was drafted, so the step's graph is
-/// built once and reused (padding rows cost little next to rebuilding a graph): `1 + spec_k`,
-/// or with the depth policy (`depth`: the depth it chose, which changes rarely) `1 +` that
-/// depth or the longest draft if deeper. With `pad_longest` (`--spec-pad-longest`) the step
-/// pads only to its longest draft: fewer rows of attention, DeltaNet, dense and LM-head work
-/// when every draft stopped early, at the price of a verify graph per row count.
-/// The `--spec-max-rows` of a `--tp` rank on V100s (`volta_rank`) that was given none, with a
-/// block drafter of `block` drafts under the depth policy: one below the rows from which ggml
-/// runs the head as cuBLAS over an F16 copy ([`vram::head_pool_bytes`]), where `max_seqs`
-/// sequences' blocks reach them. The room for that copy (2.5 GiB for Muse Glimmer's head) was
-/// kept free on both GPUs, and put its sliding-window rings in host memory: an 8K-class prompt
-/// ran at 726 tok/s against 1,435 on the layer split, over 4 sequences.
-fn rank_max_rows(
-    volta_rank: bool,
-    block: Option<usize>,
-    spec: &crate::spec::SpecConfig,
-    max_seqs: usize,
-) -> Option<usize> {
-    let rows = max_seqs * (1 + spec.k.min(block?));
-    (volta_rank && !spec.fixed && !spec.max_rows_given && rows >= vram::CUBLAS_MIN_ROWS)
-        .then_some(vram::CUBLAS_MIN_ROWS - 1)
-}
-
 /// `--spec-max-rows` where it holds: the depth policy's (an MTP head or block drafter without a
 /// fixed depth, as `depth` in the loader), 0 (no cap) otherwise.
 fn depth_policy_max_rows(spec: &crate::spec::SpecConfig, drafting: &Drafting) -> usize {
@@ -14886,6 +15827,13 @@ fn gated_pad_k(spec_k: usize, batch: usize, cfg: &SpecConfig, depth_policy: bool
     }
 }
 
+/// The rows each decoding sequence feeds in a verify step whose longest draft is `longest`
+/// (at least 1). By default one verify shape whatever was drafted, so the step's graph is
+/// built once and reused (padding rows cost little next to rebuilding a graph): `1 + spec_k`,
+/// or with the depth policy (`depth`: the depth it chose, which changes rarely) `1 +` that
+/// depth or the longest draft if deeper. With `pad_longest` (`--spec-pad-longest`) the step
+/// pads only to its longest draft: fewer rows of attention, DeltaNet, dense and LM-head work
+/// when every draft stopped early, at the price of a verify graph per row count.
 fn verify_rows(longest: usize, depth: Option<usize>, spec_k: usize, pad_longest: bool) -> usize {
     1 + if pad_longest {
         longest

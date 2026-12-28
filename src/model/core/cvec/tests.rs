@@ -60,7 +60,7 @@ fn tiny_gguf(dir: &tempfile::TempDir) -> GgufFile {
 
 fn cpu() -> Backend {
     let mut b = Backend::cpu().unwrap();
-    b.set_threads(2);
+    b.set_threads(1);
     b
 }
 
@@ -187,6 +187,8 @@ fn specs() {
 #[test]
 fn applies_per_column() {
     let mut b = cpu();
+    // The op splits its columns over the threads.
+    b.set_threads(2);
     check_op(&mut b);
 }
 
@@ -514,6 +516,34 @@ fn check_arch_on(g: &GgufFile, arch: &str, backend: impl Fn() -> Backend) {
 fn nemochonk_opts_in() {
     let dir = tempfile::tempdir().unwrap();
     check_arch(&tiny_gguf(&dir), "nemochonk");
+}
+
+#[test]
+fn gemma4_opts_in() {
+    use crate::model::gemma4::tiny;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("g.gguf");
+    // With per-layer embeddings, with experts and without, and dense as the 31B.
+    tiny::write(&path, 3).unwrap();
+    check_arch(&GgufFile::open(&path).unwrap(), "gemma4");
+    tiny::write_without_ple(&path, 3).unwrap();
+    check_arch(&GgufFile::open(&path).unwrap(), "gemma4");
+    tiny::write_dense(&path, 3).unwrap();
+    check_arch(&GgufFile::open(&path).unwrap(), "gemma4");
+}
+
+/// [`check_arch`] with the kernels and the memory plan of a GPU.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn gemma4_opts_in_on_cuda() {
+    use crate::model::gemma4::tiny;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("g.gguf");
+    tiny::write_dense(&path, 3).unwrap();
+    check_arch_on(&GgufFile::open(&path).unwrap(), "gemma4", || {
+        crate::ggml::backend_by_name("CUDA0").unwrap()
+    });
 }
 
 #[test]

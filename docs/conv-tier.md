@@ -73,7 +73,15 @@ The server's `/health` has a `conv_tier` object (`null` with the tier off). See 
   written once: to `pending/`, synced, hard-linked into place (never over an existing file), and the
   directory is synced. The pool keeps a reference to a queued block until the writer is done with
   it, so the block cannot be reused under the write. A crash loses at most what was still queued.
-  The server's shutdown waits for the writer before it frees the pools.
+- **Stopping.** After the last request the server keeps writing the queue until
+  `--shutdown-timeout-secs` (30 by default, counted from the stop signal) is over. Then it drops
+  what is left, saves the index and exits; what was written is there at the next start, and a
+  dropped part is computed again when its conversation returns. The log says how much is waiting
+  and how much was dropped. Saving the index comes on top of the limit, a few seconds on a slow
+  disk, so give a service manager's or `timeout -k`'s own limit some more than that. On a slow
+  disk, raise the limit to keep more. A second stop signal, a second or more after the first, ends
+  the process at once: it can also lose files written shortly before, whose index entry was not
+  saved yet.
 - **States.** For a hybrid model the tier copies the running sequence's recurrent state at the end
   of a prompt step, when that step ends on the revive unit (below) and the rest of the prompt fits in
   one more step: at most two states per prompt, read straight from the sequence. They need no

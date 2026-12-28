@@ -76,7 +76,7 @@ fn image_rows_replace_the_token_embeddings() {
     with_image[at] = 0;
     let logits = |tokens: &[u32], media: Option<&Media>| {
         let mut cpu = Backend::cpu().unwrap();
-        cpu.set_threads(2);
+        cpu.set_threads(1);
         cpu.set_use_ref(true);
         let model = Model::load(&gguf, |_| cpu.buffer_type()).unwrap();
         let mut exec = Executor::new(model, cpu, 2, 1, 0).unwrap();
@@ -119,7 +119,7 @@ fn engine(dir: &std::path::Path, mmproj: bool) -> LmEngine {
         model_name: Some("tiny".into()),
         mmproj,
         ctx_size: 512,
-        threads: 2,
+        threads: 1,
         max_seqs: 2,
         use_ref: true,
         ..LmConfig::new(&path, DeviceChoice::Cpu)
@@ -269,7 +269,7 @@ async fn dense_image_answers_are_the_same_with_mtp_and_dflash_drafts() {
             model_name: Some("tiny".into()),
             mmproj: Some(d.join("mmproj.gguf")),
             ctx_size: 512,
-            threads: 2,
+            threads: 1,
             max_seqs: 2,
             max_batch_tokens,
             spec,

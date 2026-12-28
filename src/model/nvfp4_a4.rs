@@ -151,7 +151,7 @@ pub fn supported_on(dev: usize) -> bool {
 /// takes, on a GPU with the FP4 kernels (the weight's).
 pub fn supports(w: Tensor<'_>) -> bool {
     super::nvfp4_mm::supports(w)
-        && !w.is_host()
+        && !w.is_host_view()
         && w.cuda_device().map_or_else(device_supported, supported_on)
 }
 

@@ -322,11 +322,11 @@ fn launch_sizes_match_the_kernels() {
     );
     assert_eq!(
         pipe_bytes(32, 16),
-        (8 * (16 * 16384 + 32 * 10368), 4 * (8 * 16 + 32))
+        (8 * (16 * 16384 + 32 * 10368), 4 * (8 * 16 + 514 * 32))
     );
     assert_eq!(
         pipe_rows(32, 16, 128 * 32),
-        (4_751_360usize + 640 + 256).div_ceil(4 * 4096) as i64
+        (4_751_360usize + 512 + 65_792 + 256).div_ceil(4 * 4096) as i64
     );
 }
 
@@ -419,8 +419,9 @@ fn cuda_gdn_mma_matches_ggml() {
     }
 }
 
-/// The GPU the codes tests run on, with the switches they need: `--gdn-mma` on and the engine's
-/// GPU device 0.
+/// The GPU the codes tests run on, with the switches they need: `--gdn-mma` on, the engine's GPU
+/// device 0, and `--ada-prompt-kernels` on, without which an 8.9 GPU leaves ggml's head counts to
+/// ggml ([`takes`]).
 #[cfg(feature = "cuda")]
 fn codes_gpu() -> Backend {
     use crate::ggml::{DeviceKind, device_by_kind};
@@ -429,9 +430,34 @@ fn codes_gpu() -> Backend {
         .expect("no GPU device")
         .init()
         .unwrap();
+    crate::hw::per_device::set_ada_prompt(true);
     set_gpu(crate::hw::per_device::cc(0));
     set_gdn_mma(true);
     gpu
+}
+
+/// Whether device 0 takes the groups ggml has a chunked kernel for ([`staged_for`]: an 8.9, a 12.0
+/// or a 12.1 under [`codes_gpu`]'s switches); says so where not. The model asks before it builds
+/// such a node ([`gn_fits`], [`conv_fits`]), and so must a test.
+#[cfg(feature = "cuda")]
+fn staged() -> bool {
+    let yes = staged_for(Some(0));
+    if !yes {
+        eprintln!("skipped: ggml keeps its own head counts on this GPU");
+    }
+    yes
+}
+
+/// Whether [`gdn_mma_gn`] takes `n_k` key and `n_v` value heads on device 0: ggml-cuda keeps its
+/// own head counts on compute capability 8.0, 8.6 and 9.0 (see [`takes`]), where a case of those
+/// has no node to compare.
+#[cfg(feature = "cuda")]
+fn taken((n_k, n_v, _): (i64, i64, i64)) -> bool {
+    let yes = takes(n_k, n_v, Some(0));
+    if !yes {
+        println!("{n_k} key and {n_v} value heads: ggml-cuda's own on this GPU, not compared");
+    }
+    yes
 }
 
 /// [`force_schedule`]`(None)` when dropped: the schedule rule again, also after a failed case.
@@ -545,7 +571,9 @@ fn cuda_codes_match_norm_then_fp8_act() {
         (8, 24, 300),
         (16, 48, 64),
     ] {
-        codes_case(&mut gpu, c);
+        if taken(c) {
+            codes_case(&mut gpu, c);
+        }
     }
 }
 
@@ -674,11 +702,15 @@ fn cuda_f32_norm_matches_ggml_chain() {
     let mut gpu = codes_gpu();
     let _unforce = Unforce;
     for c in [(16, 32, 777), (16, 32, 4096 + 5), (8, 24, 300)] {
-        f32_case(&mut gpu, c);
+        if taken(c) {
+            f32_case(&mut gpu, c);
+        }
     }
     force_schedule(Some(Schedule::Heads));
     for c in [(16, 32, 777), (8, 24, 300)] {
-        f32_case(&mut gpu, c);
+        if taken(c) {
+            f32_case(&mut gpu, c);
+        }
     }
 }
 
@@ -1081,8 +1113,13 @@ fn conv_case(gpu: &mut Backend, (n_k, n_v, nt): (i64, i64, i64), norm: ConvNorm,
     );
     LAST_KERNEL.store(-1, Ordering::Relaxed);
     gpu.compute(&graph).unwrap();
-    let kernel = if pipe { PIPE_KERNEL } else { AHEAD_CONV_KERNEL };
-    assert_eq!(LAST_KERNEL.load(Ordering::Relaxed), kernel as i8);
+    let ran = LAST_KERNEL.load(Ordering::Relaxed) as usize;
+    let pipes = [PIPE_KERNEL, PIPE_SPLIT_KERNEL];
+    assert!(if pipe {
+        pipes.contains(&ran)
+    } else {
+        ran == AHEAD_CONV_KERNEL
+    });
     let case = (n_k, n_v, nt, norm, pipe);
     for (what, a, b) in [
         ("rows", want_rows, got_rows),
@@ -1108,10 +1145,13 @@ fn conv_case(gpu: &mut Backend, (n_k, n_v, nt): (i64, i64, i64), norm: ConvNorm,
 /// Next's (16 key, 48 value; #1375) and fewer, token counts on and off the chunk, each norm form.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU (compute capability 12.x)"]
+#[ignore = "needs a GPU (compute capability 8.9+)"]
 fn cuda_conv_fold_matches_conv_then_delta_rule() {
     let _lock = lock();
     let mut gpu = codes_gpu();
+    if !staged() {
+        return;
+    }
     for c in [
         (16, 32, 4096),
         (16, 32, 777),
@@ -1149,10 +1189,13 @@ impl Drop for KeepPipe {
 /// must run it.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU (compute capability 12.x)"]
+#[ignore = "needs a GPU (compute capability 8.9+)"]
 fn cuda_pipe_matches_conv_then_delta_rule() {
     let _lock = lock();
     let mut gpu = codes_gpu();
+    if !staged() {
+        return;
+    }
     for c in [
         (16, 32, 4096),
         (16, 32, 777),
@@ -1167,7 +1210,10 @@ fn cuda_pipe_matches_conv_then_delta_rule() {
             continue;
         }
         for norm in [ConvNorm::F32, ConvNorm::Rows, ConvNorm::Off] {
-            conv_case(&mut gpu, c, norm, true);
+            for split in [false, true] {
+                PIPE_SPLIT.store(split, Ordering::Relaxed);
+                conv_case(&mut gpu, c, norm, true);
+            }
         }
     }
 }
@@ -1186,8 +1232,8 @@ fn pipe_bench_case(gpu: &mut Backend, nt: i64, rounds: usize, reps: usize) {
     }
     let row = 2 * s * n_k + s * n_v;
     // One graph each: the switch is read when the node is built.
-    let ctxs = [Context::new(64, 64), Context::new(64, 64)];
-    let graphs: Vec<_> = [false, true]
+    let ctxs = [0; 3].map(|_| Context::new(64, 64));
+    let graphs: Vec<_> = [false, true, true]
         .iter()
         .zip(&ctxs)
         .map(|(&pipe, ctx)| {
@@ -1250,18 +1296,15 @@ fn pipe_bench_case(gpu: &mut Backend, nt: i64, rounds: usize, reps: usize) {
             graph
         })
         .collect();
-    let mut ms = [Vec::new(), Vec::new()];
+    let mut ms = [Vec::new(), Vec::new(), Vec::new()];
     for r in 0..rounds {
-        for i in [r % 2, 1 - r % 2] {
+        for i in [r % 3, (r + 1) % 3, (r + 2) % 3] {
+            PIPE_SPLIT.store(i == 2, Ordering::Relaxed);
             let graph = &graphs[i];
             LAST_KERNEL.store(-1, Ordering::Relaxed);
             gpu.compute(graph).unwrap();
-            let want = if i == 1 {
-                PIPE_KERNEL
-            } else {
-                AHEAD_CONV_KERNEL
-            };
-            assert_eq!(LAST_KERNEL.load(Ordering::Relaxed), want as i8, "round {r}");
+            let ran = LAST_KERNEL.load(Ordering::Relaxed) as usize;
+            assert_eq!(ran == AHEAD_CONV_KERNEL, i == 0, "round {r}");
             let t0 = std::time::Instant::now();
             for _ in 0..reps {
                 gpu.compute(graph).unwrap();
@@ -1273,22 +1316,26 @@ fn pipe_bench_case(gpu: &mut Backend, nt: i64, rounds: usize, reps: usize) {
         v.sort_by(f64::total_cmp);
         (v[v.len() / 2], v[0])
     };
-    let [mut a, mut b] = ms;
-    let ((am, an), (bm, bn)) = (stats(&mut a), stats(&mut b));
+    PIPE_SPLIT.store(true, Ordering::Relaxed);
+    let [mut a, mut b, mut c] = ms;
+    let ((am, an), (bm, bn), (cm, cn)) = (stats(&mut a), stats(&mut b), stats(&mut c));
     println!(
         "gdn conv 16x32 {nt} tokens: ahead median {am:.3} ms min {an:.3} ms, pipe median {bm:.3} \
-         ms min {bn:.3} ms, speedup {:.3}x",
-        am / bm
+         ms min {bn:.3} ms, two consumers a head {cm:.3} ms min {cn:.3} ms, speedup {:.3}x",
+        am / cm
     );
 }
 
 /// [`pipe_bench_case`] at a GB10 prompt step (4096 tokens) and its tail (2048).
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU (compute capability 12.x); timing"]
+#[ignore = "needs a GPU (compute capability 8.9+); timing"]
 fn cuda_pipe_bench() {
     let _lock = lock();
     let mut gpu = codes_gpu();
+    if !staged() {
+        return;
+    }
     for nt in [4096, 2048] {
         pipe_bench_case(&mut gpu, nt, 9, 20);
     }

@@ -29,38 +29,64 @@ fn intern_finds_the_same_list_again() {
     assert_eq!(intern(vec![(0x7000_0000, 1 << 20)]), a);
 }
 
+/// A GPU of compute capability `cc` with `l2` MiB of L2 and `gb_s` GB/s of memory bandwidth.
+const fn gpu(cc: i32, l2: usize, gb_s: i32) -> Gpu {
+    Gpu {
+        cc: Some(cc),
+        l2: l2 << 20,
+        gb_s,
+    }
+}
+
+const RTX4090: Gpu = gpu(89, 72, 1008);
+const L40S: Gpu = gpu(89, 96, 864);
+const RTX3090: Gpu = gpu(86, 6, 936);
+const V100: Gpu = gpu(70, 6, 898);
+const A100: Gpu = gpu(80, 40, 1555);
+
 #[test]
-fn automatic_on_one_rtx_40_with_a_big_l2_only() {
-    assert!(auto_cc(Some(89)));
-    assert!(!auto_cc(Some(70)) && !auto_cc(Some(121)) && !auto_cc(None));
-    assert!(wanted(None, Some(89), 72 << 20, 1));
-    assert!(!wanted(None, Some(86), 72 << 20, 1));
-    assert!(!wanted(None, Some(89), 6 << 20, 1));
-    // Automatic is one GPU's scope: two RTX 40s stay off unless forced.
-    assert!(!wanted(None, Some(89), 72 << 20, 2));
-    assert!(wanted(Some(true), Some(89), 72 << 20, 2));
-    assert!(wanted(Some(true), Some(120), 96 << 20, 1));
-    assert!(!wanted(Some(true), Some(80), 6 << 20, 1));
-    assert!(!wanted(Some(false), Some(89), 72 << 20, 1));
+fn automatic_by_compute_capability_and_memory_bandwidth() {
+    assert_eq!(auto_rows(RTX4090), MAX_TOKENS);
+    // #1476: one token gains on an L40S, 2-8 tokens lose.
+    assert_eq!(auto_rows(L40S), 1);
+    // A bandwidth the driver does not tell counts as slow.
+    assert_eq!(auto_rows(Gpu { gb_s: 0, ..RTX4090 }), 1);
+    assert_eq!(auto_rows(gpu(70, 72, 1008)), 0);
+    assert_eq!(auto_rows(gpu(121, 72, 1008)), 0);
+    assert_eq!(auto_rows(Gpu::default()), 0);
 }
 
-/// A fake box's (compute capability, L2 bytes) per device ordinal.
-fn fake(box_: &'static [(i32, usize)]) -> (impl Fn(usize) -> Option<i32>, impl Fn(usize) -> usize) {
-    (
-        move |d: usize| box_.get(d).map(|g| g.0),
-        move |d: usize| box_.get(d).map_or(0, |g| g.1),
-    )
+#[test]
+fn wanted_by_mode_gpu_and_tokens() {
+    for n in 1..=MAX_TOKENS {
+        assert!(wanted(None, RTX4090, 1, n));
+        assert_eq!(wanted(None, L40S, 1, n), n == 1);
+        assert!(wanted(Some(true), L40S, 1, n));
+        assert!(wanted(Some(true), RTX4090, 2, n));
+        assert!(!wanted(Some(false), RTX4090, 1, n));
+        // Automatic is one GPU's scope: two stay off unless forced.
+        assert!(!wanted(None, RTX4090, 2, n) && !wanted(None, L40S, 2, n));
+        assert!(!wanted(None, gpu(86, 72, 1008), 1, n));
+        // L2 too small, forced or not.
+        assert!(!wanted(None, gpu(89, 6, 1008), 1, n));
+        assert!(!wanted(Some(true), gpu(80, 6, 1555), 1, n));
+        assert!(wanted(Some(true), gpu(120, 96, 1792), 1, n));
+    }
+    for n in [0, MAX_TOKENS + 1] {
+        assert!(!wanted(None, RTX4090, 1, n) && !wanted(Some(true), RTX4090, 1, n));
+    }
 }
 
-fn stage(mode: Option<bool>, box_: &'static [(i32, usize)], dev: Option<usize>) -> bool {
-    let (cc, l2) = fake(box_);
-    wanted_on(mode, dev, box_.len(), cc, l2)
+/// Whether a one-token step of a stage on device `dev` of the box `gpus` reads ahead.
+fn stage(mode: Option<bool>, gpus: &[Gpu], dev: Option<usize>) -> bool {
+    wanted_on(mode, dev, gpus.len(), 1, |d| {
+        gpus.get(d).copied().unwrap_or_default()
+    })
 }
 
 #[test]
 fn a_mixed_box_decides_by_each_stage_gpu() {
-    // An RTX 4090 (72 MiB L2) beside a V100 (6 MiB) and an A100 (40 MiB).
-    const MIXED: &[(i32, usize)] = &[(89, 72 << 20), (70, 6 << 20), (80, 40 << 20)];
+    const MIXED: &[Gpu] = &[RTX4090, V100, A100];
     // Automatic: more than one GPU, so no stage, not even the 4090's.
     for dev in 0..3 {
         assert!(!stage(None, MIXED, Some(dev)));
@@ -74,17 +100,15 @@ fn a_mixed_box_decides_by_each_stage_gpu() {
 
 #[test]
 fn a_stage_off_a_qualifying_gpu_stays_off() {
-    // One GPU, an RTX 3090 (8.6, 6 MiB L2): automatic off, forced on too (L2 too small).
-    const RTX3090: &[(i32, usize)] = &[(86, 6 << 20)];
-    assert!(!stage(None, RTX3090, Some(0)));
-    assert!(!stage(Some(true), RTX3090, Some(0)));
+    // One RTX 3090: automatic off, forced on too (L2 too small).
+    assert!(!stage(None, &[RTX3090], Some(0)));
+    assert!(!stage(Some(true), &[RTX3090], Some(0)));
     // One RTX 4090: automatic on for its stage; a stage on no GPU or a device the box does not
     // have stays off.
-    const RTX4090: &[(i32, usize)] = &[(89, 72 << 20)];
-    assert!(stage(None, RTX4090, Some(0)));
-    assert!(!stage(None, RTX4090, None));
-    assert!(!stage(Some(true), RTX4090, None));
-    assert!(!stage(Some(true), RTX4090, Some(1)));
+    assert!(stage(None, &[RTX4090], Some(0)));
+    assert!(!stage(None, &[RTX4090], None));
+    assert!(!stage(Some(true), &[RTX4090], None));
+    assert!(!stage(Some(true), &[RTX4090], Some(1)));
 }
 
 #[test]

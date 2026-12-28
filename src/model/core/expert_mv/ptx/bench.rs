@@ -6,7 +6,9 @@
 //! Used by the hidden `legion expert-mv-ptx-bench` subcommand (a build tree's binary on the GPU
 //! box) and the ignored GPU test `tests/expert_mv_ptx_cuda.rs`.
 
-use crate::ggml::{Backend, ComputeAllocator, Context, dequantize, quantize, row_size, types};
+use crate::ggml::{
+    Backend, ComputeAllocator, Context, dequantize, quantize_threaded, row_size, types,
+};
 use crate::model::core::expert_mv;
 
 /// One op shape.
@@ -178,7 +180,7 @@ pub fn run(gpu: &mut Backend, cfg: &Config) -> Result<Vec<Row>, String> {
                 let w: Vec<f32> = (0..c.k * c.rows * cfg.n_expert)
                     .map(|_| rng.f32() * 0.05)
                     .collect();
-                quantize(c.ty, &w, c.k)
+                quantize_threaded(c.ty, &w, c.k)
             })
             .collect();
         let belows = if cfg.mixed {

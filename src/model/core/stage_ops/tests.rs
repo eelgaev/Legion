@@ -71,6 +71,8 @@ fn host_bound_ops_are_not_listed() {
 fn decode_matmuls_are_listed() {
     for name in [
         "dense_mv",
+        "bf16_pack",
+        "bf16_pack_mm",
         "nvfp4_mm",
         "nvfp4_mm_id",
         "nvfp4_swiglu",
@@ -84,11 +86,17 @@ fn decode_matmuls_are_listed() {
         "q_small_m_quantize",
         "q_small_m",
         "q4k_mv",
+        "q4k_mmq",
         "hc_mv1_down",
         "hc_mv1_up_mix",
         "l2_prefetch",
         "l2_join",
         "side_join",
+        "shexp_side",
+        "shexp_start",
+        "dense_i8",
+        "dense_i8_gemm",
+        "dense_i8_quant",
     ] {
         assert!(PURE.contains(&name), "{name}");
     }

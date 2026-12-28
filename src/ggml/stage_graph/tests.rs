@@ -598,35 +598,42 @@ fn capture_early_only_for_small_steps_of_steady_graphs() {
     assert!(!capture_early(true, true, false, true, 3));
 }
 
-/// A step's mark comes back when its scope ends, nested or not.
+/// A step's mark comes back when its scope ends, nested or not. On a thread with a mark of its
+/// own: the process's is changed by every step of the engines that other tests run meanwhile.
 #[test]
 fn early_scope_restores_the_mark() {
-    let before = SMALL_STEP.load(Ordering::Relaxed);
-    {
-        let _a = EarlyScope::enter(true);
-        assert!(SMALL_STEP.load(Ordering::Relaxed));
-        {
-            let _b = EarlyScope::enter(false);
-            assert!(!SMALL_STEP.load(Ordering::Relaxed));
-        }
-        assert!(SMALL_STEP.load(Ordering::Relaxed));
-    }
-    assert_eq!(SMALL_STEP.load(Ordering::Relaxed), before);
-    // A thread with a mark of its own neither sees nor changes the process's.
-    let _a = EarlyScope::enter(true);
     std::thread::spawn(|| {
         own_small_step();
         assert!(!small_step());
         {
-            let _b = EarlyScope::enter(true);
+            let _a = EarlyScope::enter(true);
+            assert!(small_step());
+            {
+                let _b = EarlyScope::enter(false);
+                assert!(!small_step());
+            }
             assert!(small_step());
         }
         assert!(!small_step());
-        let _c = EarlyScope::enter(false);
-        assert!(SMALL_STEP.load(Ordering::Relaxed));
     })
     .join()
     .unwrap();
+}
+
+/// A thread with a mark of its own neither sees nor changes the process's; one without sets the
+/// process's.
+#[test]
+fn a_threads_own_mark_leaves_the_process_mark() {
+    let process = AtomicBool::new(true);
+    let own = std::cell::Cell::new(Some(false));
+    assert!(!set_mark(&own, &process, true), "its own mark before");
+    assert_eq!(own.get(), Some(true));
+    assert!(set_mark(&own, &process, false));
+    assert!(process.load(Ordering::Relaxed), "the process's stays");
+    let none = std::cell::Cell::new(None);
+    assert!(set_mark(&none, &process, false), "the process's before");
+    assert!(!process.load(Ordering::Relaxed));
+    assert_eq!(none.get(), None);
 }
 
 /// Captures on reuse (#836): a marked graph is captured behind its second run, where an early
@@ -653,23 +660,24 @@ fn capture_on_reuse_only_for_marked_graphs_run_again() {
 }
 
 /// A marked graph is never captured early; the mark comes back when its scope ends, and the
-/// setting turns it off.
+/// setting turns it off. On a mark and a setting of the test's own, as the engines of other tests
+/// change the process's.
 #[test]
 fn reuse_scope_holds_early_captures_back() {
-    let before = REUSE_STEP.load(Ordering::Relaxed);
+    static MARK: AtomicBool = AtomicBool::new(false);
+    let on = AtomicBool::new(true);
     {
-        let _a = ReuseScope::enter(true);
-        assert!(reuse_marked());
+        let _a = ReuseScope::enter_on(&MARK, true);
+        assert!(marked_by(&on, &MARK));
         {
-            let _b = ReuseScope::enter(false);
-            assert!(!reuse_marked());
+            let _b = ReuseScope::enter_on(&MARK, false);
+            assert!(!marked_by(&on, &MARK));
         }
-        assert!(reuse_marked());
-        set_reuse_capture(false);
-        assert!(!reuse_marked(), "turned off");
-        set_reuse_capture(true);
+        assert!(marked_by(&on, &MARK));
+        on.store(false, Ordering::Relaxed);
+        assert!(!marked_by(&on, &MARK), "turned off");
     }
-    assert_eq!(REUSE_STEP.load(Ordering::Relaxed), before);
+    assert!(!MARK.load(Ordering::Relaxed));
 }
 
 /// A side stream's fork and its join are captured only together: with a unit in between that

@@ -20,7 +20,7 @@ fn config(path: &std::path::Path, tp: usize, spec: &SpecConfig) -> LmConfig {
     LmConfig {
         model_name: Some("tiny".into()),
         ctx_size: 512,
-        threads: 2,
+        threads: 1,
         max_seqs: 2,
         max_batch_tokens: 40,
         prefill_chunk: 16,

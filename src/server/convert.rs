@@ -5,6 +5,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::AppState;
 use super::error::ApiError;
+use super::steering::SteeringDefault;
 use crate::api::{anthropic, openai};
 use crate::engine::queue::Scheduling;
 use crate::engine::sampling_defaults::SamplingDefaults;
@@ -366,7 +367,7 @@ pub fn chat_request(
             req.response_format.as_ref(),
             "response_format",
         )?,
-        template_kwargs: steering_kwargs(req.control_vector, template_kwargs)?,
+        template_kwargs: steering_kwargs(&state.steering, req.control_vector, template_kwargs)?,
         cancel: CancellationToken::new(),
         scheduling: scheduling(req.priority),
     })
@@ -387,23 +388,31 @@ fn set_off(kwargs: &mut serde_json::Map<String, serde_json::Value>, off: bool) {
 }
 
 /// `kwargs` with the request's `control_vector` for the engine ([`CONTROL_VECTOR_KWARG`]): only
-/// the field sets it, never a template variable of that name.
+/// the field sets it, never a template variable of that name. A request without the field gets
+/// the default `/v1/control_vector` set, if any, here and nowhere later: the engine, its caches
+/// and every other rank see one explicit setting that a later change cannot touch.
 fn steering_kwargs(
+    default: &SteeringDefault,
     ask: Option<crate::api::ControlVector>,
     mut kwargs: serde_json::Map<String, serde_json::Value>,
 ) -> Result<serde_json::Map<String, serde_json::Value>, ApiError> {
-    use crate::api::ControlVector;
     kwargs.remove(CONTROL_VECTOR_KWARG);
-    if matches!(ask, Some(ControlVector::Scale(x)) if !x.is_finite()) {
-        return Err(ApiError::invalid_param(
-            "control_vector",
-            "control_vector must be true, false or a number a 32-bit float holds",
-        ));
-    }
-    if let Some(ask) = ask {
+    if let Some(ask) = ask.or_else(|| default.get()) {
+        check_factor(ask)?;
         kwargs.insert(CONTROL_VECTOR_KWARG.into(), serde_json::json!(ask));
     }
     Ok(kwargs)
+}
+
+/// Refuses a factor that is no finite 32-bit float.
+pub(super) fn check_factor(ask: crate::api::ControlVector) -> Result<(), ApiError> {
+    match ask {
+        crate::api::ControlVector::Scale(x) if !x.is_finite() => Err(ApiError::invalid_param(
+            "control_vector",
+            "control_vector must be true, false or a number a 32-bit float holds",
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// A request's place in the engine's queue: its `priority` (lower first, default 0). The
@@ -594,7 +603,7 @@ pub fn completion_request(
             req.response_format.as_ref(),
             "response_format",
         )?,
-        template_kwargs: steering_kwargs(req.control_vector, Default::default())?,
+        template_kwargs: steering_kwargs(&state.steering, req.control_vector, Default::default())?,
         cancel: CancellationToken::new(),
         scheduling: scheduling(req.priority),
     })
@@ -700,7 +709,7 @@ pub fn messages_request(
         min_tokens: 0,
         thinking,
         response_format: None,
-        template_kwargs: steering_kwargs(req.control_vector, template_kwargs)?,
+        template_kwargs: steering_kwargs(&state.steering, req.control_vector, template_kwargs)?,
         cancel: CancellationToken::new(),
         scheduling: scheduling(req.priority),
     })
@@ -1056,7 +1065,7 @@ fn responses_finish_with_system(
         min_tokens: 0,
         thinking,
         response_format: super::response_format::responses(state, req.text.as_ref())?,
-        template_kwargs: steering_kwargs(req.control_vector, template_kwargs)?,
+        template_kwargs: steering_kwargs(&state.steering, req.control_vector, template_kwargs)?,
         cancel: CancellationToken::new(),
         scheduling: scheduling(req.priority),
     })

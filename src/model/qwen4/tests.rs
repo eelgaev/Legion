@@ -90,7 +90,7 @@ fn conv_step(
 /// every output and history matches bit for bit.
 fn conv_paths_match(width: i64, ns: i64, chunks: &[i64], ple: &PleParams) {
     let mut backend = Backend::cpu().unwrap();
-    backend.set_threads(2);
+    backend.set_threads(1);
     let hist = ple.history();
     let wv = noise((ple.conv_kernel * width) as usize, 4);
     let mut ha = noise((hist * width * ns) as usize, 3);

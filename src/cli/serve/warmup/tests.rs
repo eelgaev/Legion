@@ -46,6 +46,18 @@ async fn shapes_run_one_prompt_per_size() {
     assert_eq!(engine.stats().prompt_tokens, 96);
 }
 
+#[tokio::test]
+async fn startup_runs_the_shapes_and_the_prompt() {
+    let engine = MockEngine::new(MockConfig {
+        step: Duration::from_millis(1),
+        ..Default::default()
+    });
+    startup(&engine, &[64, 32], 40).await.unwrap();
+    assert_eq!(engine.stats().prompt_tokens, 136);
+    startup(&engine, &[], 0).await.unwrap();
+    assert_eq!(engine.stats().prompt_tokens, 136);
+}
+
 #[test]
 fn default_shapes_add_a_4k_step_for_w4a4_prompt_kernels() {
     assert_eq!(default_shapes(false), vec![1024, 256, 128]);

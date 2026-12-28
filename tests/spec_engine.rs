@@ -38,7 +38,7 @@ fn engine(path: &std::path::Path, spec: SpecConfig) -> LmEngine {
     LmEngine::load(LmConfig {
         model_name: Some("tiny".into()),
         ctx_size: 512,
-        threads: 4,
+        threads: 1,
         max_seqs: 3,
         // Small enough that a prompt prefills in several steps next to decoding sequences.
         max_batch_tokens: 40,
@@ -135,7 +135,7 @@ async fn run_prompts(
 fn truths(path: &std::path::Path) -> Vec<(Vec<u32>, Vec<u32>)> {
     let gguf = GgufFile::open(path).unwrap();
     let mut backend = Backend::cpu().unwrap();
-    backend.set_threads(4);
+    backend.set_threads(1);
     backend.set_use_ref(true);
     let model = Model::load(&gguf, |_| backend.buffer_type()).unwrap();
     prompts()

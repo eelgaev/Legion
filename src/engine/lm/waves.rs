@@ -8,6 +8,8 @@
 //! those. Requests that arrive while a wave runs are held until the engine is idle again.
 //! Repeatability requires the same wave membership and configuration.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -146,6 +148,105 @@ pub(super) fn gather<T>(rx: &impl Take<T>, quiet: Duration, held: &mut Vec<T>) -
         match rx.recv_timeout(quiet.min(left)) {
             Ok(item) => held.push(item),
             Err(RecvTimeoutError::Timeout) => return true,
+            Err(RecvTimeoutError::Disconnected) => return false,
+        }
+    }
+}
+
+/// The requests on their way to the worker: checked and tokenized on the server's threads, not
+/// queued yet ([`gather_burst`]).
+#[derive(Debug)]
+pub(super) struct Coming {
+    base: Instant,
+    /// Requests between [`Self::enter`] and the end of their [`Arriving`].
+    n: AtomicUsize,
+    /// When the last one came in, ns after `base`.
+    last: AtomicU64,
+}
+
+impl Default for Coming {
+    fn default() -> Self {
+        Self {
+            base: Instant::now(),
+            n: AtomicUsize::new(0),
+            last: AtomicU64::new(0),
+        }
+    }
+}
+
+impl Coming {
+    /// Counts a request that just came in, until the guard is dropped.
+    pub fn enter(self: &Arc<Self>) -> Arriving {
+        self.n.fetch_add(1, Ordering::AcqRel);
+        let at = self.base.elapsed().as_nanos() as u64;
+        self.last.fetch_max(at, Ordering::AcqRel);
+        Arriving(self.clone())
+    }
+
+    /// The requests on their way, and whether any ever came in.
+    #[cfg(test)]
+    pub fn seen(&self) -> (usize, bool) {
+        let last = self.last.load(Ordering::Acquire);
+        (self.n.load(Ordering::Acquire), last > 0)
+    }
+
+    /// Which request came in last (its time, ns after `base`), and how long ago.
+    fn last(&self) -> (u64, Duration) {
+        let last = self.last.load(Ordering::Acquire);
+        let since = self
+            .base
+            .elapsed()
+            .saturating_sub(Duration::from_nanos(last));
+        (last, since)
+    }
+}
+
+/// A request on its way ([`Coming::enter`]).
+#[derive(Debug)]
+pub(super) struct Arriving(Arc<Coming>);
+
+impl Drop for Arriving {
+    fn drop(&mut self) {
+        self.0.n.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// [`gather`] by when requests came in, not when they were queued: receives into `held` until
+/// none came in for `quiet`, then what is still being tokenized for at most `quiet` more,
+/// however many of them are queued meanwhile; only a newer request starts that window again. A
+/// lone long prompt, whose tokenizing took longer than the window, starts at once.
+pub(super) fn gather_burst<T>(
+    rx: &impl Take<T>,
+    quiet: Duration,
+    coming: &Coming,
+    held: &mut Vec<T>,
+) -> bool {
+    let end = Instant::now() + quiet * MAX_WINDOWS;
+    // How often a wait for what is still being tokenized looks whether any of it is left: a
+    // request that was refused, or received before its guard was dropped, wakes nobody.
+    let look = (quiet / 16).max(Duration::from_micros(50));
+    // When that wait ends, and the last request to come in as it was set (the arrivals had
+    // fallen quiet).
+    let mut patience: Option<(u64, Instant)> = None;
+    loop {
+        let now = Instant::now();
+        let (last, since) = coming.last();
+        let mut wait = quiet.saturating_sub(since);
+        if wait.is_zero() && coming.n.load(Ordering::Acquire) > 0 {
+            let until = match patience {
+                Some((of, until)) if of == last => until,
+                _ => now + quiet,
+            };
+            patience = Some((last, until));
+            wait = until.saturating_duration_since(now).min(look);
+        }
+        wait = wait.min(end.saturating_duration_since(now));
+        if wait.is_zero() {
+            return drain(rx, held).1;
+        }
+        match rx.recv_timeout(wait) {
+            Ok(item) => held.push(item),
+            Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return false,
         }
     }

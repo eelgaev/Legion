@@ -118,19 +118,50 @@ fn run(
     timed: &[Vec<Vec<i32>>],
 ) -> (Vec<f32>, f64) {
     let weights = Context::new(layers + 1, 0);
+    let ws = stacks(&weights, weights_buft, ty, wq, (k, rows, n_expert), layers);
+    run_on(gpu, &ws, path, x, n_x, ids, (n_used, n_tok), timed)
+}
+
+/// `layers` copies of the expert stack `wq` in `weights` (room for one tensor more), in memory of
+/// `buft`.
+fn stacks<'a>(
+    weights: &'a Context,
+    buft: BufferType,
+    ty: u32,
+    wq: &[u8],
+    (k, rows, n_expert): (usize, usize, usize),
+    layers: usize,
+) -> Vec<legion::ggml::Tensor<'a>> {
     let ws: Vec<_> = (0..layers)
         .map(|_| weights.new_tensor(ty, &[k as i64, rows as i64, n_expert as i64]))
         .collect();
     // NaN bytes right after the experts (in the same buffer): a kernel that reads past the
     // last row, as ggml's MMQ does by up to a K tile, gets NaN, as it would from a file mapping.
     let poison = weights.new_tensor(types::I8, &[1 << 16]);
-    weights.alloc_tensors(weights_buft).unwrap();
+    weights.alloc_tensors(buft).unwrap();
     for w in &ws {
         w.set_bytes(wq);
     }
     poison.set_bytes(&vec![0xff; 1 << 16]);
+    ws
+}
+
+/// [`run`] on expert stacks already in place, `ws` (one per layer).
+#[allow(clippy::too_many_arguments)]
+fn run_on(
+    gpu: &mut Backend,
+    ws: &[legion::ggml::Tensor<'_>],
+    path: Path,
+    x: &[f32],
+    n_x: usize,
+    ids: &[i32],
+    (n_used, n_tok): (usize, usize),
+    timed: &[Vec<Vec<i32>>],
+) -> (Vec<f32>, f64) {
+    let layers = ws.len();
+    let k = ws[0].ne()[0];
     let ctx = Context::new(1 + 32 * layers, 64 * layers + 8);
-    let xt = ctx.new_tensor(types::F32, &[k as i64, n_x as i64, n_tok as i64]);
+    let xt = ctx.new_tensor(types::F32, &[k, n_x as i64, n_tok as i64]);
     let its: Vec<_> = (0..layers)
         .map(|_| ctx.new_tensor(types::I32, &[n_used as i64, n_tok as i64]))
         .collect();
@@ -339,46 +370,26 @@ fn placements() -> [(&'static str, BufferType); 3] {
 #[ignore = "needs a GPU; note: the GPU must read host memory"]
 fn matches_ggml_mul_mat_id() {
     let mut gpu = backend_by_name("CUDA0").unwrap();
-    // Every run writes the whole stack: no more experts than leave a token's 10 a choice.
+    // No more experts than leave a token's 10 a choice.
     let n_expert = 24;
     for c in CASES {
         let wq = experts(c.ty, c.k, c.rows, n_expert, 3);
+        // Written once per placement, for every step size (ggml's op reads the VRAM one).
+        let weights = placements().map(|(where_, buft)| (where_, buft, Context::new(2, 0)));
+        let placed = weights.each_ref().map(|(where_, buft, weights)| {
+            let shape = (c.k, c.rows, n_expert);
+            (*where_, stacks(weights, *buft, c.ty, &wq, shape, 1))
+        });
         for &(n_used, n_tok) in &[(10, 1), (10, 4), (3, 2), (8, 8), (10, 48)] {
             let n_x = if c.shared_x { 1 } else { n_used };
             let mut rng = Rng(9);
             let x: Vec<f32> = (0..c.k * n_x * n_tok).map(|_| rng.f32()).collect();
             let idv = ids(n_used, n_tok, n_expert, 5);
-            let shape = (c.k, c.rows, n_expert);
-            let buft = gpu.buffer_type();
-            let (want, _) = run(
-                &mut gpu,
-                buft,
-                Path::Ggml,
-                c.ty,
-                &wq,
-                shape,
-                &x,
-                n_x,
-                &idv,
-                (n_used, n_tok),
-                1,
-                &[],
-            );
-            for (where_, buft) in placements() {
-                let (got, _) = run(
-                    &mut gpu,
-                    buft,
-                    Path::Legion,
-                    c.ty,
-                    &wq,
-                    shape,
-                    &x,
-                    n_x,
-                    &idv,
-                    (n_used, n_tok),
-                    1,
-                    &[],
-                );
+            let mut out =
+                |ws: &[_], path| run_on(&mut gpu, ws, path, &x, n_x, &idv, (n_used, n_tok), &[]).0;
+            let want = out(&placed[0].1, Path::Ggml);
+            for (where_, ws) in &placed {
+                let got = out(ws, Path::Legion);
                 let d = rel_diff(&got, &want);
                 assert!(
                     got.iter().all(|v| v.is_finite()),
@@ -750,19 +761,17 @@ fn ids_out_of_range_are_skipped() {
         let x: Vec<f32> = (0..c.k * n_x * n_tok).map(|_| rng.f32()).collect();
         let shape = (c.k, c.rows, n_expert);
         for (where_, buft) in placements() {
+            let weights = Context::new(2, 0);
+            let ws = stacks(&weights, buft, c.ty, &wq, shape, 1);
             let mut out = |ids: &[i32]| {
-                run(
+                run_on(
                     &mut gpu,
-                    buft,
+                    &ws,
                     Path::Legion,
-                    c.ty,
-                    &wq,
-                    shape,
                     &x,
                     n_x,
                     ids,
                     (n_used, n_tok),
-                    1,
                     &[],
                 )
                 .0

@@ -40,6 +40,11 @@ pub struct Nvfp4GemmBenchArgs {
     /// is left out).
     #[arg(long, default_value_t = 1000)]
     route_min_tokens: usize,
+    /// The routed experts' sizes: hidden size, expert feed-forward size, experts and experts a
+    /// token (default: Qwen3.8-Flash-Next's 2560,640,512,10; Qwen4-35B-A3B: 2048,512,256,8).
+    /// With --route-file the last two are the record's.
+    #[arg(long, value_delimiter = ',', num_args = 1, value_name = "K,M,N,USED")]
+    shape: Vec<usize>,
     /// Only the variants whose names hold one of these, comma separated (the defaults always run).
     #[arg(long, value_delimiter = ',')]
     variants: Vec<String>,
@@ -60,7 +65,20 @@ pub fn run(args: Nvfp4GemmBenchArgs) -> anyhow::Result<()> {
         ),
         None => None,
     };
-    let defaults = Config::default();
+    let mut defaults = Config::default();
+    match args.shape[..] {
+        [] => {}
+        [k, m, n_expert, n_used] => {
+            defaults = Config {
+                k,
+                m,
+                n_expert,
+                n_used,
+                ..defaults
+            };
+        }
+        _ => anyhow::bail!("--shape takes four numbers: K,M,N,USED"),
+    }
     let cfg = Config {
         toks: args.tokens,
         pools: args.pools,
@@ -72,6 +90,7 @@ pub fn run(args: Nvfp4GemmBenchArgs) -> anyhow::Result<()> {
         only: args.variants,
         ..defaults
     };
+    cfg.check().map_err(anyhow::Error::msg)?;
     if let Some(r) = &cfg.route {
         println!(
             "route: {} layers, {}-{} prompt tokens a layer, {} experts on this rank",

@@ -12,7 +12,7 @@ use crate::spec::DraftLmHead;
 /// rows (0: all) when `q4`.
 fn executor(path: &std::path::Path, vocab: usize, q4: bool) -> Executor {
     let mut b = Backend::cpu().unwrap();
-    b.set_threads(4);
+    b.set_threads(1);
     b.set_use_ref(true);
     let mut m = Model::load(&GgufFile::open(path).unwrap(), |_| b.buffer_type()).unwrap();
     m.set_draft_vocab(vocab);

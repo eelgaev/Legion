@@ -114,6 +114,23 @@ fn qwen35_ranks_steer_the_summed_writes() {
     check_writes(&dir, &GgufFile::open(&path).unwrap(), "qwen35");
 }
 
+/// Gemma 4, whose served steps steer after the residual sum too: the writes, and a batch of two
+/// factors.
+#[test]
+fn gemma4_ranks_steer_the_summed_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("g4.gguf");
+    crate::model::gemma4::tiny::write_dense(&path, 3).unwrap();
+    let g = GgufFile::open(&path).unwrap();
+    check_writes(&dir, &g, "gemma4");
+    let hp = Hparams::from_gguf(&g).unwrap();
+    each_factor(
+        &g,
+        &vector_for(&dir, &hp, Mode::Project, "gemma4"),
+        usize::MAX,
+    );
+}
+
 fn tiny_qwen4(dir: &tempfile::TempDir) -> GgufFile {
     let path = dir.path().join("q4.gguf");
     crate::model::qwen4::tiny::write_tp(&path, None, 3).unwrap();

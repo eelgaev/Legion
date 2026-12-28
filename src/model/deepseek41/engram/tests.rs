@@ -25,7 +25,7 @@ fn tiny_gguf(dir: &tempfile::TempDir, tables: tiny::Tables) -> GgufFile {
 
 fn backend() -> Backend {
     let mut b = Backend::cpu().unwrap();
-    b.set_threads(2);
+    b.set_threads(1);
     b
 }
 

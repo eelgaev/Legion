@@ -3,6 +3,8 @@
 
 mod activations;
 mod bench;
+mod bench_gpu;
+mod bf16_pack_bench;
 mod chat;
 mod comm_bench;
 mod completions;
@@ -43,6 +45,8 @@ mod paged_qm_bench;
 mod paged_split_bench;
 mod pair_sum_bench;
 mod q4k_head_bench;
+mod q4k_mm_check;
+mod q4k_mmq_check;
 mod q4k_mv_bench;
 mod q8_group_check;
 mod q8_head_bench;
@@ -175,6 +179,9 @@ enum Command {
     /// Time the decode BF16 matmul op's variants against ggml's (development).
     #[command(hide = true)]
     DenseMvBench(dense_mv_bench::DenseMvBenchArgs),
+    /// Check and time one-token matvecs over packed BF16 weights against ggml's (development).
+    #[command(hide = true)]
+    Bf16PackBench(bf16_pack_bench::Bf16PackBenchArgs),
     /// Check and time the Q8_0 draft LM head op against ggml's MMQ (development).
     #[command(hide = true)]
     Q8MvBench(q8_mv_bench::Q8MvBenchArgs),
@@ -246,6 +253,13 @@ enum Command {
     /// Compare the two-launch Q8_0 MMQ op's bits and time with ggml's `mul_mat` (development).
     #[command(hide = true)]
     Q8MmqCheck(q8_mmq_check::Q8MmqCheckArgs),
+    /// Compare the streaming Q4_K op's bits and time (9-32 columns) with ggml's `mul_mat`
+    /// (development).
+    #[command(hide = true)]
+    Q4kMmqCheck(q4k_mmq_check::Q4kMmqCheckArgs),
+    /// Compare the Q4_K prompt op's bits and time with ggml's `mul_mat` (development).
+    #[command(hide = true)]
+    Q4kMmCheck(q4k_mm_check::Q4kMmCheckArgs),
     /// Check and time GLM's F16 prompt GEMM kernels against each other (development).
     #[command(hide = true)]
     LinBench(lin_bench::LinBenchArgs),
@@ -308,7 +322,7 @@ pub fn main() -> anyhow::Result<()> {
             comm_bench::prepare_env();
             None
         }
-        Command::Q8MmqCheck(_) => {
+        Command::Q8MmqCheck(_) | Command::Q4kMmqCheck(_) => {
             q8_mmq_check::prepare_env();
             None
         }
@@ -365,6 +379,7 @@ async fn run(cli: Cli, numa: Option<legion::hw::numa_bind::Placement>) -> anyhow
         Command::Nvfp4A4Bench(args) => nvfp4_a4_bench::run(args),
         Command::GdnBench(args) => gdn_bench::run(args),
         Command::DenseMvBench(args) => dense_mv_bench::run(args),
+        Command::Bf16PackBench(args) => bf16_pack_bench::run(args),
         Command::Q8MvBench(args) => q8_mv_bench::run(args),
         Command::QSmallMBench(args) => q_small_m_bench::run(args),
         Command::Q8HeadBench(args) => q8_head_bench::run(args),
@@ -385,7 +400,9 @@ async fn run(cli: Cli, numa: Option<legion::hw::numa_bind::Placement>) -> anyhow
         Command::RouterTf32Bench(args) => router_tf32_bench::run(args),
         Command::Q8GroupCheck(args) => q8_group_check::run(args),
         Command::HcMv1Check(args) => hc_mv1_check::run(args),
+        Command::Q4kMmqCheck(args) => q4k_mmq_check::run(args),
         Command::Q8MmqCheck(args) => q8_mmq_check::run(args),
+        Command::Q4kMmCheck(args) => q4k_mm_check::run(args),
         Command::LinBench(args) => lin_bench::run(args),
         Command::QsaBench(args) => qsa_bench::run(args),
         Command::MlaBench(args) => mla_bench::run(args),

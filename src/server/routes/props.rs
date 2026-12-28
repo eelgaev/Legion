@@ -22,7 +22,7 @@ pub struct SlotEntry {
 }
 
 pub async fn props(State(state): State<AppState>) -> Result<Json<Value>, OpenAiError> {
-    let model = state.engine.models().into_iter().next();
+    let model = state.models().into_iter().next();
     let Some(model) = model else {
         return Ok(Json(json!({ "build_info": build_info() })));
     };

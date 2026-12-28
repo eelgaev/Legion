@@ -140,8 +140,9 @@ fn expert_swap_rule_flags() {
         let argv = ["legion", "serve"].into_iter().chain(bad.iter().copied());
         assert!(crate::cli::try_parse(argv).is_err(), "{bad:?}");
     }
-    // The environment sets them too (a variable no other test reads).
-    // SAFETY: no other test reads or writes LEGION_EXPERT_SWAP_RATIO.
+    // The environment sets them too. Every parse in this process reads the variable, so no other
+    // test may compare the ratio.
+    // SAFETY: only this test writes LEGION_EXPERT_SWAP_RATIO.
     unsafe { std::env::set_var("LEGION_EXPERT_SWAP_RATIO", "0.75") };
     let e = residency(&[]);
     unsafe { std::env::remove_var("LEGION_EXPERT_SWAP_RATIO") };
@@ -156,9 +157,19 @@ fn expert_swaps_device_flag() {
         residency(&[]).device_swaps,
         ResidencyConfig::default().device_swaps
     );
-    let c = residency(&["--expert-swaps-device", "48,24"]);
+    // The ratio given: another test sets its environment variable meanwhile.
+    let c = residency(&[
+        "--expert-swaps-device",
+        "48,24",
+        "--expert-swap-ratio",
+        "0.5",
+    ]);
     assert_eq!(c.device_swaps, vec![48, 24]);
-    assert_eq!(c.swaps, SwapRule::default());
+    let rule = SwapRule {
+        ratio: 0.5,
+        ..SwapRule::default()
+    };
+    assert_eq!(c.swaps, rule);
     for bad in ["-1", "x", "1.5"] {
         let argv = ["legion", "serve", "--expert-swaps-device", bad];
         assert!(crate::cli::try_parse(argv).is_err(), "{bad}");
@@ -669,6 +680,22 @@ fn tp_replicas_flag() {
     assert!(err.unwrap_err().to_string().contains("--tp 2"));
     assert!(crate::cli::try_parse(["legion", "serve", "--tp-replicas", "0"]).is_err());
     assert!(crate::cli::try_parse(["legion", "serve", "--tp-replicas", "many"]).is_err());
+}
+
+/// `--tp-replicas` refuses Qwen3.8-Flash-Next, not the smaller models of its architecture.
+#[test]
+fn flash_next_is_told_from_the_smaller_qwen4exp_models() {
+    use legion::model::{core::Hparams, qwen4};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tiny.gguf");
+    qwen4::tiny::write_tp(&path, None, 3).unwrap();
+    let args = serve_args(&["--model", path.to_str().unwrap()]);
+    assert!(args.engine.model.is_arch(&["qwen4exp"]));
+    assert!(!args.engine.model.is_flash_next());
+    let gguf = legion::gguf::GgufFile::open(&path).unwrap();
+    let mut hp = Hparams::from_gguf(&gguf).unwrap();
+    (hp.n_expert, hp.n_embd) = (512, 2560);
+    assert!(qwen4::is_flash_next(&hp));
 }
 
 #[test]
@@ -1239,10 +1266,11 @@ fn auto_recover_memory_flag() {
             "{s}"
         );
     }
+    // With `=`: clap takes a separate `-1s` for a flag of its own.
     for bad in [
         "", "0", "0s", "-1s", "abc", "1x", "1.2.3s", "nan", "2d", "25h",
     ] {
-        let e = parse(&["--auto-recover-memory", bad]);
+        let e = parse(&[&format!("--auto-recover-memory={bad}")]);
         assert!(e.is_err(), "{bad:?}");
         assert!(
             e.unwrap_err().to_string().contains("--auto-recover-memory"),
@@ -1280,4 +1308,133 @@ fn fp8_all_is_the_whole_set() {
     assert_eq!((s.fp8_sliced_k, s.hc_fp8_mma), (None, None));
     let own = serve_args(&["--fp8-all", "--hc-fp8-mma=5"]);
     assert_eq!(own.engine.model.flag_switches().hc_fp8_mma, Some(5));
+}
+
+/// `--head-fp8` and `--hc-fp8` each work without `--dense-fp8` (#1467).
+#[test]
+fn head_and_mixer_copies_do_not_need_the_dense_ones() {
+    for (flags, copies) in [
+        (&["--head-fp8"][..], [false, false, true, false]),
+        (&["--hc-fp8"][..], [false, false, false, true]),
+        (&["--head-fp8", "--hc-fp8"][..], [false, false, true, true]),
+    ] {
+        assert_eq!(serve_args(flags).engine.model.fp8_copies(), copies);
+    }
+}
+
+/// What a flag's text says when it moves the output, in lower case.
+const MOVES_OUTPUT: [&str; 35] = [
+    "tied exactly at the threshold",
+    "moves the generated text",
+    "moves the decoded text",
+    "moves the greedy",
+    "moves the output",
+    "moves the logits",
+    "moves output",
+    "moves greedy",
+    "move the output",
+    "move the greedy",
+    "move the text",
+    "move output",
+    "move greedy",
+    "output moves",
+    "outputs move",
+    "text moves",
+    "output can move",
+    "outputs can move",
+    "output may move",
+    "text can move",
+    "text may move",
+    "text can differ",
+    "text differs",
+    "output can differ",
+    "outputs can differ",
+    "changes the output",
+    "changes output",
+    "changes greedy",
+    "change the output",
+    "change greedy",
+    "changes the rounding",
+    "changes the attention output",
+    "not byte-identical",
+    "can shift",
+    "may shift",
+];
+
+/// #1488: images take their GPU memory only while they are read unless asked otherwise.
+#[test]
+fn mmproj_mode_parses_and_defaults_to_swap() {
+    use legion::vision::hold::MmprojMode;
+
+    let mode = |args: &[&str]| serve_args(args).engine.model.mmproj_mode;
+    assert_eq!(mode(&[]), MmprojMode::Swap);
+    for (name, want) in [
+        ("swap", MmprojMode::Swap),
+        ("ram", MmprojMode::Ram),
+        ("cpu", MmprojMode::Cpu),
+        ("vram", MmprojMode::Vram),
+    ] {
+        assert_eq!(mode(&["--mmproj-mode", name]), want);
+        assert_eq!(want.name(), name);
+    }
+}
+
+/// Every flag that `docs/serving.md` or `--help` says moves the output is compared between the
+/// ranks of a model over machines, or listed with the reason it need not be (#1484).
+#[test]
+fn output_moving_flags_are_compared_between_ranks_or_say_why_not() {
+    use legion::engine::lm::rank_settings::{COMPARED, FREE};
+
+    let moves = |text: &str| {
+        let text = text.replace("**", "").to_lowercase();
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        MOVES_OUTPUT.iter().any(|p| text.contains(p))
+    };
+    let mut flags = Vec::new();
+    let mut moving = std::collections::BTreeSet::new();
+    crate::cli::on_big_stack(|| {
+        let cli = crate::cli::command();
+        for arg in cli.find_subcommand("serve").unwrap().get_arguments() {
+            let Some(long) = arg.get_long() else { continue };
+            let help = arg.get_long_help().or(arg.get_help());
+            if help.is_some_and(|h| moves(&h.to_string())) {
+                moving.insert(format!("--{long}"));
+            }
+            flags.push(format!("--{long}"));
+        }
+    });
+    let docs = include_str!("../../../docs/serving.md");
+    let rows = docs.lines().filter_map(|l| l.strip_prefix("| `--"));
+    for row in rows.filter(|r| moves(r)) {
+        let end = row.find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'));
+        moving.insert(format!("--{}", &row[..end.unwrap()]));
+    }
+    // The texts are found at all, in both places.
+    for flag in ["--hc-fp8-mma", "--legion-router", "--qsa-attn-chain"] {
+        assert!(moving.contains(flag), "{flag}");
+    }
+
+    let compared: Vec<&str> = COMPARED
+        .iter()
+        .flat_map(|l| l.iter())
+        .map(|c| c.0)
+        .collect();
+    let free: Vec<&str> = FREE.iter().map(|f| f.0).collect();
+    let missing: Vec<_> = (moving.iter())
+        .filter(|f| !compared.contains(&f.as_str()) && !free.contains(&f.as_str()))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "{missing:?} move the output: add each to COMPARED in src/engine/lm/rank_settings.rs, or \
+         to FREE with the reason why two ranks may differ in it"
+    );
+    let listed = || compared.iter().chain(&free);
+    for flag in listed() {
+        assert!(
+            flags.iter().any(|f| f == flag),
+            "{flag} is no flag of serve"
+        );
+        assert_eq!(listed().filter(|f| *f == flag).count(), 1, "{flag} twice");
+    }
+    assert!(FREE.iter().all(|f| !f.1.is_empty()));
 }

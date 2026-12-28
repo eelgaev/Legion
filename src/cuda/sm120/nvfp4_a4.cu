@@ -1584,10 +1584,16 @@ int legion_nvfp4_a4_quant_launch(const void * x, int x_bf16, int64_t x_ld, int64
         return 0;
     }
     const cudaStream_t st = (cudaStream_t) stream;
+    // Shared memory no thread touches, so that fewer rows run at once: a row is read twice (its
+    // amax, then its codes), and with all the CTAs that fit, long rows push each other out of L2
+    // in between. How many fit moved with the compiler's register count (#1428: whole-program
+    // code uses fewer), so this holds them back whatever it picks. On a GB10 it gains from 5120
+    // values a row up, F32 and BF16; rows of 1024 lose.
+    const size_t hold = k >= 5120 ? 24 * 1024 : 0;
     if (x_bf16) {
-        nvfp4_a4_quant<<<(unsigned) rows, 128, 0, st>>>((const __nv_bfloat16 *) x, x_ld, k, q, q_ld, s, s_ld, d);
+        nvfp4_a4_quant<<<(unsigned) rows, 128, hold, st>>>((const __nv_bfloat16 *) x, x_ld, k, q, q_ld, s, s_ld, d);
     } else {
-        nvfp4_a4_quant<<<(unsigned) rows, 128, 0, st>>>((const float *) x, x_ld, k, q, q_ld, s, s_ld, d);
+        nvfp4_a4_quant<<<(unsigned) rows, 128, hold, st>>>((const float *) x, x_ld, k, q, q_ld, s, s_ld, d);
     }
     return status();
 }

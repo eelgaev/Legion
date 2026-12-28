@@ -81,6 +81,24 @@ fn fixed_below_gate_keeps_the_gate() {
 }
 
 #[test]
+fn fixed_from_starts_at_its_sequences() {
+    let mut cfg = SpecConfig {
+        fixed_from: 8,
+        ..Default::default()
+    };
+    assert!(!fixed_at(7, &cfg) && fixed_at(8, &cfg) && fixed_at(16, &cfg));
+    cfg.fixed_from = 0;
+    assert!(!fixed_at(1, &cfg) && !fixed_at(64, &cfg));
+    cfg.fixed_below_gate = true;
+    cfg.max_batch = 2;
+    assert!(fixed_at(1, &cfg) && !fixed_at(2, &cfg));
+    // Only the flag's choice holds whatever drafting costs.
+    assert!(!whole_at(1, &cfg));
+    cfg.fixed_from = 1;
+    assert!(whole_at(1, &cfg) && whole_at(2, &cfg) && fixed_at(2, &cfg));
+}
+
+#[test]
 fn fixed_bypasses_acceptance_and_load() {
     let cfg = SpecConfig {
         fixed: true,

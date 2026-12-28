@@ -42,10 +42,11 @@ legion serve \
 ```
 
 Deterministic client, same requests (2026-12-21): 1 user 30.0 (chat-explain) to 61.1 tok/s, 38.1 median, mean accepted length 4.0 (1.0's DFlash drafter: 2.5); 4 users 94.3 (49.0 without drafting); 16 users 136.2 (137.5). Prefill 934 / 900 / 666 tok/s at the same sizes,
-the same as without it. DFlash 2's depth follows measured costs (the depth policy), not acceptance: the model's
-`--spec-max-batch` default of 11 still gates it (no drafts from 11 decoding sequences on, which is why 16 users
-match the run without drafting), but `--spec-gated-depth` (default 2 here) is for 1.0's DFlash drafter only and does
-nothing for this one (see [docs/serving.md](../../serving.md)). Greedy text can differ from the run without drafting at near ties, since the verify steps
+the same as without it. That run's build stopped drafting at 11 decoding sequences, which is why its 16 users match the
+run without drafting. DFlash 2's depth follows measured costs (the depth policy), not acceptance, and it now goes on
+drafting at any number of users, with short draft passes from 11 on; `--spec-gate-cost-model on` or a `--spec-max-batch` of
+your own stops it as before. `--spec-gated-depth` (default 2 here) is for 1.0's DFlash drafter only and does nothing
+for this one (see [docs/serving.md](../../serving.md)). Greedy text can differ from the run without drafting at near ties, since the verify steps
 run the batched matmuls; `--deterministic` fixes the draft depth, and with it the text repeats run to run.
 
 ## Chat

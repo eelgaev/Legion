@@ -194,6 +194,53 @@ fn cpu_matches_ggml() {
     }
 }
 
+/// A graph reads the pool's states as views, which have no buffer before the graph is allocated.
+/// Such a view of host memory keeps ggml's op too: the guard asked the view alone, so a CUDA
+/// build on `--device cpu` ran the op's plain reference in groups under 64 tokens and ggml's op in
+/// longer ones, and a resumed chat's short group was rounded unlike a full read's long one.
+#[test]
+fn fits_no_view_of_host_states() {
+    let pool = Context::new(1, 1);
+    let states = pool.new_tensor(types::F32, &[S, S, 4, 2]);
+    let backend = Backend::cpu().unwrap();
+    pool.alloc_tensors(backend.buffer_type()).unwrap();
+    let ctx = Context::new(8, 8);
+    // Not allocated yet, as while a graph is built.
+    let q = ctx.new_tensor(types::F32, &[S, 4, 10, 1]);
+    let v = ctx.new_tensor(types::F32, &[S, 4, 10, 1]);
+    let g = ctx.new_tensor(types::F32, &[1, 4, 10, 1]);
+    let nb = states.nb();
+    let state = ctx.view_4d(states, [S, S, 4, 1], [nb[1], nb[2], nb[3]], nb[3]);
+    assert!(states.is_host() && !state.is_host() && state.is_host_view());
+    // Nothing but the memory speaks against it.
+    assert!(shapes_fit(q, q, v, g, g, state));
+    assert!(!fits(q, q, v, g, g, state));
+    assert!(!rows_in_place_fits(q, q, v, g, g, state));
+}
+
+/// The same view of states on a GPU takes the op.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_fits_a_view_of_gpu_states() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let gpu = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    let pool = Context::new(1, 1);
+    let states = pool.new_tensor(types::F32, &[S, S, 4, 2]);
+    pool.alloc_tensors(gpu.buffer_type()).unwrap();
+    let ctx = Context::new(8, 8);
+    let q = ctx.new_tensor(types::F32, &[S, 4, 10, 1]);
+    let v = ctx.new_tensor(types::F32, &[S, 4, 10, 1]);
+    let g = ctx.new_tensor(types::F32, &[1, 4, 10, 1]);
+    let nb = states.nb();
+    let state = ctx.view_4d(states, [S, S, 4, 1], [nb[1], nb[2], nb[3]], nb[3]);
+    assert!(rows_in_place_fits(q, q, v, g, g, state));
+}
+
 /// [`commit_slots`] over pools of `nt` tokens for `keep.len()` slots, and the reference per slot
 /// with its kept tokens alone: [`commit`] (`ggml: false`) or ggml's `gated_delta_net` with its
 /// final states (`ggml: true`). Returns (all-slot states, reference states).

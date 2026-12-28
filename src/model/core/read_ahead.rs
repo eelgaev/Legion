@@ -21,9 +21,13 @@
 //! begins), so every capture stays joined.
 //!
 //! `legion serve --read-ahead` / `--no-read-ahead` ([`set_mode`]); automatic: on where it was
-//! measured, one GPU visible and that GPU an RTX 40 (compute capability 8.9, [`auto_cc`]). Each
-//! stage decides by its own GPU (the one holding its weights): its compute capability and its L2
-//! ([`wanted_on`]), so a stage on a GPU that does not qualify never reads ahead.
+//! measured, one GPU visible and that GPU of compute capability 8.9, for the steps that gain
+//! there ([`auto_rows`]): one token, and up to [`MAX_TOKENS`] where the GPU's memory is as fast as
+//! an RTX 4090's. On an L40S (#1476, Qwen4-35B-A3B) one user writes 13% faster with it and 2-8 users
+//! 6-20% slower: likely their matmuls keep the slower DRAM busy by themselves, and the read-ahead
+//! competes with them. Each stage decides by its own GPU (the one holding its weights): its
+//! compute capability, memory bandwidth and L2 ([`wanted_on`]), so a stage on a GPU that does not
+//! qualify never reads ahead.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -70,7 +74,7 @@ const MODE_OFF: u8 = 2;
 static MODE: AtomicU8 = AtomicU8::new(MODE_AUTO);
 
 /// Forces the read-ahead on or off for graphs built from now on (`--read-ahead` /
-/// `--no-read-ahead`); `None` is automatic ([`auto_cc`]).
+/// `--no-read-ahead`); `None` is automatic ([`auto_rows`]).
 pub fn set_mode(on: Option<bool>) {
     let m = match on {
         Some(true) => MODE_ON,
@@ -80,30 +84,66 @@ pub fn set_mode(on: Option<bool>) {
     MODE.store(m, Ordering::Relaxed);
 }
 
-/// Whether a GPU of compute capability `cc` (`10 * major + minor`) reads ahead unless forced: an
-/// RTX 40 (8.9), where it was measured (#1427).
-pub fn auto_cc(cc: Option<i32>) -> bool {
-    cc == Some(89)
+/// The memory bandwidth in GB/s from which steps of several tokens read ahead by themselves:
+/// halfway between the two GPUs measured, an RTX 4090 (1008, one user's MTP steps gained, #1427)
+/// and an L40S (864, every step of 2-8 tokens lost, #1476).
+pub const FAST_GB_S: i32 = 936;
+
+/// The facts of a GPU the automatic mode goes by.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Gpu {
+    /// Compute capability, `10 * major + minor`.
+    pub cc: Option<i32>,
+    /// L2 bytes.
+    pub l2: usize,
+    /// Peak memory bandwidth in GB/s (0: unknown).
+    pub gb_s: i32,
 }
 
-/// Whether the mode and a stage's GPU say yes, for that GPU's compute capability and L2 bytes,
-/// with `gpus` CUDA devices visible: automatic only with one GPU (the scope it was measured in),
-/// forced on with any count; never with L2 under [`MIN_L2`].
-pub fn wanted(mode_on: Option<bool>, cc: Option<i32>, l2: usize, gpus: usize) -> bool {
-    l2 >= MIN_L2 && mode_on.unwrap_or_else(|| gpus == 1 && auto_cc(cc))
+impl Gpu {
+    /// CUDA device `dev`'s, each asked once.
+    fn of(dev: usize) -> Self {
+        use crate::hw::per_device;
+        Self {
+            cc: per_device::compute_capability(dev),
+            l2: budget(dev),
+            gb_s: per_device::memory_gb_s(dev),
+        }
+    }
+}
+
+/// The most tokens of a step that reads ahead on `gpu` unless forced: none but on compute
+/// capability 8.9, where it was measured; there one, or [`MAX_TOKENS`] from [`FAST_GB_S`] on.
+pub fn auto_rows(gpu: Gpu) -> i64 {
+    match gpu.cc {
+        Some(89) if gpu.gb_s >= FAST_GB_S => MAX_TOKENS,
+        Some(89) => 1,
+        _ => 0,
+    }
+}
+
+/// Whether the mode and a stage's GPU say yes to a step of `n` tokens, with `gpus` CUDA devices
+/// visible: automatic only with one GPU (the scope it was measured in) and up to [`auto_rows`]
+/// tokens, forced on with any count and up to [`MAX_TOKENS`]; never with L2 under [`MIN_L2`].
+pub fn wanted(mode_on: Option<bool>, gpu: Gpu, gpus: usize, n: i64) -> bool {
+    let most = match mode_on {
+        Some(true) => MAX_TOKENS,
+        None if gpus == 1 => auto_rows(gpu),
+        _ => 0,
+    };
+    gpu.l2 >= MIN_L2 && (1..=most).contains(&n)
 }
 
 /// [`wanted`] for a stage on CUDA device `dev` (`None`: its weights are on no GPU, so no), by
-/// that device's compute capability `cc_of(dev)` and L2 bytes `l2_of(dev)` (the tests' fake
-/// boxes give their own).
+/// that device's facts `gpu_of(dev)` (the tests' fake boxes give their own).
 pub fn wanted_on(
     mode_on: Option<bool>,
     dev: Option<usize>,
     gpus: usize,
-    cc_of: impl FnOnce(usize) -> Option<i32>,
-    l2_of: impl FnOnce(usize) -> usize,
+    n: i64,
+    gpu_of: impl FnOnce(usize) -> Gpu,
 ) -> bool {
-    dev.is_some_and(|d| wanted(mode_on, cc_of(d), l2_of(d), gpus))
+    dev.is_some_and(|d| wanted(mode_on, gpu_of(d), gpus, n))
 }
 
 fn mode() -> Option<bool> {
@@ -121,13 +161,7 @@ pub fn on(n: i64, dev: Option<usize>) -> bool {
     cfg!(feature = "cuda")
         && (1..=MAX_TOKENS).contains(&n)
         && crate::ggml::stage_graph::enabled()
-        && wanted_on(
-            mode(),
-            dev,
-            crate::ggml::cuda_device_count(),
-            crate::hw::per_device::compute_capability,
-            budget,
-        )
+        && wanted_on(mode(), dev, crate::ggml::cuda_device_count(), n, Gpu::of)
 }
 
 /// The bytes one launch on CUDA device `dev` reads at most: its L2, asked once (0 without CUDA).

@@ -401,7 +401,7 @@ impl Linear {
         };
         batch
             && w.ty() == types::NVFP4
-            && !w.is_host()
+            && !w.is_host_view()
             && self.keeps_a8(name)
             && scale.is_none_or(|s| s.ne()[1..] == [1, 1, 1] && s.ne()[0] == w.ne()[2])
             && crate::model::nvfp4_mm::supports(w)
@@ -472,12 +472,16 @@ impl Linear {
             let scale = scale.ok_or_else(|| ModelError::Tensor(format!("{name} scale")))?;
             return Ok(crate::model::i8_mm::mul_mat(ctx, w, x, scale));
         }
+        // Int8 copies of BF16 projections (`--dense-int8`): a scale per 64 values of a row.
+        if let Some(s) = scale.filter(|&s| crate::model::dense_i8::is_copy(w, s)) {
+            return Ok(crate::model::dense_i8::mul_mat(ctx, w, x, s));
+        }
         // FP8 E4M3 bytes: Legion's FP8 matmul (W8A8 or W8A16), with the weight scale (per
         // tensor, or per row on W8A16) folded into its epilogue.
         if self.is_fp8(name, w) {
             let n: i64 = x.ne()[1..].iter().product();
             let dynamic_ok =
-                || x.ty() == types::F32 && !w.is_host() && crate::model::fp8::fp8_mma();
+                || x.ty() == types::F32 && !w.is_host_view() && crate::model::fp8::fp8_mma();
             let route = if self.twin_prompt_reads(name, w, x) {
                 twin_codes(ctx, x);
                 Fp8Route::Dynamic
@@ -536,6 +540,10 @@ impl Linear {
             // Q8_0 weights in verify steps of 9-255 tokens: ggml's MMQ bits without its
             // stream-k fixup launch (#836).
             crate::model::q8_mmq::mul_mat(ctx, w, x)
+        } else if super::q4k_mmq::takes(w, x) {
+            // Q4_K weights in steps of 9-32 tokens on a GB10: ggml's MMQ bits from a streaming
+            // loop without its fixup launch (#1460).
+            super::q4k_mmq::mul_mat(ctx, w, x)
         } else if crate::model::core::q_small_m::takes(w, x) {
             // GGUF-quantized weights in steps of 2-8 tokens on a V100: ggml's quantize + MMVQ
             // bits, opt-in (--q-small-m, #1210).
@@ -548,15 +556,18 @@ impl Linear {
             // Q4_0 prompt steps on a GB10 (Gemma 4 QAT): ggml's MMQ bits from a pipelined
             // int8-MMA tile loop without its I2F conversions.
             crate::model::q40_mm::mul_mat(ctx, w, x)
+        } else if crate::model::q4k_mm::takes(w, x) {
+            // Q4_K and Q5_K prompt steps on a GB10: the same loop with those types' chain, the
+            // input quantized once for all its readers (#1460).
+            crate::model::q4k_mm::mul_mat(ctx, w, x)
         } else if crate::model::wgmma_gemm::takes_bf16(w, x) {
             // BF16 weights in prompt steps on an H100/H200/GH200, opt-in (--hopper-gemm,
             // untested on hardware): the wgmma GEMM instead of cuBLAS (#1215).
             crate::model::wgmma_gemm::mul_mat_bf16(ctx, w, x)
         } else {
             let x = bf16_cast_joined(ctx, w, x).unwrap_or(x);
-            let res = ctx.mul_mat(w, x);
-            self.hint(ctx, name, w, res);
-            res
+            // An output head on a V100 by parts of its rows from 64 columns on (#1478).
+            super::head_parts::mul_mat(ctx, w, x, |res| self.hint(ctx, name, w, res))
         };
         Ok(match scale {
             Some(s) => ctx.mul(res, s),
@@ -811,6 +822,18 @@ impl Linear {
         x: (ffi::ggml_type, [i64; 4], [usize; 4]),
     ) -> bool {
         scale.is_none() && !self.is_fp8(name, w) && crate::model::q40_mm::takes_shape(w, x)
+    }
+
+    /// Whether the weight `name` over `n` tokens runs the Q4_K prompt op ([`crate::model::q4k_mm`])
+    /// where a model asks for it: no scale, no FP8, a matmul the op takes.
+    pub(crate) fn q4k_takes(
+        &self,
+        name: &str,
+        w: Tensor<'_>,
+        scale: Option<Tensor<'_>>,
+        n: i64,
+    ) -> bool {
+        scale.is_none() && !self.is_fp8(name, w) && crate::model::q4k_mm::takes_shape(w, n)
     }
 
     /// [`Self::geglu_ffn_fused`] where the gate, up and down matmuls all run the Q4_0 prompt

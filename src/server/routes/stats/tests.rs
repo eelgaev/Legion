@@ -13,7 +13,7 @@ use crate::engine::mock::{MockConfig, MockEngine};
 use crate::server::routes::ADMIN_PATHS;
 use crate::server::{AppState, ServerConfig, router};
 
-const ROUTES: [&str; 4] = ADMIN_PATHS;
+const ROUTES: [&str; 5] = ADMIN_PATHS;
 /// A chat route, for the other half of the matrix.
 const CHAT: &str = "/v1/models";
 const LOCAL: &str = "127.0.0.1:40000";
@@ -25,6 +25,15 @@ const REMOTE: &str = "192.0.2.10:40000";
 fn app_with(api: &[&str], admin: &[&str]) -> Router {
     let engine = MockEngine::new(MockConfig {
         step: Duration::ZERO,
+        // `/v1/control_vector` answers when there is one.
+        control_vector: Some(crate::engine::model_meta::ControlVector {
+            file: "v.gguf".into(),
+            mode: "add".into(),
+            scale: 1.0,
+            default: "off".into(),
+            layers: [0, 5],
+            fixed: false,
+        }),
         ..Default::default()
     });
     let config = ServerConfig {

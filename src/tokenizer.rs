@@ -18,6 +18,7 @@ use fancy_regex::Regex;
 
 use crate::gguf::{GgufFile, Value};
 
+mod ascii;
 mod gemma4;
 mod parallel;
 
@@ -204,6 +205,8 @@ pub struct Tokenizer {
     splits: Vec<Regex>,
     /// A pre-token found whole in the vocabulary is that token, merges or not.
     ignore_merges: bool,
+    /// `regex` is a pattern [`ascii::word_end`] knows.
+    ascii_words: bool,
     gemma4: bool,
     byte_to_char: [char; 256],
     /// Special-token candidates for `parse_special`, longest text first (llama.cpp's special cache).
@@ -352,6 +355,7 @@ impl Tokenizer {
             regex,
             splits,
             ignore_merges,
+            ascii_words: re == RE_QWEN2 || re == RE_QWEN35,
             gemma4,
             byte_to_char,
             specials,
@@ -429,6 +433,27 @@ impl Tokenizer {
         self.pieces.get(id as usize).map_or(&[], Vec::as_slice)
     }
 
+    /// How many of `ids`, the tokens of `text` ([`Self::encode_with`]), lie in its first `bytes`
+    /// bytes. Fewer where a token's bytes are not the text's (a normalizing tokenizer).
+    pub fn tokens_within(&self, ids: &[u32], text: &str, bytes: usize) -> usize {
+        // A BOS the text does not write itself.
+        let bos = self
+            .bos
+            .filter(|&b| self.add_bos && ids.first() == Some(&b))
+            .is_some_and(|b| !text.as_bytes().starts_with(self.token_to_piece(b)));
+        let text = &text.as_bytes()[..bytes.min(text.len())];
+        let (mut n, mut at) = (usize::from(bos), 0);
+        for &id in &ids[n..] {
+            let piece = self.token_to_piece(id);
+            if piece.is_empty() || !text[at..].starts_with(piece) {
+                break;
+            }
+            at += piece.len();
+            n += 1;
+        }
+        n
+    }
+
     /// Encode with special-token parsing tied to `add_special`: when true, BOS/EOS are added as the
     /// model asks and `<|im_start|>`-style tokens in the text become single ids.
     pub fn encode(&self, text: &str, add_special: bool) -> Vec<u32> {
@@ -449,6 +474,21 @@ impl Tokenizer {
             }
         }
         if add_special && self.add_eos {
+            out.extend(self.eos);
+        }
+        out
+    }
+
+    /// The tokens of a rendered chat template. Many templates write the BOS token themselves
+    /// (Gemma 4, Muse Glimmer, NemoChonk): such a text gets no second one, as in llama.cpp and
+    /// vLLM. A tokenizer that appends EOS still does.
+    pub fn encode_chat(&self, text: &str) -> Vec<u32> {
+        let mut out = self.encode_with(text, false, true);
+        // By its id: a vocabulary without token types reads the BOS's spelling as plain text.
+        if let Some(bos) = self.bos.filter(|b| self.add_bos && out.first() != Some(b)) {
+            out.insert(0, bos);
+        }
+        if self.add_eos {
             out.extend(self.eos);
         }
         out
@@ -514,6 +554,27 @@ impl Tokenizer {
                 out.extend(ids);
                 return;
             }
+        }
+        if self.ascii_words {
+            let (mut from, start) = (0, out.len());
+            // The regex's matches one after another: neither pattern matches an empty string or
+            // skips a character.
+            while from < text.len() {
+                let end = match ascii::word_end(text.as_bytes(), from) {
+                    Some(end) => end,
+                    None => match self.regex.find_from_pos(text, from) {
+                        Ok(Some(m)) if m.start() == from && m.end() > from => m.end(),
+                        _ => break,
+                    },
+                };
+                self.encode_word(&text[from..end], scratch, out);
+                from = end;
+            }
+            if from == text.len() {
+                return;
+            }
+            // A backtracking limit: the whole text again on the regex alone, as below.
+            out.truncate(start);
         }
         for m in self.regex.find_iter(text) {
             // The patterns only fail on backtracking limits; llama.cpp has no such failure mode,

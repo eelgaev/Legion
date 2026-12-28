@@ -24,6 +24,12 @@
 //! stay out of the load ([`dense_fp8::left_out`]), and every read of them by name, in a graph
 //! build or not, gives the copy ([`DenseTwins::from_gguf`]): the graphs are the ones
 //! the flag builds with the originals loaded, which no step read.
+//!
+//! The copies of the output head (`--head-fp8`) and of the hyper-connection mixers (`--hc-fp8`)
+//! are read in the steps that read the projections' ([`DenseTwins::reads_copies`]). In a file
+//! with those copies and none of the projections' every step reads them, prompt steps too: their
+//! BF16 weights are in no joined run and no fusion of a prompt step, so nothing is lost there,
+//! and a token's logits do not depend on whether a prompt shares its step.
 
 use std::cell::Cell;
 
@@ -46,6 +52,11 @@ pub(crate) struct DenseTwins {
     /// The weights with copies were left out of the load (`--dense-fp8-prompt`,
     /// [`dense_fp8::left_out`]): every read gives the copy, in a graph build or not.
     bare: bool,
+    /// The file has copies of the output head or the mixers and none of the projections
+    /// (`--head-fp8` or `--hc-fp8` without `--dense-fp8`): every step reads them.
+    alone: bool,
+    /// The copies are `--dense-int8`'s, which steps of up to 16 tokens read.
+    int8: bool,
     /// A graph of a step that reads the copies is being built.
     active: Cell<bool>,
 }
@@ -56,9 +67,12 @@ impl DenseTwins {
     /// ([`originals_left_out`]).
     pub(crate) fn from_gguf(g: &GgufFile, loaded: impl Fn(&str) -> bool) -> Self {
         let on = g.get(dense_fp8::KEY).is_some();
+        let has = |name: &str| g.tensor(&dense_fp8::copy_names(name).0).is_some();
         Self {
             on,
             prompt: false,
+            int8: g.get(dense_fp8::INT8_KEY).is_some(),
+            alone: !on && (has(dense_fp8::HEAD) || has(dense_fp8::LAST_MIXER)),
             bare: on && originals_left_out(&dense_fp8::listed(g), loaded),
             active: Cell::new(false),
         }
@@ -67,8 +81,8 @@ impl DenseTwins {
     /// Sets whether graphs built from now on read the copies in prompt steps too
     /// (`--dense-fp8-prompt`); whether they do (the file has copies).
     pub(crate) fn set_prompt(&mut self, on: bool) -> bool {
-        self.prompt = on;
-        self.on && on
+        self.prompt = on && !self.int8;
+        self.on && self.prompt
     }
 
     /// Which steps read the copies, which every rank of tensor parallelism over machines must
@@ -84,21 +98,27 @@ impl DenseTwins {
 
     /// While the guard lives, weights of a step of `n` tokens, with prompt rows or not
     /// ([`prompt_rows`]): the copies where the file has them and the step is a decode or verify
-    /// step that [`takes_step`], or any step under [`Self::set_prompt`]. The guard puts back
-    /// the previous state.
+    /// step that [`takes_step`], or any step under [`Self::set_prompt`]; with copies of the head
+    /// or the mixers only, any step. The guard puts back the previous state.
     pub(crate) fn step(&self, n: i64, prompt_rows: bool) -> StepGuard<'_> {
-        let prev = self
-            .active
-            .replace(self.on && (self.prompt || (!prompt_rows && takes_step(n))));
+        let dense =
+            self.on && (self.prompt || (!prompt_rows && takes_step(n) && self.takes_int8(n)));
+        let prev = self.active.replace(self.alone || dense);
         StepGuard {
             active: &self.active,
             prev,
         }
     }
 
+    /// Whether the copies' matmul takes `n` tokens: int8 ones' up to its limit.
+    fn takes_int8(&self, n: i64) -> bool {
+        !self.int8 || n <= crate::model::dense_i8::MAX_TOKENS
+    }
+
     /// Whether the graph being built reads the copies ([`Self::step`]): the steps whose head
-    /// reads the output head's copy (`--head-fp8`, [`super::Model::head_twin`]). Not
-    /// [`Self::from_gguf`]'s bare state, which concerns the projections only.
+    /// reads the output head's copy (`--head-fp8`, [`super::Model::head_twin`]) and whose mixers
+    /// read theirs (`--hc-fp8`, [`super::Model::mixer_twin`]). Not [`Self::from_gguf`]'s bare
+    /// state, which concerns the projections only.
     pub(crate) fn reads_copies(&self) -> bool {
         self.active.get()
     }
@@ -108,7 +128,7 @@ impl DenseTwins {
     /// `None` (the tensor itself). A name the file has no copy of (the MTP layer's) is then
     /// looked up as itself.
     pub(crate) fn copy_of(&self, name: &str) -> Option<String> {
-        if !(self.active.get() || self.bare) {
+        if !(self.on && self.active.get() || self.bare) {
             return None;
         }
         copy_name(name)
@@ -273,11 +293,11 @@ pub(crate) fn originals_left_out(listed: &[String], loaded: impl Fn(&str) -> boo
 /// The copy's tensor for `name`: the codes for a copied weight `<base>.weight`, the row scales
 /// for its `<base>.scale` ([`dense_fp8::copy_names`]); `None` for any other name.
 pub(crate) fn copy_name(name: &str) -> Option<String> {
-    if dense_fp8::takes(name) {
+    if dense_fp8::takes_int8(name) {
         return Some(dense_fp8::copy_names(name).0);
     }
     let weight = format!("{}.weight", name.strip_suffix(".scale")?);
-    dense_fp8::takes(&weight).then(|| dense_fp8::copy_names(&weight).1)
+    dense_fp8::takes_int8(&weight).then(|| dense_fp8::copy_names(&weight).1)
 }
 
 #[cfg(test)]

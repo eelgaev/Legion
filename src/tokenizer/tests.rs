@@ -230,3 +230,69 @@ fn qwen4_pre_tokenizer() {
     assert_eq!(pre_regex("qwen35"), Some((RE_QWEN35, false)));
     assert!(pre_splits("qwen4").is_empty());
 }
+
+/// #1434: a prompt's tokens before a place in its text, with a BOS the text has not and without.
+#[test]
+fn tokens_within_stops_at_the_byte() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.gguf");
+    crate::model::nemochonk::tiny::write(&path, 5, 64).unwrap();
+    let mut t = Tokenizer::from_gguf(&GgufFile::open(&path).unwrap()).unwrap();
+    let text = "a history, then a message";
+    for bos in [false, true] {
+        t.add_bos = bos && t.bos.is_some();
+        let ids = t.encode_with(text, true, true);
+        let first = usize::from(t.add_bos);
+        for at in [0, 11, text.len()] {
+            let n = t.tokens_within(&ids, text, at);
+            assert_eq!(t.decode(&ids[first..n]), text[..at], "bos {bos}, {at}");
+        }
+        // Text the tokens are not of.
+        assert_eq!(t.tokens_within(&ids, "no", 2), first);
+    }
+}
+
+/// [`ascii::word_end`] is the Qwen patterns' match wherever it answers, on random strings of the
+/// characters that matter to them, and it answers for most of plain text.
+#[test]
+fn ascii_words_are_the_regex_matches() {
+    let alphabet: Vec<char> = "aZstrevmlLd09 '.,!-_\n\r\t\u{1}\u{7f}\u{b}\u{85}\u{a0}é\u{300}日٣½"
+        .chars()
+        .collect();
+    let mut state = 77u64;
+    let mut next = |n: usize| {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) as usize % n
+    };
+    for re in [RE_QWEN2, RE_QWEN35] {
+        let regex = Regex::new(re).unwrap();
+        let mut answered = 0;
+        for _ in 0..60_000 {
+            let len = 1 + next(9);
+            let text: String = (0..len).map(|_| alphabet[next(alphabet.len())]).collect();
+            let mut pos = 0;
+            while pos < text.len() {
+                let m = regex.find_from_pos(&text, pos).unwrap().unwrap();
+                assert_eq!(m.start(), pos, "{text:?}");
+                if let Some(end) = ascii::word_end(text.as_bytes(), pos) {
+                    assert_eq!(end, m.end(), "{text:?} from {pos}");
+                    answered += 1;
+                }
+                pos = m.end();
+            }
+        }
+        assert!(answered > 50_000, "{answered}");
+        let text = "The cache holds 64 lines, each (64 bytes) wide; it's read in 3 cycles.";
+        let mut pos = 0;
+        let mut asked = 0;
+        while pos < text.len() {
+            pos = ascii::word_end(text.as_bytes(), pos).unwrap_or_else(|| {
+                asked += 1;
+                regex.find_from_pos(text, pos).unwrap().unwrap().end()
+            });
+        }
+        assert_eq!(asked, 1);
+    }
+}

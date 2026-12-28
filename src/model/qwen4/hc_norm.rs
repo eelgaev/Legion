@@ -1841,7 +1841,7 @@ unsafe extern "C" {
 /// same streams (`legion serve --hc-norm-fma`, #409). Off (the default), nvcc's contraction
 /// adds every fourth square with a separate multiply and add, an ulp apart at times; it moves
 /// prompt steps' layer-0 mixer (and the MTP head's) by that ulp, so it stays opt-in. No effect
-/// on other GPUs, where the two kernels already agree.
+/// on other GPUs: on 12.x the two kernels agree, on 8.x and 9.x they stay the ulp apart.
 pub fn set_norm_fma(on: bool) {
     #[cfg(feature = "cuda")]
     // SAFETY: sets a flag the launches read.

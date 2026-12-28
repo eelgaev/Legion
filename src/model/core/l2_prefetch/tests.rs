@@ -191,7 +191,7 @@ fn every_planned_capture_joins_what_it_forks() {
         write(&path);
         let gguf = GgufFile::open(&path).unwrap();
         let mut b = Backend::cpu().unwrap();
-        b.set_threads(2);
+        b.set_threads(1);
         let model = Model::load(&gguf, |_| b.buffer_type()).unwrap();
         let mut st = model.new_state(b.buffer_type(), 256).unwrap();
         let prompt: Vec<u32> = (0..13).map(|i| 32 + i * 5).collect();
@@ -248,4 +248,82 @@ fn every_planned_capture_joins_what_it_forks() {
         "no fork where a blind cut lands: the test shows nothing"
     );
     assert!(cuts[1] > 0, "the 24-layer model is never split");
+}
+
+/// A graph that fails leaves nothing running on the side stream, whether the launch on that stream
+/// fails half way or a later node of the compute stream does before the join (#1456).
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn a_failed_graph_waits_for_its_side_stream() {
+    use std::os::raw::{c_int, c_void};
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+    unsafe extern "C" {
+        fn cudaLaunchHostFunc(
+            s: *mut c_void,
+            f: unsafe extern "C" fn(*mut c_void),
+            user: *mut c_void,
+        ) -> c_int;
+    }
+    static RAN: AtomicBool = AtomicBool::new(false);
+    /// Side work that takes a while: 300 ms.
+    unsafe extern "C" fn slow(_: *mut c_void) {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        RAN.store(true, SeqCst);
+    }
+    unsafe fn cpu(_: &ffi::ggml_tensor, _: usize, _: usize) {}
+    fn queue(s: *mut c_void) -> Result<(), String> {
+        // SAFETY: a live stream and a function that takes nothing.
+        match unsafe { cudaLaunchHostFunc(s, slow, std::ptr::null_mut()) } {
+            0 => Ok(()),
+            e => Err(format!("host function: CUDA error {e}")),
+        }
+    }
+    unsafe fn side(_: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
+        on_side(stream, queue)
+    }
+    unsafe fn half(_: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
+        on_side(stream, |s| {
+            queue(s)?;
+            Err("refused".into())
+        })
+    }
+    unsafe fn refused(_: &ffi::ggml_tensor, _: *mut c_void) -> Result<(), String> {
+        Err("refused".into())
+    }
+    static SIDE: ExternalOp = ExternalOp {
+        name: "test_side",
+        cpu,
+        cuda: Some(side),
+    };
+    static HALF: ExternalOp = ExternalOp {
+        name: "test_half",
+        cpu,
+        cuda: Some(half),
+    };
+    static REFUSED: ExternalOp = ExternalOp {
+        name: "test_refused",
+        cpu,
+        cuda: Some(refused),
+    };
+
+    let mut b = crate::ggml::gpu_device()
+        .expect("a CUDA device")
+        .init()
+        .expect("the GPU's backend");
+    for ops in [&[&HALF][..], &[&SIDE, &REFUSED]] {
+        let ctx = Context::new(8, 16);
+        let x = ctx.new_tensor(types::F32, &[16]).as_input();
+        let last = (ops.iter()).fold(x, |t, op| ctx.external(op, types::F32, [16, 1, 1, 1], &[t]));
+        let mut g = ctx.new_graph(16);
+        g.expand(last);
+        ctx.alloc_graph(&g, crate::ggml::ComputeAllocator::new(b.buffer_type()))
+            .unwrap();
+        x.set_f32(&[1.0; 16]);
+        RAN.store(false, SeqCst);
+        let e = b.compute_async(&g).expect_err("a refused launch");
+        assert!(e.to_string().contains("refused"), "{e}");
+        assert!(RAN.load(SeqCst), "{}: still running", ops[0].name);
+    }
 }

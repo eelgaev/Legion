@@ -29,6 +29,9 @@ pub(crate) struct SlotBacking {
     lend: usize,
     /// Per slot: its shared VRAM blocks (its first backed blocks past `hbm`).
     lent: Vec<usize>,
+    /// Per slot: of `lent`, the blocks a move to the host that failed part-way was to take. Some
+    /// may be in host memory already, so they count there too until the slot is placed again.
+    half: Vec<usize>,
 }
 
 /// What a slot's growth takes: idle slots to give back first, warm slots' shared VRAM moved to
@@ -53,6 +56,7 @@ impl SlotBacking {
             used: 0,
             lend: lend / LAZY_CHUNK_BLOCKS * LAZY_CHUNK_BLOCKS,
             lent: vec![0; slots],
+            half: vec![0; slots],
         }
     }
 
@@ -89,22 +93,22 @@ impl SlotBacking {
             }
         }
         let lent = want.min(mine + free);
-        if to == have && lent == mine {
+        if to == have && lent == mine && self.half[s] == 0 {
             return Ok(None);
         }
         // A warm slot's blocks moved out take as much host as the slot's moved in give back.
         let moved: usize = demote
             .iter()
-            .map(|&(w, keep)| self.lent[w as usize] - keep)
+            .map(|&(w, keep)| (self.lent[w as usize] - keep).saturating_sub(self.half[w as usize]))
             .sum();
-        let mut used = (self.used + (to - have) + moved).saturating_sub(lent - mine);
+        let mut used = (self.used + (to - have) + moved).saturating_sub(lent - mine + self.half[s]);
         let mut trim = Vec::new();
         // The least recently freed first: the others may soon be taken again.
         for &i in idle {
             if used <= self.budget {
                 break;
             }
-            let held = self.backed[i as usize] - self.hbm - self.lent[i as usize];
+            let held = self.host(i as usize);
             if i != slot && held > 0 {
                 used -= held;
                 trim.push(i);
@@ -124,12 +128,63 @@ impl SlotBacking {
         }))
     }
 
+    /// What the slots give up for `less` blocks of the shared VRAM to leave it (#1488): (slot,
+    /// shared VRAM blocks it keeps), moves that failed before first, the warm slots' (`warm`,
+    /// least recently finished first) before the others', a chunk at a time from whichever has most. Fewer where the host
+    /// tier has no room for them.
+    pub fn shrink(&self, less: usize, warm: &[u32]) -> Vec<(u32, usize)> {
+        let less = less.next_multiple_of(LAZY_CHUNK_BLOCKS).min(self.lend);
+        let host = self.budget.saturating_sub(self.used) / LAZY_CHUNK_BLOCKS * LAZY_CHUNK_BLOCKS;
+        let mut short = less.saturating_sub(self.spare());
+        let mut keep = self.lent.clone();
+        // Their host blocks count already.
+        for (keep, half) in keep.iter_mut().zip(&self.half) {
+            let take = (*half).min(short);
+            *keep -= take;
+            short -= take;
+        }
+        let mut short = short.min(host);
+        for &w in warm {
+            let take = keep[w as usize].min(short);
+            keep[w as usize] -= take;
+            short -= take;
+        }
+        while short > 0 {
+            let Some(most) = keep.iter_mut().max().filter(|k| **k > 0) else {
+                break;
+            };
+            let take = LAZY_CHUNK_BLOCKS.min(*most).min(short);
+            *most -= take;
+            short -= take;
+        }
+        (keep.iter().zip(&self.lent).enumerate())
+            .filter(|(_, (keep, held))| keep < held)
+            .map(|(s, (&keep, _))| (s as u32, keep))
+            .collect()
+    }
+
+    /// Shared VRAM blocks no slot holds.
+    pub fn spare(&self) -> usize {
+        self.lend - self.lent.iter().sum::<usize>()
+    }
+
+    /// `less` spare blocks of the shared VRAM are gone.
+    pub fn shrunk(&mut self, less: usize) {
+        self.lend -= less.min(self.spare());
+    }
+
+    /// `more` spare blocks came (back) to the shared VRAM.
+    pub fn grown(&mut self, more: usize) {
+        self.lend += more;
+    }
+
     /// Slot `slot` was given back: only its VRAM blocks stay backed.
     pub fn trimmed(&mut self, slot: u32) {
         let s = slot as usize;
-        self.used -= self.backed[s] - self.hbm - self.lent[s];
+        self.used -= self.host(s);
         self.backed[s] = self.hbm;
         self.lent[s] = 0;
+        self.half[s] = 0;
     }
 
     /// Slot `slot` is backed to `to` blocks, `lent` of them shared VRAM.
@@ -137,10 +192,29 @@ impl SlotBacking {
         let s = slot as usize;
         let to = to.max(self.backed[s]);
         let lent = lent.min(to - self.hbm);
-        let host = self.backed[s] - self.hbm - self.lent[s];
-        self.used = self.used - host + (to - self.hbm - lent);
+        self.used = self.used - self.host(s) + (to - self.hbm - lent);
         self.backed[s] = to;
         self.lent[s] = lent;
+        self.half[s] = 0;
+    }
+
+    /// Moving slot `slot`'s shared VRAM past `keep` blocks to the host failed part-way: all of
+    /// it stays the slot's, to be placed again (no other slot or image counts on it).
+    pub fn half_moved(&mut self, slot: u32, keep: usize) {
+        let s = slot as usize;
+        let half = self.lent[s].saturating_sub(keep).max(self.half[s]);
+        self.used += half - self.half[s];
+        self.half[s] = half;
+    }
+
+    /// A slot to place again after such a move.
+    pub fn half(&self) -> Option<u32> {
+        self.half.iter().position(|&h| h > 0).map(|s| s as u32)
+    }
+
+    /// Host blocks slot `s` counts for.
+    fn host(&self, s: usize) -> usize {
+        self.backed[s] - self.hbm - self.lent[s] + self.half[s]
     }
 
     /// Slot `slot`'s blocks: backed, and shared VRAM among them.

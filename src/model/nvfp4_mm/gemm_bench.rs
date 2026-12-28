@@ -278,6 +278,29 @@ impl Default for Config {
     }
 }
 
+impl Config {
+    /// Why [`run`] cannot measure this shape, as an error. NVFP4 rows are whole blocks of 64
+    /// values, and both `k` (up and gate) and `m` (down) are a row length here. A random routing
+    /// gives each token `n_used` different experts, so there must be as many; a recorded one's rank
+    /// may hold fewer.
+    pub fn check(&self) -> Result<(), String> {
+        for (what, v) in [("K", self.k), ("M", self.m)] {
+            if v == 0 || v % 64 != 0 {
+                return Err(format!(
+                    "{what} = {v}: NVFP4 needs a positive multiple of 64"
+                ));
+            }
+        }
+        let (n, used) = (self.n_expert, self.n_used);
+        if n == 0 || used == 0 || (self.route.is_none() && used > n) {
+            return Err(format!(
+                "{used} experts a token of {n}: at least 1 of each, and no more a token than there are"
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// A recorded routing (`legion serve --moe-route-record`) as one rank of `--tp-moe-ep`'s
 /// contiguous split sees it (#1176 r35): per MoE layer, the prompt steps' tokens in order,
 /// `n_used` ids each, the rank's own experts as its local index and the others' as -1 (the
@@ -439,7 +462,11 @@ impl Rng {
 
 /// Random NVFP4 blocks: sub-block scales of moderate size, codes uniform.
 pub(super) fn weights(bytes: usize, seed: u64) -> Vec<u8> {
-    let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    weights_from(Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1), bytes)
+}
+
+/// [`weights`] from `rng` on, 5 draws a block of 36 bytes.
+pub(super) fn weights_from(mut rng: Rng, bytes: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes);
     while out.len() < bytes {
         let r = rng.next();

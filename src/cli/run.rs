@@ -91,6 +91,8 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
         cfg.hc_fp8,
     ] = m.fp8_copies();
     cfg.dense_nvfp4 = m.dense_nvfp4;
+    cfg.dense_fp8 |= m.dense_int8;
+    cfg.dense_int8 = m.dense_int8;
     cfg.glm_hc_f32 = m.glm_hc_f32;
     cfg.attention = m.attention;
     cfg.moe_kernel = m.moe_kernel;
@@ -101,6 +103,7 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
     cfg.residency = residency;
     cfg.mmproj = m.mmproj.clone();
     cfg.no_mmproj = m.no_mmproj;
+    cfg.mmproj_mode = m.mmproj_mode;
     cfg.chat_template_file = m.chat_template_file.clone();
     cfg.gpus = m.gpus;
     cfg.tp = m.tp;

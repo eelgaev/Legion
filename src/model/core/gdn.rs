@@ -181,7 +181,7 @@ pub(super) fn gpu_for_by(
 }
 
 /// Whether [`decode`] takes ggml's `gated_delta_net(q, k, v, g, beta, state, 1)`: as [`fits`],
-/// for one token per sequence, the state on a GPU it is chosen for ([`gpu_for`]).
+/// for one token per sequence, the state on a GPU it is chosen for ([`gpu_for`]) or BF16.
 pub(super) fn decode_fits(
     q: Tensor<'_>,
     k: Tensor<'_>,
@@ -195,9 +195,11 @@ pub(super) fn decode_fits(
         && v.ne()[2] == 1
         && [q, k, v, g, beta, state]
             .iter()
-            .all(|t| !t.is_host() && !t.is_meta())
+            .all(|t| !t.is_host_view() && !t.is_meta())
         && shapes_fit(q, k, v, g, beta, state)
-        && gpu_for(state.cuda_device())
+        // A BF16 state on any GPU: without the op a step widens it into a copy and rounds that
+        // back, 71 of a layer's 89 us at 16 sequences on an L40S (#1375).
+        && (state.ty() == types::BF16 || gpu_for(state.cuda_device()))
 }
 
 /// Whether the op takes ggml's `gated_delta_net(q, k, v, g, beta, state, 1)`: on a GPU only (the
@@ -216,7 +218,7 @@ pub(super) fn fits(
         && cfg!(feature = "cuda")
         && [q, k, v, g, beta, state]
             .iter()
-            .all(|t| !t.is_host() && !t.is_meta())
+            .all(|t| !t.is_host_view() && !t.is_meta())
         && shapes_fit(q, k, v, g, beta, state)
 }
 

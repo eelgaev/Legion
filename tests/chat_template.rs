@@ -295,3 +295,55 @@ fn images_render_as_qwen_vision_placeholders() {
     assert_eq!(out.matches("<|image_pad|>").count(), 2, "{out}");
     assert!(out.contains("Same."), "{out}");
 }
+
+/// #1434: where the latest user message's text starts, by every template: before the text, after
+/// the turn before it, whatever the text is (the reasoning of earlier turns left out or not).
+#[test]
+fn message_start_is_where_the_latest_user_text_starts() {
+    use legion::engine::Role;
+    let say = |role, content: &str| Message {
+        role: Some(role),
+        content: content.into(),
+        ..Default::default()
+    };
+    let none = Map::new();
+    for name in [
+        "qwen3",
+        "qwen36",
+        "gemma3",
+        "gemma4",
+        "nemotron35",
+        "deepseek41",
+    ] {
+        let t = template(name);
+        // The text stands in the first turn too, and starts with either probe's character.
+        for text in ["x marks it", "yes", "  été", "first question"] {
+            let messages = [
+                say(Role::User, "first question x marks it"),
+                say(Role::Assistant, "an answer"),
+                say(Role::User, text),
+            ];
+            let full = t.render(None, &messages, &[], true, &none).unwrap();
+            let at = t.message_start(&full, None, &messages, &[], &none);
+            let at = at.unwrap_or_else(|| panic!("{name}: {text:?}"));
+            assert!(full[..at].contains("an answer"), "{name}: {text:?}");
+            assert!(
+                full[at..].trim_start().starts_with(text.trim()),
+                "{name}: {text:?}"
+            );
+        }
+        let one = [say(Role::User, "hi")];
+        let full = t.render(Some("Be brief."), &one, &[], true, &none).unwrap();
+        let at = t.message_start(&full, Some("Be brief."), &one, &[], &none);
+        assert!(full[at.unwrap()..].starts_with("hi"), "{name}");
+        let no_user = [say(Role::Assistant, "hi")];
+        assert_eq!(t.message_start(&full, None, &no_user, &[], &none), None);
+    }
+    // A template that writes the messages in lower case.
+    let source = "{% for m in messages %}[{{ m.content | lower }}]{% endfor %}";
+    let t = ChatTemplate::new(source, "", "").unwrap();
+    let messages = [say(Role::User, "X marks it")];
+    let full = t.render(None, &messages, &[], true, &none).unwrap();
+    let at = t.message_start(&full, None, &messages, &[], &none);
+    assert_eq!(at, Some(1), "{full}");
+}

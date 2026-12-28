@@ -88,6 +88,7 @@ fn engine(kv_blocks: usize, spec_k: usize) -> LmEngine {
         conv_tier: None,
         chat_format: super::super::chat_format::ChatFormat::detect(&tokenizer),
         effort_switch: super::super::think_budget::Switch::None,
+        saves_messages: false,
         undeclared_tool_calls: false,
         tool_grammar: false,
         tokenizer,
@@ -108,6 +109,7 @@ fn engine(kv_blocks: usize, spec_k: usize) -> LmEngine {
         board: std::sync::Arc::new(crate::engine::slot_board::SlotBoard::new(1)),
         submit: None,
         arrived: Default::default(),
+        coming: Default::default(),
         worker: None,
         pair: None,
         load_report: Default::default(),
@@ -165,4 +167,46 @@ fn huge_sizes_saturate_instead_of_wrapping() {
         usize::MAX.div_ceil(KV_BLOCK)
     );
     assert!(context_blocks(usize::MAX - 1, 8) >= context_blocks(1 << 20, 8));
+}
+
+/// A request counts as on its way ([`super::super::waves::Coming`]) from its start on the engine
+/// that serves it; one prepared for any replica only where it is submitted, so that engine
+/// gathers its burst and the one that tokenized it does not.
+#[test]
+fn a_replicas_request_arrives_where_it_is_submitted() {
+    use crate::engine::replicas::Replica;
+    let own = engine(8, 0);
+    let p = own.prepare(request(64)).unwrap();
+    assert_eq!(own.coming.seen(), (1, true));
+    drop(p);
+    assert_eq!(own.coming.seen(), (0, true));
+    let (first, mut second) = (engine(8, 0), engine(8, 0));
+    let (tx, _rx) = std::sync::mpsc::channel();
+    second.submit = Some(tx);
+    let p = Replica::prepare(&first, request(64)).unwrap();
+    assert_eq!(first.coming.seen(), (0, false));
+    let _stream = second.submit(p).ok().unwrap();
+    assert_eq!(second.coming.seen(), (0, true));
+    assert_eq!(first.coming.seen(), (0, false));
+}
+
+/// A request stays counted as on its way until its job is in the queue: a worker that sees none
+/// on its way finds it there.
+#[test]
+fn a_request_is_on_its_way_until_it_is_queued() {
+    let mut e = engine(8, 0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    e.submit = Some(tx);
+    let e = &e;
+    for i in 0..500 {
+        let p = e.prepare(request(64)).unwrap();
+        std::thread::scope(|s| {
+            let sender = s.spawn(move || e.submit_prepared(p).ok().unwrap());
+            while e.coming.seen().0 > 0 {
+                std::hint::spin_loop();
+            }
+            assert!(rx.try_recv().is_ok(), "request {i} is not in the queue");
+            drop(sender.join().unwrap());
+        });
+    }
 }

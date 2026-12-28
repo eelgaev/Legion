@@ -67,7 +67,7 @@ fn qwen4exp_mtp_drafts_ungated_on_one_integrated_gpu() {
 #[test]
 fn block_drafters_draft_ungated_on_one_integrated_gpu() {
     let ungated = |arch, block, fixed, integrated, single| {
-        default_block_ungated(arch, block, fixed, integrated, single, false)
+        default_block_ungated(arch, block, fixed, integrated, single, false, false)
     };
     assert!(ungated("qwen4exp", true, false, true, true));
     // Not a block drafter, a fixed depth, a discrete GPU, several GPUs or machines: gated.
@@ -78,7 +78,41 @@ fn block_drafters_draft_ungated_on_one_integrated_gpu() {
     // Other targets' DFlash commands keep the gate (#1373 is qwen4exp's).
     assert!(!ungated("gemma4", true, false, true, true));
     assert!(!ungated("qwen35", true, false, true, true));
-    assert!(!ungated("muse-glimmer", true, false, true, true));
+}
+
+/// #1460: a Q4_K Muse Glimmer's DFlash 2 drafter past the gate on one integrated GPU, with short
+/// passes from the gate's batch size on; not with another target or a `--spec-max-batch` given.
+#[test]
+fn muse_block_drafter_drafts_ungated_on_one_integrated_gpu() {
+    let muse = crate::model::muse::ARCH;
+    let ungated = |block, fixed, integrated, single, one_muse| {
+        default_block_ungated(muse, block, fixed, integrated, single, false, one_muse)
+    };
+    assert!(ungated(true, false, true, true, true));
+    assert!(!ungated(true, false, true, true, false));
+    assert!(!ungated(false, false, true, true, true), "DFlash 1.0");
+    assert!(!ungated(true, true, true, true, true), "a fixed depth");
+    assert!(!ungated(true, false, false, true, true), "a discrete GPU");
+    assert!(!ungated(true, false, true, false, true), "several GPUs");
+
+    let from = default_short_block_from;
+    let some = Some(MUSE_DFLASH_MAX_BATCH);
+    assert_eq!(from(muse, true, false, true, true), some);
+    assert_eq!(from(muse, false, false, true, true), None);
+    assert_eq!(from(muse, true, true, true, true), None);
+    assert_eq!(from(muse, true, false, false, true), None);
+    assert_eq!(from(muse, true, false, true, false), None);
+    assert_eq!(from("qwen4exp", true, false, true, true), None);
+}
+
+#[test]
+fn mostly_q4k_takes_a_mixed_file() {
+    use crate::ggml::types;
+    let mixed = |il: usize| Some(if il < 2 { types::Q5_K } else { types::Q4_K });
+    assert!(mostly_q4k(6, mixed));
+    assert!(!mostly_q4k(4, mixed), "half");
+    assert!(!mostly_q4k(6, |_| Some(types::Q8_0)));
+    assert!(!mostly_q4k(6, |_| None));
 }
 
 /// Held take-ins by default: not where a pair with peer access splits the drafter (#1428).
@@ -102,7 +136,8 @@ fn plain_steps_are_timed_first_where_muse_is_ungated_on_a_far_pair() {
 /// `--tp 2` on two GPUs without peer access: two discrete GPUs, two ranks.
 #[test]
 fn muse_block_drafter_drafts_ungated_on_a_pair_without_peer_access() {
-    let far = |arch, block, fixed| default_block_ungated(arch, block, fixed, false, false, true);
+    let far =
+        |arch, block, fixed| default_block_ungated(arch, block, fixed, false, false, true, false);
     assert!(far("muse-glimmer", true, false));
     assert!(!far("muse-glimmer", false, false), "not a block drafter");
     assert!(!far("muse-glimmer", true, true), "a fixed depth");
@@ -607,6 +642,41 @@ fn rings_hold_the_largest_image() {
     // Rings sized so hold the image step, text-sized ones do not.
     assert!(positions(512, 1120).holds(1024, 1120));
     assert!(!positions(512, 0).holds(1024, 1120));
+}
+
+/// #1488: where an image's step reads its window before it writes over it (`--tp` on one
+/// machine), images leave the rings of 512-token steps as they are for text, so the chat
+/// history keeps the 500 MiB a sequence they took. The ring still has a cell for each token of
+/// the largest image; only one past a full window of more than 576 tokens reads early.
+#[test]
+fn images_leave_tensor_parallel_rings_at_the_text_size() {
+    let ring = |image, early| {
+        KvRing::for_window(1024, ring_hold(512, 3, ring_image(1024, image, early)), 4)
+    };
+    assert_eq!(ring(1120, true), ring(0, true));
+    assert_eq!(ring(1120, true).positions(), 1600);
+    assert_eq!(ring(1120, false).positions(), 2240);
+    // `--tp 2` under `--attention auto`, which picks paged attention for one GPU: the rings
+    // stayed the image's there. One GPU's own rings hold the image, paged or not.
+    for paged in [true, false] {
+        let on = |tp, compact| ring(1120, reads_window_early(tp, paged, compact)).positions();
+        assert_eq!(on(true, false), 1600, "paged {paged}");
+        assert_eq!((on(true, true), on(false, false)), (2240, 2240));
+    }
+    let r = ring(1120, true);
+    assert!(r.reads_early(1024, 1024, 1120) && r.reads_early(1024, 100_000, 577));
+    assert!(!r.reads_early(1024, 100_000, 576) && !r.reads_early(1024, 480, 1120));
+    // Text steps, verify steps and a prompt's first step never do.
+    assert!(!r.reads_early(1024, 100_000, 512) && !r.reads_early(1024, 0, 1120));
+    // Short steps and a small window: the image alone sizes the ring, a cell per token.
+    for (window, step, image) in [(8, 2, 1120), (1024, 2, 1120), (1024, 512, 4096)] {
+        let r = KvRing::for_window(
+            window,
+            ring_hold(step, 3, ring_image(window, image, true)),
+            1,
+        );
+        assert!(r.positions() >= image, "{window} {step} {image}");
+    }
 }
 
 /// `--tp` plans dense Gemma 4 here, and sizes the cache itself: other architectures, Gemma 4
@@ -1518,7 +1588,7 @@ fn load_report_placement_matches_the_layout() {
     let cfg = LmConfig {
         model_name: Some("tiny".into()),
         ctx_size: 256,
-        threads: 2,
+        threads: 1,
         max_seqs: 2,
         layer_split: vec![1, 3],
         ..LmConfig::new(&path, DeviceChoice::Cpu)
@@ -1659,7 +1729,7 @@ fn engram_tables_load_as_a_lookup_table() {
     .unwrap();
     let cfg = LmConfig {
         ctx_size: 256,
-        threads: 2,
+        threads: 1,
         max_seqs: 2,
         ..LmConfig::new(&path, DeviceChoice::Cpu)
     };
@@ -2166,6 +2236,14 @@ fn dense_fp8_runs_over_machines_not_one_machines_tp() {
     }
     let e = check_dense_fp8(&LmConfig { tp: 2, ..base() }).unwrap_err();
     assert!(e.contains("--tp"), "{e}");
+    // The head's and the mixers' copies by themselves are refused there too.
+    let e = check_dense_fp8(&LmConfig {
+        tp: 2,
+        hc_fp8: true,
+        ..LmConfig::new("model.gguf", DeviceChoice::Cuda)
+    })
+    .unwrap_err();
+    assert!(e.starts_with("--hc-fp8 does not run"), "{e}");
     // Without the flag nothing is checked.
     assert!(
         check_dense_fp8(&LmConfig {
@@ -2185,8 +2263,13 @@ fn a_gpu_vision_tower_that_leaves_no_room_retries_on_the_cpu() {
     assert!(vision_cpu_retry(&cfg));
     // Once only, and on CUDA only.
     let mut again = cfg.clone();
-    again.vision_cpu = true;
+    again.mmproj_mode = MmprojMode::Cpu;
     assert!(!vision_cpu_retry(&again));
+    // A mode asked for is kept: the load says what does not fit.
+    for mode in [MmprojMode::Ram, MmprojMode::Vram] {
+        again.mmproj_mode = mode;
+        assert!(!vision_cpu_retry(&again));
+    }
     let mut cpu = cfg.clone();
     cpu.device = DeviceChoice::Cpu;
     assert!(!vision_cpu_retry(&cpu));
@@ -2322,32 +2405,28 @@ fn the_largest_fitting_context_counts_its_own_step_buffers() {
     assert!(room / kv > most);
 }
 
-/// #1437: a `--tp` rank on V100s keeps a block drafter's verify steps below the head's F16 copy,
-/// only where the sequences' blocks reach it and no `--spec-max-rows` or fixed depth was given.
+/// A new chat that shares a template's first tokens with a warm one leaves it alone (#1471); an
+/// early message edited in a long chat, under half of which stays, resumes before the edit
+/// instead of reading thousands of tokens again.
 #[test]
-fn a_v100_ranks_verify_steps_stay_below_the_heads_f16_copy() {
-    let spec = |k: usize| crate::spec::SpecConfig {
-        k,
-        ..Default::default()
-    };
-    // Muse Glimmer's DFlash 2: 4 sequences of 16 rows.
-    assert_eq!(rank_max_rows(true, Some(15), &spec(15), 4), Some(63));
-    assert_eq!(rank_max_rows(true, Some(15), &spec(15), 3), None);
-    assert_eq!(rank_max_rows(true, Some(15), &spec(7), 4), None);
-    assert_eq!(rank_max_rows(false, Some(15), &spec(15), 4), None);
-    assert_eq!(rank_max_rows(true, None, &spec(15), 16), None);
-    // Given, also as 0 (no cap).
-    for max_rows in [0, 100] {
-        let given = crate::spec::SpecConfig {
-            max_rows,
-            max_rows_given: true,
-            ..spec(15)
-        };
-        assert_eq!(rank_max_rows(true, Some(15), &given, 4), None);
+fn a_warm_chat_is_left_alone_only_when_little_is_shared() {
+    // No ring and slot free, the usual state: `(resumed, oldest)`.
+    assert!(leaves_alone(5, false, false));
+    assert!(!leaves_alone(5, false, true));
+    assert!(!leaves_alone(4804, false, false));
+    assert!(!leaves_alone(24_000, false, false));
+    // With one free the chat keeps its cache whatever is shared.
+    assert!(leaves_alone(5, true, true));
+    assert!(leaves_alone(24_000, true, false));
+}
+
+/// An NVFP4 checkpoint's experts outside the cache are said, with the flag that lets them in
+/// (#1486).
+#[test]
+fn nvfp4_experts_outside_the_cache_name_the_flag() {
+    assert_eq!(nvfp4_uncached(0, 900), None);
+    let what = nvfp4_uncached(48, 0).unwrap();
+    for part in ["48 layers", "(0 slots", "--nvfp4-cache", "--nvfp4-stage"] {
+        assert!(what.contains(part), "{what}");
     }
-    let fixed = crate::spec::SpecConfig {
-        fixed: true,
-        ..spec(15)
-    };
-    assert_eq!(rank_max_rows(true, Some(15), &fixed, 4), None);
 }

@@ -376,3 +376,19 @@ fn dspark_hugging_face_configs() {
     v["architectures"] = serde_json::json!(["DFlashDraftModel"]);
     assert!(matches!(cfg(v), Err(ConfigError::Unsupported(_))));
 }
+
+#[test]
+fn later_bytes_are_those_of_the_drafter_inside() {
+    // #1490: a load leaves this much free for the caches a DSpark drafter makes later.
+    let fx = Fixture::new();
+    let path = fx.gguf("d.gguf", &spark());
+    let info = TargetInfo {
+        max_seqs: 4,
+        ..fx.info(&path)
+    };
+    let mut d = DsparkDrafter::load(&info, DsparkOptions::default()).unwrap();
+    let before = d.later_bytes();
+    assert!(before > 0);
+    step(&mut d, 1, &tokens_to(9), 0, 8, 4, 0);
+    assert_eq!(d.later_bytes(), before / 4 * 3);
+}

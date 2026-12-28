@@ -8,8 +8,12 @@ use tiny::Form;
 const SEED: u64 = 11;
 
 fn tiny_gguf(dir: &tempfile::TempDir, form: Form) -> GgufFile {
+    seeded_gguf(dir, SEED, form)
+}
+
+fn seeded_gguf(dir: &tempfile::TempDir, seed: u64, form: Form) -> GgufFile {
     let path = dir.path().join(format!("tiny-{form:?}.gguf"));
-    tiny::write_gguf(&path, SEED, form).unwrap();
+    tiny::write_gguf(&path, seed, form).unwrap();
     GgufFile::open(&path).unwrap()
 }
 
@@ -490,6 +494,10 @@ fn write_tiny_files() {
 
 // ---- the GPU against the CPU ----
 
+/// The weights of [`cuda_tiny_matches_the_cpu`].
+#[cfg(feature = "cuda")]
+const GPU_SEED: u64 = 7;
+
 #[cfg(feature = "cuda")]
 fn gpu_backend() -> Backend {
     use crate::ggml::{DeviceKind, device_by_kind};
@@ -504,6 +512,11 @@ fn gpu_backend() -> Backend {
 /// token. The ops' sums run in other orders on the GPU, and its prompt steps' matmuls take
 /// F16 activations: logits to a tolerance (on a DGX Spark (GB10), one prompt is off by up to
 /// 0.5% of the logit scale, token by token under 0.02%).
+///
+/// Not on [`SEED`]'s weights: there the looped model's slot 5 has two experts 7e-5 apart in
+/// score for token 21, and a prompt step's rounding moves the scores by up to some 1e-3. An L40S
+/// picks the other expert, a GB10 the CPU's; the token's logits then differ by half their scale.
+/// [`GPU_SEED`]'s closest choice, over both forms, is 1.6e-3 apart.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs a GPU"]
@@ -511,7 +524,7 @@ fn cuda_tiny_matches_the_cpu() {
     let dir = tempfile::tempdir().unwrap();
     let p = prompt();
     for form in [Form::Plain, Form::Looped] {
-        let g = tiny_gguf(&dir, form);
+        let g = seeded_gguf(&dir, GPU_SEED, form);
         let cpu = logits(&g, &p);
         let tol = 1e-2 * scale_of(&cpu);
         let mut gpu = gpu_backend();

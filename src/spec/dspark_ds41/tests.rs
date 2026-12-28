@@ -15,7 +15,7 @@ fn tiny(dir: &tempfile::TempDir, slots: usize) -> Ds41Dspark {
         model,
         draft: Some(draft),
         gpu: false,
-        threads: 2,
+        threads: 1,
         ctx_size: 512,
         max_seqs: slots,
         use_ref: false,

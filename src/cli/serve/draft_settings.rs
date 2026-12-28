@@ -100,7 +100,9 @@ pub(super) struct DraftSettings {
     /// deepest sequence drafts, instead of the whole block it was trained on (16 for Muse
     /// Glimmer 1.5's). Cheaper with many users and few drafts each. The depth policy then prices
     /// a pass by how deep it drafts. Changes what is drafted, so acceptance and with it greedy
-    /// text can move. Default: `off`.
+    /// text can move. `on`: every pass; `off`: none. Default: `off`, except for a Q4_K Muse Glimmer
+    /// target without --spec-fixed or --deterministic on one integrated GPU, where passes over
+    /// 11 or more drafting sequences run short.
     #[arg(long, value_name = "on|off", action = clap::ArgAction::Set,
         value_parser = clap::builder::BoolishValueParser::new())]
     pub spec_draft_short_block: Option<bool>,

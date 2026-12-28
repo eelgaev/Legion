@@ -96,7 +96,7 @@ fn two_ranks_give_the_whole_models_logits() {
     let want = {
         let g = GgufFile::open(&path).unwrap();
         let mut b = Backend::cpu().unwrap();
-        b.set_threads(2);
+        b.set_threads(1);
         let m = Model::load(&g, |_| b.buffer_type()).unwrap();
         m.prompt_logits_all(&mut b, &prompt).unwrap()
     };
@@ -110,7 +110,7 @@ fn two_ranks_give_the_whole_models_logits() {
                 let handle = crate::tp_net::register(c);
                 let g = view(&GgufFile::open(&path).unwrap(), rank, 2).unwrap();
                 let mut b = Backend::cpu().unwrap();
-                b.set_threads(2);
+                b.set_threads(1);
                 let mut m = Model::load(&g, |_| b.buffer_type()).unwrap();
                 m.set_tp_comm(Some(handle.id()));
                 m.set_tp_moe_ep(rank, 2, None).unwrap();

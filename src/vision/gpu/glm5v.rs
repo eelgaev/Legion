@@ -1,7 +1,7 @@
 //! GLM-5.3-Flash's vision tower on a CUDA GPU (#1219): [`crate::vision::Encoder`]'s `glm5v`
 //! graph on the kernels of `src/cuda/vision.cu`, as [`super::QwenGpu`] runs Qwen3-VL's.
 //!
-//! The weights are uploaded once from the CPU tower's, matrices F16: the two temporal patch
+//! The weights are taken once from the CPU tower's ([`Weights`]), matrices F16: the two temporal patch
 //! kernels added into one (its rows padded with zeros to a multiple of 8 values, as the patches'
 //! rows are), each block's gate and up matrices (and biases) stacked into one, so each is one
 //! GEMM, as are the projector's; the 2×2 convolution as a matrix over a block's four patches
@@ -19,21 +19,21 @@
 use std::os::raw::{c_int, c_void};
 
 use super::{
-    ATTN_BUDGET, CC_MAJOR, D2H, DevBuf, Gemm, H2D, Kernel, NON_BLOCKING, OUT_F16, Op, Pinned, TILE,
-    cudaDeviceGetAttribute, cudaFreeAsync, cudaMallocAsync, cudaMemcpyAsync, cudaMemsetAsync,
-    cudaSetDevice, cudaStreamCreateWithFlags, cudaStreamDestroy, cudaStreamSynchronize, gemm_on,
-    launch, ok, sm_count, values, vector,
+    ATTN_BUDGET, Build, CC_MAJOR, D2H, Gemm, Kernel, Matrix, OUT_F16, Op, Pinned, Rooms, Stream,
+    TILE, Vector, Weights, cudaDeviceGetAttribute, cudaMemcpyAsync, cudaSetDevice,
+    cudaStreamDestroy, cudaStreamSynchronize, gemm_on, launch, ok, sm_count, values, vector,
 };
 use crate::cpu::gpu_exact::f16_to_f32;
 use crate::vision::glm5v::{MERGER_EPS, ROPE_THETA};
+use crate::vision::hold::MmprojMode;
 use crate::vision::qwen3vl::{Encoder, EncoderConfig, ImageEmbedding};
 use crate::vision::share::{Caps, Turns};
 use crate::vision::{Preprocessed, VisionError, VisionHparams};
 
-/// A matrix as F16 rows on the device (`n` rows of `k`) and its F32 bias, if it has one.
+/// A matrix as F16 rows (`n` rows of `k`) and its F32 bias, if it has one.
 struct Lin {
-    w: DevBuf,
-    b: Option<DevBuf>,
+    w: Matrix,
+    b: Option<Vector>,
     n: usize,
     k: usize,
 }
@@ -41,7 +41,7 @@ struct Lin {
 impl Lin {
     /// The linears `names` (`name.weight`, each `[k, n_i]`, and `name.bias` when there; all or
     /// none have one) stacked row-wise into one.
-    fn stacked(enc: &Encoder, names: &[&str]) -> Result<Self, VisionError> {
+    fn stacked(to: &mut Build, enc: &Encoder, names: &[&str]) -> Result<Self, VisionError> {
         let (mut rows, mut bias) = (Vec::new(), Vec::new());
         let (mut n, mut k, mut biased) = (0, 0, None);
         for name in names {
@@ -63,33 +63,23 @@ impl Lin {
             }
         }
         Ok(Self {
-            w: DevBuf::f16s(&rows)?,
-            b: if bias.is_empty() {
-                None
-            } else {
-                Some(DevBuf::f32s(&bias)?)
-            },
+            w: to.matrix(&rows),
+            b: (!bias.is_empty()).then(|| to.vector(&bias)),
             n,
             k,
         })
     }
 
-    fn one(enc: &Encoder, name: &str) -> Result<Self, VisionError> {
-        Self::stacked(enc, &[name])
-    }
-
-    fn bias(&self) -> *const f32 {
-        self.b
-            .as_ref()
-            .map_or(std::ptr::null(), |b| b.0.cast_const().cast())
+    fn one(to: &mut Build, enc: &Encoder, name: &str) -> Result<Self, VisionError> {
+        Self::stacked(to, enc, &[name])
     }
 }
 
 struct Block {
-    ln1: DevBuf,
-    ln2: DevBuf,
-    q_norm: DevBuf,
-    k_norm: DevBuf,
+    ln1: Vector,
+    ln2: Vector,
+    q_norm: Vector,
+    k_norm: Vector,
     qkv: Lin,
     out: Lin,
     gate_up: Lin,
@@ -222,20 +212,22 @@ pub struct GlmGpu {
     pub(super) hp: VisionHparams,
     pub(super) device: i32,
     stream: *mut c_void,
+    pub(super) weights: Weights,
     /// The summed patch kernels, `e` rows of `ld` (`3 p p` padded to a multiple of 8).
     patch: Lin,
     blocks: Vec<Block>,
-    post_ln: DevBuf,
+    post_ln: Vector,
     /// The 2×2 convolution: rows of `4 e`, a block's four patches (its merge order) side by side.
     merger: Lin,
     fc: Lin,
-    post_norm_w: DevBuf,
-    post_norm_b: DevBuf,
+    post_norm_w: Vector,
+    post_norm_b: Vector,
     mm_gate_up: Lin,
     mm_down: Lin,
     n_ff: usize,
     pin_in: Pinned,
     pin_out: Pinned,
+    pub(super) rooms: Rooms,
     /// The shares of the GPU to encode with, in turn ([`crate::vision::share`]).
     pub(super) turns: Turns,
     /// The share of the encode under way.
@@ -247,7 +239,11 @@ pub struct GlmGpu {
 unsafe impl Send for GlmGpu {}
 
 impl GlmGpu {
-    pub(super) fn new(enc: &Encoder, device: usize) -> Result<Option<Self>, VisionError> {
+    pub(super) fn new(
+        enc: &Encoder,
+        device: usize,
+        mode: MmprojMode,
+    ) -> Result<Option<Self>, VisionError> {
         let c = enc.config().clone();
         let (e, d) = (c.n_embd, c.d_head());
         let pp3 = 3 * c.patch_size * c.patch_size;
@@ -282,20 +278,19 @@ impl GlmGpu {
             return Ok(None);
         }
         let mut blocks = Vec::with_capacity(c.n_layer);
+        let mut to = Build::default();
         for il in 0..c.n_layer {
             let t = |s: &str| format!("v.blk.{il}.{s}");
-            let v = |s: &str| -> Result<DevBuf, VisionError> {
-                vector(enc.weight(&format!("{}.weight", t(s)))?)
-            };
+            let mut v = |s: &str| vector(&mut to, enc.weight(&format!("{}.weight", t(s)))?);
             blocks.push(Block {
                 ln1: v("ln1")?,
                 ln2: v("ln2")?,
                 q_norm: v("attn_q_norm")?,
                 k_norm: v("attn_k_norm")?,
-                qkv: Lin::one(enc, &t("attn_qkv"))?,
-                out: Lin::one(enc, &t("attn_out"))?,
-                gate_up: Lin::stacked(enc, &[&t("ffn_gate"), &t("ffn_up")])?,
-                down: Lin::one(enc, &t("ffn_down"))?,
+                qkv: Lin::one(&mut to, enc, &t("attn_qkv"))?,
+                out: Lin::one(&mut to, enc, &t("attn_out"))?,
+                gate_up: Lin::stacked(&mut to, enc, &[&t("ffn_gate"), &t("ffn_up")])?,
+                down: Lin::one(&mut to, enc, &t("ffn_down"))?,
             });
         }
         // The patch kernels [p, p, 3, e]: e rows of 3 p p, summed, padded to ld.
@@ -340,41 +335,46 @@ impl GlmGpu {
         let mut pin_out = Pinned(std::ptr::null_mut(), 0);
         pin_in.reserve((3 * max_px + max_patches * d / 2) * 4)?;
         pin_out.reserve(max_patches / 4 * c.n_out * 4)?;
-        let mut stream = std::ptr::null_mut();
-        // SAFETY: a stream of the current device, owned by the encoder.
-        unsafe {
-            ok(
-                cudaStreamCreateWithFlags(&mut stream, NON_BLOCKING),
-                "cudaStreamCreateWithFlags",
-            )?
+        let stream = Stream::new()?;
+        let rooms = Rooms::new(device as c_int, stream.0)?;
+        let patch = Lin {
+            w: to.matrix(&patch),
+            b: Some(vector(&mut to, enc.weight("v.patch_embd.bias")?)?),
+            n: e,
+            k: ld,
         };
+        let post_ln = vector(&mut to, enc.weight("v.post_ln.weight")?)?;
+        let merger = Lin {
+            w: to.matrix(&merger),
+            b: Some(vector(&mut to, enc.weight("mm.patch_merger.bias")?)?),
+            n: n_mw,
+            k: 4 * e,
+        };
+        let fc = Lin::one(&mut to, enc, "mm.model.fc")?;
+        let post_norm_w = vector(&mut to, enc.weight("mm.post_norm.weight")?)?;
+        let post_norm_b = vector(&mut to, enc.weight("mm.post_norm.bias")?)?;
+        let mm_gate_up = Lin::stacked(&mut to, enc, &["mm.gate", "mm.up"])?;
+        let mm_down = Lin::one(&mut to, enc, "mm.down")?;
+        let weights = Weights::new(to, mode, device, rooms.integrated, stream.0)?;
         let g = Self {
-            patch: Lin {
-                w: DevBuf::f16s(&patch)?,
-                b: Some(vector(enc.weight("v.patch_embd.bias")?)?),
-                n: e,
-                k: ld,
-            },
+            weights,
+            patch,
             blocks,
-            post_ln: vector(enc.weight("v.post_ln.weight")?)?,
-            merger: Lin {
-                w: DevBuf::f16s(&merger)?,
-                b: Some(vector(enc.weight("mm.patch_merger.bias")?)?),
-                n: n_mw,
-                k: 4 * e,
-            },
-            fc: Lin::one(enc, "mm.model.fc")?,
-            post_norm_w: vector(enc.weight("mm.post_norm.weight")?)?,
-            post_norm_b: vector(enc.weight("mm.post_norm.bias")?)?,
-            mm_gate_up: Lin::stacked(enc, &["mm.gate", "mm.up"])?,
-            mm_down: Lin::one(enc, "mm.down")?,
+            post_ln,
+            merger,
+            fc,
+            post_norm_w,
+            post_norm_b,
+            mm_gate_up,
+            mm_down,
             n_ff,
             cfg: c,
             hp,
             device: device as i32,
-            stream,
+            stream: stream.keep(),
             pin_in,
             pin_out,
+            rooms,
             turns: Turns::new(sms),
             caps: Caps::default(),
         };
@@ -444,9 +444,9 @@ impl GlmGpu {
         self.gemm(
             Gemm {
                 a: x,
-                b: lin.w.0,
+                b: self.weights.matrix(lin.w)?,
                 c: y,
-                bias: lin.bias(),
+                bias: (lin.b).map_or(std::ptr::null(), |b| self.weights.vector(b)),
                 res,
                 lda: lin.k as i64,
                 ldb: lin.k as i64,
@@ -489,6 +489,14 @@ impl GlmGpu {
     /// `n_cs` values.
     fn scratch(&self, n: usize, n_pix: usize, n_cs: usize) -> Scratch {
         self.dims().scratch(n, n_pix, n_cs)
+    }
+
+    /// The scratch image `p` takes.
+    pub(super) fn scratch_of(&self, p: &Preprocessed) -> usize {
+        let (gx, gy) = (p.grid_w as usize, p.grid_h as usize);
+        let quarter = self.cfg.n_embd / self.cfg.n_head / 4;
+        self.scratch(gx * gy, p.pixels.len(), gx.max(gy) * quarter * 2)
+            .total
     }
 
     /// The scratch any image the preprocessing gives can need (up to `image_max_pixels`).
@@ -624,36 +632,20 @@ impl GlmGpu {
             );
         }
 
-        let st = self.stream;
-        let mut base = std::ptr::null_mut::<c_void>();
-        // SAFETY: the encoder's device and stream; `base` is freed on the stream below.
-        unsafe { ok(cudaMallocAsync(&mut base, total, st), "cudaMallocAsync")? };
-        let ptr = |o: usize| -> *mut c_void {
-            // SAFETY: offsets within the allocation.
-            unsafe { base.cast::<u8>().add(o).cast() }
-        };
+        // The scores and probabilities are one range, up to the rows' offset.
+        let largest = self.scratch_bytes();
+        self.weights.bring(total, &self.rooms)?;
+        let room = self.rooms.take(total, o_s..o_out, largest)?;
+        let ptr = |o: usize| room.at(o);
         let result = (|| -> Result<(), VisionError> {
-            // SAFETY: copies into the scratch from the pinned buffers, on the stream.
+            // SAFETY: into the scratch from the pinned buffers, the pixels and the rotation
+            // table each to their own (aligned) offset; the padded values start as zeros.
             unsafe {
                 let px_bytes = p.pixels.len() * 4;
-                ok(
-                    cudaMemcpyAsync(ptr(o_pix), pin_in, px_bytes, H2D, st),
-                    "cudaMemcpyAsync",
-                )?;
-                ok(
-                    cudaMemcpyAsync(
-                        ptr(o_cs),
-                        pin_in.cast::<u8>().add(px_bytes).cast(),
-                        in_bytes - px_bytes,
-                        H2D,
-                        st,
-                    ),
-                    "cudaMemcpyAsync",
-                )?;
-                ok(
-                    cudaMemsetAsync(ptr(o_vt), 0, heads * d * kpad * 2, st),
-                    "cudaMemsetAsync",
-                )?;
+                room.put(o_pix, pin_in, px_bytes)?;
+                let table = pin_in.cast::<u8>().add(px_bytes).cast();
+                room.put(o_cs, table, in_bytes - px_bytes)?;
+                room.zero(o_vt, heads * d * kpad * 2)?;
             }
             let x = ptr(o_x).cast::<f32>();
             let h = ptr(o_h).cast::<u16>();
@@ -704,7 +696,7 @@ impl GlmGpu {
             for (il, blk) in self.blocks.iter().enumerate() {
                 let mut o = Op {
                     x,
-                    w: blk.ln1.0.cast(),
+                    w: self.weights.vector(blk.ln1),
                     h0: h,
                     ..geo
                 };
@@ -712,8 +704,8 @@ impl GlmGpu {
                 self.linear(&blk.qkv, h.cast(), n, bigp, null, 0)?;
                 let mut o = Op {
                     x: bigp.cast(),
-                    w: blk.q_norm.0.cast(),
-                    b: blk.k_norm.0.cast(),
+                    w: self.weights.vector(blk.q_norm),
+                    b: self.weights.vector(blk.k_norm),
                     cs: ptr(o_cs).cast(),
                     h0: q,
                     h1: k,
@@ -787,7 +779,7 @@ impl GlmGpu {
                 tap(format!("blk.{il}.attn"), x.cast::<c_void>(), n * e, false)?;
                 let mut o = Op {
                     x,
-                    w: blk.ln2.0.cast(),
+                    w: self.weights.vector(blk.ln2),
                     h0: h,
                     ..geo
                 };
@@ -807,7 +799,7 @@ impl GlmGpu {
             // row of 4 e for the convolution.
             let mut o = Op {
                 x,
-                w: self.post_ln.0.cast(),
+                w: self.weights.vector(self.post_ln),
                 h0: h,
                 ..geo
             };
@@ -819,8 +811,8 @@ impl GlmGpu {
             tap("fc".into(), bigp, n_tok * self.fc.n, false)?;
             let mut o = Op {
                 x: bigp.cast(),
-                w: self.post_norm_w.0.cast(),
-                b: self.post_norm_b.0.cast(),
+                w: self.weights.vector(self.post_norm_w),
+                b: self.weights.vector(self.post_norm_b),
                 h0: h,
                 n: n_tok as i32,
                 e: self.fc.n as i32,
@@ -844,20 +836,10 @@ impl GlmGpu {
             };
             self.rows(Kernel::SwigluClamp, n_tok, &mut o)?;
             self.linear(&self.mm_down, ffp, n_tok, ptr(o_out), null, 0)?;
-            // SAFETY: into the pinned output buffer, on the stream.
-            unsafe {
-                ok(
-                    cudaMemcpyAsync(pin_out, ptr(o_out), out_bytes, D2H, st),
-                    "cudaMemcpyAsync",
-                )
-            }
+            // SAFETY: into the pinned output buffer, which holds the rows.
+            unsafe { room.fetch(pin_out, o_out, out_bytes) }
         })();
-        // SAFETY: the scratch is freed in stream order; the stream is then drained so the
-        // pinned buffers are free to reuse.
-        let done = unsafe {
-            cudaFreeAsync(base, st);
-            cudaStreamSynchronize(st)
-        };
+        let done = room.release();
         result?;
         ok(done, "the vision tower's stream")?;
         let mut data = vec![0f32; n_tok * n_out];
@@ -885,6 +867,7 @@ impl Drop for GlmGpu {
         // SAFETY: our own stream, idle after every encode.
         unsafe {
             cudaSetDevice(self.device);
+            let _ = self.weights.give_back();
             cudaStreamDestroy(self.stream);
         }
     }

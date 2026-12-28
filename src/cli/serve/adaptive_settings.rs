@@ -35,6 +35,15 @@ pub(super) struct AdaptiveSettings {
     /// --deterministic ignore it.
     #[arg(long, value_name = "N")]
     pub spec_gated_depth: Option<usize>,
+    /// Drafters whose depth follows measured step costs (`--spec mtp`, DFlash 2): draft the
+    /// whole depth (--spec-k, or the drafter's block) once this many sequences decode, as
+    /// --spec-fixed does at any number; fewer keep the cost model. Not given: never. With many
+    /// users the model can settle at a shallow depth that later steps do not leave: one L40S,
+    /// Qwen4-35B-A3B NVFP4 with DFlash 2 at 16 users, 1,010-1,420 tok/s by start without it,
+    /// 1,270-1,430 with 8. Needs --spec-gate-cost-model off where the gate stops drafts at that
+    /// many. Greedy text moves as with any depth change; --deterministic ignores it.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..))]
+    pub spec_fixed_from: Option<u16>,
     /// Whether --spec-max-batch also stops the drafters whose depth follows measured step costs
     /// (`--spec mtp` and block drafters such as DFlash 2; src/spec/depth.rs). `off`: they keep
     /// drafting at any load and their cost model picks the depth (0 when drafts do not pay);
@@ -52,7 +61,10 @@ pub(super) struct AdaptiveSettings {
     /// (without --spec-fixed) on one integrated GPU: one GB10 decoded Qwen4-35B-A3B NVFP4 with
     /// its DFlash 2 drafter (and #1373's other defaults) 167.1 -> 198.6 tok/s at 8 users and
     /// 242.8 -> 287.6 at 16, and `off` for Muse Glimmer's DFlash 2 drafter with --tp 2 on two
-    /// GPUs without peer access. Other targets' block drafters stay gated unless `off` is given:
+    /// GPUs without peer access, or with a Q4_K Muse Glimmer on one integrated GPU unless --spec-max-batch
+    /// is given (there with short draft passes, --spec-draft-short-block, from 11 drafting
+    /// sequences on).
+    /// Other targets' block drafters stay gated unless `off` is given:
     /// one GB10 decoded 16 users of Qwen3.8-27B NVFP4 with DFlash 2 at 229 tok/s instead of
     /// 125. Greedy text where drafting changes moves, as with any depth change.
     #[arg(long, value_name = "on|off", action = clap::ArgAction::Set,
@@ -116,12 +128,10 @@ pub(super) struct AdaptiveSettings {
     pub spec_block_window: bool,
     /// `--spec mtp` and block drafters without --spec-fixed: the most rows a verify step takes
     /// (each drafting sequence's token and its drafts). The depth policy drafts less at large
-    /// batches to stay within it, and nothing once a row per sequence fills it. 0: no cap, the
-    /// default except for Muse Glimmer's DFlash drafter with `--tp 2` on V100s: 63 there where the
-    /// sequences' blocks would reach 64. Try 63 on V100s with --spec-gate-cost-model off: from 64
-    /// rows ggml runs quantized matmuls and the output head as cuBLAS F16 GEMMs over F16 copies of
-    /// the weights (2.6 GiB per GPU for Gemma 4's head, taken from the cache). Greedy text moves as with any depth
-    /// change; --deterministic and --spec-fixed ignore it.
+    /// batches to stay within it, and nothing once a row per sequence fills it. 0, the default:
+    /// no cap. Try 63 on V100s with --spec-gate-cost-model off: from 64 rows ggml runs quantized
+    /// matmuls as cuBLAS F16 GEMMs over F16 copies of the weights. Greedy text moves as with any
+    /// depth change; --deterministic and --spec-fixed ignore it.
     #[arg(long, value_name = "ROWS")]
     pub spec_max_rows: Option<usize>,
     /// Minimum expected acceptance probability of the last draft, in (0, 1) (drafters other

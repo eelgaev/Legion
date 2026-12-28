@@ -1070,6 +1070,7 @@ fn cuda_sliced_k_timings() {
                     gemv: name == "gemv",
                     sliced_k: name == "sliced" || name == "tile",
                     sliced_k_tile: tile,
+                    stream: false,
                 };
                 let ctx = Context::new(4 * copies + 4, 4 * copies + 4);
                 let xt = ctx.new_tensor(types::F32, &[k as i64, n as i64]).as_input();

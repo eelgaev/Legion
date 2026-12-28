@@ -42,7 +42,7 @@ fn other_architectures_are_refused() {
 }
 
 /// Expert stacks as the fused op takes them: IQ2_XS among IQ2_XXS / IQ1_M (the GSQ-RCO mix)
-/// passes, IQ4_NL is reported by layer.
+/// passes, Q4_0 is reported by layer.
 #[test]
 fn expert_types_are_checked_per_layer() {
     let info = |name: String, ty, shape: [u64; 3]| TensorInfo {
@@ -57,7 +57,7 @@ fn expert_types_are_checked_per_layer() {
     for (il, gu, down) in [
         (0, types::IQ2_XS, types::IQ1_M),
         (1, types::IQ2_XXS, types::IQ2_XS),
-        (2, types::IQ4_NL, types::IQ2_XXS),
+        (2, types::Q4_0, types::IQ2_XXS),
     ] {
         for (s, ty, shape) in [
             ("gate", gu, [512, 256, 8]),

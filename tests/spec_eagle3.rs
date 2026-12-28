@@ -48,7 +48,7 @@ fn info(f: &Fixture) -> TargetInfo {
         model: f.gguf.clone(),
         draft: Some(f.head.clone()),
         gpu: false,
-        threads: 4,
+        threads: 1,
         ctx_size: 512,
         max_seqs: 4,
         use_ref: false,
@@ -57,7 +57,7 @@ fn info(f: &Fixture) -> TargetInfo {
 
 fn drafter(f: &Fixture, mode: DraftMode) -> Eagle3Drafter {
     let mut backend = Backend::cpu().unwrap();
-    backend.set_threads(4);
+    backend.set_threads(1);
     Eagle3Drafter::load_on(&info(f), Eagle3Options { mode }, backend).unwrap()
 }
 
@@ -426,6 +426,34 @@ fn rollback_matches_a_fresh_drafter() {
 
 /// A `start` past the committed end (positions the prefix cache skipped) restarts the cache.
 #[test]
+fn later_bytes_are_what_the_caches_can_still_grow_to() {
+    // #1490: a load leaves this much free for the caches, which grow with their sequences.
+    let f = fixture(&TinyEagle3::default());
+    let i = TargetInfo {
+        ctx_size: 768,
+        max_seqs: 2,
+        ..info(&f)
+    };
+    let mut d =
+        Eagle3Drafter::load_on(&i, Eagle3Options::default(), Backend::cpu().unwrap()).unwrap();
+    // K and V, 2 bytes a value.
+    let cells = |n: usize| 4 * d.config().n_kv_head * d.config().head_dim * n;
+    let (full, two_thirds) = (cells(768), cells(512));
+    // Both sequences' caches, and the old one beside the new while one grows.
+    assert_eq!(d.later_bytes(), 3 * full);
+    let s = seq(700, 5);
+    s.step(&mut d, 1, 0, 300, 4);
+    assert_eq!(d.later_bytes(), 3 * full - two_thirds);
+    // Past 512 cells: to the longest sequence, not to twice the size.
+    s.step(&mut d, 1, 300, 300, 4);
+    assert_eq!(d.later_bytes(), 2 * full);
+    s.step(&mut d, 2, 0, 700, 4);
+    assert_eq!(d.later_bytes(), 0);
+    d.release(1);
+    assert_eq!(d.later_bytes(), 2 * full);
+}
+
+#[test]
 fn a_gap_restarts_the_cache() {
     let f = fixture(&TinyEagle3::default());
     let s = seq(20, 8);
@@ -638,7 +666,7 @@ fn engine(gguf: &Path, spec: SpecConfig) -> LmEngine {
     LmEngine::load(LmConfig {
         model_name: Some("tiny".into()),
         ctx_size: 512,
-        threads: 4,
+        threads: 1,
         max_seqs: 3,
         // Prompts prefill in several steps next to decoding sequences.
         max_batch_tokens: 40,
@@ -780,7 +808,7 @@ async fn sampled_decoding_with_draft_distributions_runs() {
 fn truths(path: &Path) -> Vec<(Vec<u32>, Vec<u32>)> {
     let gguf = legion::gguf::GgufFile::open(path).unwrap();
     let mut backend = Backend::cpu().unwrap();
-    backend.set_threads(4);
+    backend.set_threads(1);
     backend.set_use_ref(true);
     let model = legion::model::core::Model::load(&gguf, |_| backend.buffer_type()).unwrap();
     prompts()

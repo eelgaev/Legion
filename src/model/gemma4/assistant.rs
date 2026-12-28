@@ -188,6 +188,7 @@ impl Model {
             split: None,
             mtp: false,
             final_norm: Default::default(),
+            early: Default::default(),
             steer: None,
         };
         // It writes no cache: keep the cell inputs in the graph so they get memory.

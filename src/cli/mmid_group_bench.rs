@@ -5,6 +5,8 @@
 use clap::Args;
 use legion::model::core::mmid_group::bench::{self, Config};
 
+use super::bench_gpu::{Needs, require};
+
 #[derive(Args)]
 pub struct MmidGroupBenchArgs {
     /// Tokens per step, comma separated (64-4096).
@@ -16,6 +18,7 @@ pub struct MmidGroupBenchArgs {
 }
 
 pub fn run(args: MmidGroupBenchArgs) -> anyhow::Result<()> {
+    require("mmid-group-bench", Needs::V100)?;
     let mut gpu = legion::ggml::backend_by_name("CUDA0")?;
     let cfg = Config {
         toks: args.tokens,

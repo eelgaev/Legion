@@ -56,6 +56,8 @@ pub struct MockConfig {
     pub sampling: super::sampling_defaults::ModelSampling,
     /// The order waiting requests are admitted in (`--scheduling-policy`, see [`super::queue`]).
     pub scheduling: SchedulingPolicy,
+    /// The control vector the model says it has (none by default); replies ignore it.
+    pub control_vector: Option<super::model_meta::ControlVector>,
 }
 
 impl Default for MockConfig {
@@ -70,6 +72,7 @@ impl Default for MockConfig {
             vision: true,
             sampling: Default::default(),
             scheduling: SchedulingPolicy::Fcfs,
+            control_vector: None,
         }
     }
 }
@@ -173,8 +176,11 @@ impl Engine for MockEngine {
             vision: self.cfg.vision,
             sampling: self.cfg.sampling.clone(),
             max_seqs: Some(self.cfg.max_batch.max(1) as u32),
-            // No checkpoint: every meta field unknown.
-            meta: Default::default(),
+            // No checkpoint: every other meta field unknown.
+            meta: Arc::new(super::model_meta::ModelMeta {
+                control_vector: self.cfg.control_vector.clone(),
+                ..Default::default()
+            }),
         }]
     }
 

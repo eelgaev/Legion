@@ -19,6 +19,7 @@
 //! bits, subnormals, no infinities, `0x7f` / `0xff` NaN, largest finite 448.
 
 use crate::ggml::{Context, ExternalOp, Tensor, ffi, types};
+use crate::hw::cuda_arch::Image;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static FP8_MM: ExternalOp = ExternalOp {
@@ -89,13 +90,77 @@ pub fn mul_mat<'a>(
     x: Tensor<'a>,
     wscale: Option<Tensor<'a>>,
 ) -> Tensor<'a> {
-    let small = SmallBatch {
+    mul_mat_small(ctx, w, x, wscale, small_batch())
+}
+
+/// The small-batch kernels [`mul_mat`] picks now ([`set_small_batch_gemv`], [`set_sliced_k`]).
+pub(crate) fn small_batch() -> SmallBatch {
+    SmallBatch {
         gemv: SMALL_BATCH_GEMV.load(Ordering::Relaxed),
         sliced_k: SLICED_K.load(Ordering::Relaxed),
         sliced_k_tile: None,
-    };
-    mul_mat_small(ctx, w, x, wscale, small)
+        stream: false,
+    }
 }
+
+/// [`mul_mat`] of a big copy the step waits for the memory of (`--head-fp8`'s head, #1375): 5-16
+/// tokens on `src/cuda/fp8_stream.cu` where the GPU is an Ada one, whose bits are not
+/// [`mul_mat`]'s (both add BF16 products in F32, in another order).
+pub fn mul_mat_stream<'a>(
+    ctx: &'a Context,
+    w: Tensor<'a>,
+    x: Tensor<'a>,
+    wscale: Tensor<'a>,
+) -> Tensor<'a> {
+    let small = SmallBatch {
+        stream: true,
+        ..small_batch()
+    };
+    mul_mat_small(ctx, w, x, Some(wscale), small)
+}
+
+/// Whether `src/cuda/fp8_stream.cu` takes `n` tokens with a weight `[k, m]`.
+pub(crate) fn stream_takes(k: i64, m: i64, n: i64) -> bool {
+    (STREAM_MIN_N..=STREAM_MAX_N).contains(&n)
+        && k > 0
+        && k % 256 == 0
+        && m > 0
+        && m % 16 == 0
+        && stream_smem(k, n) <= STREAM_SMEM_MAX
+}
+
+/// The shared memory a CTA of the streamed kernel needs, `smem_bytes` in
+/// `src/cuda/fp8_stream.cu`: the staged rows, the warps' sums and all the activations of its 8 or
+/// 16 token places.
+fn stream_smem(k: i64, n: i64) -> i64 {
+    let places = if n <= 8 { 8 } else { 16 };
+    8 * 16 * 36 * 4 + places * 8 * 16 * 4 + k / 256 * places * 132 * 4
+}
+
+/// The most of it a block gets on Ada: 99 KB, rows of up to 4,608 values at 5-8 tokens and 2,048
+/// at 9-16.
+const STREAM_SMEM_MAX: i64 = 99 * 1024;
+
+/// Whether a GPU of compute capability `cc` that runs `image`'s code runs the streamed kernel: an
+/// Ada one (8.9) on code compiled for it. Older code runs there too, without the kernel's body.
+fn stream_runs(cc: Option<i32>, image: Image) -> bool {
+    cc == Some(89) && matches!(image, Image::Arch(a) if a >= 89)
+}
+
+/// [`stream_runs`] of the GPU that holds `w`, the current one where it is not placed yet.
+fn stream_gpu(w: Tensor<'_>) -> bool {
+    use crate::hw::{cuda_arch, per_device};
+    (w.cuda_device().or_else(per_device::current))
+        .is_some_and(|d| stream_runs(per_device::compute_capability(d), cuda_arch::image(d)))
+}
+
+/// The tokens [`mul_mat_stream`] streams: fewer take the GEMV, which reads as fast and keeps F32
+/// activations.
+const STREAM_MIN_N: i64 = 5;
+const STREAM_MAX_N: i64 = 16;
+
+/// [`mul_mat_stream`]'s mark in the node's sliced-K parameter.
+const STREAM: i32 = -1;
 
 /// [`mul_mat`] with the choice [`set_small_batch_gemv`] makes given here: `small_batch_gemv`
 /// runs 5-9 tokens on the GEMV (sm_80+; every token gets its one-token bits). The sliced-K GEMM
@@ -126,6 +191,9 @@ pub struct SmallBatch {
     /// `src/cuda/fp8_mm.cu`) instead of the one it picks by the token count.
     #[doc(hidden)]
     pub sliced_k_tile: Option<u8>,
+    /// [`mul_mat_stream`].
+    #[doc(hidden)]
+    pub stream: bool,
 }
 
 /// [`mul_mat`] with the small-batch kernels chosen here instead of by [`set_small_batch_gemv`]
@@ -164,11 +232,15 @@ pub fn mul_mat_small<'a>(
     let x = if x.is_contiguous() { x } else { ctx.cont(x) };
     let [_, n1, n2, n3] = x.ne();
     let n = n1 * n2 * n3;
-    let sliced = !w.is_host() && sliced_k_takes(small, n, k) && bf16_mma();
+    let on_gpu = !w.is_host_view();
+    // The streamed kernel reads a scale; without one the GEMMs take the weight as it is.
+    let stream =
+        small.stream && wscale.is_some() && on_gpu && stream_takes(k, m, n) && stream_gpu(w);
+    let sliced = !stream && on_gpu && sliced_k_takes(small, n, k) && bf16_mma();
     // Large batches on the GPU, and the sliced-K GEMM's: the tensor-core GEMMs take BF16
     // activations, rounded once here (ggml's cast, round to nearest even) instead of by every
     // CTA that reads them, and once for all the matmuls of the same activations.
-    let x = if sliced || (!w.is_host() && n > GEMM_BF16_MIN_N && k % 64 == 0 && bf16_mma()) {
+    let x = if sliced || (on_gpu && n > GEMM_BF16_MIN_N && k % 64 == 0 && bf16_mma()) {
         ctx.cast_shared(x, types::BF16)
     } else {
         x
@@ -181,6 +253,7 @@ pub fn mul_mat_small<'a>(
         0
     };
     let sliced_k = match small.sliced_k_tile {
+        _ if stream => STREAM,
         _ if !sliced => 0,
         None => 1,
         Some(t) => 2 + t as i32,
@@ -753,8 +826,24 @@ struct LaunchParams {
     sliced_k: i64,
 }
 
+/// `legion_fp8_stream` of `src/cuda/fp8_stream.cu`.
+#[cfg(feature = "cuda")]
+#[repr(C)]
+struct StreamParams {
+    w: *const u8,
+    scale: *const f32,
+    scale_stride: i64,
+    x: *const f32,
+    dst: *mut f32,
+    x_ld: i64,
+    m: i64,
+    k: i32,
+    n: i32,
+}
+
 #[cfg(feature = "cuda")]
 unsafe extern "C" {
+    fn legion_fp8_stream_launch(p: *const StreamParams, stream: *mut std::os::raw::c_void) -> i32;
     fn legion_fp8_mm_launch(p: *const LaunchParams, stream: *mut std::os::raw::c_void) -> i32;
 }
 
@@ -799,6 +888,42 @@ impl Gemv {
     }
 }
 
+/// A matmul of 10 to 32 tokens on the kernel [`mul_mat`] gives it, for an op that launches it itself:
+/// as [`Gemv`], `x` F32, or BF16 rows for the sliced-K GEMM (`sliced`, [`sliced_k_takes`]).
+#[cfg(feature = "cuda")]
+pub(crate) struct Gemm {
+    pub mm: Gemv,
+    pub sliced: bool,
+}
+
+#[cfg(feature = "cuda")]
+impl Gemm {
+    /// # Safety
+    /// As [`Gemv::launch`].
+    pub(crate) unsafe fn launch(&self, stream: *mut std::os::raw::c_void) -> Result<(), String> {
+        let m = &self.mm;
+        let p = LaunchParams {
+            w: m.w,
+            x: m.x,
+            dst: m.dst,
+            k: m.k,
+            m: m.m,
+            n: m.n,
+            x_ld: m.k,
+            x_bf16: self.sliced as i32,
+            wscale: m.scale,
+            wscale_stride: 1,
+            gemv_max_n: 0,
+            sliced_k: self.sliced as i64,
+        };
+        // SAFETY: the caller's.
+        match unsafe { legion_fp8_mm_launch(&p, stream) } {
+            0 => Ok(()),
+            e => Err(format!("fp8 gemm: launch failed ({e})")),
+        }
+    }
+}
+
 #[cfg(feature = "cuda")]
 unsafe fn cuda_fp8_mm(
     dst: &ffi::ggml_tensor,
@@ -824,8 +949,25 @@ unsafe fn cuda_fp8_mm(
             sliced_k: crate::ggml::external_params(dst)[1] as i64,
         }
     };
-    // SAFETY: the node's device tensors, on `stream` or a stream of the same device.
-    let launch = |s| match unsafe { legion_fp8_mm_launch(&p, s) } {
+    let launch = |s| match unsafe {
+        // SAFETY: the node's device tensors, on `stream` or a stream of the same device.
+        if p.sliced_k == STREAM as i64 {
+            let q = StreamParams {
+                w: p.w,
+                scale: p.wscale,
+                scale_stride: p.wscale_stride,
+                x: p.x,
+                dst: p.dst,
+                x_ld: p.x_ld,
+                m: p.m,
+                k: p.k as i32,
+                n: p.n as i32,
+            };
+            legion_fp8_stream_launch(&q, s)
+        } else {
+            legion_fp8_mm_launch(&p, s)
+        }
+    } {
         0 => Ok(()),
         1 => Err(format!("unsupported FP8 matmul shape: k = {}", p.k)),
         e => Err(format!("CUDA launch failed ({e})")),

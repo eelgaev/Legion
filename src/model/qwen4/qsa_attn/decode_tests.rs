@@ -2,7 +2,9 @@
 //! its output bits over many shapes (hashes to compare across builds, plus the oracle and
 //! gather-path tolerances), and its time per call in decode and verify steps at long context.
 
-use super::tests::{Case, bits_hash, f16_bytes, hparams, noise, run_typed, run_typed_with};
+use super::tests::{
+    Case, DENSE_TOLERANCE, bits_hash, f16_bytes, hparams, noise, outputs, run_typed,
+};
 use super::*;
 use crate::ggml::{Backend, ComputeAllocator};
 use crate::model::core::KvType::{self, F16, Q4_0, Q8_0};
@@ -97,9 +99,13 @@ fn cuda_decode_bits() {
                      {n_ctx} q x{q_scale}: {:016x} (vs exact {:.2e}, vs dense {:.2e})",
                     t.k, t.v, r.op_hash, r.op_exact, r.op_gather
                 );
-                // A peaky softmax leaves the dense path's F16 query and weights further off.
+                // A peaky softmax leaves the dense path's rounded query and weights further off.
                 if q_scale == 3.0 {
-                    assert!(r.op_gather < 2e-3, "|op - dense| {}", r.op_gather);
+                    assert!(
+                        r.op_gather < DENSE_TOLERANCE,
+                        "|op - dense| {}",
+                        r.op_gather
+                    );
                     assert!(r.op_exact < 3e-5, "|op - exact| {}", r.op_exact);
                 }
                 assert!(r.op_exact < 1e-4, "|op - exact| {}", r.op_exact);
@@ -132,7 +138,11 @@ fn decode_ms(
         if ty == F16 {
             t.set_bytes(&f16_bytes(&x));
         } else {
-            t.set_bytes(&crate::ggml::quantize(ty.ggml(), &x, t.ne()[0] as usize));
+            t.set_bytes(&crate::ggml::quantize_threaded(
+                ty.ggml(),
+                &x,
+                t.ne()[0] as usize,
+            ));
         }
     };
     fill(kp, types.k, 1);
@@ -289,13 +299,13 @@ fn cuda_decode_matches_reference() {
             for q_scale in [3.0, 24.0] {
                 DECODE_HG_OVERRIDE.store(-1, Ordering::Relaxed);
                 let mut got = Vec::new();
-                let want = run_typed_with(&c, &mut backend, q_scale, t, &mut |rerun| {
+                let want = outputs(&c, &mut backend, q_scale, t, &mut |rerun| {
                     for hg in [0, 1, 2, 3, 5] {
                         DECODE_HG_OVERRIDE.store(hg, Ordering::Relaxed);
                         got.push((hg, rerun()));
                     }
-                })
-                .op_hash;
+                });
+                let want = bits_hash(&want.op);
                 for (hg, h) in got {
                     assert_eq!(
                         h, want,

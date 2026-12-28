@@ -30,8 +30,10 @@ use std::time::{Duration, Instant};
 /// Frames before this version are refused: both ranks must run the same build. 18: a step's
 /// sequences carry their control-vector factors ([`WireSeq::steer`], #1435). 19: a lend for whole
 /// experts is agreed on ([`ExpertsOp::Whole`], #1465). 20: KV blocks copied on every rank
-/// ([`Request::TpKvCopy`], #1472).
-const VERSION: u32 = 20;
+/// ([`Request::TpKvCopy`], #1472). 21: the ranks' kernel flags are compared
+/// ([`Request::TpSettings`], #1484). 22: the ranks agree how many ring copies they
+/// make ([`Request::RingRoom`], #1490).
+const VERSION: u32 = 22;
 
 /// The node settings of a `legion serve` (`--node-rank`, `--node-peer`, `--node-split`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,11 +142,15 @@ pub enum Request {
     /// the drafter (`--tp-draft-split`) takes in. `draft_dev`: rank 0 leaves a decode or verify
     /// step's captured rows on the device for its share of the DFlash drafter
     /// (`--tp-draft-split`, #1133): this rank does the same where its share reads them there,
-    /// and the draft round after the step takes them in from there.
+    /// and the draft round after the step takes them in from there. `riders`: with several GPUs a
+    /// rank (`--tp 2 --gpus 4`), the sequences beside a long prompt run as a micro-chunk of their own
+    /// ([`crate::model::core::Executor::set_pipeline_riders`]); not sent over the network, where a rank
+    /// has one GPU.
     TpStep {
         groups: Vec<WireGroup>,
         micro: u32,
         taper: u32,
+        riders: bool,
         gather_budget: u64,
         head: u32,
         rows_dev: u64,
@@ -158,6 +164,11 @@ pub enum Request {
         slot: u32,
         n: u32,
         restore: bool,
+    },
+    /// How many of `slots` copies of rings this rank has room for ([`Reply::RingRoom`]): it makes
+    /// none yet, so a rank with more room than another holds no copies nobody uses (#1490).
+    RingRoom {
+        slots: u32,
     },
     /// Make room to save `slots` copies of rings.
     EnableRingSaves {
@@ -271,6 +282,21 @@ pub enum Request {
     TpKvCopy {
         pairs: Vec<(u32, u32)>,
     },
+    /// Rank 0's settings that every rank must share, sent once every rank has taken the hello
+    /// (so the hello keeps its layout and an older build can still say which version it is).
+    /// Answered with an error by a rank whose own differ.
+    TpSettings(Vec<Setting>),
+}
+
+/// One setting the ranks of tensor parallelism over machines compare ([`Request::TpSettings`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Setting {
+    /// The flag's name.
+    pub name: String,
+    /// Its value after defaults.
+    pub value: String,
+    /// Asked for on the command line, not the default.
+    pub given: bool,
 }
 
 /// A change of an expert cache's state that every rank makes ([`Request::TpExperts`]; the
@@ -411,6 +437,11 @@ pub enum Reply {
         passes: u32,
         ms: f32,
     },
+    /// The answer to a [`Request::RingRoom`]: at most those asked for (fewer where its GPU shares
+    /// the host's memory and they do not fit).
+    RingRoom {
+        slots: u32,
+    },
     Error(String),
 }
 
@@ -438,11 +469,14 @@ const K_TP_EXPERTS: u32 = 21;
 const K_TP_KV_GROW: u32 = 22;
 const K_TP_KV_SHRINK: u32 = 23;
 const K_TP_KV_COPY: u32 = 24;
+const K_TP_SETTINGS: u32 = 25;
+const K_RING_ROOM: u32 = 26;
 const R_HELLO: u32 = 101;
 const R_DONE: u32 = 102;
 const R_STEP: u32 = 103;
 const R_ERROR: u32 = 104;
 const R_DRAFTS: u32 = 105;
+const R_RING_ROOM: u32 = 106;
 
 /// A frame being built: its kind, a header and an optional bulk of floats sent as is.
 pub struct Frame {
@@ -460,6 +494,11 @@ fn put_u32s(b: &mut Vec<u8>, v: &[u32]) {
     for &x in v {
         put_u32(b, x);
     }
+}
+
+fn put_str(b: &mut Vec<u8>, s: &str) {
+    put_u32(b, s.len() as u32);
+    b.extend_from_slice(s.as_bytes());
 }
 
 fn put_drafts(head: &mut Vec<u8>, reqs: &[WireDraft]) {
@@ -660,6 +699,7 @@ impl Request {
                 groups,
                 micro,
                 taper,
+                riders: _,
                 gather_budget,
                 head: share,
                 rows_dev,
@@ -687,6 +727,10 @@ impl Request {
                 put_u32(&mut head, n);
                 head.push(u8::from(restore));
                 K_SAVE_RING
+            }
+            Request::RingRoom { slots } => {
+                put_u32(&mut head, slots);
+                K_RING_ROOM
             }
             Request::EnableRingSaves { slots } => {
                 put_u32(&mut head, slots);
@@ -766,6 +810,15 @@ impl Request {
                     put_u32(&mut head, to);
                 }
                 K_TP_KV_COPY
+            }
+            Request::TpSettings(settings) => {
+                put_u32(&mut head, settings.len() as u32);
+                for s in settings {
+                    put_str(&mut head, &s.name);
+                    put_str(&mut head, &s.value);
+                    head.push(s.given.into());
+                }
+                K_TP_SETTINGS
             }
             Request::TpPrefetch { before, tokens } => {
                 put_u32s(&mut head, &before);
@@ -852,6 +905,7 @@ impl Request {
                 groups: get_groups(&mut r)?,
                 micro: r.u32()?,
                 taper: r.u32()?,
+                riders: false,
                 gather_budget: r.u64()?,
                 head: r.u32()?,
                 rows_dev: r.u64()?,
@@ -864,6 +918,7 @@ impl Request {
                 n: r.u32()?,
                 restore: r.u8()? != 0,
             },
+            K_RING_ROOM => Request::RingRoom { slots: r.u32()? },
             K_RING_SAVES => Request::EnableRingSaves { slots: r.u32()? },
             K_TP_MTP => Request::TpMtp {
                 groups: get_groups(&mut r)?,
@@ -922,6 +977,18 @@ impl Request {
                 }
                 Request::TpKvCopy { pairs }
             }
+            K_TP_SETTINGS => {
+                let n = r.u32()? as usize;
+                let mut settings = Vec::with_capacity(n.min(1 << 10));
+                for _ in 0..n {
+                    settings.push(Setting {
+                        name: r.str()?,
+                        value: r.str()?,
+                        given: r.u8()? != 0,
+                    });
+                }
+                Request::TpSettings(settings)
+            }
             K_TP_PREFETCH => Request::TpPrefetch {
                 before: r.u32s()?,
                 tokens: r.u32s()?,
@@ -978,6 +1045,10 @@ impl Reply {
                 R_HELLO
             }
             Reply::Done => R_DONE,
+            Reply::RingRoom { slots } => {
+                put_u32(&mut head, slots);
+                R_RING_ROOM
+            }
             Reply::Step { argmax, rows, ms } => {
                 put_u32s(&mut head, &argmax);
                 head.extend_from_slice(&ms.to_le_bytes());
@@ -1027,6 +1098,7 @@ impl Reply {
                 }
             }
             R_DONE => Reply::Done,
+            R_RING_ROOM => Reply::RingRoom { slots: r.u32()? },
             R_STEP => {
                 let argmax = r.u32s()?;
                 let ms = f32::from_le_bytes(r.take(4)?.try_into().expect("4 bytes"));
@@ -1115,6 +1187,10 @@ impl Cursor<'_> {
             .iter()
             .map(|c| u32::from_le_bytes(*c))
             .collect())
+    }
+    fn str(&mut self) -> Result<String, String> {
+        let n = self.u32()? as usize;
+        String::from_utf8(self.take(n)?.to_vec()).map_err(|_| "text that is not UTF-8".into())
     }
     fn end(&self) -> Result<(), String> {
         if self.at == self.b.len() {
@@ -1497,13 +1573,16 @@ pub fn check_tp_dense(dense: u32, mine: u32) -> Result<(), String> {
     }
     let runs = |m: u32| {
         let dense = match m & 3 {
-            0 => "without --dense-fp8",
-            1 => "with --dense-fp8",
-            _ => "with --dense-fp8 --dense-fp8-prompt",
+            0 => "",
+            1 => " --dense-fp8",
+            _ => " --dense-fp8 --dense-fp8-prompt",
         };
         let mixers = if m & 4 != 0 { " --hc-fp8" } else { "" };
         let head = if m & 8 != 0 { " --head-fp8" } else { "" };
-        format!("{dense}{mixers}{head}")
+        match m {
+            0 => "without --dense-fp8".to_string(),
+            _ => format!("with{dense}{mixers}{head}"),
+        }
     };
     Err(format!(
         "rank 0 runs {}, this rank {}: give every rank the same --dense-fp8, \

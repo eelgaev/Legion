@@ -16,6 +16,11 @@
 //! memory is what a long prompt would have grown the kept graphs to anyway, held from load.
 //! `legion serve --no-prompt-buffer-reserve` turns it off.
 //!
+//! A discrete GPU only with `legion serve --prompt-buffer-reserve` (#1375, [`forced`]): a
+//! 32K prompt in steps of 8,192 has four step shapes for three kept graphs, so every such prompt
+//! took over a smaller buffer once and grew it, 60 ms of idle GPU on an L40S. There the stage
+//! keeps [`PROMPT_BUFFERS`] prompt graphs, each in a buffer reserved at load.
+//!
 //! With every step graph planned afresh (`--deterministic`), the kept prompt graphs share
 //! these buffers (#836): a one-stage executor reserves [`PROMPT_BUFFERS`] (two) for its three
 //! kept prompt graphs, and every prompt graph is allocated from one of them
@@ -37,17 +42,27 @@
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-use crate::ggml::DeviceKind;
+use crate::ggml::{BufferType, ComputeAllocator, DeviceKind, GgmlError, SharedAllocator};
 
 #[cfg(test)]
 mod tests;
 
 static ON: AtomicBool = AtomicBool::new(true);
 
+/// Whether discrete GPUs reserve the buffers too ([`forced`]).
+static FORCED: AtomicBool = AtomicBool::new(false);
+
 /// Whether the load allocates the kept prompt graphs' compute buffers (on by default;
 /// `legion serve --no-prompt-buffer-reserve` turns it off).
 pub fn set_enabled(on: bool) {
     ON.store(on, Relaxed);
+    FORCED.store(on, Relaxed);
+}
+
+/// Whether a discrete GPU reserves buffers too (`legion serve --prompt-buffer-reserve`: the
+/// switch set on, not left at its default).
+pub(super) fn forced() -> bool {
+    FORCED.load(Relaxed)
 }
 
 /// See [`set_enabled`].
@@ -58,6 +73,10 @@ pub fn enabled() -> bool {
 /// Memory a reserve leaves free on the device, at least: a buffer that would leave less is
 /// not allocated (graphs then grow their buffers as before).
 pub(super) const KEEP_FREE: usize = 2 << 30;
+
+/// As [`KEEP_FREE`] on a discrete GPU ([`forced`]), for what Legion itself still allocates there:
+/// what other programs need is `--keep-vram-free`, on top ([`fits_discrete`]).
+pub(super) const KEEP_FREE_DISCRETE: usize = 512 << 20;
 
 /// The compute buffers a one-stage executor's kept prompt graphs share at most (see the
 /// module doc): one for the running graph and one for the graph built beside it.
@@ -142,7 +161,58 @@ pub(super) fn size(measured: usize, room: usize, n: usize, free: usize) -> usize
     }
 }
 
+/// What a load reserved on a stage: `n` buffers made for `bytes` bytes, each `size` big.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Reserved {
+    pub n: usize,
+    bytes: usize,
+    size: usize,
+}
+
+impl Reserved {
+    /// Of the buffers just reserved for `bytes` bytes each.
+    pub fn of(ready: &[ComputeAllocator], bytes: usize) -> Self {
+        Self {
+            n: ready.len(),
+            bytes,
+            size: ready.iter().map(|a| a.buffer_size()).max().unwrap_or(0),
+        }
+    }
+
+    /// Whether `lane` is bigger than it was reserved.
+    pub fn grew(&self, lane: &SharedAllocator) -> bool {
+        lane.lock().unwrap_or_else(|e| e.into_inner()).buffer_size() > self.size
+    }
+
+    /// One more such buffer.
+    pub fn buffer(&self, buft: BufferType) -> Result<ComputeAllocator, GgmlError> {
+        ComputeAllocator::headroom(buft).touched(self.bytes)
+    }
+
+    /// One more, for prompt graphs to share.
+    pub fn lane(&self, buft: BufferType) -> Result<SharedAllocator, GgmlError> {
+        let a = self.buffer(buft)?.with_fresh_plans(true);
+        Ok(std::sync::Arc::new(std::sync::Mutex::new(a)))
+    }
+}
+
 /// Whether one more buffer of `bytes` fits in `free` device memory, leaving [`KEEP_FREE`].
 pub(super) fn fits(free: usize, bytes: usize) -> bool {
     bytes > 0 && free.saturating_sub(KEEP_FREE) >= bytes
+}
+
+/// [`fits`] on a discrete GPU ([`forced`]): the buffer with its headroom (a sixteenth,
+/// [`crate::ggml::ComputeAllocator::headroom`]) leaves [`KEEP_FREE_DISCRETE`] beside the
+/// `keep_vram_free` bytes set aside for other programs (`--keep-vram-free`).
+pub(super) fn fits_discrete(free: usize, bytes: usize, keep_vram_free: usize) -> bool {
+    let floor = KEEP_FREE_DISCRETE.saturating_add(keep_vram_free);
+    bytes > 0 && free.saturating_sub(floor) >= bytes.saturating_add(bytes / 16)
+}
+
+/// The prompt graphs a discrete GPU's stage keeps when only `reserved` of its
+/// [`PROMPT_BUFFERS`] fit beside `keep_vram_free` bytes for other programs: that many, at least
+/// one, as each further graph would grow a buffer of its own into those bytes at the first long
+/// prompt. `None`: no change (all fit, or nothing is set aside).
+pub(super) fn kept_beside(reserved: usize, keep_vram_free: usize) -> Option<usize> {
+    (keep_vram_free > 0 && reserved < PROMPT_BUFFERS).then_some(reserved.max(1))
 }

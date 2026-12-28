@@ -17,7 +17,7 @@ type Step = [usize; 2];
 /// prompts.
 fn chats(m: Model, attention: Attention, steps: &[Step], steer: [f32; 2]) -> Vec<Vec<f32>> {
     let mut cpu = Backend::cpu().unwrap();
-    cpu.set_threads(2);
+    cpu.set_threads(1);
     let stages = vec![(cpu, 0..m.hp.n_layer)];
     let mut e = Executor::new_staged_ring(m, stages, 16, 2, 0, None, Default::default()).unwrap();
     e.set_attention(attention);
@@ -161,15 +161,37 @@ fn only_big_steps_of_a_pair_that_asks() {
     let buft = Backend::cpu().unwrap().buffer_type();
     let mut m = Model::load(&g, |_| buft).unwrap();
     m.set_pair_shares(16);
-    assert!(m.shares(64).is_none());
+    assert!(m.shares(0, 64).is_none());
     let sum = Arc::new(PairSum::new([buft, buft], buft, 4096).unwrap());
     for rank in 0..2 {
         m.set_tp_pair(Some((sum.clone(), rank)));
         m.set_pair_shares(0);
-        assert!(m.shares(64).is_none());
+        assert!(m.shares(0, 64).is_none());
         m.set_pair_shares(16);
-        assert!(m.shares(15).is_none());
-        let s = m.shares(16).unwrap();
+        assert!(m.shares(0, 15).is_none());
+        let s = m.shares(0, 16).unwrap();
         assert_eq!((s.rank, s.ranks, s.net()), (rank, 2, None));
     }
+}
+
+/// `--tp-sum-bf16`: the sums of a layer's outputs, which Flash-Next's layers take from here, send
+/// BF16; any other sum stays F32.
+#[test]
+fn layer_sums_may_send_bf16() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.gguf");
+    tiny::write_tp(&path, None, 5).unwrap();
+    let g = GgufFile::open(&path).unwrap();
+    let buft = Backend::cpu().unwrap().buffer_type();
+    let mut m = Model::load(&g, |_| buft).unwrap();
+    let sum = Arc::new(PairSum::new([buft, buft], buft, 4096).unwrap());
+    m.set_tp_pair(Some((sum, 0)));
+    let ctx = Context::new(16, 0);
+    let x = ctx.new_tensor(crate::ggml::types::F32, &[64, 8]);
+    for on in [true, false] {
+        sum::HALF_HERE.set(Some(on));
+        assert_eq!(sum::sends_half(m.tp_sum_shares(&ctx, 0, x, None)), on);
+        assert!(!sum::sends_half(m.tp_sum(&ctx, x)));
+    }
+    sum::HALF_HERE.set(None);
 }

@@ -23,7 +23,7 @@ fn engine(dir: &std::path::Path, spec: SpecConfig) -> LmEngine {
     LmEngine::load(LmConfig {
         model_name: Some("tiny".into()),
         ctx_size: 512,
-        threads: 4,
+        threads: 1,
         max_seqs: 3,
         max_batch_tokens: 48,
         spec,
@@ -197,7 +197,7 @@ async fn mtp_draft_vocab_keeps_greedy_output() {
         let e = LmEngine::load(LmConfig {
             model_name: Some("tiny".into()),
             ctx_size: 512,
-            threads: 4,
+            threads: 1,
             max_seqs: 3,
             max_batch_tokens: 48,
             spec: mtp(dir.path(), 3, 0.0),
@@ -236,7 +236,7 @@ async fn mtp_window_keeps_greedy_output() {
         LmEngine::load(LmConfig {
             model_name: Some("tiny".into()),
             ctx_size: 512,
-            threads: 4,
+            threads: 1,
             max_seqs: 3,
             max_batch_tokens: 48,
             spec,
@@ -279,7 +279,7 @@ async fn mtp_ahead_keeps_drafts_and_output() {
         LmEngine::load(LmConfig {
             model_name: Some("tiny".into()),
             ctx_size: 512,
-            threads: 4,
+            threads: 1,
             max_seqs: 3,
             max_batch_tokens: 48,
             // A fixed depth: the depth policy follows measured step times.
@@ -320,7 +320,7 @@ fn mtp_passes_chain_through_the_head_cache() {
     write_models(dir.path());
     let new_exec = || {
         let mut b = Backend::cpu().unwrap();
-        b.set_threads(4);
+        b.set_threads(1);
         b.set_use_ref(true);
         let mut m = Model::load(
             &GgufFile::open(dir.path().join("tiny.gguf")).unwrap(),
@@ -399,7 +399,7 @@ fn mtp_take_in_shapes_keep_their_graphs() {
     write_models(dir.path());
     let new_exec = || {
         let mut b = Backend::cpu().unwrap();
-        b.set_threads(4);
+        b.set_threads(1);
         b.set_use_ref(true);
         let mut m = Model::load(
             &GgufFile::open(dir.path().join("tiny.gguf")).unwrap(),
@@ -485,7 +485,7 @@ fn measures_decode_and_verify_step_buffers() {
     let dir = tempfile::tempdir().unwrap();
     write_models(dir.path());
     let mut b = Backend::cpu().unwrap();
-    b.set_threads(4);
+    b.set_threads(1);
     let m = Model::load(
         &GgufFile::open(dir.path().join("tiny.gguf")).unwrap(),
         |_| b.buffer_type(),
@@ -529,7 +529,7 @@ async fn mtp_f16_head_keeps_greedy_output() {
     let e = LmEngine::load(LmConfig {
         model_name: Some("tiny".into()),
         ctx_size: 512,
-        threads: 4,
+        threads: 1,
         max_seqs: 3,
         max_batch_tokens: 48,
         spec: mtp(dir.path(), 3, 0.0),
@@ -668,7 +668,7 @@ async fn mtp_deferred_take_in_keeps_drafts_and_output() {
         LmEngine::load(LmConfig {
             model_name: Some("tiny".into()),
             ctx_size: 512,
-            threads: 4,
+            threads: 1,
             max_seqs: 3,
             max_batch_tokens,
             spec,

@@ -3,6 +3,7 @@
 use super::*;
 
 mod muse;
+mod two_pairs;
 
 fn cfg(tp: usize) -> LmConfig {
     LmConfig {
@@ -234,7 +235,7 @@ async fn nemochonk_ranks_give_one_ranks_text() {
         let cfg = |tp: usize| LmConfig {
             model_name: Some("tiny".into()),
             ctx_size: 512,
-            threads: 2,
+            threads: 1,
             max_seqs: 2,
             max_batch_tokens: 40,
             prefill_chunk: 16,
@@ -279,7 +280,7 @@ async fn qwen4exp_ranks_give_one_ranks_text() {
         let cfg = |tp: usize| LmConfig {
             model_name: Some("tiny".into()),
             ctx_size: 512,
-            threads: 2,
+            threads: 1,
             max_seqs: 2,
             max_batch_tokens: 40,
             prefill_chunk: 16,
@@ -320,7 +321,7 @@ async fn shared_verify_buffers_give_the_same_text() {
         let mut cfg = LmConfig {
             model_name: Some("tiny".into()),
             ctx_size: 512,
-            threads: 2,
+            threads: 1,
             max_seqs: 2,
             max_batch_tokens: 40,
             prefill_chunk: 16,

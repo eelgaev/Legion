@@ -443,6 +443,10 @@ pub trait Engine: Send + Sync + 'static {
         None
     }
 
+    /// The server got its stop signal and is to be gone by `by` (`--shutdown-timeout-secs`): what
+    /// the engine still does after its last request has to end by then.
+    fn stop_by(&self, _by: std::time::Instant) {}
+
     /// Validate/compile a format before generation, so HTTP errors retain their field name.
     fn check_response_format(
         &self,

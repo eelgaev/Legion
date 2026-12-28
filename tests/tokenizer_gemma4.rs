@@ -94,6 +94,19 @@ fn ignores_pre_and_forces_bos_like_llama_cpp() {
     assert_eq!(tok.eos_id(), None);
 }
 
+/// A chat template that writes the BOS token itself gets no second one; one that does not gets
+/// the tokenizer's.
+#[test]
+fn a_rendered_chat_has_one_bos() {
+    let tok = synthetic(None, None, true);
+    assert_eq!(tok.encode_chat("<bos>a b"), [2, 7]);
+    assert_eq!(tok.encode_chat("a b"), [2, 7]);
+    // Only the start counts.
+    assert_eq!(tok.encode_chat("a b<bos>"), [2, 7, 2]);
+    // Plain text keeps what it says.
+    assert_eq!(tok.encode_with("<bos>a b", true, true), [2, 2, 7]);
+}
+
 #[test]
 fn raw_unicode_merges_newline_shortcut_and_byte_fallback() {
     let tok = synthetic(None, None, true);

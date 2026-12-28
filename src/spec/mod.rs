@@ -214,6 +214,13 @@ pub trait ModelDrafter: Send {
     /// The sequence is gone (finished, cancelled or failed); free its state.
     fn release(&mut self, _seq: SeqId) {}
 
+    /// Bytes of its sequences' caches that it has yet to allocate (it makes them
+    /// as sequences first draft), so that a load does not give that memory away. 0 (the
+    /// default): none, or not known.
+    fn later_bytes(&self) -> usize {
+        0
+    }
+
     /// `Some(n)`: one pass drafts a whole block of up to `n` tokens whatever the depth asked
     /// for (DFlash 2). The engine then picks the depth from measured step costs
     /// ([`depth::DepthModel::block`]) instead of from acceptance alone, up to `n` when
@@ -429,8 +436,9 @@ pub struct SpecConfig {
     /// Disable load and acceptance adaptation (`--spec-fixed`).
     pub fixed: bool,
     /// Drafters whose depth follows acceptance ([`adaptive::adaptive_k`]): draft `k` every step
-    /// below `max_batch` decoding sequences, and as without it from there on (the gate). No
-    /// flag: a model's default (`lm::default_dspark_fixed_k`, #1408).
+    /// below `max_batch` decoding sequences, and as without it from there on (the gate). A MTP
+    /// head stops where not drafting is measured faster ([`depth::DepthModel::fixed_or_none`]).
+    /// No flag: a model's default (`lm::default_dspark_fixed_k`, #1408).
     pub fixed_below_gate: bool,
     /// Disable drafts at this many decoding sequences (`--spec-max-batch`).
     pub max_batch: usize,
@@ -454,6 +462,9 @@ pub struct SpecConfig {
     /// at `max_batch` sequences or more, instead of none (`--spec-gated-depth`, #1377; `None`:
     /// the engine's default, `lm::default_gated_depth`, else 0).
     pub gated_depth: Option<usize>,
+    /// Drafters whose depth follows measured costs ([`depth`]): from this many sequences on
+    /// they draft the whole `k`, as with `fixed` (`--spec-fixed-from`; 0: never).
+    pub fixed_from: usize,
     /// MTP heads under the depth policy: charge each further draft what its verify row costs
     /// more than padding, measured per verify shape ([`depth::DepthModel::record_fill`];
     /// `--spec-row-cost`, default true).
@@ -477,8 +488,6 @@ pub struct SpecConfig {
     /// sequence's token and its drafts); the policy's depth is lowered at large batches to stay
     /// within it ([`adaptive::rows_depth_cap`], `--spec-max-rows`; 0: no cap).
     pub max_rows: usize,
-    /// Whether `--spec-max-rows` was given (0 too): the engine's default for it does not apply.
-    pub max_rows_given: bool,
     /// Minimum acceptance probability of the last draft (`--spec-p-floor`).
     pub p_floor: f32,
     /// Drafter weights (`--spec-draft`).
@@ -515,8 +524,10 @@ pub struct SpecConfig {
     /// take-in graph (`--spec-draft-one-pass`, #1377); `None`: the engine's default (on for
     /// Muse Glimmer targets without a fixed depth).
     pub draft_one_pass: Option<bool>,
-    /// DFlash 2: draft passes of only the positions asked for (`--spec-draft-short-block`).
-    pub draft_short_block: bool,
+    /// DFlash 2: draft passes over this many sequences or more run only the positions asked for
+    /// (`--spec-draft-short-block`: `on` 1, `off` `usize::MAX`); `None`: the engine's default
+    /// (`lm::default_short_block_from`), else never.
+    pub draft_short_block_from: Option<usize>,
     /// A block drafter's new sequences start their depth estimates from the drafter's recent
     /// chains, not the fixed prior (`--spec-draft-shared-prior`, #1373); `None`: the engine's
     /// default (on for qwen4exp targets only).
@@ -545,13 +556,13 @@ impl std::fmt::Debug for SpecConfig {
             .field("gate_until", &self.gate_until)
             .field("gate_queued", &self.gate_queued)
             .field("gated_depth", &self.gated_depth)
+            .field("fixed_from", &self.fixed_from)
             .field("row_cost", &self.row_cost)
             .field("pad_longest", &self.pad_longest)
             .field("chain_stop", &self.chain_stop)
             .field("fast_climb", &self.fast_climb)
             .field("block_window", &self.block_window)
             .field("max_rows", &self.max_rows)
-            .field("max_rows_given", &self.max_rows_given)
             .field("p_floor", &self.p_floor)
             .field("draft", &self.draft)
             .field("token_drafter", &self.token_drafter.is_some())
@@ -566,7 +577,7 @@ impl std::fmt::Debug for SpecConfig {
             .field("draft_batched_attn", &self.draft_batched_attn)
             .field("draft_hold_take_ins", &self.draft_hold_take_ins)
             .field("draft_one_pass", &self.draft_one_pass)
-            .field("draft_short_block", &self.draft_short_block)
+            .field("draft_short_block_from", &self.draft_short_block_from)
             .field("draft_shared_prior", &self.draft_shared_prior)
             .field("mtp_ngram", &self.mtp_ngram)
             .field("mtp_ngram_k", &self.mtp_ngram_k)

@@ -30,9 +30,8 @@ use crate::ggml::{
     Launcher, Tensor, types,
 };
 
-/// Commit graphs kept per set of runs (`(slot, slots, keep)`), most recent last: a decode
-/// batch commits the same few shapes over and over, so their graphs are built once.
-pub type CommitGraphs = Vec<(Vec<(usize, usize, usize)>, KeptGraph)>;
+/// A commit's runs of consecutive slots that keep the same count, `(slot, slots, keep)`.
+type Runs = Vec<(usize, usize, usize)>;
 
 /// Commit graphs kept per stage ([`CommitGraphs`]): with one sequence, one per kept count.
 const COMMIT_KEPT: usize = 8;
@@ -40,7 +39,7 @@ const COMMIT_KEPT: usize = 8;
 /// [`COMMIT_KEPT`] of a pool of KDA layers (GLM, #725). Four sequences verifying one or two
 /// drafts each keep their tokens in about thirty sets of runs, so eight kept graphs missed
 /// one commit in ten or more (a rebuild of every GPU's graph on the main thread, ~3 ms a
-/// step at C=4). A kept graph holds a few hundred KiB to ~2 MiB of intermediates.
+/// step at C=4). On one GPU they share a compute buffer ([`commit_graphs`]).
 const COMMIT_KEPT_KDA: usize = 32;
 
 /// How many commit graphs a pool keeps: [`COMMIT_KEPT_KDA`] for KDA layers, else
@@ -49,8 +48,11 @@ pub(super) fn commit_kept(kda: bool) -> usize {
     if kda { COMMIT_KEPT_KDA } else { COMMIT_KEPT }
 }
 
+mod commit_graphs;
 mod pending;
 mod window;
+
+pub use commit_graphs::CommitGraphs;
 
 /// Whether gated DeltaNet pools made from now on defer each commit's delta rule into the next
 /// verify step's (#836 part 14): each verify step's delta rule stores its tokens' inputs in
@@ -854,8 +856,8 @@ impl SpecPool {
             return Ok(());
         }
         if let Some(i) = self.slots_graph(backend, kept, rec)? {
-            self.upload_keep(backend, &kept[i].1, commits);
-            let res = backend.compute_kept_async(&kept[i].1);
+            self.upload_keep(backend, &kept.graphs[i].1, commits);
+            let res = backend.compute_kept_async(&kept.graphs[i].1);
             if res.is_err() {
                 backend.synchronize();
             }
@@ -865,10 +867,10 @@ impl SpecPool {
         }
         let runs = self.commit_runs(commits);
         let key = self.keyed(runs.clone());
-        if let Some(i) = kept.iter().position(|(r, _)| *r == key) {
-            let g = kept.remove(i);
+        if let Some(i) = kept.graphs.iter().position(|(r, _)| *r == key) {
+            let g = kept.graphs.remove(i);
             let res = backend.compute_kept_async(&g.1);
-            kept.push(g);
+            kept.graphs.push(g);
             if res.is_err() {
                 backend.synchronize();
             }
@@ -898,19 +900,19 @@ impl SpecPool {
             return Ok(None);
         }
         if let Some(i) = self.slots_graph(backend, kept, rec)? {
-            self.upload_keep(backend, &kept[i].1, commits);
+            self.upload_keep(backend, &kept.graphs[i].1, commits);
             // SAFETY: the caller's.
-            let l = unsafe { backend.launcher(&kept[i].1) }?;
+            let l = unsafe { backend.launcher(&kept.graphs[i].1) }?;
             self.push_fed(rec, commits);
             return Ok(Some(l));
         }
         let runs = self.commit_runs(commits);
         let key = self.keyed(runs.clone());
-        let launcher = if let Some(i) = kept.iter().position(|(r, _)| *r == key) {
-            let g = kept.remove(i);
+        let launcher = if let Some(i) = kept.graphs.iter().position(|(r, _)| *r == key) {
+            let g = kept.graphs.remove(i);
             // SAFETY: the caller's.
             let l = unsafe { backend.launcher(&g.1) };
-            kept.push(g);
+            kept.graphs.push(g);
             Some(l?)
         } else {
             self.build_commit(backend, kept, rec, runs, model)?;
@@ -928,7 +930,7 @@ impl SpecPool {
                 self.keyed(SLOTS_KEY),
                 self.keyed(DEFER_KEY.to_vec()),
             ];
-            kept.iter().any(|(r, _)| keys.contains(r))
+            kept.graphs.iter().any(|(r, _)| keys.contains(r))
         }
     }
 
@@ -956,7 +958,7 @@ impl SpecPool {
             return Ok(None);
         }
         let key = self.keyed(SLOTS_KEY);
-        if let Some(i) = kept.iter().position(|(r, _)| *r == key) {
+        if let Some(i) = kept.graphs.iter().position(|(r, _)| *r == key) {
             return Ok(Some(i));
         }
         if backend.is_meta() {
@@ -970,8 +972,8 @@ impl SpecPool {
         };
         tracing::info!("replay commits: one all-slot graph");
         // Graphs per set of runs built before (the switch flipped) stay until dropped.
-        kept.push((key, g));
-        Ok(Some(kept.len() - 1))
+        kept.graphs.push((key, g));
+        Ok(Some(kept.graphs.len() - 1))
     }
 
     /// The all-slot commit graph: per layer the conv window copy and the delta rule over every
@@ -1216,12 +1218,12 @@ impl SpecPool {
             unsafe { self.flush(backend, kept, rec) }?;
         }
         let key = self.keyed(DEFER_KEY.to_vec());
-        let i = match kept.iter().position(|(r, _)| *r == key) {
+        let i = match kept.graphs.iter().position(|(r, _)| *r == key) {
             Some(i) => i,
             None => match self.build_slots(backend, rec, true)? {
                 Some(g) => {
-                    kept.push((key, g));
-                    kept.len() - 1
+                    kept.graphs.push((key, g));
+                    kept.graphs.len() - 1
                 }
                 None => {
                     self.defer_unfit.store(true, Ordering::Relaxed);
@@ -1229,10 +1231,10 @@ impl SpecPool {
                 }
             },
         };
-        self.upload_keep(backend, &kept[i].1, commits);
+        self.upload_keep(backend, &kept.graphs[i].1, commits);
         let counts = self.pending.lock().unwrap().commit(commits);
         self.upload_counts(backend, &counts);
-        let res = backend.compute_kept_async(&kept[i].1);
+        let res = backend.compute_kept_async(&kept.graphs[i].1);
         if res.is_err() {
             backend.synchronize();
         }
@@ -1306,16 +1308,16 @@ impl SpecPool {
         let Some(counts) = self.pending.lock().unwrap().flush() else {
             return Ok(());
         };
-        let i = match kept.iter().position(|(r, _)| r[..] == FLUSH_KEY) {
+        let i = match kept.graphs.iter().position(|(r, _)| r[..] == FLUSH_KEY) {
             Some(i) => i,
             None => {
                 let g = self.build_flush(backend, rec)?;
-                kept.push((FLUSH_KEY.to_vec(), g));
-                kept.len() - 1
+                kept.graphs.push((FLUSH_KEY.to_vec(), g));
+                kept.graphs.len() - 1
             }
         };
         self.upload_counts(backend, &counts);
-        let res = backend.compute_kept_async(&kept[i].1);
+        let res = backend.compute_kept_async(&kept.graphs[i].1);
         if res.is_err() {
             backend.synchronize();
         }
@@ -1387,6 +1389,38 @@ impl SpecPool {
         runs: Vec<(usize, usize, usize)>,
         model: &Model,
     ) -> Result<(), GgmlError> {
+        let n_nodes = self.commit_nodes(runs.len(), model);
+        let ctx = Context::new(n_nodes, n_nodes);
+        let mut graph = ctx.new_graph(n_nodes);
+        let ids = self.commit_graph(&ctx, &mut graph, rec, &runs, model)?;
+        let oldest = (kept.graphs.len() >= commit_kept(self.kda)).then(|| kept.graphs.remove(0).1);
+        if self.shares_commit_buffer(backend) {
+            drop(oldest);
+            kept.alloc_shared(&ctx, &graph, backend)?;
+        } else {
+            let allocator = oldest
+                .and_then(KeptGraph::into_allocator)
+                .unwrap_or_else(|| ComputeAllocator::new(backend.buffer_type()));
+            ctx.alloc_graph(&graph, allocator)?;
+        }
+        if let Some(ids) = ids {
+            let v: Vec<i32> = (0..ids.ne()[0] as i32).collect();
+            ids.set_i32(&v);
+        }
+        let parts = KeptParts::new(&graph, &ids.into_iter().collect::<Vec<_>>());
+        // SAFETY: the graph reads `rec`, this pool and the weights, which the caller keeps
+        // alive while it keeps the graph (this function's contract).
+        let g = unsafe { KeptGraph::new(ctx, parts) };
+        let res = backend.compute_kept_async(&g);
+        kept.graphs.push((self.keyed(runs), g));
+        if res.is_err() {
+            backend.synchronize();
+        }
+        res
+    }
+
+    /// Tensors and nodes of a commit graph of `runs` runs.
+    fn commit_nodes(&self, runs: usize, model: &Model) -> usize {
         // Up to 18 nodes per layer and run (a run of several slots copies g and beta to
         // contiguous memory; a BF16 state is widened for ggml's op), and the per-layer
         // embedding's few. A KDA layer's replay is the architecture's
@@ -1396,9 +1430,19 @@ impl SpecPool {
         } else {
             24
         };
-        let n_nodes = (self.layers.len() + 1) * runs.len() * per_run + 16;
-        let ctx = Context::new(n_nodes, n_nodes);
-        let mut graph = ctx.new_graph(n_nodes);
+        (self.layers.len() + 1) * runs * per_run + 16
+    }
+
+    /// Adds the replay of `runs` to `graph` (built in `ctx`). Returns Mamba-2's `ids` input, to
+    /// be set to 0.. once the graph is allocated.
+    fn commit_graph<'a>(
+        &'a self,
+        ctx: &'a Context,
+        graph: &mut Graph<'a>,
+        rec: &'a StatePool,
+        runs: &[(usize, usize, usize)],
+        model: &'a Model,
+    ) -> Result<Option<Tensor<'a>>, GgmlError> {
         let (hk, nk, hv, nv) = (self.head_k, self.n_k, self.head_v, self.n_v);
         // Mamba-2: the selective scan reads each run's slots through ids 0..n. Set once, after
         // the allocation, and the graph is kept and run again: an output too, so the allocator
@@ -1411,23 +1455,23 @@ impl SpecPool {
         });
         for &il in &self.layers {
             let l = self.layer(il);
-            for &(slot, n, keep) in &runs {
+            for &(slot, n, keep) in runs {
                 let (n_i, keep_i) = (n as i64, keep as i64);
                 if self.kda {
-                    let v = |t| Self::slots_view(&ctx, t, slot, keep_i, n_i);
+                    let v = |t| Self::slots_view(ctx, t, slot, keep_i, n_i);
                     let r = Replay {
                         x: [v(l.q), v(l.k), v(l.v)],
                         g: v(l.g),
                         beta: v(l.beta),
-                        conv: rec.conv_slots(&ctx, il, slot, n),
-                        ssm: rec.ssm_slots(&ctx, il, slot, n),
+                        conv: rec.conv_slots(ctx, il, slot, n),
+                        ssm: rec.ssm_slots(ctx, il, slot, n),
                         keep: keep_i,
                         shard: self.shard,
                     };
                     let nodes = model
                         .hp
                         .arch
-                        .spec_replay(model, &ctx, il, r)
+                        .spec_replay(model, ctx, il, r)
                         .map_err(|e| GgmlError::External(e.to_string()))?;
                     for t in nodes {
                         graph.expand(t);
@@ -1437,21 +1481,21 @@ impl SpecPool {
                 // Conv history: the last d_conv - 1 inputs after the kept tokens.
                 let nb = self.window_strides(l.conv(), self.d_conv - 1, self.stored_width());
                 graph.expand(window_copy(
-                    &ctx,
+                    ctx,
                     l.conv(),
                     [self.d_conv - 1, self.conv_dim, n_i],
                     nb,
                     slot * nb[1] + keep * l.conv().element_size(),
-                    rec.conv_slots(&ctx, il, slot, n),
+                    rec.conv_slots(ctx, il, slot, n),
                 ));
 
-                let view = |pool, ab| Self::token_view(&ctx, pool, ab, slot, keep_i, n_i);
+                let view = |pool, ab| Self::token_view(ctx, pool, ab, slot, keep_i, n_i);
                 if let Some(ids) = ids {
                     let x = view(l.v, [hv, nv]);
                     let b = view(l.q, [hk, nk]);
                     let c = view(l.k, [hk, nk]);
                     let dt = ctx.reshape_3d(ctx.cont(view(l.g, [1, nv])), nv, keep_i, n_i);
-                    let state = rec.ssm_slots(&ctx, il, slot, n);
+                    let state = rec.ssm_slots(ctx, il, slot, n);
                     let ids = ctx.view_2d(ids, [n_i, 1], ids.nb()[1], 0);
                     let a = model
                         .w(&format!("blk.{il}.ssm_a"))
@@ -1489,15 +1533,15 @@ impl SpecPool {
                     g = ctx.cont(g);
                     beta = ctx.cont(beta);
                 }
-                let state = rec.ssm_slots(&ctx, il, slot, n);
+                let state = rec.ssm_slots(ctx, il, slot, n);
                 if super::gdn::fits(q, k, v, g, beta, state) {
                     // The final states straight into the slots, no rows (nothing reads them).
-                    graph.expand(super::gdn::commit(&ctx, q, k, v, g, beta, state));
+                    graph.expand(super::gdn::commit(ctx, q, k, v, g, beta, state));
                     continue;
                 }
                 // ggml's op reads F32 states: a BF16 one (`--gdn-state bf16`) widened, and its
                 // final states rounded back by the copy below.
-                let state_in = super::gdn::f32_state(&ctx, state);
+                let state_in = super::gdn::f32_state(ctx, state);
                 let out = ctx.gated_delta_net(q, k, v, g, beta, state_in, 1);
                 let es = out.element_size();
                 let final_state = ctx.view_4d(
@@ -1516,37 +1560,56 @@ impl SpecPool {
         if let Some((il, hist, width)) = self.ple {
             let t = self.ctx.tensor("spec_ple").expect("a per-layer embedding");
             let nb = self.window_strides(t, hist, self.stored_width());
-            for &(slot, n, keep) in &runs {
+            for &(slot, n, keep) in runs {
                 graph.expand(window_copy(
-                    &ctx,
+                    ctx,
                     t,
                     [hist, width, n as i64],
                     nb,
                     slot * nb[1] + keep * t.element_size(),
-                    rec.ple_slots(&ctx, il, slot, n),
+                    rec.ple_slots(ctx, il, slot, n),
                 ));
             }
         }
-        // The oldest kept graph's allocator, once there are enough of them.
-        let allocator = (kept.len() >= commit_kept(self.kda))
-            .then(|| kept.remove(0).1.into_allocator())
-            .flatten()
-            .unwrap_or_else(|| ComputeAllocator::new(backend.buffer_type()));
-        ctx.alloc_graph(&graph, allocator)?;
-        if let Some(ids) = ids {
-            let v: Vec<i32> = (0..most as i32).collect();
-            ids.set_i32(&v);
+        Ok(ids)
+    }
+
+    /// Whether the commit graphs run on `backend` share one buffer ([`commit_graphs`]): KDA
+    /// layers' on one device. Mamba-2's hold an input set only once; a meta backend's keep
+    /// their own.
+    fn shares_commit_buffer(&self, backend: &Backend) -> bool {
+        self.kda && !backend.is_meta()
+    }
+
+    /// Makes the buffer the commit graphs share as big as the largest run needs, every slot
+    /// keeping the same count, so that what is sized after it (KV pool, expert cache) sees the
+    /// memory as taken (#1481).
+    pub fn reserve_commits(
+        &self,
+        backend: &Backend,
+        kept: &mut CommitGraphs,
+        rec: &StatePool,
+        model: &Model,
+    ) -> Result<(), GgmlError> {
+        if !self.shares_commit_buffer(backend) || self.layers.is_empty() {
+            return Ok(());
         }
-        let parts = KeptParts::new(&graph, &ids.into_iter().collect::<Vec<_>>());
-        // SAFETY: the graph reads `rec`, this pool and the weights, which the caller keeps
-        // alive while it keeps the graph (this function's contract).
-        let g = unsafe { KeptGraph::new(ctx, parts) };
-        let res = backend.compute_kept_async(&g);
-        kept.push((self.keyed(runs), g));
-        if res.is_err() {
-            backend.synchronize();
+        let mut most = 0;
+        for keep in 1..=self.max_tokens {
+            let n_nodes = self.commit_nodes(1, model);
+            let ctx = Context::new(n_nodes, n_nodes);
+            let mut graph = ctx.new_graph(n_nodes);
+            self.commit_graph(&ctx, &mut graph, rec, &[(0, rec.n_slots(), keep)], model)?;
+            let need = crate::ggml::graph_buffer_size(backend.buffer_type(), &graph);
+            most = most.max(need);
         }
-        res
+        kept.reserve(backend.buffer_type(), most)?;
+        tracing::info!(
+            device = %backend.name(),
+            bytes = most,
+            "speculative commits: one compute buffer"
+        );
+        Ok(())
     }
 }
 

@@ -329,7 +329,7 @@ fn tiny() -> (tempfile::TempDir, GgufFile) {
 
 fn cpu() -> Backend {
     let mut b = Backend::cpu().unwrap();
-    b.set_threads(4);
+    b.set_threads(1);
     b
 }
 
@@ -1199,7 +1199,7 @@ async fn engine_batching_matches_single_requests() {
             ctx_size: 128,
             max_seqs: 3,
             max_batch_tokens: 8,
-            threads: 4,
+            threads: 1,
             ..LmConfig::new(&path, DeviceChoice::Cpu)
         })
         .unwrap()

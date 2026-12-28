@@ -231,6 +231,11 @@ pub fn set_dense_mv(on: bool) {
     ON.store(on, Ordering::Relaxed);
 }
 
+/// Whether the op is on ([`set_dense_mv`]).
+pub(crate) fn on() -> bool {
+    ON.load(Ordering::Relaxed)
+}
+
 /// Whether `w @ x` takes the op: [`fits`], the op on ([`set_dense_mv`]), a weight of at least
 /// [`MIN_BYTES`] in a GPU's memory (not host memory, not split over GPUs), and a GPU where the
 /// op runs ([`device_supported`]).
@@ -272,7 +277,7 @@ fn takes_any(ws: &[Tensor<'_>], x: Tensor<'_>) -> bool {
         && chain_count(ws, x).is_some_and(|c| c == 0 || CHAIN.load(Ordering::Relaxed))
         && ws
             .iter()
-            .all(|&w| w.ty() == ws[0].ty() && !w.is_host() && !w.is_meta())
+            .all(|&w| w.ty() == ws[0].ty() && !w.is_host_view() && !w.is_meta())
         && device_supported()
 }
 
@@ -395,7 +400,7 @@ pub fn takes_wide_chain(w: Tensor<'_>, x: Tensor<'_>) -> bool {
         return ON.load(Ordering::Relaxed)
             && cfg!(feature = "cuda")
             && fits_wide_chain(w, x)
-            && !w.is_host()
+            && !w.is_host_view()
             && !w.is_meta()
             && device_supported();
     }
@@ -405,7 +410,7 @@ pub fn takes_wide_chain(w: Tensor<'_>, x: Tensor<'_>) -> bool {
         && fits_wide_chain(w, x)
         && (mode == WIDE_ALL || wide_chain_bitwise(k, m, x.ne()[1]))
         && w.nbytes() >= MIN_BYTES
-        && !w.is_host()
+        && !w.is_host_view()
         && !w.is_meta()
         && device_supported()
         && (mode == WIDE_ALL || compute_capability() == Some(WIDE_CHAIN_CC))

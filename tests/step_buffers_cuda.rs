@@ -1,11 +1,10 @@
 //! The decode and verify step buffers the expert cache leaves room for (#371): with paged
 //! sparse attention a batch's buffers grow with the context its sequences read, so the engine
-//! measures the corners of the pool (`fit::corners`): a full batch sharing it, and one sequence
-//! alone at its end. The larger of the two bounds every batch within the pool, however the
-//! context is split among its sequences. (One long sequence can need more than the full batch:
-//! a GB10 measures 1,222,272 bytes against 945,024 for the one-token decode step.) Fails on a
-//! GB10 for now: one sequence at half the pool beside 7 short ones needs 1,251,712 bytes, above
-//! both corners (#1381).
+//! measures two splits of the pool: a full batch sharing it, and one long sequence beside the
+//! others at their first block (`fit::beside`, #1381). The larger bounds every batch within the
+//! pool, however the context is split among its sequences. With 8 sequences in a pool of 8,192
+//! positions an L40S measures 1,709,952 bytes for the one-token decode step with a long one
+//! beside the others, 1,222,784 with the long one alone and 942,976 with the pool shared evenly.
 //!
 //! `cargo test --release --features cuda --test step_buffers_cuda -- --ignored --nocapture`
 
@@ -43,9 +42,26 @@ fn a_batch_sharing_the_pool_bounds_every_split() {
         let shared = e
             .measure_groups(&[part(seqs, pool_tokens / seqs - n_tok)])
             .unwrap();
-        let alone = e.measure_groups(&[part(1, pool_tokens - n_tok)]).unwrap();
-        let bound: Vec<usize> = shared.iter().zip(&alone).map(|(a, b)| *a.max(b)).collect();
+        // As `fit::beside` splits the pool: a block of 64 positions for each of the others.
+        let long = pool_tokens - 64 * (seqs - 1);
+        let beside = e
+            .measure_groups(&[part(1, long - n_tok), part(seqs - 1, 64 - n_tok)])
+            .unwrap();
+        let bound: Vec<usize> = shared.iter().zip(&beside).map(|(a, b)| *a.max(b)).collect();
         for split in [
+            vec![part(1, pool_tokens - n_tok)],
+            vec![
+                part(1, pool_tokens / 4 - n_tok),
+                part(seqs - 1, 832 - n_tok),
+            ],
+            vec![
+                part(1, pool_tokens / 4 * 3 - n_tok),
+                part(seqs - 1, 256 - n_tok),
+            ],
+            vec![
+                part(1, pool_tokens / 8 * 7 - n_tok),
+                part(seqs - 1, 128 - n_tok),
+            ],
             vec![
                 part(1, pool_tokens / 2),
                 part(seqs - 1, pool_tokens / (2 * seqs)),

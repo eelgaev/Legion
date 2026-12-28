@@ -27,7 +27,7 @@ use crate::server::fair_share::{CallerKey, FairShare};
 use crate::server::{AppState, routes};
 
 /// The 403 an admin route gives a caller from another machine when the server has no admin key.
-pub(crate) const REMOTE_ADMIN: &str = "the admin routes (stats, logs) answer only local callers \
+pub(crate) const REMOTE_ADMIN: &str = "the admin routes (stats, logs, control vector) answer only local callers \
      unless the server sets --admin-key; start it with --admin-key and send that key";
 /// The 403 an admin route gives an API key that is not an admin key.
 pub(crate) const API_KEY_ON_ADMIN: &str =

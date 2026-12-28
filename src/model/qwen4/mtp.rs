@@ -27,10 +27,10 @@ use super::Qwen4Params;
 /// SGLang's Qwen4-Exp MTP (Apache-2.0) run it over the flattened streams. Qwen4-35B-A3B's head
 /// drafts better that way (#1375: accepted length 2.45 -> 2.54, code +13%), but Flash-Next's
 /// drafts worse (acceptance 0.828 -> 0.790 on two Sparks, the same drop on one), so Flash-Next
-/// (512 routed experts of a 2,560-wide trunk) keeps the per-stream norm. Only the drafts
+/// ([`super::is_flash_next`]) keeps the per-stream norm. Only the drafts
 /// change: every token is verified by the full model.
 pub(super) fn hnorm_per_stream(hp: &Hparams) -> bool {
-    hp.n_expert == 512 && hp.n_embd == 2560
+    super::is_flash_next(hp)
 }
 
 impl Qwen4Params {
@@ -154,6 +154,7 @@ impl Model {
             split,
             mtp: false,
             final_norm: Default::default(),
+            early: Default::default(),
             steer: None,
         };
         let w = |name: &str| self.lw(il, name);
@@ -229,7 +230,7 @@ impl Model {
                 let en = ctx.repeat_4d(ctx.reshape_3d(en, e, 1, n), [e, hc, n, 1]);
                 ctx.concat(en, hn, 0)
             };
-            ctx.mul_mat(eh, ctx.reshape_2d(cat, 2 * e, hc * n))
+            self.plain_mv(ctx, eh, ctx.reshape_2d(cat, 2 * e, hc * n))
         };
         let res = ctx.reshape_3d(proj, e, hc, n);
 
@@ -281,12 +282,13 @@ impl Model {
         }
         let n = n_out;
         // Split like the target over `--tp-rank` (#733): partial outputs, summed.
-        let attn = self.tp_sum(ctx, attn);
+        let attn = self.tp_sum_at(ctx, il, attn);
         let gpu = super::hc_chain::on_gpu(w("hc_ffn_up.weight")?);
         let res = self.hc_combine(ctx, res, attn, inject, gpu);
         let (x, inject) = self.hc_mix(ctx, res, &format!("blk.{il}.hc_ffn"), true, true)?;
-        let ffn = self.tp_sum(
+        let ffn = self.tp_sum_at(
             ctx,
+            il,
             self.moe(ctx, &pass.tap, &pass.graph, il, x, n, pass.prompt_only())?,
         );
         let res = self.hc_combine(ctx, res, ffn, inject.expect("inject"), gpu);

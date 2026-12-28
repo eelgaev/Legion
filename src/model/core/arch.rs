@@ -194,6 +194,12 @@ pub trait Arch: Debug + Send + Sync + Any {
         0
     }
 
+    /// Whether a step of `n` tokens takes the rows of [`Self::token_rows`] as the table's FP8
+    /// codes (I8), which the graph decodes, instead of as F32.
+    fn token_rows_as_codes(&self, _n: i64) -> bool {
+        false
+    }
+
     /// The per-token conv state kept per slot, if any.
     fn token_conv(&self, _hp: &Hparams) -> Option<TokenConv> {
         None
@@ -208,6 +214,13 @@ pub trait Arch: Debug + Send + Sync + Any {
     /// Whether a prompt step's graph can save its recurrent states (DeltaNet's, and the
     /// per-token conv's) at points inside the step ([`super::capture`], #46).
     fn state_captures(&self) -> bool {
+        false
+    }
+
+    /// Whether the server keeps more saved states
+    /// ([`crate::engine::saved_states::MESSAGE_SLOTS`]) for where the latest user message starts
+    /// ([`crate::engine::saved_states::Kind::Message`], #1434).
+    fn saves_messages(&self) -> bool {
         false
     }
 

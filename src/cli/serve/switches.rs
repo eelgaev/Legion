@@ -111,8 +111,8 @@ pub(in crate::cli) struct SwitchArgs {
     #[arg(long, help_heading = HEADING)]
     ada_prompt_kernels: bool,
     /// CUDA, compute capability 8.9 (RTX 40, L40S), NVFP4 routed experts, prompt steps: the GEMMs
-    /// prefetch each weight row into L2 a few blocks ahead, as they always do from sm_90 on. The
-    /// same output; an L40S's gate/up GEMM takes about half the time where a step uses most of
+    /// prefetch each weight row into L2 a few blocks ahead, as they always do from sm_90 on, and load each expert's rows in
+    /// runs. The same output; an L40S's gate/up GEMM takes about half the time where a step uses most of
     /// 512 experts, and prompts read 5-7% faster. Off by default.
     #[arg(long, help_heading = HEADING)]
     nvfp4_ada_prefetch: bool,
@@ -132,8 +132,9 @@ pub(in crate::cli) struct SwitchArgs {
         value_parser = clap::value_parser!(u16).range(128..)
     )]
     tp_overlap_sums: Option<u16>,
-    /// Muse Glimmer with --tp 2 on two GPUs without peer access: the layers' partial sums cross
-    /// host memory as BF16 instead of F32, half the bytes. Changes the output slightly. Off by default.
+    /// Muse Glimmer, Qwen3.8-Flash-Next and Qwen4-35B-A3B with --tp 2 on two GPUs without peer
+    /// access: the layers' partial sums cross host memory as BF16 instead of F32, half the bytes.
+    /// Changes the output slightly (not measured on Qwen4-35B-A3B). Off by default.
     #[arg(long, help_heading = HEADING)]
     tp_sum_bf16: bool,
     /// With --hc-fp8, CUDA, compute capability 8.0+: the hyper-connection mixers of steps of
@@ -152,12 +153,20 @@ pub(in crate::cli) struct SwitchArgs {
         value_parser = clap::value_parser!(u8).range(1..=16)
     )]
     hc_fp8_mma: Option<u8>,
-    /// With --hc-fp8-mma: steps of up to TOKENS tokens take those kernels (16-32, default 16). A
-    /// verify step of 4 users has 24-32 rows; past the limit its mixers read the BF16 matrices.
+    /// With --hc-fp8-mma: steps of up to TOKENS tokens take those kernels (16-128, default 16). A
+    /// verify step of 4 users has 24-32 rows and one of 16 users up to 112; past the limit its mixers
+    /// read the BF16 matrices.
     /// Greedy text can differ, as with --hc-fp8-mma.
     #[arg(long, help_heading = HEADING, value_name = "TOKENS",
-          value_parser = clap::value_parser!(u8).range(16..=32))]
+          value_parser = clap::value_parser!(u8).range(16..=128))]
     hc_fp8_mma_max: Option<u8>,
+    /// With --hc-fp8-mma: steps of TOKENS (9-128) or more that take those kernels keep the
+    /// hyper-connection residual streams in BF16 between the mixers instead of F32, as --hc-bf16
+    /// does in prompts (off by default). Each new stream value is rounded to BF16, so the generated
+    /// text can differ.
+    #[arg(long, help_heading = HEADING, value_name = "TOKENS",
+          value_parser = clap::value_parser!(u8).range(9..=128))]
+    hc_bf16_steps: Option<u8>,
     /// CUDA, gated DeltaNet layers in MTP verify and commit steps: ggml's gated_delta_net
     /// instead of Legion's op (the default: the same bits; the verify step skips the final
     /// states it never reads, the commit writes them in place instead of computing the rows and
@@ -302,7 +311,7 @@ pub(in crate::cli) struct SwitchArgs {
     /// read strided in place; the same bits). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_joined_prompt_qkv: bool,
-    /// CUDA, compute capability 9.0+ (GB10, Hopper, RTX 50): BF16 matmuls of 2-16 tokens on
+    /// CUDA, compute capability 8.9 or 9.0+ (L40S, RTX 40, GB10, Hopper): BF16 matmuls of 2-16 tokens on
     /// ggml's kernel instead of Legion's dense matmul op (the default for weights of 16 MiB or
     /// more: ggml's bits, its weights read on the read-only path that ggml's sm_90+ builds give
     /// up). For comparisons.
@@ -488,20 +497,27 @@ pub(in crate::cli) struct SwitchArgs {
     /// experts (see --router-side). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_router_side: bool,
-    /// CUDA, MoE layers with FP8 copies of the shared expert (--dense-fp8), steps of 1-9 tokens:
-    /// the shared expert as two kernels on a side stream beside the routed experts, instead of
+    /// CUDA, MoE layers whose shared expert is BF16 (steps of 1-16 tokens) or has FP8 copies
+    /// (--dense-fp8, steps of 1-9 tokens): the shared expert as two kernels on a side stream beside the routed experts, instead of
     /// six launches after them (#1456, after vLLM). Its gate logit is summed in another order
     /// than ggml's, so output can move. Off by default.
     #[arg(long, help_heading = HEADING)]
     shexp_side: bool,
+    /// With --shexp-side: steps of up to TOKENS tokens (9-32, default 9) run the shared expert beside
+    /// the routed ones. A verify step of 4 users has 24-32 rows. Past 9 tokens it runs the kernels it
+    /// runs without this, only at another time: the same output.
+    #[arg(long, help_heading = HEADING, value_name = "TOKENS",
+          value_parser = clap::value_parser!(u8).range(9..=32))]
+    shexp_side_max: Option<u8>,
     /// Read a decode step's dense weights into L2 ahead of their matvecs (#1427, after
     /// NInfer-all's weight read-ahead): at each layer's start a small grid on a lane beside the
     /// compute stream reads the layer's output projection, mixers, router and shared expert and
     /// the next layer's mixer and input projections, as far as L2 holds them, while the small
     /// kernels leave DRAM idle. The reads are discarded, so the same bits. Steps of up to 8
     /// tokens with stage graphs on, GPUs with 16 MiB of L2 or more, each stage by its own GPU.
-    /// The default with one GPU visible, an RTX 40 (compute capability 8.9); this turns it on
-    /// elsewhere.
+    /// The default with one GPU of compute capability 8.9 visible, for steps of one token, and of
+    /// up to 8 where its memory is as fast as an RTX 4090's (on an L40S those got slower); this
+    /// turns it on for all of them, and elsewhere.
     #[arg(long, help_heading = HEADING, conflicts_with = "no_read_ahead")]
     read_ahead: bool,
     /// Keep decode steps without the weight read-ahead (see --read-ahead). For comparisons.
@@ -532,6 +548,13 @@ pub(in crate::cli) struct SwitchArgs {
     /// comparisons, or to save that memory.
     #[arg(long, help_heading = HEADING)]
     no_router_bf16: bool,
+    /// Keep a losslessly packed copy (12 bits a value) of every BF16 weight over 2 MiB beside the
+    /// plain one, and read the copy in steps of 1 to 16 tokens (decode, verify steps, a few users): the
+    /// same bits from 3/4 of the bytes, for GPUs whose decode waits on memory (#1422). Longer
+    /// steps (prompts) keep reading the plain weights, so the copies cost 3/4 of those weights'
+    /// memory on top. CUDA, compute capability 9.0+. Off by default.
+    #[arg(long, help_heading = HEADING)]
+    bf16_pack: bool,
     /// Compute the MoE routers' logits in steps of 17 or more tokens (prompt steps, verify steps
     /// of 5+ sequences) in Legion's own kernel instead of ggml-cuda's cuBLAS F32 GEMM (#1183).
     /// cuBLAS picks its algorithm from the step's token count, so a token's router logits
@@ -910,6 +933,17 @@ pub(in crate::cli) struct SwitchArgs {
     /// within noise (8K -0.2%, 32K +2.2% in one session).
     #[arg(long, help_heading = HEADING)]
     moe_down_sum: bool,
+    /// CUDA fused MoE op (--moe-kernel): also take routed experts of the types IQ1_S, IQ2_XS,
+    /// IQ3_XXS, IQ3_S, IQ4_XS, IQ4_NL, Q2_K and Q3_K in prompt steps (from 64 to 4,096
+    /// tokens on, by type), as GLM-5.3-Flash and DeepSeek-V4.1-Flash always do, instead of ggml's
+    /// mul_mat_id (#1431). For GGUFs that mix these types in (IQ and GSQ-RCO quants; load prints
+    /// how many layers are on ggml). On compute capability 12.x and 8.9 GPUs also gate and up of
+    /// IQ1_S, IQ2 and IQ3 stacks on Legion's few-token matmul in steps of 9 to 32 tokens (8.9: to
+    /// 64). Q3_K gate and up stay on ggml on 8.9, where the op is slower. The op keeps
+    /// activations at 16 bits where ggml rounds them to 8, so the output bits change: off by
+    /// default. No effect on other types.
+    #[arg(long, help_heading = HEADING)]
+    moe_low_bit: bool,
     /// Decode expert matvec (--expert-mv legion): how experts in VRAM cache slots are read: 0
     /// (default) through tiles as host experts are, 1 by a kernel reading them in place as
     /// ggml's mmvq does, 2 that kernel for gate/up only. 1 and 2 are not byte-identical to 0,
@@ -1089,7 +1123,8 @@ pub(in crate::cli) struct SwitchArgs {
     /// it changes the sums' rounding. Replaces LEGION_QSA_ATTN_CHAIN=1.
     #[arg(long, help_heading = HEADING)]
     qsa_attn_chain: bool,
-    /// qwen4exp prompt steps on a GB10 (compute capability 12.x, F16 cache, head size 256):
+    /// qwen4exp prompt steps on a GB10 (compute capability 12.x, F16 cache, head size 256), and
+    /// `union` also on Ada GPUs (8.9: L40S, RTX 40):
     /// the sparse-attention kernel keeps the softmax weights (`p`), or the query and the
     /// weights (`qp`), as one F16 value each instead of an exact hi + lo pair, so its p.v (and
     /// q.k) products take one tensor-core MMA instead of two (F16 q and P with F32 sums, as
@@ -1363,6 +1398,13 @@ pub(in crate::cli) struct SwitchArgs {
     /// comparisons.
     #[arg(long, help_heading = HEADING)]
     q8_mmq_wide_ggml: bool,
+    /// Q4_K matmuls of 9-32 tokens (verify steps, decode of 9+ users, a DFlash draft block) on
+    /// compute capability 12.x GPUs (GB10; no effect elsewhere): all on ggml's MMQ instead of
+    /// Legion's op (the default: ggml's quantization and per-output sums in ggml's order, the
+    /// weights streamed while the kernel computes, no fixup launch). The same output either way;
+    /// for comparisons (`legion q4k-mmq-check`).
+    #[arg(long, help_heading = HEADING)]
+    q4k_mmq_ggml: bool,
     /// Q4_K, Q5_K, Q6_K and Q8_0 prompt matmuls on Turing GPUs without tensor cores (GTX 16xx,
     /// MX450, MX550; no effect elsewhere): all on ggml's MMQ, whose int8 MMA these GPUs run
     /// without tensor cores, instead of Legion's dp4a op (the default: ggml's quantization,
@@ -1376,6 +1418,12 @@ pub(in crate::cli) struct SwitchArgs {
     /// ggml runs every tile on one CTA). The same output either way; for comparisons.
     #[arg(long, help_heading = HEADING)]
     q40_mm_ggml: bool,
+    /// Q4_K and Q5_K prompt matmuls (512+ tokens) on compute capability 12.1 GPUs (GB10; no
+    /// effect elsewhere): all on ggml's MMQ instead of Legion's op (the default: the same sums
+    /// from a pipelined loop in groups of a few column tiles; Muse Glimmer's norm and SwiGLU
+    /// fused with the quantizations). The same output either way; for comparisons.
+    #[arg(long, help_heading = HEADING)]
+    q4k_mm_ggml: bool,
     /// qwen4exp prompt steps on compute capability 12.x GPUs (GB10; no effect elsewhere): run
     /// the hyper-connection mixer's up matmul (ggml's MMQ, which writes the gate) and the gated
     /// mix (ggml's hc_pre, which reads it back; Legion's copy of it unless --hc-pre-ggml) as
@@ -1446,6 +1494,18 @@ pub(in crate::cli) struct SwitchArgs {
     /// steps keep F32 streams (off by default).
     #[arg(long, help_heading = HEADING)]
     hc_bf16: bool,
+    /// With --hc-bf16 or --nvfp4-expert-rows-bf16, opt-in, moves output: big steps (256+
+    /// tokens) that carry prompts beside sequences that are writing take those BF16 paths too,
+    /// not only steps of prompts alone. The writing sequences' rows of such a step then move as
+    /// the prompts' do. Drafts to verify in such a step too (off by default).
+    #[arg(long, help_heading = HEADING)]
+    prompt_bf16_mixed: bool,
+    /// With --dense-int8, on an Ada GPU (RTX 40, L40S), opt-in, moves output: prompt steps of
+    /// 256 or more tokens read the attention and DeltaNet projections' int8 copies too, with
+    /// activations rounded to int8 (a scale per 64 values of a token), on the int8 tensor cores.
+    /// Reads prompts faster (off by default).
+    #[arg(long, help_heading = HEADING)]
+    dense_int8_prompt: bool,
     /// qwen4exp prompt steps of 64+ tokens on a V100 (compute capability 7.0; no effect
     /// elsewhere): the hyper-connection mix as one op that also writes the block input as F16,
     /// which its Q8_0 projections (cuBLAS F16 GEMMs) then take with an F16 copy of their weight
@@ -1705,9 +1765,9 @@ pub(in crate::cli) struct SwitchArgs {
     /// tiles). Off by default.
     #[arg(long, help_heading = HEADING)]
     ds41_expert_mv: bool,
-    /// NemoChonk, CUDA on a V100: keep ggml's matmuls and norms for the hyper-connection stream
-    /// updates and reads of steps of up to 16 tokens instead of one Legion op per update (the
-    /// same bits; for comparisons).
+    /// NemoChonk, CUDA on a V100 or an RTX 40 / L40S: keep ggml's matmuls and norms for the
+    /// hyper-connection stream updates and reads of steps of up to 16 (V100) or 64 tokens
+    /// instead of one Legion op per update (the same bits; for comparisons).
     #[arg(long, help_heading = HEADING)]
     no_nc_hc: bool,
     /// The default since #565; accepted for older command lines (see --no-nc-hc).
@@ -1863,6 +1923,17 @@ pub(in crate::cli) struct SwitchArgs {
     /// the memory or to compare against the old behaviour.
     #[arg(long, help_heading = HEADING)]
     no_prompt_buffer_reserve: bool,
+    /// Allocate the kept prompt graphs' compute buffers at load on a discrete GPU too
+    /// (#1375; one GPU, no expert cache): two, each as big as a full --max-batch-tokens step at
+    /// the end of --ctx-size, and two prompt graphs kept instead of three. Long prompts then
+    /// never free and grow a buffer between steps (~60 ms of a 32K prompt in steps of 8,192 on
+    /// an L40S). Holds that memory from load, so leave it beside the KV pool
+    /// (--kv-cache-tokens or --compute-headroom); a buffer that does not fit beside
+    /// --keep-vram-free and 512 MiB is not reserved, and with --keep-vram-free its graph is
+    /// not kept either, down to one prompt graph.
+    /// The same plans in bigger buffers, so the same bits.
+    #[arg(long, help_heading = HEADING, conflicts_with = "no_prompt_buffer_reserve")]
+    prompt_buffer_reserve: bool,
     /// Log one line per prompt step of 1,024 tokens or more (#836): its host phases (graph
     /// build and plan, inputs, launch, GPU wait, outputs, the next chunk's graph built ahead),
     /// whether it built its graph, and what grew meanwhile: direct reclaim, compaction stalls,
@@ -2097,6 +2168,7 @@ impl SwitchArgs {
             tp_sum_bf16: self.tp_sum_bf16.then_some(true),
             hc_fp8_mma: self.hc_fp8_mma.map(i64::from),
             hc_fp8_mma_max: self.hc_fp8_mma_max.map(i64::from),
+            hc_bf16_steps: self.hc_bf16_steps.map(i64::from),
             gdn: self.gdn_ggml.then_some(false),
             gdn_decode: self.gdn_decode_ggml.then_some(false),
             gdn_replay_staged: self.gdn_replay_smem.then_some(true),
@@ -2163,6 +2235,7 @@ impl SwitchArgs {
                 self.no_router_side.then_some(false)
             },
             shexp_side: self.shexp_side.then_some(true),
+            shexp_side_max: self.shexp_side_max.map(i64::from),
             read_ahead: if self.read_ahead {
                 Some(true)
             } else {
@@ -2171,6 +2244,7 @@ impl SwitchArgs {
             mvf_ab: self.no_mvf_ab.then_some(false),
             router_join: self.no_router_join.then_some(false),
             router_bf16: self.no_router_bf16.then_some(false),
+            bf16_pack: self.bf16_pack.then_some(true),
             legion_router: self.legion_router.then_some(true),
             verify_invariant: self.no_verify_invariant.then_some(false),
             router_tf32: self.no_router_tf32.then_some(false),
@@ -2217,6 +2291,7 @@ impl SwitchArgs {
             moe_pair_out: self.moe_pair_out,
             moe_raw_staging: self.no_moe_raw_staging.then_some(false),
             moe_down_sum: self.moe_down_sum.then_some(true),
+            moe_low_bit: self.moe_low_bit.then_some(true),
             expert_mv_vram: self.expert_mv_vram.map(usize::from),
             expert_mv_prefetch: self.expert_mv_prefetch.then_some(true),
             expert_mv_link_ctas: self.expert_mv_link_ctas.map(usize::from),
@@ -2302,6 +2377,8 @@ impl SwitchArgs {
             q8_mmq_wide: self.q8_mmq_wide_ggml.then_some(false),
             tu_mmq: self.tu_mmq_ggml.then_some(false),
             q40_mm: self.q40_mm_ggml.then_some(false),
+            q4k_mmq: self.q4k_mmq_ggml.then_some(false),
+            q4k_mm: self.q4k_mm_ggml.then_some(false),
             hc_up_mix: self.hc_up_mix_ggml.then_some(false),
             hc_up_mix_bf16: self.no_hc_up_mix_bf16.then_some(false),
             hc_up_mix_ldmatrix: self.no_hc_up_mix_ldmatrix.then_some(false),
@@ -2311,6 +2388,8 @@ impl SwitchArgs {
             hc_xn_rebuild: self.hc_xn_written.then_some(false),
             hc_streams_bf16: self.hc_streams_bf16.then_some(true),
             hc_bf16: self.hc_bf16.then_some(true),
+            prompt_bf16_mixed: self.prompt_bf16_mixed.then_some(true),
+            dense_int8_prompt: self.dense_int8_prompt.then_some(true),
             hc_mix16: self.hc_mix_f16.then_some(true),
             hc_mix_rebuild_bf16: self.hc_mix_rebuild_bf16.then_some(true),
             hc_chain: self.hc_chain_ggml.then_some(false),
@@ -2389,7 +2468,11 @@ impl SwitchArgs {
             stage_graph_hold_kept: self.stage_graph_hold_kept.then_some(true),
             stage_graph_stats: self.stage_graph_stats.then_some(true),
             prompt_build_ahead: self.no_prompt_build_ahead.then_some(false),
-            prompt_buffer_reserve: self.no_prompt_buffer_reserve.then_some(false),
+            prompt_buffer_reserve: match (self.prompt_buffer_reserve, self.no_prompt_buffer_reserve)
+            {
+                (true, _) => Some(true),
+                (_, off) => off.then_some(false),
+            },
             prompt_step_stats: self.prompt_step_stats.then_some(true),
             audit_graph_inputs: self.audit_graph_inputs.then_some(true),
             stage_graph_cache: self.stage_graph_cache.map(usize::from),

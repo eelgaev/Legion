@@ -70,6 +70,7 @@ fn requests_round_trip() {
             },
             micro: 512,
             taper: 3,
+            riders: false,
             gather_budget: u64::MAX - 1,
             head: 2,
             rows_dev: 4_536,
@@ -82,6 +83,7 @@ fn requests_round_trip() {
             n: 1000,
             restore: true,
         },
+        Request::RingRoom { slots: 16 },
         Request::EnableRingSaves { slots: 48 },
         Request::TpMtp {
             groups: match step() {
@@ -134,6 +136,19 @@ fn requests_round_trip() {
             pairs: vec![(3, 600), (4, 601)],
         },
         Request::TpKvCopy { pairs: vec![] },
+        Request::TpSettings(vec![
+            Setting {
+                name: "--hc-fp8-mma".into(),
+                value: "5".into(),
+                given: true,
+            },
+            Setting {
+                name: "--gdn-mma".into(),
+                value: "off".into(),
+                given: false,
+            },
+        ]),
+        Request::TpSettings(vec![]),
         Request::TpMediaDrop { ids: vec![7, 2] },
         Request::TpMediaDrop { ids: vec![] },
         Request::TpMtpChain {
@@ -315,6 +330,12 @@ fn tp_hello_checks_the_ranks_agree_on_dense_fp8() {
     );
     let e = check_tp_dense(1, 5).unwrap_err();
     assert!(e.contains("this rank with --dense-fp8 --hc-fp8:"), "{e}");
+    // The head's and the mixers' copies without the projections'.
+    let e = check_tp_dense(0, 12).unwrap_err();
+    assert!(
+        e.starts_with("rank 0 runs without --dense-fp8, this rank with --hc-fp8 --head-fp8:"),
+        "{e}"
+    );
 }
 
 /// A rank takes rank 0's whole-image steps (#1217) only when its rings hold them: rings sized
@@ -357,6 +378,7 @@ fn replies_round_trip() {
             router_cell: 4096,
         },
         Reply::Done,
+        Reply::RingRoom { slots: 5 },
         Reply::Step {
             argmax: vec![4, 5],
             rows: vec![vec![1.0, 2.0], vec![], vec![-3.5]],

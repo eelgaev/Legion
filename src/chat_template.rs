@@ -113,6 +113,35 @@ impl ChatTemplate {
         )
     }
 
+    /// Where the latest user message's text starts in `text`, the render of the same arguments
+    /// with the generation prompt: the template renders the conversation again with another text
+    /// in that message, and the two agree up to there (or less far, where the template looks at
+    /// the message earlier). `None` without a user message, or if that does not render.
+    pub fn message_start(
+        &self,
+        text: &str,
+        system: Option<&str>,
+        messages: &[Message],
+        tools: &[Tool],
+        kwargs: &Map<String, serde_json::Value>,
+    ) -> Option<usize> {
+        let last = (messages.iter()).rposition(|m| m.role == Some(Role::User))?;
+        // Another first character, past what a template may trim, in either case.
+        let other = match (messages[last].content.trim_start()).starts_with(['x', 'X']) {
+            true => "y",
+            false => "x",
+        };
+        let mut messages = messages.to_vec();
+        messages[last].content = other.into();
+        let probe = self.render(system, &messages, tools, true, kwargs).ok()?;
+        let same = text.bytes().zip(probe.bytes()).take_while(|(a, b)| a == b);
+        let mut at = same.count();
+        while !text.is_char_boundary(at) {
+            at -= 1;
+        }
+        Some(at)
+    }
+
     /// Renders HF-shaped `messages` and `tools` given as JSON as they are (no mapping from our
     /// [`Message`]), with the generation prompt: the capability probes ([`caps`]) send the
     /// same conversations llama.cpp's do.

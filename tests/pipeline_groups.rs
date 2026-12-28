@@ -28,7 +28,7 @@ fn engine(
     LmEngine::load(LmConfig {
         model_name: Some("tiny".into()),
         ctx_size: 512,
-        threads: 2,
+        threads: 1,
         max_seqs: 6,
         max_batch_tokens: 64,
         spec: SpecConfig {

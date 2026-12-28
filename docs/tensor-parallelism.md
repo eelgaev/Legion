@@ -8,6 +8,7 @@ attention heads and FFN rows, and they add their results after the attention and
 |---|---|
 | GPUs in one machine | `--tp 2` |
 | Two pairs of GPUs in one machine | `--tp 2 --tp-replicas 2`: one copy of the model per pair |
+| Two pairs and a Qwen3.8-Flash-Next GGUF | `--tp 2 --gpus 4`: half of the layers per pair |
 | Several machines with one GPU each | `--tp-rank` and `--tp-peers` |
 
 ## Which models
@@ -19,7 +20,7 @@ attention heads and FFN rows, and they add their results after the attention and
 | Qwen3.8-Flash-Next | not tested | yes | - |
 | GLM-5.3-Flash | no | yes | - |
 | DeepSeek-V4.1-Flash | no | yes | - |
-| Qwen4-35B-A3B | yes, 2 GPUs, no `--tp-replicas` yet | not tested | MTP |
+| Qwen4-35B-A3B | yes, 2 GPUs | not tested | MTP |
 | NemoChonk-Nano-95B-A7B | yes, 2 GPUs | no | MTP, DFlash |
 | Muse Glimmer 1.5 30B | yes, 2 GPUs | no | DFlash |
 | Small Gemma 4 (E2B, E4B) and the 26B MoE | no | no | - |
@@ -37,7 +38,13 @@ legion serve --model gemma-4-31B-it-qat-UD-Q4_K_XL.gguf --device cuda --tp 2
   (`CUDA_VISIBLE_DEVICES=2,3`).
 - **`--tp-replicas 2`** runs a second copy on the other pair, in the same server. It helps with many users; one user
   is as fast as with one copy.
-- **Not together with** `--gpus`, `--layer-split`, or a drafter model (`--spec draft`, `eagle3`, `dflash`, `dspark`).
+- **`--tp 2 --gpus 4`** (a Qwen3.8-Flash-Next GGUF) is for a model that doesn't fit one pair. GPUs 0,1 have the
+  first half of the layers, 2,3 the second, and the GPUs of a pair share every layer of theirs. Nothing is
+  summed between the pairs. It takes `--spec mtp`, prefix caching, `--control-vector`, `--tp-prefill tokens` and one
+  `--layer-split`, but not `--pipeline-groups`. On four V100 SXM2 16 GB with MTP one user gets 107 tok/s against 89
+  on the plain layer split. From about 16 users on, the layer split with `--pipeline-groups 4` writes more (254-261
+  against 147 tok/s), and it reads long prompts faster (123K: 7,900 against 6,000 tok/s).
+- **Otherwise not together with** `--gpus`, `--layer-split`, or a drafter model (`--spec draft`, `eagle3`, `dflash`, `dspark`).
   NemoChonk takes `dflash`, which then runs on the first GPU, and Muse Glimmer takes it split over both.
 - **`--tp-per-gpu`** runs each GPU as a rank of its own. Dense Qwen3.5+ models, NemoChonk,
   Qwen4-35B-A3B and Muse Glimmer always do; for Gemma 4 it's a choice.
@@ -147,6 +154,9 @@ Qwen4-35B-A3B Q4_K_M on one pair of V100 SXM2 16 GB, no drafting, tok/s:
 
 Gemma 4 31B on two pairs, 16 users, no drafting: 111 tok/s with one copy, 228 with `--tp-replicas 2`.
 
+Qwen4-35B-A3B on two pairs with `--tp-replicas 2 --tp-prefill tokens`, 16 users: 757 tok/s without drafting, 730 with
+`--spec mtp`. Two 32K prompts at once: 11,800 and 11,500 tok/s. That is what two separate servers, one per pair, do.
+
 ## Several machines
 
 Start one server per machine, with the same model and flags and its own rank. Rank 0 answers requests:
@@ -162,6 +172,9 @@ Machine 1:
 ```sh
 legion serve --model M --device cuda --tp-rank 1 --tp-peers IP0:PORT,IP1:PORT
 ```
+
+At startup rank 0 sends the flags that pick the kernels to the other ranks. If one differs, nothing starts and the error
+names the flag and both values. Flags only rank 0 acts on, like `--max-batch-tokens`, aren't compared. Two kinds of GPU that pick different kernels by themselves only log a warning.
 
 RDMA is used when both ends have it (`--tp-transport`). For two DGX Sparks, [set up the cable](dgx-spark-cable.md) first.
 Tested commands:

@@ -64,7 +64,7 @@ fn cell_gather_matches_block_gather() {
     let gguf = crate::gguf::GgufFile::open(&path).unwrap();
     let run = |cells: bool| {
         let mut b = Backend::cpu().unwrap();
-        b.set_threads(2);
+        b.set_threads(1);
         let mut m = Model::load(&gguf, |_| b.buffer_type()).unwrap();
         m.set_cell_gather(cells);
         let mut st = m.new_state(b.buffer_type(), 256).unwrap();
@@ -109,7 +109,7 @@ fn meta_device_matches_one_device() {
     let prompt: Vec<u32> = (0..40).map(|i| (i * 7 + 3) % 50).collect();
     let host = Backend::cpu().unwrap().buffer_type();
     let run = |mut b: Backend| {
-        b.set_threads(2);
+        b.set_threads(1);
         let mut m = Model::load(&gguf, |info| match Model::placement(&info.name, false) {
             crate::model::core::Placement::Host => host,
             crate::model::core::Placement::Device => b.buffer_type(),
@@ -163,7 +163,7 @@ fn meta_executor_alternates_kept_graphs() {
     let hp = crate::model::core::Hparams::from_gguf(&gguf).unwrap();
     let host = Backend::cpu().unwrap().buffer_type();
     let run = |mut b: Backend, ring: bool| -> Vec<u32> {
-        b.set_threads(2);
+        b.set_threads(1);
         let mut m = Model::load(&gguf, |info| match Model::placement(&info.name, false) {
             crate::model::core::Placement::Host => host,
             crate::model::core::Placement::Device => b.buffer_type(),
@@ -173,19 +173,20 @@ fn meta_executor_alternates_kept_graphs() {
         let n_layer = m.hp.n_layer;
         let window = m.hp.arch.swa_window();
         let ring = (ring && window > 0)
-            .then(|| crate::model::core::state::KvRing::for_window(window, 64, 2));
+            .then(|| crate::model::core::state::KvRing::for_window(window, 64, 3));
         let mut exec =
-            Executor::new_staged_ring(m, vec![(b, 0..n_layer)], 16, 3, 0, ring, Default::default())
+            Executor::new_staged_ring(m, vec![(b, 0..n_layer)], 24, 3, 0, ring, Default::default())
                 .unwrap();
         exec.set_attention(Attention::Gather);
-        let blocks: Vec<Vec<u32>> = vec![(0..8).collect(), (8..16).collect()];
+        let blocks: Vec<Vec<u32>> = vec![(0..8).collect(), (8..16).collect(), (16..24).collect()];
         let prompts: Vec<Vec<u32>> = vec![
             (0..37).map(|i| (i * 7 + 3) % 50).collect(),
             (0..21).map(|i| (i * 5 + 1) % 50).collect(),
+            (0..13).map(|i| (i * 3 + 2) % 50).collect(),
         ];
         let mut out = Vec::new();
-        let mut n_past = [0usize; 2];
-        let mut last = [0u32; 2];
+        let mut n_past = [0usize; 3];
+        let mut last = [0u32; 3];
         // One step of `seqs` (slot, tokens); returns each one's greedy next token.
         let mut step = |exec: &mut Executor, seqs: &[(usize, Vec<u32>)]| -> Vec<u32> {
             let groups: Vec<Group> = seqs
@@ -222,9 +223,20 @@ fn meta_executor_alternates_kept_graphs() {
         out.extend(r);
         for _ in 0..3 {
             let r = step(&mut exec, &[(0, vec![last[0]]), (1, vec![last[1]])]);
-            last = [r[0], r[1]];
+            last[..2].copy_from_slice(&r);
             out.extend(r);
         }
+        // Three groups: their attention rows, split by heads, are joined in one step.
+        let r = step(
+            &mut exec,
+            &[
+                (0, vec![last[0]]),
+                (1, vec![last[1]]),
+                (2, prompts[2].clone()),
+            ],
+        );
+        last.copy_from_slice(&r);
+        out.extend(r);
         out.extend(step(&mut exec, &[(0, vec![last[0]])]));
         out
     };
@@ -255,7 +267,7 @@ fn meta_executor_runs_the_assistant() {
     let hp = crate::model::core::Hparams::from_gguf(&gguf).unwrap();
     let host = Backend::cpu().unwrap().buffer_type();
     let run = |mut b: Backend| -> Vec<u32> {
-        b.set_threads(2);
+        b.set_threads(1);
         let place = |info: &crate::gguf::TensorInfo| match Model::placement(&info.name, false) {
             crate::model::core::Placement::Host => host,
             crate::model::core::Placement::Device => b.buffer_type(),
@@ -334,7 +346,7 @@ fn meta_steps_stay_within_measured_buffers() {
         crate::ggml::meta::meta_device(&[cpu, cpu], crate::model::core::tp::megatron_rule(&hp, 2))
             .unwrap();
     let mut b = meta.init().unwrap();
-    b.set_threads(2);
+    b.set_threads(1);
     let host = crate::ggml::Backend::cpu().unwrap().buffer_type();
     let place = |info: &crate::gguf::TensorInfo| match Model::placement(&info.name, false) {
         crate::model::core::Placement::Host => host,
@@ -454,7 +466,7 @@ fn gather_budget_splits_steps_without_changing_them() {
         } else {
             Backend::cpu().unwrap()
         };
-        b.set_threads(2);
+        b.set_threads(1);
         let host = Backend::cpu().unwrap().buffer_type();
         let place = |info: &crate::gguf::TensorInfo| match Model::placement(&info.name, false) {
             crate::model::core::Placement::Host => host,
@@ -554,7 +566,7 @@ fn windowed_ring_gather_matches_whole_span() {
     let gguf = crate::gguf::GgufFile::open(&path).unwrap();
     let run = |windowed: bool| -> (Vec<u32>, Vec<f32>) {
         let mut b = Backend::cpu().unwrap();
-        b.set_threads(2);
+        b.set_threads(1);
         let host = Backend::cpu().unwrap().buffer_type();
         let mut m = Model::load(&gguf, |info| match Model::placement(&info.name, false) {
             crate::model::core::Placement::Host => host,
@@ -640,7 +652,7 @@ fn meta_executor_readies_alternating_graphs() {
     let lens = [20usize, 300, 600];
     let blocks: Vec<Vec<u32>> = vec![(0..1).collect(), (1..6).collect(), (6..16).collect()];
     let run = |mut b: Backend| -> Vec<u32> {
-        b.set_threads(2);
+        b.set_threads(1);
         let place = |info: &crate::gguf::TensorInfo| match Model::placement(&info.name, false) {
             crate::model::core::Placement::Host => host,
             crate::model::core::Placement::Device => b.buffer_type(),
@@ -728,7 +740,7 @@ fn windowed_gather_spans_long_chunks_and_two_rings() {
     let blocks: Vec<Vec<u32>> = vec![(0..16).collect(), (16..24).collect(), (24..32).collect()];
     let run = |windowed: bool| -> (Vec<u32>, Vec<f32>) {
         let mut b = Backend::cpu().unwrap();
-        b.set_threads(2);
+        b.set_threads(1);
         let host = Backend::cpu().unwrap().buffer_type();
         let mut m = Model::load(&gguf, |info| match Model::placement(&info.name, false) {
             crate::model::core::Placement::Host => host,
@@ -885,7 +897,7 @@ fn meta_backend_reinitializes_only_what_was_dropped() {
     // it, and for a second target step right after that one; and the target step's first
     // (whole) initialization.
     let run = |mut b: Backend| -> (Vec<u32>, Vec<[u64; 3]>, u64) {
-        b.set_threads(2);
+        b.set_threads(1);
         let place = |info: &crate::gguf::TensorInfo| match Model::placement(&info.name, false) {
             crate::model::core::Placement::Host => host,
             crate::model::core::Placement::Device => b.buffer_type(),
@@ -998,7 +1010,8 @@ const IMAGE_PROMPT: usize = IMAGE_AT + IMAGE_SIDE * IMAGE_SIDE + 10;
 /// sliding-window caches in `ring` (none: the whole span). `image_rows`: the image's rows in
 /// its tokens' place, else the prompt as text only. `stages`: two CPU stages split at layer
 /// `.0`, a step in micro-chunks of `.1` tokens, an image in one micro-chunk of up to `.2`
-/// ([`crate::model::core::Executor::set_image_step`]); one CPU stage without.
+/// ([`crate::model::core::Executor::set_image_step`]); one CPU stage without. `steps` of more
+/// than [`IMAGE_PROMPT`] tokens: a wider image, by what they are longer.
 fn image_prompt_rows(
     gguf: &crate::gguf::GgufFile,
     image_rows: bool,
@@ -1008,13 +1021,14 @@ fn image_prompt_rows(
 ) -> Vec<f32> {
     use crate::ggml::Backend;
     use crate::model::core::{Attention, Executor, Group, ImageSpan, Logits, Media, SeqInput};
-    let n = IMAGE_PROMPT;
-    assert_eq!(steps.iter().sum::<usize>(), n);
+    let n = steps.iter().sum::<usize>();
+    let nx = (n - IMAGE_AT - 10) / IMAGE_SIDE;
+    assert_eq!(n, IMAGE_AT + nx * IMAGE_SIDE + 10);
     let prompt: Vec<u32> = (0..n).map(|i| ((i * 7 + 3) % 50) as u32).collect();
     let blocks: Vec<u32> = (0..8).collect();
     let cpu = || {
         let mut b = Backend::cpu().unwrap();
-        b.set_threads(2);
+        b.set_threads(1);
         b
     };
     let b = cpu();
@@ -1034,14 +1048,14 @@ fn image_prompt_rows(
     m.set_cell_gather(true);
     let n_layer = m.hp.n_layer;
     let n_embd = m.hp.n_embd as usize;
-    let image = IMAGE_SIDE * IMAGE_SIDE;
+    let image = nx * IMAGE_SIDE;
     let rows: Vec<f32> = (0..image * n_embd)
         .map(|i| ((i * 37 + 11) % 101) as f32 / 50.0 - 1.0)
         .collect();
     let media = Media::sequential(
         vec![ImageSpan {
             start: IMAGE_AT,
-            nx: IMAGE_SIDE,
+            nx,
             ny: IMAGE_SIDE,
             rows: rows.into(),
         }],
@@ -1176,6 +1190,40 @@ fn whole_images_match_one_step() {
         whole_d <= limit,
         "whole image: {whole_d}, over {limit} (3 × the text control {text_d})"
     );
+}
+
+/// #1488: a 192-token image after a full window, through a ring of 192 positions: a cell for
+/// each of its tokens, but not for the window beside them. Its step reads the window before it
+/// writes over it, so every row (the shared-KV layers' reads included, and the text after the
+/// image) has the bits it has through a ring that holds both, and without rings. A ring one
+/// block shorter, where two of the image's tokens share a cell, differs.
+#[test]
+fn an_image_over_its_ring_reads_the_window_first() {
+    use crate::model::core::KvRing;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tiny.gguf");
+    tiny::write_dense(&path, 5).unwrap();
+    let gguf = crate::gguf::GgufFile::open(&path).unwrap();
+    let window = tiny::WINDOW as usize;
+    let image = 192;
+    let steps = [16, 16, 8, image, 10];
+    let ring = |blocks| KvRing { blocks, sets: 1 };
+    let (long, exact, short) = (KvRing::for_window(window, image, 1), ring(3), ring(2));
+    assert!(!long.reads_early(window, IMAGE_AT, image));
+    assert!(exact.reads_early(window, IMAGE_AT, image));
+    let run = |r| image_prompt_rows(&gguf, true, r, None, &steps);
+    let through = run(Some(exact));
+    let bits = |h: &[f32]| h.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    assert!(
+        bits(&through) == bits(&run(Some(long))),
+        "against a long ring"
+    );
+    assert!(
+        rel_diff(&run(None), &through) <= 1e-3,
+        "against no ring, as whole_images_match_one_step"
+    );
+    let short_d = rel_diff(&through, &run(Some(short)));
+    assert!(short_d > 1e-2, "a ring shorter than the image: {short_d}");
 }
 
 /// #1217, [`whole_images_match_one_step`] over two pipeline stages: the prompt (an image after

@@ -55,6 +55,7 @@ use std::os::raw::c_int;
 use std::os::raw::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use crate::ggml::addr_hash::AddrBuild;
 use crate::ggml::{ExternalOp, external_params, ffi, make_external};
 
 mod audit;
@@ -340,33 +341,8 @@ pub(crate) unsafe fn rewrite_graph(graph: *mut ffi::ggml_cgraph, cuda: bool) -> 
     }
 }
 
-/// A hasher for tensor addresses: one multiply, the well-mixed high bits rotated down
-/// (rustc-hash's FxHasher, MIT/Apache-2.0: its multiply-and-rotate finish). The default
-/// SipHash cost most of the pass's ~0.7 ms on a step graph of ~4,700 nodes.
-#[derive(Default)]
-struct AddrHasher(u64);
-
-impl std::hash::Hasher for AddrHasher {
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(ADDR_K);
-        }
-    }
-
-    fn write_usize(&mut self, x: usize) {
-        self.0 = (self.0 ^ x as u64).wrapping_mul(ADDR_K);
-    }
-
-    fn finish(&self) -> u64 {
-        self.0.rotate_left(26)
-    }
-}
-
-/// rustc-hash's multiplier.
-const ADDR_K: u64 = 0xf135_7aea_2e62_a9c5;
-
 /// Node indices by tensor address.
-type AddrMap = HashMap<usize, usize, std::hash::BuildHasherDefault<AddrHasher>>;
+type AddrMap = HashMap<usize, usize, AddrBuild>;
 
 /// A graph's nodes with who reads what.
 struct Graph {

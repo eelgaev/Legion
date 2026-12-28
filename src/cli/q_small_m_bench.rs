@@ -6,9 +6,11 @@
 
 use clap::Args;
 use legion::model::core::q_small_m::{
-    TYPES,
+    MAX_COLS, MIN_COLS, TYPES,
     bench::{self, Config},
 };
+
+use super::bench_gpu::{Needs, require};
 
 #[derive(Args)]
 pub struct QSmallMBenchArgs {
@@ -33,6 +35,13 @@ pub struct QSmallMBenchArgs {
 }
 
 pub fn run(args: QSmallMBenchArgs) -> anyhow::Result<()> {
+    // The op's kernels have a body on 7.x; the bits are compared where ggml picks what it does on
+    // a V100. Other column counts run ggml's matmul alone.
+    let op = (args.cols.iter()).any(|&c| (MIN_COLS..=MAX_COLS).contains(&(c as i64)));
+    if op {
+        let needs = if args.check { Needs::V100 } else { Needs::Cc7 };
+        require("q-small-m-bench", needs)?;
+    }
     let mut gpu = legion::ggml::backend_by_name("CUDA0")?;
     let mut cfg = Config {
         cols: args.cols,

@@ -122,6 +122,31 @@ Against the same commands as shipped: 1 user +62% without drafting, prefill +44-
 123K on all three.
 `--qsa-scores-mma` on top: 6,549 / 6,710 / 5,927 (+1% / +1% / +2.5%).
 
+### Faster prompts, close to the weights as shipped
+
+These five flags read prompts faster and round much less than the W4A4 prompt experts (`--nvfp4-a4 experts`) of the
+commands above and below. Add them to the first command (tested without drafting, one Spark):
+
+```sh
+  --ngram-ram all \
+  --hc-bf16 --nvfp4-expert-rows-bf16 \
+  --qsa-attn-half union --qsa-scores-f16 \
+  --prompt-fold-min 1
+```
+
+- The five are the ones after `--ngram-ram all`. That one keeps the output (the n-gram table is held in RAM), they move it.
+- Together they have a KL divergence of 0.0093 nats from the weights as shipped, with the same first choice for 97.1%
+  of the tokens (43 texts of up to 15.6K tokens, 22,016 positions). Reading the same prompts in steps of 2,048 tokens,
+  without any of the flags, already gives 0.0077 and 97.3%. The loss does not change measurably.
+- Writing speed stays the same.
+- `--qsa-scores-f16` only pays at very long prompts (123K tokens), and `--prompt-fold-min 1` only when a prompt ends less
+  than 1,056 tokens past a multiple of 4,096.
+
+For several users add `--prompt-bf16-mixed --gdn-state bf16`: prompts that arrive while others are writing are read
+faster, and 16 users write faster. The prompts' own results stay the same as with the flags above. What is written
+changes, and the quality of those answers was only measured for `--gdn-state bf16`
+([below](#legion-bf16-deltanet-states-opt-in-output-moving)).
+
 ### Prefill against vLLM
 
 The fastest prompt command on this checkpoint keeps its BF16 dense weights. Every flag after `--prefix-cache-states

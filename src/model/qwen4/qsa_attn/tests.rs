@@ -6,7 +6,8 @@ use super::*;
 use crate::ggml::{Backend, ComputeAllocator};
 use crate::model::core::{KvPool, KvType, KvTypes, cols};
 
-pub(super) use super::bench::{f16_bytes, hparams, noise, topk_scores};
+pub(super) use super::bench::{hparams, topk_scores};
+pub(super) use crate::test_threads::{f16_bytes, noise};
 
 fn bytes(v: &[i32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_ne_bytes()).collect()
@@ -172,16 +173,14 @@ fn oracle(c: &Case, q: &[f32], k: &[f32], v: &[f32], want: &[Vec<i32>], round: b
             round_f16(&mut r);
             w = r.into_iter().map(f64::from).collect();
         }
-        (0..d)
-            .map(|i| {
-                let acc: f64 = sel
-                    .iter()
-                    .zip(&w)
-                    .map(|(&p, &w)| w * v[cell(p) + i] as f64)
-                    .sum();
-                acc as f32
-            })
-            .collect()
+        // Value by value in the cache's order, each of the row's sums over the keys in turn.
+        let mut acc = vec![0f64; d];
+        for (&p, &w) in sel.iter().zip(&w) {
+            for (acc, &v) in acc.iter_mut().zip(&v[cell(p)..][..d]) {
+                *acc += w * v as f64;
+            }
+        }
+        acc.into_iter().map(|x| x as f32).collect()
     })
 }
 
@@ -213,19 +212,57 @@ fn run(c: &Case, backend: &mut Backend, q_scale: f32) -> Diffs {
 /// [`run`] with K and V caches of `types`: the oracles read the values the cache holds as F16
 /// (a quantized cache's dequantized and rounded to F16, as the gather path reads them).
 pub(super) fn run_typed(c: &Case, backend: &mut Backend, q_scale: f32, types: KvTypes) -> Diffs {
-    run_typed_with(c, backend, q_scale, types, &mut |_| {})
+    let Outputs {
+        op: a,
+        gather: g,
+        q,
+        k,
+        v,
+        want,
+    } = outputs(c, backend, q_scale, types, &mut |_| {});
+    let rounded = oracle(c, &q, &k, &v, &want, true);
+    let exact = oracle(c, &q, &k, &v, &want, false);
+    let bias: f64 = a
+        .iter()
+        .zip(&exact)
+        .map(|(&x, &y)| x as f64 - y as f64)
+        .sum();
+    let mag: f64 = exact.iter().map(|&y| (y as f64).abs()).sum();
+    Diffs {
+        op_rounded: max_diff(&a, &rounded),
+        op_exact: max_diff(&a, &exact),
+        op_bias: bias / mag,
+        op_gather: max_diff(&a, &g),
+        gather_rounded: max_diff(&g, &rounded),
+        gather_exact: max_diff(&g, &exact),
+        op_hash: bits_hash(&a),
+    }
 }
 
-/// [`run_typed`], then `rerun` gets a function that computes the graph again (on the same
-/// inputs) and returns the attention op's output hash: for comparing kernel variants without
-/// running the oracles again.
-pub(super) fn run_typed_with(
+/// The outputs of a case and what they come from.
+pub(super) struct Outputs {
+    /// The attention op's.
+    pub(super) op: Vec<f32>,
+    /// The gather path's.
+    gather: Vec<f32>,
+    /// Query, keys and values as attention reads them.
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    /// The positions each token attends to.
+    want: Vec<Vec<i32>>,
+}
+
+/// Computes a case as [`run_typed`] checks it, without the oracles; then `rerun` gets a function
+/// that computes the graph again (on the same inputs) and returns the attention op's output hash:
+/// for comparing kernel variants.
+pub(super) fn outputs(
     c: &Case,
     backend: &mut Backend,
     q_scale: f32,
     types: KvTypes,
     rerun: &mut dyn FnMut(&mut dyn FnMut() -> u64),
-) -> Diffs {
+) -> Outputs {
     let hp = hparams(c.d as i64, c.n_head as i64, c.n_head_kv as i64);
     let n_blocks = *c.tables.iter().flatten().max().unwrap() as usize + 1;
     let kv = KvPool::new_ring(&hp, backend.buffer_type(), n_blocks, &[0], None, types).unwrap();
@@ -234,12 +271,15 @@ pub(super) fn run_typed_with(
     // The values written to a pool of `ty`, as attention reads them.
     let store = |t: Tensor<'_>, ty: KvType, x: Vec<f32>| -> Vec<f32> {
         let mut y = if ty == KvType::F16 {
-            t.set_bytes(&crate::test_threads::f16_bytes(&x));
+            t.set_bytes(&f16_bytes(&x));
             x
         } else {
             let raw = crate::ggml::quantize_threaded(ty.ggml(), &x, row);
             t.set_bytes(&raw);
-            crate::ggml::dequantize(ty.ggml(), &raw, x.len())
+            let bytes = crate::ggml::row_size(ty.ggml(), row);
+            crate::test_threads::rows(raw.len() / bytes, |i| {
+                crate::ggml::dequantize(ty.ggml(), &raw[i * bytes..][..bytes], row)
+            })
         };
         crate::test_threads::round_pool_f16(&mut y);
         y
@@ -273,6 +313,14 @@ pub(super) fn run_typed_with(
     let blocks = input(types::I32, &[(n_kv / KV_BLOCK * ns) as i64]);
     let mask = input(types::F32, &[n_kv as i64, nt, 1, ns as i64]);
     let (k, vt) = kv.read(&ctx, 0, blocks, n_kv as i64, ns as i64);
+    // On a GPU the reference reads the cache as F32: over F16, ggml-cuda has cuBLAS compute longer
+    // steps in F16, whose rounding depends on the GPU (on an L40S 2.3e-3 off the exact output,
+    // where the op is within 1e-6). In F32 cuBLAS still rounds the factors to TF32 (4.6e-4 there).
+    let (k, vt) = if backend.buffer_type().is_host() {
+        (k, vt)
+    } else {
+        (ctx.cast(k, types::F32), ctx.cast(vt, types::F32))
+    };
     let kq = ctx.mul_mat(ctx.permute(k, [0, 2, 1, 3]), ctx.permute(q, [0, 2, 1, 3]));
     let kq = ctx.soft_max_ext(kq, mask, 1.0 / (d as f32).sqrt(), 0.0);
     let gathered = ctx
@@ -344,27 +392,22 @@ pub(super) fn run_typed_with(
         );
         bits_hash(&att.to_f32())
     });
-    let rounded = oracle(c, &qdat, &kdat, &vdat, &tb.want, true);
-    let exact = oracle(c, &qdat, &kdat, &vdat, &tb.want, false);
-    let bias: f64 = a
-        .iter()
-        .zip(&exact)
-        .map(|(&x, &y)| x as f64 - y as f64)
-        .sum();
-    let mag: f64 = exact.iter().map(|&y| (y as f64).abs()).sum();
-    Diffs {
-        op_rounded: max_diff(&a, &rounded),
-        op_exact: max_diff(&a, &exact),
-        op_bias: bias / mag,
-        op_gather: max_diff(&a, &g),
-        gather_rounded: max_diff(&g, &rounded),
-        gather_exact: max_diff(&g, &exact),
-        op_hash: bits_hash(&a),
+    Outputs {
+        op: a,
+        gather: g,
+        q: qdat,
+        k: kdat,
+        v: vdat,
+        want: tb.want,
     }
 }
 
 /// See paged attention's tests: ggml's CPU matmuls on aarch64 accumulate F16 products in F16.
 pub(super) const GATHER_TOLERANCE: f32 = 2e-3;
+
+/// The same on a GPU, where the dense path reads the cache as F32: cuBLAS's TF32 products.
+#[cfg(feature = "cuda")]
+pub(super) const DENSE_TOLERANCE: f32 = 1e-3;
 
 #[test]
 fn attn_half_codes_round_trip() {
@@ -669,7 +712,11 @@ fn cuda_matches_oracle_and_dense_path() {
             );
             assert!(r.op_exact < 3e-5, "|op - exact| {}", r.op_exact);
             assert!(r.op_bias.abs() < 1e-6, "relative bias {}", r.op_bias);
-            assert!(r.op_gather < 2e-3, "|op - dense| {}", r.op_gather);
+            assert!(
+                r.op_gather < DENSE_TOLERANCE,
+                "|op - dense| {}",
+                r.op_gather
+            );
         }
     }
 }
@@ -1745,4 +1792,104 @@ fn score_top_k_shapes() {
     assert!(!cand_shape(131_073, 512));
     assert!(!cand_shape(8192, 1025));
     assert!(!cand_shape(8192, 0));
+}
+
+/// Each row's own range of a listing of `rows` sequences' pools, one after another: what a
+/// writing step of `rows` users sees.
+fn own_ranges(n_pool: i64, rows: i64) -> Vec<i32> {
+    let each = n_pool / rows;
+    (0..rows)
+        .flat_map(|r| [(r * each) as i32, ((r + 1) * each - r % 3) as i32])
+        .collect()
+}
+
+/// The scores of a writing step on a GPU (`qsa_scores_own_kernel` on an Ada one) have the CPU
+/// op's bits, for one user and up to 16 with a range each (#1375).
+#[test]
+#[ignore = "needs a GPU"]
+fn own_pool_scores_are_the_cpu_op() {
+    let (d, nh, rows) = (128i64, 4i64, 900i64);
+    let run = |be: &mut Backend, n_pool: i64, ng: i64| -> Vec<f32> {
+        let ctx = Context::new(16, 16);
+        let idx = ctx.new_tensor(types::F16, &[2 * d, rows]).as_input();
+        let pooled = ctx.view_2d(idx, [d, rows], idx.nb()[1], d as usize * 2);
+        let q = ctx.new_tensor(types::F32, &[d, nh, ng]).as_input();
+        let cells = ctx.new_tensor(types::I32, &[n_pool]).as_input();
+        let w = ctx.new_tensor(types::F32, &[nh, ng]).as_input();
+        let vis = ctx.new_tensor(types::I32, &[2, ng]).as_input();
+        let bias = ctx.new_tensor(types::F32, &[n_pool]).as_input();
+        let out = scores_exact(&ctx, q, pooled, Some(cells), w, vis, bias, false).as_output();
+        let mut g = ctx.new_graph(16);
+        g.expand(out);
+        ctx.alloc_graph(&g, ComputeAllocator::new(be.buffer_type()))
+            .unwrap();
+        idx.set_bytes(&f16_bytes(&noise((2 * d * rows) as usize, 7)));
+        q.set_f32(&noise((d * nh * ng) as usize, 8));
+        let c: Vec<i32> = (0..n_pool).map(|j| ((j * 37 + 11) % rows) as i32).collect();
+        cells.set_bytes(&bytes(&c));
+        w.set_f32(&vec![1.0 / (d as f32).sqrt(); (nh * ng) as usize]);
+        vis.set_bytes(&bytes(&own_ranges(n_pool, ng)));
+        bias.set_f32(&(0..n_pool).map(|j| j as f32 * 1e-30).collect::<Vec<_>>());
+        be.compute(&g).unwrap();
+        out.to_f32()
+    };
+    let mut gpu = crate::ggml::gpu_device().unwrap().init().unwrap();
+    for (n_pool, ng) in [(70, 1), (512, 4), (2049, 7), (4000, 16), (4000, 17)] {
+        let (g, c) = (run(&mut gpu, n_pool, ng), run(&mut cpu(), n_pool, ng));
+        assert!(g.iter().any(|x| x.is_finite()));
+        assert_bits_eq(&g, &c);
+    }
+}
+
+/// [`top_k_vis`] picks what [`top_k`] does: with ranges longer and shorter than `k`, and with ties
+/// at the threshold.
+fn visible_top_k_is_top_k(be: &mut Backend) {
+    for (n, rows, k, levels) in [
+        (300i64, 1i64, 40i64, 0u32),
+        (4096, 4, 512, 0),
+        (16000, 16, 512, 50),
+        (3200, 16, 512, 0),
+        (40000, 7, 512, 1000),
+    ] {
+        let own = own_ranges(n, rows);
+        let mut scores = topk_scores(n as usize, rows as usize, levels, 21);
+        for (r, row) in scores.chunks_mut(n as usize).enumerate() {
+            for (j, s) in row.iter_mut().enumerate() {
+                if !(own[2 * r]..own[2 * r + 1]).contains(&(j as i32)) {
+                    *s = f32::NEG_INFINITY;
+                }
+            }
+        }
+        let ctx = Context::new(8, 8);
+        let s = ctx.new_tensor(types::F32, &[n, rows]).as_input();
+        let vis = ctx.new_tensor(types::I32, &[2, rows]).as_input();
+        let (a, b) = (
+            top_k(&ctx, s, k).as_output(),
+            top_k_vis(&ctx, s, vis, k).as_output(),
+        );
+        let mut g = ctx.new_graph(8);
+        g.expand(a);
+        g.expand(b);
+        ctx.alloc_graph(&g, ComputeAllocator::new(be.buffer_type()))
+            .unwrap();
+        s.set_f32(&scores);
+        vis.set_bytes(&bytes(&own));
+        be.compute(&g).unwrap();
+        assert_eq!(
+            a.to_i32(),
+            b.to_i32(),
+            "{n} x {rows}, k {k}, levels {levels}"
+        );
+    }
+}
+
+#[test]
+fn top_k_in_the_visible_ranges_is_top_k() {
+    visible_top_k_is_top_k(&mut cpu());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn top_k_in_the_visible_ranges_is_top_k_cuda() {
+    visible_top_k_is_top_k(&mut crate::ggml::gpu_device().unwrap().init().unwrap());
 }

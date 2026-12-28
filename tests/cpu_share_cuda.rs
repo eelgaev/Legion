@@ -46,7 +46,7 @@ fn host_share_matches_the_gpu() {
     let mut data = Vec::new();
     for (i, &(ty, k, m)) in kinds.iter().enumerate() {
         let w: Vec<f32> = (0..k * m * n_expert).map(|_| 0.1 * rnd()).collect();
-        data.push(legion::ggml::quantize(ty, &w, k as usize));
+        data.push(legion::ggml::quantize_threaded(ty, &w, k as usize));
         host.push(
             host_ctx
                 .new_tensor(ty, &[k, m, n_expert])
