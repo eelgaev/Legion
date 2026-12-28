@@ -8,6 +8,7 @@ fn placeholders_expand_to_image_tokens() {
         pad: 9,
         open: None,
         close: None,
+        line_break: None,
         layout: ImageLayout::MRope,
     };
     let (t, starts) = expand_tokens(&[1, 9, 2, 9], &qwen, &[(2, 1), (1, 3)]);
@@ -17,6 +18,7 @@ fn placeholders_expand_to_image_tokens() {
         pad: 9,
         open: Some(7),
         close: Some(8),
+        line_break: None,
         layout: ImageLayout::Sequential,
     };
     let (t, starts) = expand_tokens(&[1, 9, 2, 9], &gemma, &[(2, 1), (1, 3)]);
@@ -45,7 +47,7 @@ fn glm_images_expand_between_their_marks() {
         "glm.gguf",
         &["<|begin_of_image|>", "<|image|>", "<|end_of_image|>"],
     );
-    let marks = Marks::of(GLM_ARCH, &tok).unwrap();
+    let marks = Marks::of(Projector::Glm5v, &tok).unwrap();
     let id = |t: &str| tok.token_id(t).unwrap();
     let (open, pad, close) = (
         id("<|begin_of_image|>"),
@@ -58,6 +60,7 @@ fn glm_images_expand_between_their_marks() {
             pad,
             open: None,
             close: None,
+            line_break: None,
             layout: ImageLayout::Sequential,
         }
     );
@@ -75,9 +78,46 @@ fn glm_images_expand_between_their_marks() {
     let c = u32::from(b'c');
     assert_eq!(t, [open, pad, pad, close, c, open, pad, pad, pad, close]);
     assert_eq!(starts, [1, 6]);
-    let err = Marks::of(GLM_ARCH, &vocab("plain.gguf", &[])).unwrap_err();
+    let err = Marks::of(Projector::Glm5v, &vocab("plain.gguf", &[])).unwrap_err();
     assert!(err.contains("<|image|>"), "{err}");
     assert_eq!(projector_of(GLM_ARCH), Some(Projector::Glm5v));
+}
+
+/// Pixtral (#1489): one `[IMG]` a picture becomes its lines of `[IMG]` with `[IMG_BREAK]` between
+/// them and `[IMG_END]` after the last; the rows the tower gives cover the breaks, not the end. A
+/// tokenizer without one of the three is refused with its name; the tower goes with any language
+/// model that has no other one.
+#[test]
+fn pixtral_images_expand_line_by_line() {
+    use crate::gguf::{GgufFile, GgufWriter};
+    let dir = tempfile::tempdir().unwrap();
+    let vocab = |user: &[&str]| {
+        let path = dir.path().join(format!("{}.gguf", user.len()));
+        let mut w = GgufWriter::new();
+        crate::model::qwen35::tiny::byte_tokenizer_with(&mut w, user, None).unwrap();
+        w.write(&path).unwrap();
+        Tokenizer::from_gguf(&GgufFile::open(path).unwrap()).unwrap()
+    };
+    let tok = vocab(&["[IMG]", "[IMG_BREAK]", "[IMG_END]"]);
+    let marks = Marks::of(Projector::Pixtral, &tok).unwrap();
+    let [i, b, e] = ["[IMG]", "[IMG_BREAK]", "[IMG_END]"].map(|t| tok.token_id(t).unwrap());
+    assert_eq!(marks.layout, ImageLayout::Sequential);
+    let (t, starts) = expand_tokens(&[1, i, 2, i, i], &marks, &[(3, 2), (2, 1), (1, 3)]);
+    let want = [1, i, i, i, b, i, i, i, e, 2, i, i, e, i, b, i, b, i, e];
+    assert_eq!(t, want);
+    assert_eq!(starts, [1, 10, 13]);
+    for (user, missing) in [
+        (&[][..], "[IMG]"),
+        (&["[IMG]"], "[IMG_END]"),
+        (&["[IMG]", "[IMG_END]"], "[IMG_BREAK]"),
+    ] {
+        let err = Marks::of(Projector::Pixtral, &vocab(user)).unwrap_err();
+        assert!(err.ends_with(missing), "{err}");
+    }
+    assert!(check_pair("some-other-model", Projector::Pixtral).is_ok());
+    assert!(check_pair("some-other-model", Projector::Qwen3vl).is_err());
+    assert!(check_pair(GEMMA_ARCH, Projector::Pixtral).is_err());
+    assert!(check_pair(GEMMA_ARCH, Projector::Gemma4v).is_ok());
 }
 
 /// Image keys sit above any vocabulary, differ between the tokens of an image and between
@@ -130,6 +170,7 @@ fn gemma_image_tokens_with_one_and_two_images() {
         pad,
         open: Some(open),
         close: Some(close),
+        line_break: None,
         layout: ImageLayout::Sequential,
     };
     let n_embd = 2;

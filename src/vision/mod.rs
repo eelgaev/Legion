@@ -1,4 +1,4 @@
-//! Vision for Qwen3-VL, Gemma 4 and GLM-5.3-Flash mmproj files: image preprocessing
+//! Vision for Qwen3-VL, Gemma 4, GLM-5.3-Flash and Pixtral mmproj files: image preprocessing
 //! ([`preprocess`]) and the vision tower ([`Encoder`]).
 
 mod decode;
@@ -8,6 +8,7 @@ mod glm5v;
 mod gpu;
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub mod hold;
+mod pixtral;
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 mod place;
 mod preprocess;
@@ -47,12 +48,16 @@ pub enum Projector {
     Gemma4v,
     /// GLM-5.3-Flash's ViT, 2×2 convolution and SwiGLU projector (`glm5v`).
     Glm5v,
+    /// Pixtral's ViT with Mistral's 2×2 patch merger and a learned row after each line of
+    /// tokens but the last (`pixtral`: NemoChonk Nano's, #1489).
+    Pixtral,
 }
 
 /// Preprocessing parameters from a `clip` mmproj.
-/// Resizing uses bicubic interpolation, as in mtmd: Qwen3-VL's keeps the aspect ratio with
-/// centered black padding, Gemma 4's resizes to the aligned size itself, GLM-5.3-Flash's
-/// places the image at the top left of an aligned black canvas.
+/// Resizing uses bicubic interpolation, as in mtmd (Pixtral's is OpenCV's, in floats):
+/// Qwen3-VL's keeps the aspect ratio with centered black padding, Gemma 4's resizes to the aligned size itself, GLM-5.3-Flash's
+/// places the image at the top left of an aligned black canvas, Pixtral's shrinks the longest
+/// side to `image_longest_edge` and rounds each side up to the alignment.
 #[derive(Debug, Clone)]
 pub struct VisionHparams {
     pub projector: Projector,
@@ -60,6 +65,8 @@ pub struct VisionHparams {
     pub spatial_merge_size: u32,
     pub image_min_pixels: u32,
     pub image_max_pixels: u32,
+    /// Pixtral's longest side, in pixels (`preproc_image_size`); 0 for the other towers.
+    pub image_longest_edge: u32,
     pub image_mean: [f32; 3],
     pub image_std: [f32; 3],
 }
@@ -75,6 +82,7 @@ impl VisionHparams {
             ("clip", "qwen3vl_merger") => Projector::Qwen3vl,
             ("clip", "gemma4v") => Projector::Gemma4v,
             ("clip", "glm5v") => Projector::Glm5v,
+            ("clip", "pixtral") => Projector::Pixtral,
             _ => return Err(VisionError::Unsupported(format!("{arch}/{projector}"))),
         };
         let integer = |name: &str, default: Option<u32>| {
@@ -116,7 +124,17 @@ impl VisionHparams {
             Projector::Qwen3vl => (integer("spatial_merge_size", Some(2))?, (8, 4096)),
             Projector::Gemma4v => (integer("projector.scale_factor", Some(3))?, (70, 1120)),
             Projector::Glm5v => (integer("spatial_merge_size", Some(2))?, (16, 8000)),
+            // The most tokens follow from the longest side, below.
+            Projector::Pixtral => (integer("spatial_merge_size", None)?, (1, 1)),
         };
+        if kind == Projector::Pixtral {
+            return Self::pixtral(
+                g,
+                (patch_size, spatial_merge_size),
+                integer("preproc_image_size", None)?,
+                (array("image_mean")?, array("image_std")?),
+            );
+        }
         let area = patch_size
             .checked_mul(spatial_merge_size)
             .and_then(|f| f.checked_mul(f))
@@ -129,11 +147,58 @@ impl VisionHparams {
             spatial_merge_size,
             image_min_pixels: integer("image_min_pixels", Some(min_pixels))?,
             image_max_pixels: integer("image_max_pixels", Some(max_pixels))?,
+            image_longest_edge: 0,
             image_mean: array("image_mean")?,
             image_std: array("image_std")?,
         };
         hp.validate()?;
         Ok(hp)
+    }
+
+    /// Pixtral's: at most `longest` pixels a side, each side rounded up to a merged patch, so the
+    /// largest image is the square of that. Only files that ask for OpenCV's bicubic: the other
+    /// `pixtral` files (Pixtral 12B, Mistral Small 3.1) are resized and laid out another way.
+    fn pixtral(
+        g: &GgufFile,
+        (patch_size, spatial_merge_size): (u32, u32),
+        longest: u32,
+        (image_mean, image_std): ([f32; 3], [f32; 3]),
+    ) -> Result<Self, VisionError> {
+        let algo = g
+            .get_str("clip.vision.image_resize_algo")
+            .unwrap_or_default();
+        if algo != "bicubic_opencv" {
+            return Err(VisionError::Unsupported(format!(
+                "pixtral with image_resize_algo `{algo}`, not bicubic_opencv"
+            )));
+        }
+        let token = patch_size
+            .checked_mul(spatial_merge_size)
+            .ok_or(VisionError::Dimensions)?;
+        let max = (longest.checked_next_multiple_of(token))
+            .and_then(|side| side.checked_mul(side))
+            .ok_or(VisionError::Dimensions)?;
+        let hp = Self {
+            projector: Projector::Pixtral,
+            patch_size,
+            spatial_merge_size,
+            image_min_pixels: 1,
+            image_max_pixels: max,
+            image_longest_edge: longest,
+            image_mean,
+            image_std,
+        };
+        hp.validate()?;
+        Ok(hp)
+    }
+
+    /// The rows the tower gives for `nx × ny` merged patches, as [`ImageEmbedding`]'s grid: the
+    /// same grid, or for Pixtral one line of all of them with the row breaks among them.
+    pub fn rows_of(&self, nx: usize, ny: usize) -> (usize, usize) {
+        match self.projector {
+            Projector::Pixtral => (pixtral::rows(nx, ny), 1),
+            _ => (nx, ny),
+        }
     }
 
     /// The most tokens one image takes: the pixel budget over a token's pixels (the resize

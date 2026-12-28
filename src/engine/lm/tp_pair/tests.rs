@@ -256,6 +256,134 @@ async fn nemochonk_ranks_give_one_ranks_text() {
     }
 }
 
+/// Chats with images on a tiny NemoChonk and a tiny `pixtral` tower (#1489): the picture reaches
+/// the answer, its rows and breaks and `[IMG_END]` are counted, a chat sent again takes its
+/// prompt from the prefix cache with the same answer; `--tp 2` gives one rank's text, plain, with
+/// a control vector on, and with that and `--spec mtp`, prompts in chunks that cut the images.
+#[tokio::test(flavor = "multi_thread")]
+async fn nemochonk_ranks_read_images_like_one() {
+    use crate::engine::{
+        Engine, GenerateRequest, ImageInput, Message, Prompt, Role, SamplingParams, TokenEvent,
+    };
+    use crate::model::core::cvec::Options;
+    use crate::model::nemochonk::tiny;
+    use crate::spec::{SpecConfig, SpecKind};
+    use crate::vision::tiny as tower;
+    use futures::StreamExt;
+    use tokio_util::sync::CancellationToken;
+    let dir = tempfile::tempdir().unwrap();
+    let (m, h) = (dir.path().join("m.gguf"), dir.path().join("h.gguf"));
+    tiny::write_for_images(&m, &h, 13, 4096).unwrap();
+    let mmproj = dir.path().join("mmproj.gguf");
+    tower::write_pixtral(&mmproj, tiny::E as u32, 7).unwrap();
+    let vector = tiny::control_vector(dir.path(), 5);
+    // 78 x 45 pixels: 4 lines of 7 tokens.
+    let image = |seed: u8| ImageInput {
+        bytes: tower::bmp(78, 45, |x, y| {
+            [(x * 3) as u8 ^ seed, (y * 5) as u8, seed.wrapping_mul(31)]
+        }),
+        mime: "image/bmp".into(),
+    };
+    let request = |images: Vec<ImageInput>| GenerateRequest {
+        model: "tiny".into(),
+        prompt: Prompt::Chat {
+            system: None,
+            messages: vec![Message {
+                role: Some(Role::User),
+                content: "The quick brown fox jumps over the lazy dog, again. ".repeat(6),
+                images,
+                ..Default::default()
+            }],
+            tools: vec![],
+        },
+        sampling: SamplingParams {
+            temperature: 0.0,
+            ..Default::default()
+        },
+        max_tokens: 16,
+        stop: vec![],
+        ignore_eos: true,
+        min_tokens: 0,
+        thinking: None,
+        template_kwargs: Default::default(),
+        response_format: None,
+        cancel: CancellationToken::new(),
+        scheduling: Default::default(),
+    };
+    async fn finish(mut s: impl futures::Stream<Item = TokenEvent> + Unpin) -> (String, u32, u32) {
+        let mut text = String::new();
+        loop {
+            match s.next().await.expect("a stream ends with Finished") {
+                TokenEvent::Text(t) => text += &t,
+                TokenEvent::Finished { usage, .. } => {
+                    return (text, usage.prompt_tokens, usage.cached_tokens);
+                }
+                TokenEvent::Error(e) => panic!("engine error: {e}"),
+                _ => {}
+            }
+        }
+    }
+    let mut plain = Vec::new();
+    for (steered, mtp) in [(false, false), (true, false), (true, true)] {
+        let mut told = Vec::new();
+        for tp in [1, 2] {
+            let e = LmEngine::load(LmConfig {
+                model_name: Some("tiny".into()),
+                mmproj: Some(mmproj.clone()),
+                ctx_size: 512,
+                threads: 1,
+                max_seqs: 2,
+                max_batch_tokens: 40,
+                prefill_chunk: 16,
+                tp,
+                control_vector: steered.then(|| Options {
+                    path: vector.clone(),
+                    scale: 1.0,
+                    layers: None,
+                    mode: None,
+                    default_on: true,
+                    override_weights: false,
+                }),
+                spec: SpecConfig {
+                    kind: if mtp { SpecKind::Mtp } else { SpecKind::None },
+                    draft: mtp.then(|| h.clone()),
+                    k: if mtp { 2 } else { 0 },
+                    fixed: mtp,
+                    ..Default::default()
+                },
+                ..LmConfig::new(&m, DeviceChoice::Cpu)
+            })
+            .unwrap();
+            assert!(e.models()[0].vision);
+            let streams = [
+                vec![image(1)],
+                vec![image(2)],
+                vec![],
+                vec![image(1), image(2)],
+            ]
+            .map(|i| e.generate(request(i)).unwrap());
+            let mut out = Vec::new();
+            for s in streams {
+                out.push(finish(s).await);
+            }
+            let again = finish(e.generate(request(vec![image(1)])).unwrap()).await;
+            assert_eq!(again.0, out[0].0, "tp {tp}: the same chat again");
+            assert!(again.2 > 0, "tp {tp}: from the prefix cache");
+            assert_ne!(out[0].0, out[1].0, "the image does not reach the answer");
+            // 28 rows, 3 breaks and `[IMG_END]` an image.
+            assert_eq!(out[0].1, out[2].1 + 32);
+            assert_eq!(out[3].1, out[2].1 + 64);
+            told.push(out.into_iter().map(|o| o.0).collect::<Vec<_>>());
+        }
+        assert_eq!(told[0], told[1], "steered {steered}, mtp {mtp}");
+        match (steered, mtp) {
+            (false, _) => plain = told.remove(0),
+            (true, false) => assert_ne!(told[0], plain, "the control vector is on"),
+            _ => {}
+        }
+    }
+}
+
 /// `--tp 2` of a tiny `qwen4exp` (#1443: DeltaNet, sparse attention, hyper-connections, routed
 /// experts), through the engine: two ranks without `--tp-per-gpu`, plain and with `--spec mtp`,
 /// give one rank's text, also with prompts shared out by tokens (`--tp-prefill tokens`), of which

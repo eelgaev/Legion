@@ -70,6 +70,11 @@ fn only_local_tensor_parallel_images_that_run_whole_are_lean() {
     assert!(!ram(false, true, 1120) && !ram(true, false, 1120) && !ram(true, true, 0));
     assert!(!lean(true, true, 1120, MmprojMode::Vram));
     assert_eq!((scratch_held(true, 7), scratch_held(false, 7)), (0, 7));
+    for mode in [MmprojMode::Swap, MmprojMode::Vram] {
+        assert_eq!(cache_scratch(true, mode, 7), 7);
+    }
+    assert_eq!(cache_scratch(true, MmprojMode::Ram, 7), 0);
+    assert_eq!(cache_scratch(false, MmprojMode::Ram, 7), 7);
 }
 
 /// An image waits for the worker's answer, not longer than its patience, and only an order that
@@ -230,4 +235,19 @@ fn an_image_never_keeps_a_text_server_from_starting() {
     assert_eq!(slots(90, 110, true, true), (110, false));
     assert_eq!(slots(90, 110, false, false), (110, false));
     assert_eq!(slots(90, 110, false, true), (90, true));
+}
+
+/// #1489: beside an expert cache that kept nothing for images, an image leaves the steps what
+/// they have not taken yet; while the cache is lent, the long step's buffer and its reserve.
+#[test]
+fn an_image_leaves_the_steps_beside_the_expert_cache_their_room() {
+    let steps = CacheSteps {
+        planned: 10,
+        lent: 40,
+    };
+    assert_eq!((steps.left(false, 0), steps.left(false, 4)), (10, 6));
+    assert_eq!((steps.left(false, 10), steps.left(false, 30)), (0, 0));
+    assert_eq!((steps.left(true, 4), steps.left(true, 30)), (36, 10));
+    let small = CacheSteps { lent: 0, ..steps };
+    assert_eq!(small.left(true, 4), 6);
 }

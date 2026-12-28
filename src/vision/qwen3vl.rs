@@ -67,6 +67,7 @@ impl EncoderConfig {
         match hp.projector {
             super::Projector::Gemma4v => return super::gemma4v::config(g, hp, n_layer),
             super::Projector::Glm5v => return super::glm5v::config(g, hp, n_layer),
+            super::Projector::Pixtral => return super::pixtral::config(g, hp, n_layer),
             super::Projector::Qwen3vl => {}
         }
         if let Some(v) = g.get("clip.vision.is_deepstack_layers")
@@ -120,7 +121,8 @@ impl EncoderConfig {
 }
 
 /// One image's language-model input: `nx × ny` rows of [`EncoderConfig::n_out`] values, row by
-/// row (`nx` merged patches across).
+/// row (`nx` merged patches across; Pixtral's with its row breaks as one line,
+/// [`VisionHparams::rows_of`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImageEmbedding {
     pub nx: usize,
@@ -201,6 +203,7 @@ impl Encoder {
         match self.hp.projector {
             super::Projector::Gemma4v => return super::gemma4v::names(self.cfg.n_layer),
             super::Projector::Glm5v => return super::glm5v::names(self.cfg.n_layer),
+            super::Projector::Pixtral => return super::pixtral::names(self.cfg.n_layer),
             super::Projector::Qwen3vl => {}
         }
         let mut v: Vec<String> = [
@@ -237,20 +240,23 @@ impl Encoder {
         self.w(name)
     }
 
-    /// [`Self::encode`] and each stage's rows (GLM-5.3-Flash's tower only, for tests: where
-    /// the GPU tower parts from this one).
+    /// [`Self::encode`] and each stage's rows (GLM-5.3-Flash's and Pixtral's towers only, for
+    /// tests: where the GPU tower parts from this one).
     #[cfg(test)]
     pub(crate) fn encode_stages(
         &mut self,
         p: &Preprocessed,
     ) -> Result<(ImageEmbedding, Vec<(String, Vec<f32>)>), VisionError> {
-        if self.hp.projector != super::Projector::Glm5v {
-            return Err(VisionError::Unsupported(
-                "stage rows: GLM-5.3-Flash's tower only".into(),
-            ));
-        }
         let mut taps = Vec::new();
-        let e = super::glm5v::encode_tapped(self, p, Some(&mut taps))?;
+        let e = match self.hp.projector {
+            super::Projector::Glm5v => super::glm5v::encode_tapped(self, p, Some(&mut taps))?,
+            super::Projector::Pixtral => super::pixtral::encode_tapped(self, p, Some(&mut taps))?,
+            _ => {
+                return Err(VisionError::Unsupported(
+                    "stage rows: GLM-5.3-Flash's and Pixtral's towers only".into(),
+                ));
+            }
+        };
         Ok((e, taps))
     }
 
@@ -259,6 +265,7 @@ impl Encoder {
         match self.hp.projector {
             super::Projector::Gemma4v => return super::gemma4v::encode(self, p),
             super::Projector::Glm5v => return super::glm5v::encode(self, p),
+            super::Projector::Pixtral => return super::pixtral::encode(self, p),
             super::Projector::Qwen3vl => {}
         }
         let c = &self.cfg;

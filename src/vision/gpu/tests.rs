@@ -387,6 +387,125 @@ fn gpu_glm_stages_on_a_checkpoint() {
     );
 }
 
+/// The tiny Pixtral tower (#1489; 6-pixel patches, 108 values a patch padded to 112) on the GPU
+/// against the CPU tower on a square, a wide, a tall and the largest grid, one line and one
+/// column of tokens: every stage's rows within 2% of its largest CPU value, the row breaks the
+/// file's, the same bits every time, at every share of the GPU, wherever the scratch is and
+/// however the weights are reached.
+#[test]
+#[ignore = "needs a GPU"]
+fn gpu_pixtral_tower_matches_the_cpu_tower() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mmproj.gguf");
+    tiny::write_pixtral(&path, 64, 11).unwrap();
+    let mut cpu = Backend::cpu().unwrap();
+    cpu.set_threads(2);
+    let mut enc = Encoder::load(&path, cpu).unwrap();
+    let Some(mut gpu) = GpuEncoder::new(&enc, 0).unwrap() else {
+        return;
+    };
+    assert!(matches!(gpu, GpuEncoder::Pixtral(_)));
+    let mut ram = GpuEncoder::new_in(&enc, 0, MmprojMode::Ram)
+        .unwrap()
+        .expect("a GPU tower");
+    for (w, h) in [(48, 48), (90, 30), (30, 90), (96, 5), (5, 96), (300, 300)] {
+        let img = tiny::bmp(w, h, |x, y| {
+            [(x * 13) as u8, (y * 29) as u8, ((x + y) * 7) as u8]
+        });
+        let p = super::super::preprocess(enc.hparams(), &img).unwrap();
+        let (want, stages) = enc.encode_stages(&p).unwrap();
+        gpu.set_share(crate::vision::share::Share::FULL);
+        let (got, gpu_stages) = gpu.encode_stages(&p).unwrap();
+        assert_eq!((got.nx, got.ny, got.n_embd), (want.nx, want.ny, 64));
+        assert_eq!(gpu_stages.len(), stages.len());
+        let named = [("rows".to_string(), got.data.clone())];
+        let wanted = [("rows".to_string(), want.data.clone())];
+        for ((name, a), (wname, b)) in
+            (gpu_stages.iter().chain(&named)).zip(stages.iter().chain(&wanted))
+        {
+            assert_eq!((name, a.len()), (wname, b.len()));
+            let scale = b.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let err = (a.iter().zip(b)).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+            assert!(
+                err <= 0.02 * scale,
+                "{w} x {h}, {name}: max abs error {err} at a scale of {scale}"
+            );
+        }
+        for share in ["1/1000", "1/2", "0", "1"] {
+            gpu.set_share(crate::vision::share::parse(share).unwrap()[0]);
+            assert_eq!(gpu.encode(&p).unwrap(), got, "{w} x {h}: share {share}");
+        }
+        for place in [Place::Vram, Place::Scores, Place::Host] {
+            for reach in [Reach::Slot, Reach::InPlace] {
+                ram.set_place(place);
+                ram.set_reach(reach);
+                assert_eq!(
+                    ram.encode(&p).unwrap(),
+                    got,
+                    "{w} x {h}: {place:?} {reach:?}"
+                );
+            }
+        }
+    }
+}
+
+/// A real `pixtral` file (`LEGION_TEST_MMPROJ=<file>`) on the GPU against the CPU tower, on the
+/// pictures of `LEGION_TEST_VISION_IMAGES=<dir>`: every stage's largest error and smallest row
+/// cosine printed; the rows out must be finite and agree as
+/// [`crate::vision::glm5v::rows_agree`] asks.
+#[test]
+#[ignore = "needs a GPU; needs a model (a pixtral mmproj)"]
+fn gpu_pixtral_tower_on_a_real_file() {
+    use crate::vision::glm5v::{Diff, rows_agree};
+    let (Some(path), Some(images)) = (
+        std::env::var_os("LEGION_TEST_MMPROJ"),
+        std::env::var_os("LEGION_TEST_VISION_IMAGES"),
+    ) else {
+        return;
+    };
+    let mut cpu = Backend::cpu().unwrap();
+    cpu.set_threads(16);
+    let mut enc = Encoder::load(std::path::Path::new(&path), cpu).unwrap();
+    let mut gpu = GpuEncoder::new_in(&enc, 0, MmprojMode::Ram)
+        .unwrap()
+        .expect("a GPU tower");
+    let mut files: Vec<_> = std::fs::read_dir(images)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    files.sort();
+    let mut failed = Vec::new();
+    for f in files {
+        let p = super::super::preprocess(enc.hparams(), &std::fs::read(&f).unwrap()).unwrap();
+        let n = (p.grid_w * p.grid_h) as usize;
+        let t = std::time::Instant::now();
+        let (_, want) = enc.encode_stages(&p).unwrap();
+        let t_cpu = t.elapsed().as_secs_f64();
+        let (rows, got) = gpu.encode_stages(&p).unwrap();
+        let t = std::time::Instant::now();
+        assert_eq!(gpu.encode(&p).unwrap(), rows, "the same bits again");
+        let t_gpu = t.elapsed().as_secs_f64();
+        println!(
+            "{}: {} x {} px, {} rows, CPU {t_cpu:.2} s, GPU {t_gpu:.3} s",
+            f.file_name().unwrap().to_string_lossy(),
+            p.width,
+            p.height,
+            rows.n_tokens()
+        );
+        for ((name, a), (_, b)) in got.iter().zip(&want) {
+            let per_patch = name == "patches" || name.starts_with("blk.");
+            let d = Diff::new(a, b, if per_patch { n } else { n / 4 });
+            let top = b.iter().fold(0f32, |m, v| m.max(v.abs()));
+            println!("  {name:>12}: {d}, largest {top:.4e}");
+            let finite = a.iter().chain(b).all(|v| v.is_finite());
+            if !finite || name == "out" && !rows_agree(&d) {
+                failed.push(format!("{f:?} {name}: {d}"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:?}");
+}
+
 /// The tiny clipped Gemma 4 tower (#1220: Nemotron 3.5 Bolt's kind, clipped linears, no
 /// standardization) on the GPU against the CPU tower: the rows agree to F16 rounding (largest
 /// error within 2% of the largest CPU value, as the unclipped tower's), the same bits every

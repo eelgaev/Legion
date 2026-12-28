@@ -59,7 +59,7 @@ as it opens ([Thinking off](../../api.md#thinking-off)).
 {"messages": [...], "reasoning_effort": "low"}
 ```
 
-Not yet: images (`mmproj-F16.gguf`).
+Images: add `--mmproj mmproj-F16.gguf` (the file in the same Hugging Face repo).
 
 ## MTP
 

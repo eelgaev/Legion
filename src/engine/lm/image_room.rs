@@ -150,6 +150,41 @@ pub(crate) fn scratch_held(lean: bool, scratch: usize) -> usize {
     if lean { 0 } else { scratch }
 }
 
+/// What the expert cache of a GPU pair's rank keeps free for the tower's scratch at the largest
+/// image (#1489). With `--mmproj-mode ram` nothing, so the experts have the VRAM they have without
+/// a tower: an image takes what the steps leave free when it comes ([`CacheSteps`]) and host
+/// memory for the rest.
+pub(crate) fn cache_scratch(pair: bool, mode: MmprojMode, scratch: usize) -> usize {
+    if pair && mode == MmprojMode::Ram {
+        0
+    } else {
+        scratch
+    }
+}
+
+/// What the step buffers of a GPU whose expert cache kept nothing for images may take
+/// ([`cache_scratch`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct CacheSteps {
+    /// Beside the cache.
+    pub planned: usize,
+    /// While the cache is lent to a long prompt: its step's buffer, and the reserve the lend
+    /// keeps free for what that was measured short of.
+    pub lent: usize,
+}
+
+impl CacheSteps {
+    /// What they may still take, `held` bytes of them allocated.
+    pub fn left(&self, lent: bool, held: usize) -> usize {
+        let most = if lent {
+            self.lent.max(self.planned)
+        } else {
+            self.planned
+        };
+        most.saturating_sub(held)
+    }
+}
+
 /// A step buffer's bytes over the context, about a line: measured at two contexts.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ImageLine {

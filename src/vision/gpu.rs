@@ -100,6 +100,8 @@ struct Op {
     ld: i32,
     /// The SwiGLU clamp (GLM-5.3-Flash's, #1219).
     lim: f32,
+    /// The rotation table's rows before the columns' own (0: rows and columns share one).
+    cs2: i32,
 }
 
 /// `Clamp` of `src/cuda/vision.cu` (#1220): `rows` rows of `width` F32 or F16 (`f16`) values
@@ -147,6 +149,7 @@ impl Default for Op {
             sfy: 1.0,
             ld: 0,
             lim: 0.0,
+            cs2: 0,
         }
     }
 }
@@ -416,12 +419,13 @@ struct Block {
     down: Linear,
 }
 
-/// The tower on one GPU: Qwen3-VL's, Gemma 4's ([`gemma4v`], #1217) or GLM-5.3-Flash's
-/// ([`glm5v`], #1219).
+/// The tower on one GPU: Qwen3-VL's, Gemma 4's ([`gemma4v`], #1217), GLM-5.3-Flash's
+/// ([`glm5v`], #1219) or Pixtral's ([`pixtral`], #1489).
 pub enum GpuEncoder {
     Qwen(QwenGpu),
     Gemma(gemma4v::GemmaGpu),
     Glm(glm5v::GlmGpu),
+    Pixtral(pixtral::PixtralGpu),
 }
 
 impl GpuEncoder {
@@ -442,6 +446,9 @@ impl GpuEncoder {
                 gemma4v::GemmaGpu::new(enc, device, mode)?.map(Self::Gemma)
             }
             super::Projector::Glm5v => glm5v::GlmGpu::new(enc, device, mode)?.map(Self::Glm),
+            super::Projector::Pixtral => {
+                pixtral::PixtralGpu::new(enc, device, mode)?.map(Self::Pixtral)
+            }
             super::Projector::Qwen3vl => QwenGpu::new(enc, device, mode)?.map(Self::Qwen),
         })
     }
@@ -451,6 +458,7 @@ impl GpuEncoder {
             Self::Qwen(g) => &g.weights,
             Self::Gemma(g) => &g.weights,
             Self::Glm(g) => &g.weights,
+            Self::Pixtral(g) => &g.weights,
         }
     }
 
@@ -459,6 +467,7 @@ impl GpuEncoder {
             Self::Qwen(g) => &g.rooms,
             Self::Gemma(g) => &g.rooms,
             Self::Glm(g) => &g.rooms,
+            Self::Pixtral(g) => &g.rooms,
         }
     }
 
@@ -486,6 +495,7 @@ impl GpuEncoder {
             Self::Qwen(g) => g.scratch_of(p),
             Self::Gemma(g) => g.scratch_of(p),
             Self::Glm(g) => g.scratch_of(p),
+            Self::Pixtral(g) => g.scratch_of(p),
         };
         // SAFETY: the calling thread's current device, whose free memory is asked.
         if unsafe { cudaSetDevice(self.device() as c_int) } != 0 {
@@ -511,6 +521,7 @@ impl GpuEncoder {
             Self::Qwen(g) => g.weights.give_back(),
             Self::Gemma(g) => g.weights.give_back(),
             Self::Glm(g) => g.weights.give_back(),
+            Self::Pixtral(g) => g.weights.give_back(),
         }
     }
 
@@ -519,6 +530,7 @@ impl GpuEncoder {
             Self::Qwen(g) => &g.cfg,
             Self::Gemma(g) => &g.cfg,
             Self::Glm(g) => &g.cfg,
+            Self::Pixtral(g) => &g.cfg,
         }
     }
 
@@ -527,6 +539,7 @@ impl GpuEncoder {
             Self::Qwen(g) => &g.hp,
             Self::Gemma(g) => &g.hp,
             Self::Glm(g) => &g.hp,
+            Self::Pixtral(g) => &g.hp,
         }
     }
 
@@ -535,6 +548,7 @@ impl GpuEncoder {
             Self::Qwen(g) => g.device as usize,
             Self::Gemma(g) => g.device as usize,
             Self::Glm(g) => g.device as usize,
+            Self::Pixtral(g) => g.device as usize,
         }
     }
 
@@ -547,6 +561,7 @@ impl GpuEncoder {
                 Self::Qwen(g) => g.scratch_bytes(),
                 Self::Gemma(g) => g.scratch_bytes(),
                 Self::Glm(g) => g.scratch_bytes(),
+                Self::Pixtral(g) => g.scratch_bytes(),
             }
     }
 
@@ -557,6 +572,7 @@ impl GpuEncoder {
             Self::Qwen(g) => g.rooms.steps.clone(),
             Self::Gemma(g) => g.rooms.steps.clone(),
             Self::Glm(g) => g.rooms.steps.clone(),
+            Self::Pixtral(g) => g.rooms.steps.clone(),
         }
     }
 
@@ -583,10 +599,11 @@ impl GpuEncoder {
             Self::Qwen(g) => g.encode(p, alone),
             Self::Gemma(g) => g.encode(p, alone),
             Self::Glm(g) => g.encode(p, alone),
+            Self::Pixtral(g) => g.encode(p, alone),
         }
     }
 
-    /// [`Self::encode`] and each stage's rows (GLM-5.3-Flash's tower only, for tests: where it
+    /// [`Self::encode`] and each stage's rows (GLM-5.3-Flash's and Pixtral's, for tests: where it
     /// parts from the CPU tower's [`Encoder::encode_stages`]).
     #[cfg(test)]
     pub(crate) fn encode_stages(
@@ -599,8 +616,13 @@ impl GpuEncoder {
                 let e = g.encode_tapped(p, false, Some(&mut taps))?;
                 Ok((e, taps))
             }
+            Self::Pixtral(g) => {
+                let mut taps = Vec::new();
+                let e = g.encode_tapped(p, false, Some(&mut taps))?;
+                Ok((e, taps))
+            }
             _ => Err(VisionError::Unsupported(
-                "stage rows: GLM-5.3-Flash's tower only".into(),
+                "stage rows: GLM-5.3-Flash's and Pixtral's towers only".into(),
             )),
         }
     }
@@ -612,6 +634,7 @@ impl GpuEncoder {
             Self::Qwen(g) => g.rooms.force = Some(place),
             Self::Gemma(g) => g.rooms.force = Some(place),
             Self::Glm(g) => g.rooms.force = Some(place),
+            Self::Pixtral(g) => g.rooms.force = Some(place),
         }
     }
 
@@ -622,6 +645,7 @@ impl GpuEncoder {
             Self::Qwen(g) => g.rooms.force_reach = Some(reach),
             Self::Gemma(g) => g.rooms.force_reach = Some(reach),
             Self::Glm(g) => g.rooms.force_reach = Some(reach),
+            Self::Pixtral(g) => g.rooms.force_reach = Some(reach),
         }
     }
 
@@ -632,6 +656,7 @@ impl GpuEncoder {
             Self::Qwen(g) => &mut g.rooms,
             Self::Gemma(g) => &mut g.rooms,
             Self::Glm(g) => &mut g.rooms,
+            Self::Pixtral(g) => &mut g.rooms,
         };
         (rooms.force, rooms.force_reach) = (None, None);
     }
@@ -643,6 +668,7 @@ impl GpuEncoder {
             Self::Qwen(g) => g.turns.set(share),
             Self::Gemma(g) => g.turns.set(share),
             Self::Glm(g) => g.turns.set(share),
+            Self::Pixtral(g) => g.turns.set(share),
         }
     }
 }
@@ -1255,6 +1281,7 @@ impl Drop for QwenGpu {
 
 mod gemma4v;
 mod glm5v;
+mod pixtral;
 mod room;
 mod weights;
 

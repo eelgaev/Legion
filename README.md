@@ -44,7 +44,7 @@ is no other choice (ggml reads the GGUF files).
   Legion also saves their recurrent states, including one past each reply, so a multi-turn chat or
   an agent loop computes only its new tokens: a repeated 5.8K-token prompt starts in 0.07 s instead
   of 3.6 s on a DGX Spark.
-- **Images.** Qwen3.5 / 3.6, Qwen3.8-27B and Qwen3.8-Flash-Next take images through `--mmproj`, or through the
+- **Images.** Qwen3.5 / 3.6, Qwen3.8-27B, Qwen3.8-Flash-Next and NemoChonk Nano take images through `--mmproj`, or through the
   vision tower a checkpoint ships (all three APIs and the web UI).
 - **Fast prefill.** Fused expert kernels, sparse attention and pipelined prompt chunks over several
   GPUs.

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use crate::engine::sampling::Rng;
 use crate::ggml::types;
 use crate::gguf::{GgufError, GgufWriter, Value};
-use crate::model::qwen35::tiny::{SPECIAL_TOKENS, byte_tokenizer};
+use crate::model::qwen35::tiny::{SPECIAL_TOKENS, byte_tokenizer_with};
 
 use super::ARCH;
 
@@ -193,7 +193,7 @@ pub fn mtp_tensors(seed: u64) -> Vec<(String, Vec<i64>, Vec<f32>)> {
 
 /// Writes the tiny model to `path`, its indexer picking `top_k` positions.
 pub fn write(path: impl AsRef<Path>, seed: u64, top_k: u32) -> Result<(), GgufError> {
-    write_file(path.as_ref(), tensors(seed), top_k, false)
+    write_file(path.as_ref(), tensors(seed), top_k, false, false)
 }
 
 /// A control vector of its own in `dir`: a direction for every layer, `seed`'s, added at twice a
@@ -229,8 +229,42 @@ pub fn write_with_mtp(
     seed: u64,
     top_k: u32,
 ) -> Result<(), GgufError> {
-    write_file(path.as_ref(), tensors(seed), top_k, true)?;
-    write_file(mtp.as_ref(), mtp_tensors(seed), top_k, true)
+    write_file(path.as_ref(), tensors(seed), top_k, true, false)?;
+    write_file(mtp.as_ref(), mtp_tensors(seed), top_k, true, false)
+}
+
+/// A Pixtral tower's tokens, as [`write_for_images`]'s tokenizer has them (from id 259 on).
+pub const IMAGE_TOKENS: [&str; 3] = ["[IMG]", "[IMG_BREAK]", "[IMG_END]"];
+
+/// Its chat template: a message's parts, `[IMG]` for an image.
+const IMAGE_TEMPLATE: &str = "{% for m in messages %}<|im_start|>{{ m.role }}\n\
+    {% if m.content is string %}{{ m.content }}{% else %}{% for p in m.content %}\
+    {% if p.type == 'image' %}[IMG]{% else %}{{ p.text }}{% endif %}{% endfor %}{% endif %}\
+    <|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+
+/// [`write_with_mtp`] for chats with images (#1489): [`IMAGE_TOKENS`] in the vocabulary and a
+/// chat template that puts `[IMG]` where an image is.
+pub fn write_for_images(
+    path: impl AsRef<Path>,
+    mtp: impl AsRef<Path>,
+    seed: u64,
+    top_k: u32,
+) -> Result<(), GgufError> {
+    let mut rng = Rng::new(seed ^ 0x696d_6700);
+    let mut wider = |mut tensors: Vec<(String, Vec<i64>, Vec<f32>)>| {
+        for (name, shape, v) in &mut tensors {
+            if name == "token_embd.weight" || name == "output.weight" {
+                shape[1] += IMAGE_TOKENS.len() as i64;
+                v.extend(
+                    (0..IMAGE_TOKENS.len() as i64 * E)
+                        .map(|_| 0.2 * (rng.next_f64() as f32 * 2.0 - 1.0)),
+                );
+            }
+        }
+        tensors
+    };
+    write_file(path.as_ref(), wider(tensors(seed)), top_k, true, true)?;
+    write_file(mtp.as_ref(), wider(mtp_tensors(seed)), top_k, true, true)
 }
 
 fn write_file(
@@ -238,11 +272,16 @@ fn write_file(
     tensors: Vec<(String, Vec<i64>, Vec<f32>)>,
     top_k: u32,
     mtp: bool,
+    images: bool,
 ) -> Result<(), GgufError> {
     let mut g = GgufWriter::new();
     g.set("general.architecture", &Value::String(ARCH.into()))?;
     g.set("general.name", &Value::String("tiny-nemochonk".into()))?;
-    byte_tokenizer(&mut g)?;
+    if images {
+        byte_tokenizer_with(&mut g, &IMAGE_TOKENS, Some(IMAGE_TEMPLATE))?;
+    } else {
+        byte_tokenizer_with(&mut g, &[], None)?;
+    }
     let u = Value::U32;
     let n_main = MIXERS.len();
     let blocks = n_main + usize::from(mtp);

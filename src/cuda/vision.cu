@@ -68,6 +68,7 @@ struct Op {
     float          eps, sfx, sfy;
     int            ld;   // im2col's row stride (0: 3 p p), padded with zeros
     float          lim;  // the SwiGLU clamp
+    int            cs2;  // cs's rows before the columns' own table (0: the rows' is theirs)
 };
 
 constexpr int BM = 128, BN = 128, BK = 32, LDS = BK + 8;
@@ -335,7 +336,7 @@ __device__ __forceinline__ void rope_patch(const Op & o, int i) {
     const float * src  = o.x + (long long) i * 3 * o.e;
     for (int t = threadIdx.x; t < o.heads * half; t += blockDim.x) {
         const int    h = t / half, j = t % half;
-        const float2 c = j < quarter ? o.cs[row * quarter + j] : o.cs[col * quarter + j - quarter];
+        const float2 c = j < quarter ? o.cs[row * quarter + j] : o.cs[(o.cs2 + col) * quarter + j - quarter];
 #pragma unroll
         for (int which = 0; which < 2; ++which) {
             const float * s  = src + which * o.e + h * o.d;

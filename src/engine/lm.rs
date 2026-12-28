@@ -2085,9 +2085,9 @@ pub enum DeviceChoice {
 pub struct LmConfig {
     pub model_path: std::path::PathBuf,
     /// `--mmproj`: a vision tower for the model (Qwen3.5 / Qwen3.6, #146; Qwen3.8-Flash-Next,
-    /// #1195; Gemma 4 and Nemotron 3.5 Bolt, #1217 / #1220), an mmproj GGUF or an HF
-    /// checkpoint directory whose tower is taken; requests may then carry images. Without it,
-    /// an HF checkpoint's own tower (`model.visual.*`) is loaded unless [`Self::no_mmproj`].
+    /// #1195; Gemma 4 and Nemotron 3.5 Bolt, #1217 / #1220; NemoChonk Nano, #1489), an mmproj
+    /// GGUF or an HF checkpoint directory whose tower is taken; requests may then carry images.
+    /// Without it, an HF checkpoint's own tower (`model.visual.*`) is loaded unless [`Self::no_mmproj`].
     pub mmproj: Option<std::path::PathBuf>,
     /// `--no-mmproj`: text only, an HF checkpoint's vision tower is not loaded.
     pub no_mmproj: bool,
@@ -8474,6 +8474,8 @@ impl LmEngine {
         // compute buffers, and the prompt steps' room the cache took (may spill to host).
         let mut planned_compute: Vec<usize> = Vec::new();
         let mut compute_spill: Vec<usize> = Vec::new();
+        // The first stage's steps where the cache kept nothing for images (#1489).
+        let mut cache_steps: Option<image_room::CacheSteps> = None;
         // The expert cache's refit (#1194): what the worker builds the cache again from.
         let mut refit: Option<Refit> = None;
         if mode == ExpertMode::Cache {
@@ -8755,8 +8757,16 @@ impl LmEngine {
                 *last += mtp_head + head_pool;
             }
             // The vision tower's scratch (#1195): its images run beside the steps.
+            let kept =
+                image_room::cache_scratch(cfg.tp_pair.is_some(), vision_mode, vision_scratch);
             if let Some(first) = cache_compute.first_mut() {
-                *first += vision_scratch;
+                if kept < vision_scratch {
+                    cache_steps = Some(image_room::CacheSteps {
+                        planned: *first + COMPUTE_MARGIN,
+                        lent: 0,
+                    });
+                }
+                *first += kept;
             }
             planned_compute = cache_compute.clone();
             let mut pinned = vec![0; cache_compute.len()];
@@ -8802,6 +8812,9 @@ impl LmEngine {
                          lending the cache (a layer split); ignored"
                     );
                 }
+            }
+            if let (Some(steps), Some(&long)) = (&mut cache_steps, long.first()) {
+                steps.lent = long + cfg.residency.cache_reserve as usize;
             }
             // The refit (#1194): a plain layer split over discrete GPUs, its cache sized by the
             // reserve now, is built again after the server's warmup at what that measured.
@@ -9468,11 +9481,14 @@ impl LmEngine {
         let slot_host_budget = exec.kv_slot_host_budget();
         let slot_lend = exec.kv_slot_lend();
         let tower_leaves = (vision.as_ref())
-            .filter(|_| vision_lean)
+            .filter(|_| vision_lean || cache_steps.is_some())
             .and_then(|v| v.steps_room());
         if let (Some(room), Some(told)) = (&step_room, &tower_leaves) {
             let kept = room.kept(exec.compute_bytes(0), cfg.max_batch_tokens.max(1));
             told.store(kept, Ordering::Relaxed);
+        }
+        if let (Some(steps), Some(told)) = (&cache_steps, &tower_leaves) {
+            told.store(steps.left(false, exec.compute_bytes(0)), Ordering::Relaxed);
         }
         // Anywhere else the load kept room for the step buffers still to come: a tower copied
         // whole (`--mmproj-mode swap`) does not take it, its scratch and one matrix have
@@ -9877,6 +9893,8 @@ impl LmEngine {
             ring_step,
             image_step,
             step_room,
+            cache_steps,
+            cache_tower: vision.clone().filter(|_| cache_steps.is_some()),
             before_image: None,
             drop_failed: None,
             step_gpus: layout.tp_devices.clone(),
@@ -10572,6 +10590,10 @@ struct Worker {
     /// The step buffers' room under tensor parallelism on this machine's GPUs, how many of
     /// them, and where a tower that takes what is free reads what to leave (#1488).
     step_room: Option<image_room::StepRoom>,
+    /// The same for the steps beside an expert cache that kept nothing for images (#1489).
+    cache_steps: Option<image_room::CacheSteps>,
+    /// The tower then.
+    cache_tower: Option<Arc<vision::Vision>>,
     /// The step buffers' bytes before the first image's step whose prompt still runs.
     before_image: Option<usize>,
     /// When dropping them after it last failed, until it works.
@@ -12616,8 +12638,12 @@ impl Worker {
         }
     }
 
-    /// What the tower leaves the language model's steps ([`image_room::StepRoom::kept`]).
+    /// What the tower leaves the language model's steps ([`image_room::StepRoom::kept`],
+    /// [`image_room::CacheSteps::left`]).
     fn steps_kept(&self) -> usize {
+        if let Some(steps) = self.cache_steps {
+            return steps.left(self.lent, self.exec.compute_bytes(0));
+        }
         self.step_room.map_or(0, |r| {
             r.kept(self.exec.compute_bytes(0), self.max_batch_tokens)
         })
@@ -13471,6 +13497,14 @@ impl Worker {
     /// ([`Executor::set_lean_lend`]) until [`Self::lend_rest`]; the micro-chunk cap counts them
     /// free, as a full lend leaves them.
     fn lend_cache(&mut self, tokens: usize, longest: usize, end: usize, lean: bool) {
+        // The lend counts the cache's reserve free: an image being read may have it (#1489).
+        if let (Some(steps), Some(told)) = (self.cache_steps, &self.tower_leaves) {
+            let left = steps.left(true, self.exec.compute_bytes(0));
+            told.store(left, Ordering::Relaxed);
+            if let Some(v) = &self.cache_tower {
+                v.wait();
+            }
+        }
         let t = Instant::now();
         self.exec.set_lean_lend(lean);
         let lent = self.exec.lend_experts(tokens, longest);
