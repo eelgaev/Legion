@@ -111,6 +111,8 @@ fn engine(kv_blocks: usize, spec_k: usize) -> LmEngine {
         arrived: Default::default(),
         coming: Default::default(),
         worker: None,
+        died: Default::default(),
+        faults: Default::default(),
         pair: None,
         load_report: Default::default(),
         split_probe: None,

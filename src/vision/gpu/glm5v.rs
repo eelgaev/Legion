@@ -31,17 +31,21 @@ use crate::vision::share::{Caps, Turns};
 use crate::vision::{Preprocessed, VisionError, VisionHparams};
 
 /// A matrix as F16 rows (`n` rows of `k`) and its F32 bias, if it has one.
-struct Lin {
-    w: Matrix,
-    b: Option<Vector>,
-    n: usize,
-    k: usize,
+pub(super) struct Lin {
+    pub(super) w: Matrix,
+    pub(super) b: Option<Vector>,
+    pub(super) n: usize,
+    pub(super) k: usize,
 }
 
 impl Lin {
     /// The linears `names` (`name.weight`, each `[k, n_i]`, and `name.bias` when there; all or
     /// none have one) stacked row-wise into one.
-    fn stacked(to: &mut Build, enc: &Encoder, names: &[&str]) -> Result<Self, VisionError> {
+    pub(super) fn stacked(
+        to: &mut Build,
+        enc: &Encoder,
+        names: &[&str],
+    ) -> Result<Self, VisionError> {
         let (mut rows, mut bias) = (Vec::new(), Vec::new());
         let (mut n, mut k, mut biased) = (0, 0, None);
         for name in names {
@@ -70,7 +74,7 @@ impl Lin {
         })
     }
 
-    fn one(to: &mut Build, enc: &Encoder, name: &str) -> Result<Self, VisionError> {
+    pub(super) fn one(to: &mut Build, enc: &Encoder, name: &str) -> Result<Self, VisionError> {
         Self::stacked(to, enc, &[name])
     }
 }
@@ -88,18 +92,23 @@ struct Block {
 
 /// The tower's widths the scratch layout depends on.
 #[derive(Clone, Copy, Debug)]
-struct Dims {
-    e: usize,
-    heads: usize,
+pub(super) struct Dims {
+    pub(super) e: usize,
+    pub(super) heads: usize,
     /// The patch rows' padded width.
-    patch_k: usize,
-    n_ff: usize,
+    pub(super) patch_k: usize,
+    pub(super) n_ff: usize,
     /// The 2×2 convolution's output width.
-    merger: usize,
+    pub(super) merger: usize,
     /// The projector's linear width.
-    mw: usize,
-    mff: usize,
-    n_out: usize,
+    pub(super) mw: usize,
+    pub(super) mff: usize,
+    pub(super) n_out: usize,
+    /// The patches a block's wide products (the patch embedding, q / k / v, the SwiGLU's gate
+    /// and up) take at a time, a multiple of [`TILE`]: `big` holds that many, the SwiGLU's
+    /// output is where q and k are and the pixels are where the normed rows go. `None`: all of
+    /// an image's patches at once, every part on its own.
+    pub(super) step: Option<usize>,
 }
 
 impl Dims {
@@ -117,7 +126,7 @@ impl Dims {
     }
 
     /// The scratch of `n` patches, `n_pix` pixel values and a rotation table of `n_cs` values.
-    fn scratch(&self, n: usize, n_pix: usize, n_cs: usize) -> Scratch {
+    pub(super) fn scratch(&self, n: usize, n_pix: usize, n_cs: usize) -> Scratch {
         let (e, heads) = (self.e, self.heads);
         let d = e / heads;
         let kpad = n.next_multiple_of(8);
@@ -130,24 +139,40 @@ impl Dims {
             at += bytes.next_multiple_of(256);
             o
         };
-        let pix = take(n_pix * 4);
+        let shared = self.step.is_some();
+        // The patches `big` holds.
+        let m = self.step.map_or(n, |s| s.min(n));
+        let pix = take(if shared { 0 } else { n_pix * 4 });
         let cs = take(n_cs * 4);
         let x = take(n * e * 4);
-        let h = take((n * e * 2).max(n_tok * mw * 2));
+        let h_bytes = (n * e * 2).max(n_tok * mw * 2);
+        let h = take(if shared {
+            h_bytes.max(n_pix * 4)
+        } else {
+            h_bytes
+        });
+        let pix = if shared { h } else { pix };
         let big = take(
-            (n * self.patch_k * 2)
-                .max(n * 3 * e * 4)
-                .max(n * 2 * self.n_ff * 2)
+            (m * self.patch_k * 2)
+                .max(m * 3 * e * 4)
+                .max(m * 2 * self.n_ff * 2)
                 .max(n_tok * mw * 4)
                 .max(n_tok * 2 * mff * 2),
         );
-        let ff = take(
-            (n * self.n_ff * 2)
-                .max(n_tok * self.merger * 2)
-                .max(n_tok * mff * 2),
-        );
-        let q = take(heads * n * d * 2);
-        let k = take(heads * n * d * 2);
+        let ff_bytes = (n * self.n_ff * 2)
+            .max(n_tok * self.merger * 2)
+            .max(n_tok * mff * 2);
+        let qk = (heads * n * d * 2).next_multiple_of(256);
+        let ff = take(if shared {
+            ff_bytes.max(2 * qk)
+        } else {
+            ff_bytes
+        });
+        let (q, k) = if shared {
+            (ff, ff + qk)
+        } else {
+            (take(qk), take(qk))
+        };
         let vt = take(heads * d * kpad * 2);
         let s = take(heads * chunk * kpad * 4);
         let p = take(heads * chunk * kpad * 2);
@@ -177,7 +202,7 @@ impl Dims {
     /// `chunk × kpad` can pass the largest grid's. A grid's patches are a multiple of 4 (an
     /// even width and height); the largest count is taken too, with all `max_px` pixels, and
     /// never fewer than one merged patch's 4 (the hparams refuse a budget under that).
-    fn scratch_bound(&self, max_px: usize, patch: usize, d_head: usize) -> usize {
+    pub(super) fn scratch_bound(&self, max_px: usize, patch: usize, d_head: usize) -> usize {
         let n_max = (max_px / (patch * patch).max(1)).max(4);
         // A rotation table of at most one row per patch.
         let at = |n: usize, n_pix: usize| self.scratch(n, n_pix, n * d_head / 2).total;
@@ -189,21 +214,241 @@ impl Dims {
 }
 
 /// Byte offsets into an image's scratch, its size and the queries per attention chunk.
-struct Scratch {
-    pix: usize,
-    cs: usize,
-    x: usize,
-    h: usize,
-    big: usize,
-    ff: usize,
-    q: usize,
-    k: usize,
-    vt: usize,
-    s: usize,
-    p: usize,
-    out: usize,
-    total: usize,
-    chunk: usize,
+pub(super) struct Scratch {
+    pub(super) pix: usize,
+    pub(super) cs: usize,
+    pub(super) x: usize,
+    pub(super) h: usize,
+    pub(super) big: usize,
+    pub(super) ff: usize,
+    pub(super) q: usize,
+    pub(super) k: usize,
+    pub(super) vt: usize,
+    pub(super) s: usize,
+    pub(super) p: usize,
+    pub(super) out: usize,
+    pub(super) total: usize,
+    pub(super) chunk: usize,
+}
+
+/// An encode under way: the encoder's stream, its share of the GPU and its weights (also
+/// [`super::pixtral`]'s).
+#[derive(Clone, Copy)]
+pub(super) struct Run<'a> {
+    pub(super) stream: *mut c_void,
+    pub(super) caps: Caps,
+    pub(super) weights: &'a Weights,
+}
+
+impl Run<'_> {
+    /// Kernel `k` over `items` work items, on the encoder's stream under the encode's caps.
+    pub(super) fn launch<T>(
+        &self,
+        k: Kernel,
+        items: usize,
+        block: u32,
+        args: &mut T,
+    ) -> Result<(), VisionError> {
+        launch(self.stream, self.caps, k, items, block, args)
+    }
+
+    /// The GEMM kernel over `batch` products, as [`Self::launch`].
+    pub(super) fn gemm(&self, g: Gemm, batch: usize) -> Result<(), VisionError> {
+        gemm_on(self.stream, self.caps, g, batch)
+    }
+
+    /// `y = x W^T + b (+ res)` of `lin` over `m` rows of F16 `x` (row stride `lin.k`), F32 or
+    /// F16 (`flags`).
+    pub(super) fn linear(
+        &self,
+        lin: &Lin,
+        x: *const c_void,
+        m: usize,
+        y: *mut c_void,
+        res: *const f32,
+        flags: i32,
+    ) -> Result<(), VisionError> {
+        self.linear_scaled(lin, 1.0, x, m, y, res, flags)
+    }
+
+    /// [`Self::linear`], the products times `alpha`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn linear_scaled(
+        &self,
+        lin: &Lin,
+        alpha: f32,
+        x: *const c_void,
+        m: usize,
+        y: *mut c_void,
+        res: *const f32,
+        flags: i32,
+    ) -> Result<(), VisionError> {
+        let w = self.weights.matrix(lin.w)?;
+        self.linear_at(lin, w, alpha, x, m, y, res, flags)
+    }
+
+    /// [`Self::linear_scaled`] with `lin`'s matrix at `w` ([`Weights::matrix`]): for products over
+    /// parts of the rows, which the matrix is brought once for.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn linear_at(
+        &self,
+        lin: &Lin,
+        w: *const c_void,
+        alpha: f32,
+        x: *const c_void,
+        m: usize,
+        y: *mut c_void,
+        res: *const f32,
+        flags: i32,
+    ) -> Result<(), VisionError> {
+        self.gemm(
+            Gemm {
+                a: x,
+                b: w,
+                c: y,
+                bias: (lin.b).map_or(std::ptr::null(), |b| self.weights.vector(b)),
+                res,
+                lda: lin.k as i64,
+                ldb: lin.k as i64,
+                ldc: lin.n as i64,
+                ldr: lin.n as i64,
+                sa: 0,
+                sb: 0,
+                sc: 0,
+                m: m as i32,
+                n: lin.n as i32,
+                k: lin.k as i32,
+                alpha,
+                flags,
+                batch: 1,
+            },
+            1,
+        )
+    }
+
+    /// A warp-per-row kernel over `rows` rows: a block per 8 rows.
+    pub(super) fn rows(&self, k: Kernel, rows: usize, o: &mut Op) -> Result<(), VisionError> {
+        self.launch(k, rows.div_ceil(8), 256, o)
+    }
+
+    /// Full attention at `1 / sqrt(d)` of `geo`'s patches, `chunk` queries at a time: `q` and `k`
+    /// `[head][n][d]`, `v` `[head][d][kpad]`, the chunk's scores in `s` and probabilities in `p`,
+    /// into `h` `[n][heads * d]`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn attend(
+        &self,
+        geo: &Op,
+        q: *const u16,
+        k: *const u16,
+        vt: *const u16,
+        s: *mut c_void,
+        p: *mut c_void,
+        h: *mut u16,
+    ) -> Result<(), VisionError> {
+        let [n, e, heads, d, kpad, chunk] =
+            [geo.n, geo.e, geo.heads, geo.d, geo.kpad, geo.chunk].map(|v| v as usize);
+        let scale = 1.0 / (d as f32).sqrt();
+        let mut q0 = 0;
+        while q0 < n {
+            let cm = chunk.min(n - q0);
+            // Scores of the chunk's queries, every head (batch), scaled.
+            self.gemm(
+                Gemm {
+                    // SAFETY: within q.
+                    a: unsafe { q.add(q0 * d) }.cast(),
+                    b: k.cast(),
+                    c: s,
+                    bias: std::ptr::null(),
+                    res: std::ptr::null(),
+                    lda: d as i64,
+                    ldb: d as i64,
+                    ldc: kpad as i64,
+                    ldr: 0,
+                    sa: (n * d) as i64,
+                    sb: (n * d) as i64,
+                    sc: (chunk * kpad) as i64,
+                    m: cm as i32,
+                    n: n as i32,
+                    k: d as i32,
+                    alpha: scale,
+                    flags: 0,
+                    batch: 1,
+                },
+                heads,
+            )?;
+            let mut o = Op {
+                x: s.cast(),
+                h0: p.cast(),
+                cm: cm as i32,
+                ..*geo
+            };
+            self.launch(Kernel::Softmax, heads * chunk, 256, &mut o)?;
+            // Their values, into the attention output [patch][head * d].
+            self.gemm(
+                Gemm {
+                    a: p,
+                    b: vt.cast(),
+                    // SAFETY: within h.
+                    c: unsafe { h.add(q0 * e) }.cast(),
+                    bias: std::ptr::null(),
+                    res: std::ptr::null(),
+                    lda: kpad as i64,
+                    ldb: kpad as i64,
+                    ldc: e as i64,
+                    ldr: 0,
+                    sa: (chunk * kpad) as i64,
+                    sb: (d * kpad) as i64,
+                    sc: d as i64,
+                    m: cm as i32,
+                    n: d as i32,
+                    k: kpad as i32,
+                    alpha: 1.0,
+                    flags: OUT_F16,
+                    batch: 1,
+                },
+                heads,
+            )?;
+            q0 += cm;
+        }
+        Ok(())
+    }
+
+    /// `count` values (F16 or F32) at `src` on the device, once the stream gets there.
+    pub(super) fn read_back(
+        &self,
+        src: *const c_void,
+        count: usize,
+        half: bool,
+    ) -> Result<Vec<f32>, VisionError> {
+        let size = if half { 2 } else { 4 };
+        let mut bytes = vec![0u8; count * size];
+        // SAFETY: `count` values at `src` in the scratch, into a host buffer of that size; the
+        // stream is drained before the buffer is read.
+        unsafe {
+            ok(
+                cudaMemcpyAsync(
+                    bytes.as_mut_ptr().cast(),
+                    src,
+                    bytes.len(),
+                    D2H,
+                    self.stream,
+                ),
+                "cudaMemcpyAsync",
+            )?;
+            ok(cudaStreamSynchronize(self.stream), "cudaStreamSynchronize")?;
+        }
+        Ok(if half {
+            bytes
+                .chunks_exact(2)
+                .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                .collect()
+        } else {
+            bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect()
+        })
+    }
 }
 
 /// GLM-5.3-Flash's tower on one GPU.
@@ -414,63 +659,6 @@ impl GlmGpu {
         Ok(())
     }
 
-    /// Kernel `k` over `items` work items, on the encoder's stream under the encode's caps.
-    fn launch<T>(
-        &self,
-        k: Kernel,
-        items: usize,
-        block: u32,
-        args: &mut T,
-    ) -> Result<(), VisionError> {
-        launch(self.stream, self.caps, k, items, block, args)
-    }
-
-    /// The GEMM kernel over `batch` products, as [`Self::launch`].
-    fn gemm(&self, g: Gemm, batch: usize) -> Result<(), VisionError> {
-        gemm_on(self.stream, self.caps, g, batch)
-    }
-
-    /// `y = x W^T + b (+ res)` of `lin` over `m` rows of F16 `x` (row stride `lin.k`), F32 or
-    /// F16 (`flags`).
-    fn linear(
-        &self,
-        lin: &Lin,
-        x: *const c_void,
-        m: usize,
-        y: *mut c_void,
-        res: *const f32,
-        flags: i32,
-    ) -> Result<(), VisionError> {
-        self.gemm(
-            Gemm {
-                a: x,
-                b: self.weights.matrix(lin.w)?,
-                c: y,
-                bias: (lin.b).map_or(std::ptr::null(), |b| self.weights.vector(b)),
-                res,
-                lda: lin.k as i64,
-                ldb: lin.k as i64,
-                ldc: lin.n as i64,
-                ldr: lin.n as i64,
-                sa: 0,
-                sb: 0,
-                sc: 0,
-                m: m as i32,
-                n: lin.n as i32,
-                k: lin.k as i32,
-                alpha: 1.0,
-                flags,
-                batch: 1,
-            },
-            1,
-        )
-    }
-
-    /// A warp-per-row kernel over `rows` rows: a block per 8 rows.
-    fn rows(&self, k: Kernel, rows: usize, o: &mut Op) -> Result<(), VisionError> {
-        self.launch(k, rows.div_ceil(8), 256, o)
-    }
-
     /// What the scratch layout depends on.
     fn dims(&self) -> Dims {
         Dims {
@@ -482,6 +670,7 @@ impl GlmGpu {
             mw: self.fc.n,
             mff: self.mm_down.k,
             n_out: self.cfg.n_out,
+            step: None,
         }
     }
 
@@ -513,43 +702,6 @@ impl GlmGpu {
         alone: bool,
     ) -> Result<ImageEmbedding, VisionError> {
         self.encode_tapped(p, alone, None)
-    }
-
-    /// `count` values (F16 or F32) at `src` on the device, once the stream gets there.
-    fn read_back(
-        &self,
-        src: *const c_void,
-        count: usize,
-        half: bool,
-    ) -> Result<Vec<f32>, VisionError> {
-        let size = if half { 2 } else { 4 };
-        let mut bytes = vec![0u8; count * size];
-        // SAFETY: `count` values at `src` in the scratch, into a host buffer of that size; the
-        // stream is drained before the buffer is read.
-        unsafe {
-            ok(
-                cudaMemcpyAsync(
-                    bytes.as_mut_ptr().cast(),
-                    src,
-                    bytes.len(),
-                    D2H,
-                    self.stream,
-                ),
-                "cudaMemcpyAsync",
-            )?;
-            ok(cudaStreamSynchronize(self.stream), "cudaStreamSynchronize")?;
-        }
-        Ok(if half {
-            bytes
-                .chunks_exact(2)
-                .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
-                .collect()
-        } else {
-            bytes
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect()
-        })
     }
 
     /// [`Self::encode`], and with `taps` each stage's rows as the CPU tower names them
@@ -637,6 +789,11 @@ impl GlmGpu {
         self.weights.bring(total, &self.rooms)?;
         let room = self.rooms.take(total, o_s..o_out, largest)?;
         let ptr = |o: usize| room.at(o);
+        let run = Run {
+            stream: self.stream,
+            caps: self.caps,
+            weights: &self.weights,
+        };
         let result = (|| -> Result<(), VisionError> {
             // SAFETY: into the scratch from the pinned buffers, the pixels and the rotation
             // table each to their own (aligned) offset; the padded values start as zeros.
@@ -676,7 +833,7 @@ impl GlmGpu {
             let mut tap = |name: String, src: *mut c_void, count: usize, half: bool| match taps
                 .as_deref_mut()
             {
-                Some(t) => self.read_back(src, count, half).map(|v| t.push((name, v))),
+                Some(t) => run.read_back(src, count, half).map(|v| t.push((name, v))),
                 None => Ok(()),
             };
 
@@ -688,11 +845,10 @@ impl GlmGpu {
                 ld: self.patch.k as i32,
                 ..geo
             };
-            self.launch(Kernel::Im2col, n, 256, &mut o)?;
-            self.linear(&self.patch, bigp, n, x.cast(), null, 0)?;
+            run.launch(Kernel::Im2col, n, 256, &mut o)?;
+            run.linear(&self.patch, bigp, n, x.cast(), null, 0)?;
             tap("patches".into(), x.cast::<c_void>(), n * e, false)?;
 
-            let scale = 1.0 / (d as f32).sqrt();
             for (il, blk) in self.blocks.iter().enumerate() {
                 let mut o = Op {
                     x,
@@ -700,8 +856,8 @@ impl GlmGpu {
                     h0: h,
                     ..geo
                 };
-                self.rows(Kernel::Rms, n, &mut o)?;
-                self.linear(&blk.qkv, h.cast(), n, bigp, null, 0)?;
+                run.rows(Kernel::Rms, n, &mut o)?;
+                run.linear(&blk.qkv, h.cast(), n, bigp, null, 0)?;
                 let mut o = Op {
                     x: bigp.cast(),
                     w: self.weights.vector(blk.q_norm),
@@ -712,70 +868,9 @@ impl GlmGpu {
                     h2: vt,
                     ..geo
                 };
-                self.launch(Kernel::GlmQkv, n, 256, &mut o)?;
-                let mut q0 = 0;
-                while q0 < n {
-                    let cm = chunk.min(n - q0);
-                    // Scores of the chunk's queries, every head (batch), scaled.
-                    self.gemm(
-                        Gemm {
-                            // SAFETY: within q.
-                            a: unsafe { q.add(q0 * d) }.cast(),
-                            b: k.cast(),
-                            c: ptr(o_s),
-                            bias: std::ptr::null(),
-                            res: std::ptr::null(),
-                            lda: d as i64,
-                            ldb: d as i64,
-                            ldc: kpad as i64,
-                            ldr: 0,
-                            sa: (n * d) as i64,
-                            sb: (n * d) as i64,
-                            sc: (chunk * kpad) as i64,
-                            m: cm as i32,
-                            n: n as i32,
-                            k: d as i32,
-                            alpha: scale,
-                            flags: 0,
-                            batch: 1,
-                        },
-                        heads,
-                    )?;
-                    let mut o = Op {
-                        x: ptr(o_s).cast(),
-                        h0: ptr(o_p).cast(),
-                        cm: cm as i32,
-                        ..geo
-                    };
-                    self.launch(Kernel::Softmax, heads * chunk, 256, &mut o)?;
-                    // Their values, into the attention output [patch][head * d].
-                    self.gemm(
-                        Gemm {
-                            a: ptr(o_p),
-                            b: vt.cast(),
-                            // SAFETY: within h.
-                            c: unsafe { h.add(q0 * e) }.cast(),
-                            bias: std::ptr::null(),
-                            res: std::ptr::null(),
-                            lda: kpad as i64,
-                            ldb: kpad as i64,
-                            ldc: e as i64,
-                            ldr: 0,
-                            sa: (chunk * kpad) as i64,
-                            sb: (d * kpad) as i64,
-                            sc: d as i64,
-                            m: cm as i32,
-                            n: d as i32,
-                            k: kpad as i32,
-                            alpha: 1.0,
-                            flags: OUT_F16,
-                            batch: 1,
-                        },
-                        heads,
-                    )?;
-                    q0 += cm;
-                }
-                self.linear(&blk.out, h.cast(), n, x.cast(), x, 0)?;
+                run.launch(Kernel::GlmQkv, n, 256, &mut o)?;
+                run.attend(&geo, q, k, vt, ptr(o_s), ptr(o_p), h)?;
+                run.linear(&blk.out, h.cast(), n, x.cast(), x, 0)?;
                 tap(format!("blk.{il}.attn"), x.cast::<c_void>(), n * e, false)?;
                 let mut o = Op {
                     x,
@@ -783,16 +878,16 @@ impl GlmGpu {
                     h0: h,
                     ..geo
                 };
-                self.rows(Kernel::Rms, n, &mut o)?;
-                self.linear(&blk.gate_up, h.cast(), n, bigp, null, OUT_F16)?;
+                run.rows(Kernel::Rms, n, &mut o)?;
+                run.linear(&blk.gate_up, h.cast(), n, bigp, null, OUT_F16)?;
                 let mut o = Op {
                     h1: bigp.cast(),
                     h0: ffp.cast(),
                     e: self.n_ff as i32,
                     ..geo
                 };
-                self.rows(Kernel::SwigluClamp, n, &mut o)?;
-                self.linear(&blk.down, ffp, n, x.cast(), x, 0)?;
+                run.rows(Kernel::SwigluClamp, n, &mut o)?;
+                run.linear(&blk.down, ffp, n, x.cast(), x, 0)?;
                 tap(format!("blk.{il}"), x.cast::<c_void>(), n * e, false)?;
             }
             // The merger: the final norm; each block's four normed rows (merge order) are one
@@ -803,11 +898,11 @@ impl GlmGpu {
                 h0: h,
                 ..geo
             };
-            self.rows(Kernel::Rms, n, &mut o)?;
+            run.rows(Kernel::Rms, n, &mut o)?;
             tap("post_ln".into(), h.cast::<c_void>(), n * e, true)?;
-            self.linear(&self.merger, h.cast(), n_tok, ffp, null, OUT_F16)?;
+            run.linear(&self.merger, h.cast(), n_tok, ffp, null, OUT_F16)?;
             tap("downsample".into(), ffp, n_tok * self.merger.n, true)?;
-            self.linear(&self.fc, ffp, n_tok, bigp, null, 0)?;
+            run.linear(&self.fc, ffp, n_tok, bigp, null, 0)?;
             tap("fc".into(), bigp, n_tok * self.fc.n, false)?;
             let mut o = Op {
                 x: bigp.cast(),
@@ -819,14 +914,14 @@ impl GlmGpu {
                 eps: MERGER_EPS,
                 ..geo
             };
-            self.rows(Kernel::LnGelu, n_tok, &mut o)?;
+            run.rows(Kernel::LnGelu, n_tok, &mut o)?;
             tap(
                 "ln_gelu".into(),
                 h.cast::<c_void>(),
                 n_tok * self.fc.n,
                 true,
             )?;
-            self.linear(&self.mm_gate_up, h.cast(), n_tok, bigp, null, OUT_F16)?;
+            run.linear(&self.mm_gate_up, h.cast(), n_tok, bigp, null, OUT_F16)?;
             let mut o = Op {
                 h1: bigp.cast(),
                 h0: ffp.cast(),
@@ -834,8 +929,8 @@ impl GlmGpu {
                 e: self.mm_down.k as i32,
                 ..geo
             };
-            self.rows(Kernel::SwigluClamp, n_tok, &mut o)?;
-            self.linear(&self.mm_down, ffp, n_tok, ptr(o_out), null, 0)?;
+            run.rows(Kernel::SwigluClamp, n_tok, &mut o)?;
+            run.linear(&self.mm_down, ffp, n_tok, ptr(o_out), null, 0)?;
             // SAFETY: into the pinned output buffer, which holds the rows.
             unsafe { room.fetch(pin_out, o_out, out_bytes) }
         })();

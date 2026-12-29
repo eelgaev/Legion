@@ -815,6 +815,7 @@ fn deterministic_rejects_shared_draft_rng_qsa_and_slo_settings_only() {
         vec!["--qsa-topk-ggml"],
         vec!["--itl-target", "50"],
         vec!["--ttft-target", "500"],
+        vec!["--decode-floor", "10"],
         vec!["--itl-target", "50", "--ttft-target", "500"],
     ] {
         assert!(check(&args).is_ok(), "ordinary serving: {args:?}");

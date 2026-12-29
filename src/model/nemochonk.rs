@@ -480,6 +480,11 @@ impl Arch for NemoChonkParams {
         true
     }
 
+    /// Image tokens are read causally, one position each (#1489).
+    fn image_layout(&self) -> crate::model::core::ImageLayout {
+        crate::model::core::ImageLayout::Sequential
+    }
+
     /// The mixer's projection; the dense FFN's; the experts' latent projection back up and the
     /// shared expert's, which are summed. None has a bias, and the hyper-connection write that
     /// follows reads the sum the hook changes.

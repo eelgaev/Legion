@@ -1157,3 +1157,187 @@ fn later_bytes_are_the_caches_not_made_yet() {
     step(&mut d, 1, &a[..13], 0, 13, 7, 0);
     assert_eq!(d.later_bytes(), made / 4 * 3);
 }
+
+/// The target of [`the_block_window_keeps_the_targets_distribution`]: logits by the last
+/// token, through the server's own sampler.
+struct BigramTarget<'a> {
+    logits: &'a [[f32; 4]; 4],
+    sampler: crate::engine::sampling::Sampler,
+    last: u32,
+}
+
+impl crate::spec::accept::Target for BigramTarget<'_> {
+    fn dist(&mut self, _: usize) -> Option<crate::spec::accept::Dist> {
+        self.sampler
+            .dist(&mut self.logits[self.last as usize].clone())
+    }
+    fn uniform(&mut self) -> f64 {
+        self.sampler.uniform()
+    }
+    fn push(&mut self, token: u32) {
+        self.last = token;
+    }
+}
+
+/// `--spec-block-window` with and without a draft temperature (#1495): the server's steps for
+/// one sequence (the selector's walk, the window, the rejection sampler), round after round until
+/// three tokens are there. How often each three come up is compared with the product of the
+/// target's own chances. The drafter's scores depend on the draft before, so a window that looks
+/// at the drawn drafts' chances fails. So does one that looks at the shape of the distributions
+/// they were drawn from, once a second row costs a lot and a third next to nothing: the second
+/// position's shape, which follows the first draft, then decides whether that one is kept.
+#[test]
+fn the_block_window_keeps_the_targets_distribution() {
+    use crate::engine::SamplingParams;
+    use crate::engine::sampling::{Rng, Sampler};
+    use crate::spec::{accept, depth::DepthModel};
+    const N: usize = 60_000;
+    let bytes = |x: &[f32]| -> Vec<u8> { x.iter().flat_map(|v| v.to_ne_bytes()).collect() };
+    // The drafter: scores `unary[c] + pred[prev] * succ[c]`, sure after token 0, unsure after 3.
+    let unary = [1.2f32, 0.6, 0.2, 0.0];
+    let (pred, succ) = ([1.0f32, 0.4, -0.3, -0.8], [1.5f32, 0.2, -0.4, 0.3]);
+    let s = Selector::new(1, 4, types::F32, bytes(&pred), bytes(&succ));
+    let same: [[f32; 4]; 4] =
+        std::array::from_fn(|p| std::array::from_fn(|c| unary[c] + pred[p] * succ[c]));
+    let other = [
+        [0.3f32, 1.4, 0.1, 0.9],
+        [1.0, 0.0, 1.1, -0.5],
+        [0.2, 0.3, 0.4, 1.6],
+        [1.8, 0.1, -0.2, 0.6],
+    ];
+    let plain = SamplingParams::default();
+    let settings = [
+        ("plain", plain.clone()),
+        (
+            "top-k",
+            SamplingParams {
+                top_k: 2,
+                ..plain.clone()
+            },
+        ),
+        (
+            "top-p",
+            SamplingParams {
+                top_p: 0.8,
+                ..plain.clone()
+            },
+        ),
+        (
+            "min-p",
+            SamplingParams {
+                min_p: 0.2,
+                ..plain.clone()
+            },
+        ),
+        (
+            "cool",
+            SamplingParams {
+                temperature: 0.7,
+                ..plain
+            },
+        ),
+    ];
+    let mut wrong = Vec::new();
+    let mut partial = 0;
+    for (target_name, logits) in [("drafter's", &same), ("another", &other)] {
+        for (name, params) in &settings {
+            // Milliseconds of the second row and of each after it.
+            for (depth, second, more) in [
+                (1usize, 9.0, 9.0),
+                (2, 9.0, 9.0),
+                (4, 9.0, 9.0),
+                (2, 23.0, 0.1),
+                (4, 23.0, 0.1),
+            ] {
+                for draft_temperature in [0.0f32, 0.8, 1.0] {
+                    let mut m = DepthModel::block();
+                    for _ in 0..4 {
+                        for rows in 1..=depth + 1 {
+                            let ms = match rows {
+                                1 => 20.0,
+                                _ => 20.0 + second + more * (rows - 2) as f64,
+                            };
+                            m.record_step(rows, ms);
+                            m.record_lone_step(rows, ms);
+                        }
+                    }
+                    let params = SamplingParams {
+                        seed: Some(5),
+                        ..params.clone()
+                    };
+                    let mut t = BigramTarget {
+                        logits,
+                        sampler: Sampler::new(&params),
+                        last: 0,
+                    };
+                    let chance: Vec<Vec<f64>> = (0..4)
+                        .map(|p| {
+                            let d = t.sampler.dist(&mut logits[p].clone()).unwrap();
+                            (0..4).map(|c| d.prob(c)).collect()
+                        })
+                        .collect();
+                    let mut rng = Rng::new(6);
+                    let mut seen = [0usize; 64];
+                    let candidates: Vec<u32> = (0..depth).flat_map(|_| 0..4).collect();
+                    let (unary, proj) = (unary.repeat(depth), vec![1.0; depth]);
+                    for _ in 0..N {
+                        let mut out: Vec<u32> = Vec::new();
+                        t.last = 0;
+                        while out.len() < 3 {
+                            let w = s.walk(
+                                t.last,
+                                &candidates,
+                                &unary,
+                                &proj,
+                                draft_temperature,
+                                &mut rng,
+                            );
+                            let probs = (w.probs.iter().flatten())
+                                .map(|q| {
+                                    let mut row = vec![0.0; 4];
+                                    q.iter().for_each(|&(t, x)| row[t as usize] = x);
+                                    row
+                                })
+                                .collect();
+                            let mut d = Draft {
+                                tokens: w.tokens,
+                                probs,
+                                confidence: w.confidence,
+                            };
+                            let n = m.block_window(&d.confidence);
+                            partial += usize::from(n > 0 && n < depth);
+                            d.tokens.truncate(n);
+                            d.probs.truncate(n);
+                            let o = accept::verify(&mut t, &d.tokens, &d.probs, |_| false);
+                            out.extend(o.appended);
+                        }
+                        seen[(out[0] * 16 + out[1] * 4 + out[2]) as usize] += 1;
+                    }
+                    // The worst of the 64, in standard deviations.
+                    let off = (0..64)
+                        .map(|i| {
+                            let p = chance[0][i / 16]
+                                * chance[i / 16][i / 4 % 4]
+                                * chance[i / 4 % 4][i % 4];
+                            let sd = (N as f64 * p * (1.0 - p)).sqrt();
+                            (seen[i] as f64 - N as f64 * p).abs() / sd.max(0.5)
+                        })
+                        .fold(0.0, f64::max);
+                    if off > 5.0 {
+                        wrong.push(format!(
+                            "{target_name} target, {name}, {depth} drafts, second row {second} ms, \
+                             draft temperature {draft_temperature}: {off:.1} standard deviations off"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(partial > 0, "no window ended inside its block");
+    assert!(
+        wrong.is_empty(),
+        "{} of 150:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}

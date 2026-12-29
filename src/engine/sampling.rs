@@ -90,6 +90,10 @@ pub struct Sampler {
     counts: HashMap<u32, u32>,
 }
 
+/// Temperatures up to this are greedy: dividing by one (nearly) overflows, and the row would look
+/// poisoned though the model's logits are fine.
+const MIN_TEMPERATURE: f32 = 1e-30;
+
 /// top-p first looks at this many most likely tokens, and sorts the whole vocabulary only if
 /// they do not cover `top_p`.
 const TOP_P_FIRST_PASS: usize = 1024;
@@ -143,13 +147,15 @@ impl Sampler {
         }
     }
 
-    /// Picks the next token. `logits` is modified (penalties, temperature).
-    pub fn sample(&mut self, logits: &mut [f32]) -> u32 {
+    /// Picks the next token. `logits` is modified (penalties, temperature). `None` for a
+    /// poisoned row (#1496): one with a NaN, or no finite value to weigh the others by. No token
+    /// can be drawn from it.
+    pub fn sample(&mut self, logits: &mut [f32]) -> Option<u32> {
         assert!(!logits.is_empty(), "no logits");
         self.apply_penalties(logits);
         let p = &self.params;
-        if p.temperature <= 0.0 {
-            return argmax(logits) as u32;
+        if p.temperature <= MIN_TEMPERATURE {
+            return best_token(logits);
         }
         if p.temperature != 1.0 {
             let inv = 1.0 / p.temperature;
@@ -160,9 +166,9 @@ impl Sampler {
         if self.whole_vocab(logits.len())
             && let Some(id) = draw_whole_vocab(logits, u)
         {
-            return id;
+            return Some(id);
         }
-        draw(&self.candidates(logits), u)
+        draw(&self.candidates(logits)?, u)
     }
 
     /// Whether [`Self::candidates`] keeps every token (no top-k below the vocabulary, top-p 1,
@@ -175,22 +181,23 @@ impl Sampler {
 
     /// The distribution [`Self::sample`] draws from, for speculative acceptance: penalties
     /// (counting the tokens [`Self::accept`]ed so far), then temperature and the filters,
-    /// normalized; a point mass at the argmax for temperature 0. `logits` is modified.
-    pub fn dist(&self, logits: &mut [f32]) -> Dist {
+    /// normalized; a point mass at the argmax for temperature 0. `logits` is modified. `None`
+    /// for a poisoned row, as in [`Self::sample`].
+    pub fn dist(&self, logits: &mut [f32]) -> Option<Dist> {
         assert!(!logits.is_empty(), "no logits");
         self.apply_penalties(logits);
         let p = &self.params;
-        if p.temperature <= 0.0 {
-            return Dist::Greedy(argmax(logits) as u32);
+        if p.temperature <= MIN_TEMPERATURE {
+            return best_token(logits).map(Dist::Greedy);
         }
         if p.temperature != 1.0 {
             let inv = 1.0 / p.temperature;
             logits.iter_mut().for_each(|l| *l *= inv);
         }
-        let mut candidates = self.candidates(logits);
+        let mut candidates = self.candidates(logits)?;
         let total: f64 = candidates.iter().map(|&(_, p)| p).sum();
         candidates.iter_mut().for_each(|c| c.1 /= total);
-        Dist::Probs(candidates)
+        Some(Dist::Probs(candidates))
     }
 
     /// A uniform draw in `[0, 1)` from this sampler's RNG.
@@ -219,8 +226,8 @@ impl Sampler {
     }
 
     /// The tokens that survive top-k / top-p / min-p, with unnormalized probabilities,
-    /// most likely first.
-    fn candidates(&self, logits: &[f32]) -> Vec<(u32, f64)> {
+    /// most likely first: at least one, or `None` for a poisoned row ([`Self::sample`]).
+    fn candidates(&self, logits: &[f32]) -> Option<Vec<(u32, f64)>> {
         let p = &self.params;
         let k = p.top_k as usize;
         if k > 0 && k <= SMALL_TOP_K && k < logits.len() {
@@ -231,15 +238,22 @@ impl Sampler {
             && p.top_p < 1.0
             && let Some(c) = top_p_candidates(logits, p.top_p as f64)
         {
-            return c;
+            return Some(c);
         }
         self.general_candidates(logits)
     }
 
     /// [`Self::candidates`] over the whole vocabulary, for any filters.
-    fn general_candidates(&self, logits: &[f32]) -> Vec<(u32, f64)> {
+    fn general_candidates(&self, logits: &[f32]) -> Option<Vec<(u32, f64)>> {
         let p = &self.params;
-        let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+        // `f32::max` passes a NaN over: looked for in the same pass.
+        let (max, nan) = (logits.iter()).fold((f32::NEG_INFINITY, false), |(max, nan), &l| {
+            (max.max(l), nan | l.is_nan())
+        });
+        if nan || !max.is_finite() {
+            return None;
+        }
+        let max = max as f64;
         let prob = |l: f32| (l as f64 - max).exp();
         let mut ids: Vec<u32> = (0..logits.len() as u32).collect();
         let by_logit = |a: &u32, b: &u32| logits[*b as usize].total_cmp(&logits[*a as usize]);
@@ -280,9 +294,11 @@ impl Sampler {
         } else {
             sort_by_logit(&mut ids, logits);
         }
-        ids.into_iter()
-            .map(|id| (id, prob(logits[id as usize])))
-            .collect()
+        Some(
+            ids.into_iter()
+                .map(|id| (id, prob(logits[id as usize])))
+                .collect(),
+        )
     }
 }
 
@@ -291,8 +307,9 @@ impl Sampler {
     /// logits kept in a sorted buffer (ties: the lower token id first), then min-p and top-p
     /// over them. The same tokens as the general path (which sorts or selects over the whole
     /// vocabulary: 248K entries per row on Qwen3.8, three rows per speculative verify step).
-    /// min-p keeps every token above a threshold, so it keeps a prefix of the k best.
-    fn top_k_candidates(&self, logits: &[f32], k: usize) -> Vec<(u32, f64)> {
+    /// min-p keeps every token above a threshold, so it keeps a prefix of the k best. `None` for
+    /// a poisoned row ([`Self::sample`]): a chunk with a NaN is never skipped, so the scan sees it.
+    fn top_k_candidates(&self, logits: &[f32], k: usize) -> Option<Vec<(u32, f64)>> {
         let p = &self.params;
         let mut best: Vec<(f32, u32)> = Vec::with_capacity(k + 1);
         for (c, chunk) in logits.chunks(SCAN_CHUNK).enumerate() {
@@ -302,6 +319,9 @@ impl Sampler {
                 continue;
             }
             for (j, &l) in chunk.iter().enumerate() {
+                if l.is_nan() {
+                    return None;
+                }
                 if best.len() == k && l.total_cmp(&best[k - 1].0).is_le() {
                     continue;
                 }
@@ -309,6 +329,9 @@ impl Sampler {
                 best.insert(at, (l, (c * SCAN_CHUNK + j) as u32));
                 best.truncate(k);
             }
+        }
+        if !best[0].0.is_finite() {
+            return None;
         }
         let max = best[0].0 as f64;
         let prob = |l: f32| (l as f64 - max).exp();
@@ -330,7 +353,7 @@ impl Sampler {
             }
             best.truncate(keep.max(1));
         }
-        best.into_iter().map(|(l, id)| (id, prob(l))).collect()
+        Some(best.into_iter().map(|(l, id)| (id, prob(l))).collect())
     }
 }
 
@@ -384,17 +407,17 @@ fn top_p_candidates(logits: &[f32], top_p: f64) -> Option<Vec<(u32, f64)>> {
 }
 
 /// The draw of [`Sampler::sample`]: `u` (uniform in `[0, 1)`) times the candidates' total,
-/// walked down the candidates, most likely first.
-fn draw(candidates: &[(u32, f64)], u: f64) -> u32 {
+/// walked down the candidates, most likely first. `None` without candidates.
+fn draw(candidates: &[(u32, f64)], u: f64) -> Option<u32> {
     let total: f64 = candidates.iter().map(|&(_, p)| p).sum();
     let mut r = u * total;
     for &(id, p) in candidates {
         if r < p {
-            return id;
+            return Some(id);
         }
         r -= p;
     }
-    candidates.last().expect("at least one candidate").0
+    candidates.last().map(|&(id, _)| id)
 }
 
 /// [`draw`] over the whole sorted vocabulary ([`Sampler::whole_vocab`]) without sorting it and
@@ -599,7 +622,21 @@ fn distinct(tokens: &[u32]) -> Vec<u32> {
     ids
 }
 
-/// Index of the largest value (the first one on ties).
+/// The greedy pick of a row: the index of the largest value (the first one on ties), as
+/// [`argmax`]. `None` for a poisoned row (#1496): one with a NaN, or nothing above -inf.
+pub fn best_token(row: &[f32]) -> Option<u32> {
+    let (mut best, mut max, mut nan) = (None, f32::NEG_INFINITY, false);
+    for (i, &v) in row.iter().enumerate() {
+        nan |= v.is_nan();
+        if v > max {
+            (best, max) = (Some(i as u32), v);
+        }
+    }
+    best.filter(|_| !nan)
+}
+
+/// Index of the largest value (the first one on ties). 0 for a row of NaNs: for drafts, which
+/// the target model checks; a token to send is picked by [`best_token`].
 pub fn argmax(x: &[f32]) -> usize {
     let mut best = 0;
     for (i, &v) in x.iter().enumerate() {
@@ -610,27 +647,18 @@ pub fn argmax(x: &[f32]) -> usize {
     best
 }
 
-/// The token a step's device argmax `t` stands for in a vocabulary of `n_vocab`: `t`, or 0 when
-/// it is not a token. A device argmax is -1 for a row with no value above `-FLT_MAX` (all NaN,
-/// or only -inf and `-FLT_MAX`), which reaches the engine as `u32::MAX`, and a split head's join
-/// gives `u32::MAX` when neither share has a candidate: fed back as the next token, that is an
-/// embedding row outside the table (#1266). A step reads such a row back and takes the host's
-/// [`argmax`] in its place ([`crate::model::core::picks::Need::of`]); this is the last guard
-/// for the outputs that have no row to read (a split head's join, whose rows are on two ranks).
-/// 0 is what [`argmax`] gives an all-NaN row. Logged once.
+/// In a pick's place: its row had none ([`device_token`], [`crate::model::core::picks`]). Never
+/// a token id; the engine ends the request (#1496).
+pub const NO_TOKEN: u32 = u32::MAX;
+
+/// A step's device argmax `t` as a token of a vocabulary of `n_vocab`, or [`NO_TOKEN`]. A device
+/// argmax is -1 for a row with no value above `-FLT_MAX` (all NaN, or only -inf and `-FLT_MAX`),
+/// and a split head's join gives `u32::MAX` when neither share has a candidate. A step reads
+/// such a row back and takes the host's [`best_token`] in its place
+/// ([`crate::model::core::picks::Need::of`]); a split head's has no row to read. Fed back as the
+/// next token it would be an embedding row outside the table (#1266).
 pub fn device_token(t: u32, n_vocab: usize) -> u32 {
-    if (t as usize) < n_vocab {
-        return t;
-    }
-    static WARNED: std::sync::Once = std::sync::Once::new();
-    WARNED.call_once(|| {
-        tracing::warn!(
-            argmax = t as i32,
-            n_vocab,
-            "a device argmax is not a token (a NaN logits row?): token 0 instead"
-        );
-    });
-    0
+    if (t as usize) < n_vocab { t } else { NO_TOKEN }
 }
 
 /// Log probability of `token` under `softmax(logits)`, and the `n` most likely tokens with

@@ -961,6 +961,79 @@ fn relu_clamp_node_matches_ggml_chain() {
     assert!(a.iter().all(|&v| v <= c * c));
 }
 
+/// Image rows take the place of their tokens' embeddings (#1489), in prompt chunks that cut the
+/// image: rows copied from other tokens' embeddings give those tokens' logits, whatever ids stand
+/// at their positions, and other rows give other logits up to the prompt's end.
+#[test]
+fn image_rows_stand_in_for_embeddings() {
+    use crate::model::core::{Executor, ImageSpan, Logits, Media, SeqInput};
+    let dir = tempfile::tempdir().unwrap();
+    let g = tiny_model(&dir, 11, 4096);
+    let text: Vec<u32> = (0..40).map(|i| (i * 13 + 2) % 55).collect();
+    // 3 lines of 5 rows from token 10 on: the first two chunks of 16 share them.
+    let (start, nx, ny) = (10, 5, 3);
+    let span = start..start + nx * ny;
+    let e = tiny::E as usize;
+    let tensors = tiny::tensors(11);
+    let embd = &tensors
+        .iter()
+        .find(|t| t.0 == "token_embd.weight")
+        .unwrap()
+        .2;
+    let rows: Vec<f32> = (text[span.clone()].iter())
+        .flat_map(|&t| embd[t as usize * e..][..e].to_vec())
+        .collect();
+    let mut hidden = text.clone();
+    hidden[span].fill(1);
+    let run = |tokens: &[u32], rows: Option<Vec<f32>>| {
+        let media = rows.map(|r| {
+            let rows = r.into();
+            Media::sequential(
+                vec![ImageSpan {
+                    start,
+                    nx,
+                    ny,
+                    rows,
+                }],
+                e,
+            )
+        });
+        let mut b = Backend::cpu().unwrap();
+        b.set_threads(1);
+        let m = Model::load(&g, |_| b.buffer_type()).unwrap();
+        let stages = vec![(b, 0..m.hp.n_layer)];
+        let mut exec =
+            Executor::new_staged_ring(m, stages, 16, 2, 0, None, Default::default()).unwrap();
+        let blocks: Vec<u32> = (0..8).collect();
+        let mut out = Vec::new();
+        for (i, c) in tokens.chunks(16).enumerate() {
+            let step = [Group {
+                slot: 0,
+                verify: false,
+                seqs: vec![SeqInput {
+                    tokens: c,
+                    n_past: i * 16,
+                    blocks: &blocks,
+                    ring: 0,
+                    logits: Logits::Last,
+                    media: media.as_ref(),
+                }],
+            }];
+            out = exec.step(&step).unwrap().rows.concat();
+        }
+        out
+    };
+    let want = run(&text, None);
+    let (diff, scale) = max_diff(&want, &run(&hidden, Some(rows.clone())));
+    assert!(diff <= 2e-3 * scale.max(1.0), "{diff} of {scale}");
+    let other = rows.iter().rev().map(|v| -v).collect();
+    let (diff, scale) = max_diff(&want, &run(&hidden, Some(other)));
+    assert!(
+        diff > 1e-2 * scale.max(1.0),
+        "the rows are not read: {diff} of {scale}"
+    );
+}
+
 /// The CPU node splits its values over the workers, each borrowing only its own range: more
 /// workers than values (some with none) and uneven splits give every value once.
 #[test]

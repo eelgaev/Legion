@@ -169,6 +169,8 @@ fn engine_over(arch: Option<&str>, tokenizer: Arc<Tokenizer>) -> LmEngine {
         arrived: Default::default(),
         coming: Default::default(),
         worker: None,
+        died: Default::default(),
+        faults: Default::default(),
         pair: None,
         load_report: Default::default(),
         split_probe: None,
@@ -630,5 +632,86 @@ fn drafts_after_a_call_in_the_reasoning_stop_at_the_thinking_budget() {
         let mut drafts = vec![a; 4];
         stale.cut(&mut drafts);
         assert_eq!(drafts.len(), 4, "budget {budget}");
+    }
+}
+
+/// Drawn drafts with a strict tool call's opener among them (#1495): judged like any other, so
+/// the opener comes up as often as the model has it, with and without `--spec-block-window`.
+/// Point masses still end before it.
+#[test]
+fn a_drawn_tool_call_opener_is_judged() {
+    use crate::engine::lm::{cut_at_opener, ends_step};
+    use crate::engine::sampling::{Dist, Rng};
+    use crate::spec::{Draft, accept, depth::DepthModel};
+    const OPEN: u32 = 1;
+    struct Fixed(Rng);
+    impl accept::Target for Fixed {
+        fn dist(&mut self, _: usize) -> Option<Dist> {
+            Some(Dist::Probs(vec![(0, 0.6), (OPEN, 0.4)]))
+        }
+        fn uniform(&mut self) -> f64 {
+            self.0.next_f64()
+        }
+        fn push(&mut self, _: u32) {}
+    }
+    let schema = serde_json::json!({"type": "object", "properties": {}});
+    let end = vocab().token_id("<|im_start|>").unwrap();
+    let tool = crate::grammar::ToolSpec {
+        name: "w",
+        strict: Some(&schema),
+    };
+    let g = compiler().compile_tool_calls(&[tool], end, false).unwrap();
+    // A sequence waiting for a call: the opener is armed.
+    let c = Constraint::tools(&g, OPEN, false, &MaskPool::new(0));
+    let mut greedy = Draft {
+        tokens: vec![0, OPEN, 0],
+        ..Default::default()
+    };
+    cut_at_opener(&mut greedy, c.trigger().unwrap());
+    assert_eq!(greedy.tokens, vec![0]);
+    // One draft barely pays, three do: a window over what the opener left would move with it.
+    let mut m = DepthModel::block();
+    for _ in 0..4 {
+        for (rows, ms) in [(1, 20.0), (2, 38.0), (3, 39.0), (4, 40.0)] {
+            m.record_step(rows, ms);
+            m.record_lone_step(rows, ms);
+        }
+    }
+    const N: usize = 200_000;
+    let q = vec![0.5f32, 0.5];
+    for windowed in [false, true] {
+        let (mut t, mut rng) = (Fixed(Rng::new(5)), Rng::new(6));
+        // The first two tokens, or an opener alone: 0 0, 0 1, 1.
+        let mut seen = [0usize; 3];
+        for _ in 0..N {
+            let mut out: Vec<u32> = Vec::new();
+            while out.len() < 2 && !out.contains(&OPEN) {
+                let mut d = Draft {
+                    tokens: (0..3).map(|_| u32::from(rng.next_f64() >= 0.5)).collect(),
+                    probs: vec![q.clone(); 3],
+                    confidence: vec![0.8; 3],
+                };
+                cut_at_opener(&mut d, c.trigger().unwrap());
+                if windowed {
+                    let n = m.draft_window(&d, 3);
+                    d.tokens.truncate(n);
+                }
+                d.probs.truncate(d.tokens.len());
+                let o =
+                    accept::verify(&mut t, &d.tokens, &d.probs, ends_step(Some(&c), false, &[]));
+                // Nothing is sampled after an opener: the call's grammar takes over.
+                assert!(o.appended.iter().rev().skip(1).all(|&t| t != OPEN));
+                out.extend(o.appended);
+            }
+            seen[if out[0] == OPEN { 2 } else { out[1] as usize }] += 1;
+        }
+        for (got, p) in seen.iter().zip([0.36, 0.24, 0.4]) {
+            let sd = (N as f64 * p * (1.0 - p)).sqrt();
+            let off = (*got as f64 - N as f64 * p).abs() / sd;
+            assert!(
+                off < 5.0,
+                "window {windowed}: {seen:?}, {off:.1} standard deviations off"
+            );
+        }
     }
 }

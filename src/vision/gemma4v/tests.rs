@@ -318,6 +318,7 @@ fn gemma_limits() -> crate::vision::VisionHparams {
         spatial_merge_size: 3,
         image_min_pixels: 70 * 48 * 48,
         image_max_pixels: 1120 * 48 * 48,
+        image_longest_edge: 0,
         image_mean: [0.5; 3],
         image_std: [0.5; 3],
     }
@@ -337,6 +338,7 @@ fn only_gemma_images_shrink_to_the_pixel_budget() {
         spatial_merge_size: 2,
         image_min_pixels: 8192,
         image_max_pixels: 32768,
+        image_longest_edge: 0,
         image_mean: [0.5; 3],
         image_std: [0.5; 3],
     };

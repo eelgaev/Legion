@@ -628,6 +628,8 @@ pub(crate) struct StateJob {
 enum Job {
     Blocks(Vec<BlockJob>),
     States(Vec<StateJob>),
+    /// [`ConvTier::forget`]: what was queued before it is written by now.
+    Forget(Vec<String>),
     /// Shutdown: land what is already queued, flush the shards, exit. [`ConvTier::close`]
     /// sends this and joins the writer, so nothing is gathered after the engine frees pools.
     Quit,
@@ -1091,43 +1093,34 @@ impl ConvTier {
     /// The read refused it already; leaving it named makes every future revive pay that read
     /// to be told no again.
     pub fn repair_block(&self, chain: &str) {
-        let e = self.inner.blocks.lock().unwrap().remove(chain);
-        self.inner.chains.lock().unwrap().remove(chain);
-        let Some(e) = e else { return };
-        let _ = fs::remove_file(blob_path(&self.inner.cfg.dir, chain));
-        let mut b = self.inner.bytes.lock().unwrap();
-        *b = b.saturating_sub(e.bytes);
-        drop(b);
-        self.inner
-            .extra_dirty
-            .lock()
-            .unwrap()
-            .insert(shard_of(chain));
-        self.inner
-            .stats
-            .blobs_repaired
-            .fetch_add(1, Ordering::Relaxed);
+        if self.inner.retire_block(chain) {
+            self.inner
+                .stats
+                .blobs_repaired
+                .fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// [`Self::repair_block`] for a state sidecar: the `revive aborted` path's other half.
     pub fn repair_state(&self, chain: &str) {
-        let e = self.inner.states.lock().unwrap().remove(chain);
-        self.inner.state_chains.lock().unwrap().remove(chain);
-        self.inner.state_cache.lock().unwrap().drop_chain(chain);
-        let Some(e) = e else { return };
-        let _ = fs::remove_file(state_path(&self.inner.cfg.dir, chain));
-        let mut b = self.inner.bytes.lock().unwrap();
-        *b = b.saturating_sub(e.bytes);
-        drop(b);
-        self.inner
-            .extra_dirty
-            .lock()
-            .unwrap()
-            .insert(shard_of(chain));
-        self.inner
-            .stats
-            .states_repaired
-            .fetch_add(1, Ordering::Relaxed);
+        if self.inner.retire_state(chain) {
+            self.inner
+                .stats
+                .states_repaired
+                .fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Drops the blocks and states of `chains`, stored or still queued: a sequence whose cache
+    /// may be bad (#1496). Those queued go once the writer has passed them.
+    pub fn forget(&self, chains: Vec<String>) {
+        for c in &chains {
+            self.inner.retire_block(c);
+            self.inner.retire_state(c);
+        }
+        if !chains.is_empty() {
+            let _ = self.inner.tx.send(Job::Forget(chains));
+        }
     }
 
     /// The bytes of a sidecar verified earlier on this boot. A hit skips the read and the
@@ -1408,6 +1401,36 @@ impl Inner {
     }
 }
 
+impl Inner {
+    /// Drops a block's entry, its claim on the chain and its file. Whether there was an entry.
+    fn retire_block(&self, chain: &str) -> bool {
+        let e = self.blocks.lock().unwrap().remove(chain);
+        self.chains.lock().unwrap().remove(chain);
+        let Some(e) = e else { return false };
+        let _ = fs::remove_file(blob_path(&self.cfg.dir, chain));
+        self.retired(chain, e.bytes);
+        true
+    }
+
+    /// [`Self::retire_block`] for a state.
+    fn retire_state(&self, chain: &str) -> bool {
+        let e = self.states.lock().unwrap().remove(chain);
+        self.state_chains.lock().unwrap().remove(chain);
+        self.state_cache.lock().unwrap().drop_chain(chain);
+        let Some(e) = e else { return false };
+        let _ = fs::remove_file(state_path(&self.cfg.dir, chain));
+        self.retired(chain, e.bytes);
+        true
+    }
+
+    fn retired(&self, chain: &str, bytes: u64) {
+        let mut b = self.bytes.lock().unwrap();
+        *b = b.saturating_sub(bytes);
+        drop(b);
+        self.extra_dirty.lock().unwrap().insert(shard_of(chain));
+    }
+}
+
 fn writer(inner: Arc<Inner>, rx: mpsc::Receiver<Job>) {
     let mut streams: HashMap<u32, *mut std::ffi::c_void> = HashMap::new();
     let mut dirty: HashSet<String> = HashSet::new();
@@ -1469,6 +1492,12 @@ fn writer(inner: Arc<Inner>, rx: mpsc::Receiver<Job>) {
                             dump_state(&inner, j, &mut dirty);
                         }
                         done(n);
+                    }
+                }
+                Job::Forget(chains) => {
+                    for c in &chains {
+                        inner.retire_block(c);
+                        inner.retire_state(c);
                     }
                 }
                 // Nothing is queued behind it: `closed` is set before `Quit` is sent.
