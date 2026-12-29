@@ -255,6 +255,7 @@ const EXACT: &[(&str, Need)] = &[
     ("scheduling-policy", Any),
     ("itl-target", Any),
     ("ttft-target", Any),
+    ("decode-floor", Any),
     ("grammar-threads", Any),
     ("stream-thread-seqs", Any),
     ("fair-share", Any),
