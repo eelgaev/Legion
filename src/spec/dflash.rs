@@ -135,7 +135,7 @@ pub struct DflashOptions {
     /// many verify rows ([`crate::spec::tree`], `--spec-draft-tree`; 0: no), in rounds of up to
     /// [`crate::spec::tree::MAX_SEQS`] sequences.
     pub tree: usize,
-    /// Seed of the draws when sampling.
+    /// Seed of the draws when sampling ([`draft_rng`]).
     pub seed: u64,
     /// DSpark with a confidence head: a draft block is cut before the first position whose
     /// estimated acceptance is below this (0: never cut).
@@ -233,6 +233,13 @@ impl TpShare {
     pub fn leads(&self) -> bool {
         self.rank == 0
     }
+}
+
+/// The drafter's own random numbers for `seed`: mixed with a constant, so that a request with the
+/// same seed doesn't draw the same ones. Rejection sampling is only exact when the drafts and the
+/// target's draws are independent (#1495).
+fn draft_rng(seed: u64) -> Rng {
+    Rng::new(Rng::new(seed ^ 0x6466_6c61_7368_5f32).next_u64())
 }
 
 impl Default for DflashOptions {
@@ -673,7 +680,7 @@ impl DflashDrafter {
         let mut d = Self {
             n_embd: target.n_embd,
             n_target_vocab: target.n_vocab,
-            rng: Rng::new(opts.seed),
+            rng: draft_rng(opts.seed),
             model,
             device,
             backend,

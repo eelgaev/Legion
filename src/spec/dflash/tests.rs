@@ -1544,3 +1544,30 @@ fn row_pieces_stay_below_the_f16_copy() {
     assert_eq!(row_pieces(150), [(0, 50), (50, 50), (100, 50)]);
     assert_eq!(row_pieces(127), [(0, 43), (43, 43), (86, 41)]);
 }
+
+/// A request with the drafter's own seed (0 by default) draws none of the drafter's numbers, not
+/// even some steps apart (#1495).
+#[test]
+fn a_request_with_the_drafters_seed_draws_other_numbers() {
+    use crate::engine::SamplingParams;
+    use crate::engine::sampling::Sampler;
+    let fx = Fixture::new();
+    let path = fx.gguf("d.gguf", &TinyDraft::default());
+    for seed in [DflashOptions::default().seed, 1, 5] {
+        let opts = DflashOptions {
+            seed,
+            ..sampling(64)
+        };
+        let mut d = fx.load(&path, opts);
+        let mut request = Sampler::new(&SamplingParams {
+            seed: Some(seed),
+            ..Default::default()
+        });
+        let theirs: std::collections::HashSet<u64> =
+            (0..10_000).map(|_| request.uniform().to_bits()).collect();
+        let shared = (0..10_000)
+            .filter(|_| theirs.contains(&d.rng.next_f64().to_bits()))
+            .count();
+        assert_eq!(shared, 0, "seed {seed}");
+    }
+}
