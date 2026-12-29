@@ -140,7 +140,9 @@ async fn mtp_greedy_output_is_bit_identical() {
 /// is the n-gram's) and mixed with the head's drafts under the depth policy, also with an
 /// n-gram ceiling above the head's (`--spec-mtp-ngram-k`). The random model
 /// repeats itself only now and then: 400 tokens past end-of-generation give some accepted
-/// n-gram drafts.
+/// n-gram drafts at a fixed depth. The depth policy weighs measured step times
+/// (`DepthModel::choose`), so on a busy machine it may stop drafting before one is accepted:
+/// under it only the text is certain, and that it drafted at all.
 #[tokio::test(flavor = "multi_thread")]
 async fn mtp_ngram_keeps_greedy_output() {
     let dir = tempfile::tempdir().unwrap();
@@ -165,12 +167,23 @@ async fn mtp_ngram_keeps_greedy_output() {
         (
             "n-gram deeper than the head",
             SpecConfig {
+                fixed: true,
+                mtp_ngram: 1,
+                mtp_ngram_k: 8,
+                ..mtp(dir.path(), 2, 0.0)
+            },
+        ),
+        (
+            "n-gram deeper than the head, adaptive",
+            SpecConfig {
                 mtp_ngram: 1,
                 mtp_ngram_k: 8,
                 ..mtp(dir.path(), 2, 0.0)
             },
         ),
     ] {
+        let (fixed, head_k) = (spec.fixed, spec.k as u64);
+        let deeper = spec.mtp_ngram_k > spec.k;
         let e = engine(dir.path(), spec);
         let replies = run_n(&e, greedy(), 400).await;
         for (i, (a, b)) in plain.iter().zip(&replies).enumerate() {
@@ -182,7 +195,14 @@ async fn mtp_ngram_keeps_greedy_output() {
         }
         let s = e.stats().spec;
         println!("{name}: {s:?}");
-        assert!(s.drafted > 0 && s.accepted > 0, "{name}: {s:?}");
+        assert!(s.drafted > 0, "{name}: {s:?}");
+        if fixed {
+            assert!(s.accepted > 0, "{name}: {s:?}");
+        }
+        // More drafts a step than the head may make: the n-gram's went past its ceiling.
+        if fixed && deeper {
+            assert!(s.drafted > head_k * s.steps, "{name}: {s:?}");
+        }
     }
 }
 
