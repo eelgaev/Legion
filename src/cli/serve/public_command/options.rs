@@ -318,6 +318,7 @@ pub const PLAIN: &[&str] = &[
     "kv-admission",
     "itl-target",
     "ttft-target",
+    "decode-floor",
     "max-seqs",
     "grammar-threads",
     "stream-thread-seqs",

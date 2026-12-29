@@ -13,7 +13,7 @@ fn histogram(p: &SamplingParams, logits: &[f32], n: usize) -> Vec<usize> {
     let mut s = Sampler::new(p);
     let mut h = vec![0; logits.len()];
     for _ in 0..n {
-        h[s.sample(&mut logits.to_vec()) as usize] += 1;
+        h[s.sample(&mut logits.to_vec()).unwrap() as usize] += 1;
     }
     h
 }
@@ -40,7 +40,7 @@ fn temperature_zero_is_greedy() {
         ..params(0.0)
     });
     for _ in 0..10 {
-        assert_eq!(s.sample(&mut logits.to_vec()), 1);
+        assert_eq!(s.sample(&mut logits.to_vec()), Some(1));
     }
 }
 
@@ -50,7 +50,7 @@ fn same_seed_same_tokens() {
     let run = || {
         let mut s = Sampler::new(&params(1.0));
         (0..32)
-            .map(|_| s.sample(&mut logits.clone()))
+            .map(|_| s.sample(&mut logits.clone()).unwrap())
             .collect::<Vec<_>>()
     };
     assert_eq!(run(), run());
@@ -58,7 +58,9 @@ fn same_seed_same_tokens() {
         seed: Some(8),
         ..params(1.0)
     });
-    let third: Vec<u32> = (0..32).map(|_| other.sample(&mut logits.clone())).collect();
+    let third: Vec<u32> = (0..32)
+        .map(|_| other.sample(&mut logits.clone()).unwrap())
+        .collect();
     assert_ne!(run(), third);
 }
 
@@ -116,13 +118,13 @@ fn top_p_over_a_large_vocabulary() {
         ..params(1.0)
     };
     let s = Sampler::new(&p);
-    assert_eq!(s.candidates(&logits).len(), 2500);
+    assert_eq!(s.candidates(&logits).unwrap().len(), 2500);
     let s = Sampler::new(&SamplingParams { top_p: 0.6, ..p });
     // Peaked (p ~ [0.525, 0.475, tiny...]): the first pass covers it, both are needed.
     let mut logits = vec![-20.0f32; 5000];
     logits[10] = 0.0;
     logits[20] = -0.1;
-    let n = s.candidates(&logits).len();
+    let n = s.candidates(&logits).unwrap().len();
     assert_eq!(n, 2, "{n}");
 }
 
@@ -150,7 +152,7 @@ fn penalties_push_seen_tokens_down() {
     s.accept(0);
     s.accept(1);
     let mut logits = vec![2.0, 2.0, 1.5];
-    assert_eq!(s.sample(&mut logits), 2);
+    assert_eq!(s.sample(&mut logits), Some(2));
     assert_eq!(logits, vec![2.0 - 0.5 - 0.5, 2.0 - 0.5 - 0.25, 1.5]);
 
     let mut s = Sampler::new(&SamplingParams {
@@ -160,7 +162,7 @@ fn penalties_push_seen_tokens_down() {
     s.accept(0);
     s.accept(1);
     let mut logits = vec![3.0, -1.0, 1.6];
-    assert_eq!(s.sample(&mut logits), 2);
+    assert_eq!(s.sample(&mut logits), Some(2));
     assert_eq!(logits, vec![1.5, -2.0, 1.6]);
 }
 
@@ -171,7 +173,7 @@ fn dist_is_what_sample_draws_from() {
         top_k: 3,
         ..params(2.0)
     });
-    let Dist::Probs(p) = s.dist(&mut logits.to_vec()) else {
+    let Some(Dist::Probs(p)) = s.dist(&mut logits.to_vec()) else {
         panic!("not a distribution");
     };
     assert_eq!(p.iter().map(|c| c.0).collect::<Vec<_>>(), vec![1, 2, 3]);
@@ -196,7 +198,7 @@ fn dist_is_what_sample_draws_from() {
         ..params(0.0)
     });
     s.accept(1);
-    assert_eq!(s.dist(&mut logits.to_vec()), Dist::Greedy(2));
+    assert_eq!(s.dist(&mut logits.to_vec()), Some(Dist::Greedy(2)));
     assert_eq!(Dist::Greedy(2).prob(2), 1.0);
 }
 
@@ -232,7 +234,7 @@ fn small_top_k_matches_the_general_path() {
             top_p,
             ..params(1.0)
         });
-        let got = fast.candidates(&logits);
+        let got = fast.candidates(&logits).unwrap();
         // The general path over the k best only.
         let mut order: Vec<usize> = (0..logits.len()).collect();
         order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
@@ -248,6 +250,7 @@ fn small_top_k_matches_the_general_path() {
         });
         let want: Vec<(u32, f64)> = slow
             .candidates(&masked)
+            .unwrap()
             .into_iter()
             .filter(|&(_, p)| p > 0.0)
             .collect();
@@ -260,8 +263,8 @@ fn small_top_k_matches_the_general_path() {
 }
 
 /// The chunked scan of the small top-k path keeps the tokens the plain one-by-one scan keeps,
-/// in the same order with the same probabilities: ties, zeros of both signs, infinities and
-/// NaNs, rows that are not whole chunks, and k past most of a row.
+/// in the same order with the same probabilities: ties, zeros of both signs, -inf, rows that are
+/// not whole chunks, and k past most of a row.
 #[test]
 fn chunked_top_k_scan_matches_the_plain_scan() {
     let plain = |logits: &[f32], k: usize| -> Vec<(f32, u32)> {
@@ -291,14 +294,7 @@ fn chunked_top_k_scan_matches_the_plain_scan() {
                 if coarse { x.round() } else { x }
             })
             .collect();
-        for (i, v) in [
-            (3, f32::NAN),
-            (n / 2, -f32::NAN),
-            (n / 3, f32::INFINITY),
-            (n / 4, f32::NEG_INFINITY),
-            (n / 5, 0.0),
-            (n / 6, -0.0),
-        ] {
+        for (i, v) in [(n / 4, f32::NEG_INFINITY), (n / 5, 0.0), (n / 6, -0.0)] {
             logits[i] = v;
         }
         let s = Sampler::new(&SamplingParams {
@@ -313,6 +309,7 @@ fn chunked_top_k_scan_matches_the_plain_scan() {
             .collect();
         let got: Vec<(u32, u64)> = s
             .top_k_candidates(&logits, k)
+            .unwrap()
             .iter()
             .map(|&(id, p)| (id, p.to_bits()))
             .collect();
@@ -340,6 +337,7 @@ fn small_top_k_breaks_ties_by_token_id() {
     });
     let ids: Vec<u32> = s
         .candidates(&[1.0, 3.0, 3.0, 3.0])
+        .unwrap()
         .iter()
         .map(|c| c.0)
         .collect();
@@ -378,7 +376,7 @@ fn full_vocabulary_sampling_is_unchanged() {
         ..params(1.0)
     };
     let s = Sampler::new(&p);
-    let got = s.candidates(&logits);
+    let got = s.candidates(&logits).unwrap();
     let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
     let mut ids: Vec<u32> = (0..logits.len() as u32).collect();
     ids.sort_by(|a, b| logits[*b as usize].total_cmp(&logits[*a as usize]));
@@ -440,8 +438,8 @@ fn top_p_fast_path_matches_the_general_path() {
                     top_p,
                     ..params(1.0)
                 });
-                let want = s.general_candidates(&logits);
-                let got = s.candidates(&logits);
+                let want = s.general_candidates(&logits).unwrap();
+                let got = s.candidates(&logits).unwrap();
                 assert_eq!(got.len(), want.len(), "n {n} sd {sd} top_p {top_p}");
                 for (g, w) in got.iter().zip(&want) {
                     assert_eq!(g.0, w.0, "n {n} sd {sd} top_p {top_p}");
@@ -482,7 +480,7 @@ fn top_p_fast_path_edge_rows() {
         ..params(1.0)
     });
     assert!(top_p_candidates(&flat, 0.5).is_none());
-    assert_eq!(s.candidates(&flat).len(), 2_500);
+    assert_eq!(s.candidates(&flat).unwrap().len(), 2_500);
     let all_masked = vec![f32::NEG_INFINITY; 100];
     assert!(top_p_candidates(&all_masked, 0.5).is_none());
 }
@@ -507,9 +505,9 @@ fn whole_vocab_draw_matches_the_general_path() {
             for temperature in [0.6f32, 1.0, 1.7] {
                 let inv = 1.0 / temperature;
                 let logits: Vec<f32> = base.iter().map(|&l| l * inv).collect();
-                let candidates = s.general_candidates(&logits);
+                let candidates = s.general_candidates(&logits).unwrap();
                 for u in draws(&mut rng, 40) {
-                    let want = draw(&candidates, u);
+                    let want = draw(&candidates, u).unwrap();
                     if let Some(got) = draw_whole_vocab(&logits, u) {
                         assert_eq!(got, want, "n {n} sd {sd} T {temperature} u {u}");
                         fast += 1;
@@ -550,7 +548,7 @@ fn whole_vocab_sampling_keeps_its_tokens() {
                 let inv = 1.0 / temperature;
                 tempered.iter_mut().for_each(|l| *l *= inv);
             }
-            let want = draw(&s.general_candidates(&tempered), old.next_f64());
+            let want = draw(&s.general_candidates(&tempered).unwrap(), old.next_f64());
             assert_eq!(s.sample(&mut logits), want, "seed {seed} step {step}");
         }
     }
@@ -592,11 +590,11 @@ fn whole_vocab_draw_edge_rows() {
     }
     let flat = vec![0.25f32; 5_000];
     for logits in [&masked, &tied, &flat] {
-        let candidates = s.general_candidates(logits);
+        let candidates = s.general_candidates(logits).unwrap();
         let mut decided = 0;
         for u in draws(&mut rng, 200) {
             if let Some(got) = draw_whole_vocab(logits, u) {
-                assert_eq!(got, draw(&candidates, u), "u {u}");
+                assert_eq!(Some(got), draw(&candidates, u), "u {u}");
                 decided += 1;
             }
         }
@@ -616,20 +614,85 @@ fn whole_vocab_draw_edge_rows() {
 }
 
 /// A device argmax that is no token (-1 for an all-NaN row, a split head's `u32::MAX`, anything
-/// past the vocabulary) comes back as token 0, the host's argmax of such a row; tokens stay.
+/// past the vocabulary) is none, never token 0 (#1496); tokens stay.
 #[test]
-fn device_argmax_that_is_no_token_is_token_0() {
-    assert_eq!(device_token(-1i32 as u32, 1000), 0);
-    assert_eq!(device_token(u32::MAX, 1000), 0);
-    assert_eq!(device_token(1000, 1000), 0);
-    assert_eq!(argmax(&[f32::NAN; 8]), 0);
-    // No device argmax here either (nothing above -f32::MAX), but the host's is 1: a step reads
-    // such greedy rows back for it (`picks::Need::of`), so only a row-less output lands here.
-    assert_eq!(
-        argmax(&[f32::NEG_INFINITY, -f32::MAX, f32::NEG_INFINITY]),
-        1
-    );
+fn device_argmax_that_is_no_token_is_none() {
+    for t in [-1i32 as u32, 1000, 1001] {
+        assert_eq!(device_token(t, 1000), NO_TOKEN);
+    }
     for t in [0, 1, 517, 999] {
         assert_eq!(device_token(t, 1000), t);
     }
+}
+
+/// No token comes from a poisoned row (#1496), whatever the sampling: all NaNs, one NaN anywhere
+/// (under a larger value, in the last partial chunk), nothing above -inf. The same row without the
+/// NaN gives one.
+#[test]
+fn a_poisoned_row_gives_no_token() {
+    let p = |f: fn(&mut SamplingParams)| {
+        let mut p = params(0.8);
+        f(&mut p);
+        p
+    };
+    let paths = [
+        ("greedy", params(0.0)),
+        ("tiny temperature", params(1e-40)),
+        ("whole vocabulary", params(0.8)),
+        ("temperature 1", params(1.0)),
+        ("top-k", p(|p| p.top_k = 20)),
+        ("large top-k", p(|p| p.top_k = 600)),
+        ("top-p", p(|p| p.top_p = 0.9)),
+        ("min-p", p(|p| p.min_p = 0.05)),
+        ("all", p(|p| (p.top_k, p.top_p, p.min_p) = (20, 0.9, 0.05))),
+        ("penalties", p(|p| p.repetition_penalty = 1.1)),
+        (
+            "greedy with penalties",
+            p(|p| (p.temperature, p.frequency_penalty) = (0.0, 0.5)),
+        ),
+    ];
+    const N: usize = 3_001;
+    let good = row(&mut Rng::new(1496), N, 3.0, 2);
+    let mut rows = vec![
+        ("all NaN", vec![f32::NAN; N]),
+        ("all -NaN", vec![-f32::NAN; N]),
+        ("all -inf", vec![f32::NEG_INFINITY; N]),
+    ];
+    for at in [0, 1, 1_500, N - 1] {
+        for nan in [f32::NAN, -f32::NAN] {
+            let mut r = good.clone();
+            r[at] = nan;
+            rows.push(("one NaN", r));
+        }
+    }
+    for (path, p) in paths {
+        let mut s = Sampler::new(&p);
+        s.accept(3);
+        for (what, r) in &rows {
+            assert_eq!(s.sample(&mut r.clone()), None, "{path}, {what}");
+            assert_eq!(s.dist(&mut r.clone()), None, "{path}, {what}");
+        }
+        assert!(s.sample(&mut good.clone()).is_some(), "{path}");
+        assert!(s.dist(&mut good.clone()).is_some(), "{path}");
+        // Masked down to one token: that one.
+        let mut one = vec![f32::NEG_INFINITY; N];
+        one[42] = -3.0;
+        assert_eq!(s.sample(&mut one), Some(42), "{path}");
+        // Nothing weighs against an infinite logit, unless it is only about the largest.
+        let mut inf = good.clone();
+        inf[7] = f32::INFINITY;
+        let want = (p.temperature <= MIN_TEMPERATURE).then_some(7);
+        assert_eq!(s.sample(&mut inf), want, "{path}");
+    }
+}
+
+#[test]
+fn best_token_is_the_argmax_of_a_healthy_row() {
+    let mut rng = Rng::new(2);
+    for _ in 0..200 {
+        let row: Vec<f32> = (0..64).map(|_| (rng.next_u64() % 6) as f32).collect();
+        assert_eq!(best_token(&row), Some(argmax(&row) as u32));
+    }
+    assert_eq!(best_token(&[f32::NEG_INFINITY, -f32::MAX]), Some(1));
+    assert_eq!(best_token(&[]), None);
 }

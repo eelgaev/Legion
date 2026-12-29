@@ -113,8 +113,8 @@ struct Greedy<'a> {
 }
 
 impl Target for Greedy<'_> {
-    fn dist(&mut self, i: usize) -> Dist {
-        Dist::Greedy(argmax(&self.rows[i]))
+    fn dist(&mut self, i: usize) -> Option<Dist> {
+        Some(Dist::Greedy(argmax(&self.rows[i])))
     }
     fn uniform(&mut self) -> f64 {
         unreachable!("greedy")

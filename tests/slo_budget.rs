@@ -106,24 +106,27 @@ async fn targets_answer_as_without() {
         11,
     )
     .unwrap();
-    // 1 ms: every step with decoding rows is over the targets, so prompts read a block a step
+    // 1 ms: every step with decoding rows is over the targets, so prompts read a block a step,
+    // the decoding sequences have steps alone between (a floor they never reach)
     // and every prompt is at risk (reordered). 400 ms: whole chunks, as without targets.
     let targets = [
         SloTargets {
             itl_ms: Some(1.0),
             ttft_ms: Some(1.0),
+            decode_floor: Some(100_000.0),
         },
         SloTargets {
             itl_ms: Some(1.0),
-            ttft_ms: None,
+            ..SloTargets::default()
         },
         SloTargets {
-            itl_ms: None,
             ttft_ms: Some(1.0),
+            ..SloTargets::default()
         },
         SloTargets {
             itl_ms: Some(400.0),
             ttft_ms: Some(400.0),
+            ..SloTargets::default()
         },
     ];
     for (k, admission, policy) in [
@@ -147,7 +150,7 @@ fn groups_in_flight_refuse_the_targets() {
         pipeline_groups: 2,
         slo: SloTargets {
             itl_ms: Some(100.0),
-            ttft_ms: None,
+            ..SloTargets::default()
         },
         ..LmConfig::new("/nonexistent/model.gguf", DeviceChoice::Cpu)
     })

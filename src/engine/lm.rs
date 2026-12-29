@@ -32,6 +32,7 @@ mod bandwidth;
 mod captures;
 mod chat_format;
 pub mod conv_tier;
+mod dead_thread;
 mod draft_defer;
 mod early_commit;
 mod even;
@@ -47,6 +48,7 @@ mod kv_vmm;
 mod layout;
 mod load_cache;
 mod mtp_ngram;
+mod nan_row;
 mod node;
 mod pair_tp;
 mod pipe;
@@ -84,13 +86,12 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use tokio::sync::mpsc;
-use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_util::sync::CancellationToken;
 
 use super::model_meta::ModelMeta;
 use super::queue::{Scheduling, SchedulingPolicy, Ticket, WaitQueue};
 use super::ring_checkpoints::{self, RingCheckpoints};
-use super::sampling::Sampler;
+use super::sampling::{NO_TOKEN, Sampler, best_token};
 use super::saved_states::{
     Kind as SaveKind, SavedStates, message_save_due, save_points, step_save_due,
 };
@@ -2164,9 +2165,9 @@ pub struct LmConfig {
     /// has nothing for are named at the start. Empty without a command line.
     pub given: Vec<String>,
     /// `--mmproj`: a vision tower for the model (Qwen3.5 / Qwen3.6, #146; Qwen3.8-Flash-Next,
-    /// #1195; Gemma 4 and Nemotron 3.5 Bolt, #1217 / #1220), an mmproj GGUF or an HF
-    /// checkpoint directory whose tower is taken; requests may then carry images. Without it,
-    /// an HF checkpoint's own tower (`model.visual.*`) is loaded unless [`Self::no_mmproj`].
+    /// #1195; Gemma 4 and Nemotron 3.5 Bolt, #1217 / #1220; NemoChonk Nano, #1489), an mmproj
+    /// GGUF or an HF checkpoint directory whose tower is taken; requests may then carry images.
+    /// Without it, an HF checkpoint's own tower (`model.visual.*`) is loaded unless [`Self::no_mmproj`].
     pub mmproj: Option<std::path::PathBuf>,
     /// `--no-mmproj`: text only, an HF checkpoint's vision tower is not loaded.
     pub no_mmproj: bool,
@@ -2307,8 +2308,8 @@ pub struct LmConfig {
     pub stream_thread_seqs: usize,
     /// How admission sizes a request's KV cache (`--kv-admission`, [`KvAdmission`]).
     pub kv_admission: KvAdmission,
-    /// `--itl-target` / `--ttft-target`: each step's prompt budget from a step-time model
-    /// ([`slo`]); off by default.
+    /// `--itl-target` / `--ttft-target` / `--decode-floor`: each step's prompt budget from a
+    /// step-time model ([`slo`]); off by default.
     pub slo: SloTargets,
     /// Speculative decoding (off by default).
     pub spec: SpecConfig,
@@ -3060,6 +3061,10 @@ pub struct LmEngine {
     /// Requests being checked and tokenized ([`waves::gather_burst`]).
     coming: Arc<waves::Coming>,
     worker: Option<std::thread::JoinHandle<()>>,
+    /// Why the worker thread ended, if it panicked ([`dead_thread`]).
+    died: dead_thread::Died,
+    #[cfg(test)]
+    faults: Arc<nan_row::Faults>,
     /// `--tp 2` with one rank per GPU: what the ranks sum through, the worker's.
     pair: Option<std::sync::Weak<crate::model::core::pair::sum::PairSum>>,
     load_report: report::LoadReport,
@@ -3621,6 +3626,7 @@ fn fit_tp_cache(
         compute: compute.saturating_sub(margin),
         mixed,
         image: None,
+        copies: None,
         given: 0,
     });
     tracing::info!(
@@ -3698,6 +3704,7 @@ fn fit_tp_slots(
         compute,
         mixed: last[0] + (slopes[0] * asked.saturating_sub(c1) as f64) as usize,
         image,
+        copies: None,
         given: 0,
     };
     // What an image at the end of the context takes past the buffers planned: slots that share
@@ -3717,6 +3724,22 @@ fn fit_tp_slots(
         let span =
             |i: usize| slot_stage_span((last[i], slopes[i]), (with[i], with_slopes[i]), c, asked);
         upto = (0..4).filter(|&i| with[i] > 0).map(span).min().unwrap_or(0);
+        // #1409: longer spans are copied too, into room the slots' shared chunks give up while
+        // such a prompt is read ([`Worker::make_copy_room`]).
+        let grown = |b: usize, s: f64| b + (s * asked.saturating_sub(c1) as f64) as usize;
+        // Not where decode steps (one row) copy too: their graphs outlive the prompt, and the
+        // room would not come back.
+        let prompts_only = cfg.kv_slot_stage_rows > 1;
+        steps.copies = (prompts_only && upto > 0 && upto < asked).then(|| image_room::CopyRoom {
+            with: std::array::from_fn(|i| {
+                (with[i] > 0).then(|| {
+                    let far = grown(with[i], with_slopes[i]);
+                    image_room::ImageLine::through((c1, with[i]), (asked, far))
+                })
+            }),
+            planned: std::array::from_fn(|i| grown(last[i], slopes[i])),
+            upto,
+        });
     }
     exec.set_kv_slot_stage(0, 0, upto);
     let per = exec.kv_block_bytes().max(1);
@@ -3788,6 +3811,7 @@ fn fit_tp_slots(
     if lend == 0 {
         // The image's room is free already, or its step takes host memory.
         steps.image = None;
+        steps.copies = None;
         if image_free {
             steps.compute += image_extra;
         } else if image_extra > 0 {
@@ -4023,6 +4047,9 @@ pub enum KvSlots {
 /// Default [`LmConfig::kv_slot_stage_rows`]: prompt steps only (an MTP verify has `k + 1` rows),
 /// and enough rows that flash attention reads the span in several tiles.
 pub const KV_SLOT_STAGE_ROWS: usize = 64;
+
+/// Attention's keys grow in steps of this many tokens: a long prompt's copies do too (#1409).
+const COPY_STEP: usize = 256;
 
 /// The longest span sequence-slot attention copies (#1153), from a compute buffer measured at
 /// contexts `c0 < c1` without the copies and with them, each as (bytes at `c1`, growth per
@@ -8661,6 +8688,8 @@ impl LmEngine {
         // compute buffers, and the prompt steps' room the cache took (may spill to host).
         let mut planned_compute: Vec<usize> = Vec::new();
         let mut compute_spill: Vec<usize> = Vec::new();
+        // The first stage's steps where the cache kept nothing for images (#1489).
+        let mut cache_steps: Option<image_room::CacheSteps> = None;
         // The expert cache's refit (#1194): what the worker builds the cache again from.
         let mut refit: Option<Refit> = None;
         if mode == ExpertMode::Cache {
@@ -8942,8 +8971,20 @@ impl LmEngine {
                 *last += mtp_head + head_pool;
             }
             // The vision tower's scratch (#1195): its images run beside the steps.
+            let kept = image_room::cache_scratch(
+                cfg.tp_pair.is_some(),
+                vision.as_ref().map(|v| v.projector()),
+                vision_mode,
+                vision_scratch,
+            );
             if let Some(first) = cache_compute.first_mut() {
-                *first += vision_scratch;
+                if kept < vision_scratch {
+                    cache_steps = Some(image_room::CacheSteps {
+                        planned: *first + COMPUTE_MARGIN,
+                        lent: 0,
+                    });
+                }
+                *first += kept;
             }
             planned_compute = cache_compute.clone();
             let mut pinned = vec![0; cache_compute.len()];
@@ -8989,6 +9030,9 @@ impl LmEngine {
                          lending the cache (a layer split); ignored"
                     );
                 }
+            }
+            if let (Some(steps), Some(&long)) = (&mut cache_steps, long.first()) {
+                steps.lent = long + cfg.residency.cache_reserve as usize;
             }
             // The refit (#1194): a plain layer split over discrete GPUs, its cache sized by the
             // reserve now, is built again after the server's warmup at what that measured.
@@ -9651,11 +9695,14 @@ impl LmEngine {
         let slot_host_budget = exec.kv_slot_host_budget();
         let slot_lend = exec.kv_slot_lend();
         let tower_leaves = (vision.as_ref())
-            .filter(|_| vision_lean)
+            .filter(|_| vision_lean || cache_steps.is_some())
             .and_then(|v| v.steps_room());
         if let (Some(room), Some(told)) = (&step_room, &tower_leaves) {
             let kept = room.kept(exec.compute_bytes(0), cfg.max_batch_tokens.max(1));
             told.store(kept, Ordering::Relaxed);
+        }
+        if let (Some(steps), Some(told)) = (&cache_steps, &tower_leaves) {
+            told.store(steps.left(false, exec.compute_bytes(0)), Ordering::Relaxed);
         }
         // Anywhere else the load kept room for the step buffers still to come: a tower copied
         // whole (`--mmproj-mode swap`) does not take it, its scratch and one matrix have
@@ -10060,6 +10107,8 @@ impl LmEngine {
             ring_step,
             image_step,
             step_room,
+            cache_steps,
+            cache_tower: vision.clone().filter(|_| cache_steps.is_some()),
             before_image: None,
             drop_failed: None,
             step_gpus: layout.tp_devices.clone(),
@@ -10128,9 +10177,15 @@ impl LmEngine {
             clock: Default::default(),
             outbox: stream::Outbox::new(tokenizer.clone(), cfg.stream_thread_seqs),
             step_scores: None,
+            #[cfg(test)]
+            faults: Default::default(),
         };
+        #[cfg(test)]
+        let faults = worker.faults.clone();
+        let died = dead_thread::Died::default();
         let live = worker.outbox.live();
         let (kv_blocks, spec_k) = (worker.pool_blocks(), worker.spec_k);
+        let thread_died = died.clone();
         let worker = std::thread::Builder::new()
             .name("legion-qwen35".into())
             // The main thread's size (`crate::cli`): a step of 16 new prompts over a meta
@@ -10142,7 +10197,7 @@ impl LmEngine {
                     // Placed: the threads it starts leave its core (#250).
                     crate::hw::host_core::mark_host_thread();
                 }
-                worker.run(rx)
+                worker.run(rx, &thread_died)
             })
             .map_err(|e| LoadError::Device(format!("cannot start the worker thread: {e}")))?;
 
@@ -10183,6 +10238,9 @@ impl LmEngine {
             arrived,
             coming,
             worker: Some(worker),
+            died,
+            #[cfg(test)]
+            faults,
             pair: cfg.tp_pair.as_ref().map(|p| Arc::downgrade(&p.sum)),
             load_report,
             split_probe,
@@ -10195,6 +10253,12 @@ impl LmEngine {
             refits_cache,
             refit_go,
         })
+    }
+
+    /// What the tests break in the worker.
+    #[cfg(test)]
+    pub(crate) fn faults(&self) -> &nan_row::Faults {
+        &self.faults
     }
 
     /// A pair's next step fails on rank 0.
@@ -10554,7 +10618,7 @@ impl LmEngine {
             })?;
         drop(arriving);
         self.arrived.sent();
-        Ok(Box::pin(UnboundedReceiverStream::new(rx)))
+        Ok(Box::pin(dead_thread::Reply::new(rx, self.died.clone())))
     }
 }
 
@@ -10619,6 +10683,9 @@ impl Engine for LmEngine {
     }
 
     fn stopped(&self) -> Option<String> {
+        if let Some(why) = self.died.get() {
+            return Some(why.clone());
+        }
         match self.pair.as_ref()?.upgrade() {
             Some(sum) => sum.error(),
             None => Some("rank 0's thread ended".into()),
@@ -10773,6 +10840,10 @@ struct Worker {
     /// The step buffers' room under tensor parallelism on this machine's GPUs, how many of
     /// them, and where a tower that takes what is free reads what to leave (#1488).
     step_room: Option<image_room::StepRoom>,
+    /// The same for the steps beside an expert cache that kept nothing for images (#1489).
+    cache_steps: Option<image_room::CacheSteps>,
+    /// The tower then.
+    cache_tower: Option<Arc<vision::Vision>>,
     /// The step buffers' bytes before the first image's step whose prompt still runs.
     before_image: Option<usize>,
     /// When dropping them after it last failed, until it works.
@@ -10944,6 +11015,8 @@ struct Worker {
     outbox: stream::Outbox,
     /// The prompt scores the running step's long tails give ([`prompt_lp::StepScores`]).
     step_scores: Option<Arc<prompt_lp::StepScores>>,
+    #[cfg(test)]
+    faults: Arc<nan_row::Faults>,
 }
 
 /// A finished sequence's cache, kept for the next prompt that starts with its tokens (the next
@@ -11154,7 +11227,19 @@ impl Drop for Worker {
 }
 
 impl Worker {
-    fn run(mut self, rx: std::sync::mpsc::Receiver<Job>) {
+    /// The worker thread: [`Self::serve`], and what is left of it after a panic.
+    fn run(mut self, rx: std::sync::mpsc::Receiver<Job>, died: &dead_thread::Died) {
+        // Unwind safe: after a panic the worker is only dropped.
+        let served = std::panic::AssertUnwindSafe(|| self.serve(rx));
+        if let Err(panic) = std::panic::catch_unwind(served) {
+            // Before the device memory goes, which may take long or never end.
+            dead_thread::record(died, &*panic);
+            // The stream thread's requests end too (the others did with their sequences).
+            self.outbox = stream::Outbox::new(self.tokenizer.clone(), 0);
+        }
+    }
+
+    fn serve(&mut self, rx: std::sync::mpsc::Receiver<Job>) {
         use arrivals::Take as _;
         let rx = arrivals::Counted {
             rx,
@@ -11196,8 +11281,11 @@ impl Worker {
             if self.lent && prefilling.is_empty() {
                 self.restore_cache();
             }
-            if prefilling.iter().all(|s| s.media().is_none()) {
-                self.take_image_room_back();
+            if prefilling
+                .iter()
+                .all(|s| s.media().is_none() && !self.copies_far(s))
+            {
+                self.take_step_room_back();
             }
             self.serve_images();
             // Block for work only when idle; otherwise take what arrived and keep stepping.
@@ -11568,11 +11656,13 @@ impl Worker {
             // An image asks for the history's VRAM before its request is sent (#1488).
             let look = self.image_desk.is_some().then_some(image_room::LOOK);
             if self.drop_failed.is_some() {
-                self.take_image_room_back();
+                self.take_step_room_back();
             }
             self.serve_images();
-            // Also for a tower on the CPU, which has no desk to look at.
-            let again = self.drop_failed.is_some().then_some(image_room::RETRY);
+            // Also for a tower on the CPU or none, which has no desk to look at.
+            let half = (self.slot_backing.as_ref()).is_some_and(|b| b.half().is_some())
+                || self.exec.kv_slots_torn();
+            let again = image_room::idle_retry(self.drop_failed.is_some(), self.image_chunks, half);
             let waits = (release_left.into_iter().chain(refill_left))
                 .chain(look)
                 .chain(again);
@@ -11848,6 +11938,10 @@ impl Worker {
         slot: usize,
         hydrate: &mut Option<Arc<conv_tier::HydrateTask>>,
     ) -> Placement {
+        // What it takes over is read here.
+        if let Err(e) = self.exec.mend_kv_slots() {
+            return Placement::Failed(e);
+        }
         let len = prompt.len();
         // Longest cached prefix with a saved state, block-aligned, leaving at least one prompt
         // token to compute (its logits start the reply). A model without recurrent state
@@ -12656,26 +12750,12 @@ impl Worker {
     /// Before a step that runs images ending at `depths` tokens of their chats (longer than a
     /// prompt step; beside other prompt chunks: `others`): the slots' shared VRAM gives up what
     /// its buffers need past the room planned for them (#1488), warm slots' blocks first. They
-    /// go on in the host tier, the same rows. [`Self::take_image_room_back`] ends it.
+    /// go on in the host tier, the same rows. [`Self::take_step_room_back`] ends it.
     fn make_image_room(&mut self, depths: &[usize], others: bool) -> Result<(), String> {
-        let (Some(room), Some(b)) = (self.step_room, &self.slot_backing) else {
+        let extra = self.step_room.map_or(0, |r| r.extra(depths, others));
+        let Some((less, gone)) = self.borrow_for_steps(extra, &[])? else {
             return Ok(());
         };
-        if !b.lends() {
-            return Ok(());
-        }
-        let bytes = self.shared_chunk_bytes();
-        let extra = room.extra(depths, others);
-        let chunks = room.chunks(extra, bytes);
-        if chunks == 0 {
-            return Ok(());
-        }
-        let less = chunks * LAZY_CHUNK_BLOCKS;
-        let gone = self.give_up_shared(less)?;
-        if let Some(room) = &mut self.step_room {
-            room.given += gone / LAZY_CHUNK_BLOCKS * bytes;
-        }
-        self.tell_steps_room();
         tracing::info!(
             image_ends_at = ?depths,
             extra_mib = extra >> 20,
@@ -12693,10 +12773,84 @@ impl Worker {
         Ok(())
     }
 
-    /// Between steps, once no prompt with an image is being read: the step buffer an image grew
-    /// is dropped (the next prompt or verify step allocates its own again), and the slots'
-    /// shared VRAM has back what [`Self::make_image_room`] took (#1488).
-    fn take_image_room_back(&mut self) {
+    /// Takes from the slots' shared VRAM what is short of `extra` bytes per GPU past the step
+    /// buffers' plan, `first`'s blocks before the others': the blocks asked for and given.
+    /// `None`: nothing is short, or nothing is shared.
+    fn borrow_for_steps(
+        &mut self,
+        extra: usize,
+        first: &[u32],
+    ) -> Result<Option<(usize, usize)>, String> {
+        let (Some(room), Some(b)) = (self.step_room, &self.slot_backing) else {
+            return Ok(None);
+        };
+        let bytes = self.shared_chunk_bytes();
+        let chunks = room.chunks(extra, bytes);
+        if !b.lends() || chunks == 0 {
+            return Ok(None);
+        }
+        let less = chunks * LAZY_CHUNK_BLOCKS;
+        let gone = self.give_up_shared(less, first)?;
+        if let Some(room) = &mut self.step_room {
+            room.given += gone / LAZY_CHUNK_BLOCKS * bytes;
+        }
+        self.tell_steps_room();
+        Ok(Some((less, gone)))
+    }
+
+    /// Whether `s` is a prompt whose next steps read more of its chat than the planned step
+    /// buffers hold a copy of (#1409).
+    fn copies_far(&self, s: &Seq<'_>) -> bool {
+        let next = (s.n_past + self.max_batch_tokens).min(s.prompt.len());
+        (self.step_room.and_then(|r| r.copies)).is_some_and(|c| next > c.upto)
+    }
+
+    /// Before a step of `chunks` (index into `prefilling`, tokens): a prompt that reads further
+    /// back than the planned step buffers hold a copy of borrows the rest from the slots' shared
+    /// VRAM (#1409), its own blocks first, so that flash attention does not read the host part
+    /// over the link once per tile of its rows. As much as its span takes now, more as it grows;
+    /// [`Self::take_step_room_back`] ends it. The same bits either way: a copy.
+    fn make_copy_room(&mut self, prefilling: &[Seq<'_>], chunks: &[(usize, usize)], image: bool) {
+        let Some(c) = (self.step_room.and_then(|r| r.copies)).filter(|_| !chunks.is_empty()) else {
+            return;
+        };
+        let (rows, from, _) = self.exec.kv_slot_stage();
+        let far = (chunks.iter())
+            .filter(|&&(i, len)| {
+                len >= rows && prefilling[i].n_past + len > c.upto && !image && rows > 0
+            })
+            .map(|&(i, len)| {
+                let s = &prefilling[i];
+                // With the chunk after it, whose graph may be built during this step.
+                let end = (s.n_past + len + self.max_batch_tokens).min(s.prompt.len());
+                (end.next_multiple_of(COPY_STEP), s.kv_slot)
+            })
+            .max();
+        let Some((want, slot)) = far else {
+            self.exec.set_kv_slot_stage(rows, from, c.upto);
+            return;
+        };
+        match self.borrow_for_steps(c.extra(want), &[slot]) {
+            Ok(Some((_, gone))) if gone > 0 => tracing::info!(
+                span_tokens = want,
+                given_tokens = gone * KV_BLOCK,
+                shared_device_tokens = self.exec.kv_slot_lend() * KV_BLOCK,
+                "a long prompt: the chats' history lent GPU memory for its steps' copies"
+            ),
+            Ok(_) => {}
+            // It reads on without: slower, the same bits.
+            Err(e) => tracing::warn!("no GPU memory from the history for a long prompt: {e}"),
+        }
+        let given = self.step_room.map_or(0, |r| r.given);
+        let upto = c.reach(want, given, COPY_STEP);
+        self.exec.set_kv_slot_stage(rows, from, upto);
+    }
+
+    /// Between steps, once no prompt with an image or past the planned copies is being read: the
+    /// step buffer it grew is dropped (the next prompt or verify step allocates its own again),
+    /// and the slots' shared VRAM has back what [`Self::make_image_room`] (#1488) and
+    /// [`Self::make_copy_room`] (#1409) took.
+    fn take_step_room_back(&mut self) {
         let given = self.step_room.map_or(0, |r| r.given);
         let before = self.before_image;
         if before.is_none() && given == 0 {
@@ -12712,13 +12866,19 @@ impl Worker {
         {
             return;
         }
+        if let Some(c) = self.step_room.and_then(|r| r.copies) {
+            let (rows, from, _) = self.exec.kv_slot_stage();
+            self.exec.set_kv_slot_stage(rows, from, c.upto);
+        }
         let t = Instant::now();
         let freed = match self.exec.drop_prompt_steps() {
             Ok(freed) => freed,
             // Tried again until it works: nothing of an image stays in VRAM.
             Err(e) => {
                 if self.drop_failed.replace(t).is_none() {
-                    tracing::error!("an image's step buffer stays, tried again: {e}");
+                    tracing::error!(
+                        "a long prompt's or an image's step buffer stays, tried again: {e}"
+                    );
                 }
                 return;
             }
@@ -12752,7 +12912,7 @@ impl Worker {
             back_tokens = added * KV_BLOCK,
             shared_device_tokens = self.exec.kv_slot_lend() * KV_BLOCK,
             ms = t.elapsed().as_secs_f64() * 1e3,
-            "the image's step is over: the chats' history has its GPU memory back"
+            "the long prompt or image is read: the chats' history has its GPU memory back"
         );
     }
 
@@ -12761,33 +12921,38 @@ impl Worker {
         (LAZY_CHUNK_BLOCKS * self.exec.kv_block_bytes() / self.step_gpus.len().max(1)).max(1)
     }
 
-    /// The slots' shared VRAM gives up to `less` blocks back to the GPUs, warm slots' first;
-    /// their rows go on in the host tier. The blocks given up.
-    fn give_up_shared(&mut self, less: usize) -> Result<usize, String> {
-        let Some(b) = &self.slot_backing else {
+    /// The slots' shared VRAM gives up to `less` blocks back to the GPUs, `first`'s and warm
+    /// slots' first; their rows go on in the host tier. The blocks given up.
+    fn give_up_shared(&mut self, less: usize, first: &[u32]) -> Result<usize, String> {
+        if self.slot_backing.is_none() {
             return Ok(0);
-        };
+        }
         let mut warm: Vec<(u64, u32)> = self.warm.iter().map(|w| (w.stamp, w.kv_slot)).collect();
         warm.sort_unstable();
-        let warm: Vec<u32> = warm.into_iter().map(|w| w.1).collect();
-        for (slot, keep) in b.shrink(less, &warm) {
-            let Some(b) = &mut self.slot_backing else {
-                break;
-            };
-            let (to, _) = b.held(slot);
-            let moved = (self.exec).back_kv_slot(slot as usize, to * KV_BLOCK, keep * KV_BLOCK);
-            // Failed part-way: every row stays readable where it is, the chunks stay the slot's,
-            // and the move is tried again ([`Self::settle_slots`], or the next image's).
-            match &moved {
-                Ok(()) => b.backed(slot, to, keep),
-                Err(_) => b.half_moved(slot, keep),
-            }
-            moved?;
-        }
-        let spare = self.slot_backing.as_ref().map_or(0, |b| b.spare());
-        let gone = self.exec.unlend_kv_slots(less.min(spare));
-        if let Some(b) = &mut self.slot_backing {
-            b.shrunk(gone);
+        let warm: Vec<u32> = (first.iter().copied())
+            .chain(warm.into_iter().map(|w| w.1))
+            .collect();
+        let Some(b) = &mut self.slot_backing else {
+            return Ok(0);
+        };
+        // Failed part-way: the chunks stay the slot's and the move is tried again
+        // ([`Self::settle_slots`], or the next image's). No row is lost, and what is not mapped
+        // is before the next step ([`Executor::mend_kv_slots`]).
+        let exec = &self.exec;
+        let moved = b.give_up(less, &warm, |slot, to, keep| {
+            exec.back_kv_slot(slot as usize, to * KV_BLOCK, keep * KV_BLOCK)
+        });
+        // Also what slots gave up before one failed: it comes back with the rest.
+        let gone = self.exec.unlend_kv_slots(less.min(b.spare()));
+        b.shrunk(gone);
+        match moved {
+            Err(e) if gone == 0 => return Err(e),
+            Err(e) => tracing::warn!(
+                given_tokens = gone * KV_BLOCK,
+                asked_tokens = less * KV_BLOCK,
+                "the chats' history gave up less GPU memory than asked: {e}"
+            ),
+            Ok(()) => {}
         }
         Ok(gone)
     }
@@ -12795,15 +12960,20 @@ impl Worker {
     /// With no image that needs their VRAM: slots whose move to the host tier failed part-way
     /// have their shared VRAM back whole, so none reads rows over the link that it has VRAM for.
     fn settle_slots(&mut self, idle: bool) {
-        let Some(slot) = self.slot_backing.as_ref().and_then(|b| b.half()) else {
+        let half = self.slot_backing.as_ref().and_then(|b| b.half());
+        if half.is_none() && !self.exec.kv_slots_torn() {
             return;
-        };
+        }
         let since = self.settle_retry.map(|t| t.elapsed());
         if !image_room::tries_again(1, idle, since) {
             return;
         }
         self.settle_retry = Some(Instant::now());
-        let Some(b) = &mut self.slot_backing else {
+        let (Some(slot), Some(b)) = (half, &mut self.slot_backing) else {
+            // A slot given back whose range is not whole.
+            if let Err(e) = self.exec.mend_kv_slots() {
+                tracing::debug!("{e}");
+            }
             return;
         };
         let (to, lent) = b.held(slot);
@@ -12819,8 +12989,12 @@ impl Worker {
         }
     }
 
-    /// What the tower leaves the language model's steps ([`image_room::StepRoom::kept`]).
+    /// What the tower leaves the language model's steps ([`image_room::StepRoom::kept`],
+    /// [`image_room::CacheSteps::left`]).
     fn steps_kept(&self) -> usize {
+        if let Some(steps) = self.cache_steps {
+            return steps.left(self.lent, self.exec.compute_bytes(0));
+        }
         self.step_room.map_or(0, |r| {
             r.kept(self.exec.compute_bytes(0), self.max_batch_tokens)
         })
@@ -12856,14 +13030,14 @@ impl Worker {
     /// shared chunks, and they get it back after the last one (#1488). Never fails a request:
     /// what is not given, the image does without.
     fn serve_images(&mut self) {
-        let Some(desk) = self.image_desk.clone() else {
-            return;
-        };
-        let Some((want, n)) = desk.order() else {
-            self.settle_slots(desk.idle());
+        let desk = self.image_desk.clone();
+        let Some((desk, (want, n))) = desk.as_ref().and_then(|d| Some((d, d.order()?))) else {
+            // Without a desk (no images) only a long prompt's chunks are owed (#1409).
+            let idle = desk.as_ref().is_none_or(|d| d.idle());
+            self.settle_slots(idle);
             // What did not fit when the images were done: tried again without another image.
             let since = self.image_retry.map(|t| t.elapsed());
-            if image_room::tries_again(self.image_chunks, desk.idle(), since) {
+            if image_room::tries_again(self.image_chunks, idle, since) {
                 let t = Instant::now();
                 let added = self.image_chunks_back();
                 if added > 0 {
@@ -12871,7 +13045,7 @@ impl Worker {
                         back_tokens = added * KV_BLOCK,
                         shared_device_tokens = self.exec.kv_slot_lend() * KV_BLOCK,
                         ms = t.elapsed().as_secs_f64() * 1e3,
-                        "GPU memory is free again: the chats' history has back what images took"
+                        "GPU memory is free again: the chats' history has back what steps took"
                     );
                 }
             }
@@ -12884,7 +13058,7 @@ impl Worker {
             // The tower is on the first GPU; every GPU gives up the same blocks.
             let chunks = image_room::chunks_for(want, free(self.step_gpus.first()), chunk);
             if chunks > 0 {
-                match self.give_up_shared(chunks * LAZY_CHUNK_BLOCKS) {
+                match self.give_up_shared(chunks * LAZY_CHUNK_BLOCKS, &[]) {
                     Ok(gone) => {
                         self.image_chunks += gone / LAZY_CHUNK_BLOCKS;
                         tracing::info!(
@@ -13674,6 +13848,14 @@ impl Worker {
     /// ([`Executor::set_lean_lend`]) until [`Self::lend_rest`]; the micro-chunk cap counts them
     /// free, as a full lend leaves them.
     fn lend_cache(&mut self, tokens: usize, longest: usize, end: usize, lean: bool) {
+        // The lend counts the cache's reserve free: an image being read may have it (#1489).
+        if let (Some(steps), Some(told)) = (self.cache_steps, &self.tower_leaves) {
+            let left = steps.left(true, self.exec.compute_bytes(0));
+            told.store(left, Ordering::Relaxed);
+            if let Some(v) = &self.cache_tower {
+                v.wait();
+            }
+        }
         let t = Instant::now();
         self.exec.set_lean_lend(lean);
         let lent = self.exec.lend_experts(tokens, longest);
@@ -14182,6 +14364,7 @@ impl Worker {
         // `--spec-block-window`: one sequence decoding in the whole batch (with groups in
         // flight, of every group), under a block drafter's depth policy.
         let block_window = self.block_window_solo(batch);
+        let n_vocab = self.exec.model().hp.n_vocab as usize;
         if self.spec_k > 0 {
             for seq in decoding.iter_mut() {
                 let cap = if seq.drafter.is_some() {
@@ -14221,21 +14404,26 @@ impl Worker {
                     d.propose(&seq.history, cap, &mut seq.draft.tokens);
                 }
                 seq.draft.tokens.truncate(cap);
+                // A drafter's pick from NaNs is no token (#1496): never fed to the model.
+                if let Some(at) = (seq.draft.tokens.iter()).position(|&t| t as usize >= n_vocab) {
+                    seq.draft.tokens.truncate(at);
+                }
                 // `--verify-warmup`: a head's early stop, as its graph differs.
                 if let Some((_, drafts)) = self.warm_depths.as_ref().and_then(|w| w.now) {
                     seq.draft.tokens.truncate(drafts);
                 }
-                seq.active.cut_at_trigger(&mut seq.draft.tokens);
+                let made = seq.draft.tokens.len();
+                seq.active.cut_at_trigger(&mut seq.draft);
                 seq.active.cut_at_budget(&mut seq.draft.tokens);
                 let mut n = seq.draft.tokens.len();
                 // `--spec-block-window`: a lone sequence's block, verified only as far as its
                 // drafts' stated chances pay for their rows.
                 if let (true, Some(d), None) = (block_window, &self.depth, &seq.drafter)
                     && n > 0
-                    && seq.draft.confidence.len() >= n
+                    && seq.draft.confidence.len() >= made
                 {
                     let block = n;
-                    n = d.block_window(&seq.draft.confidence[..n]);
+                    n = d.draft_window(&seq.draft, made);
                     draft_log(|| {
                         let c = &seq.draft.confidence[..block];
                         let cs: Vec<String> = c.iter().map(|x| format!("{x:.4}")).collect();
@@ -14570,18 +14758,23 @@ impl Worker {
             self.prefill_chunk
         };
         let chunk = grid::shared_step_cap(chunk, self.prompt_shared_cell, shared_step);
-        // `--itl-target` / `--ttft-target`: the budget the targets allow, prompts at risk first.
-        if self.slo.is_some() {
-            budget = self.slo_budget(decoding, prefilling, n_tok, chunk, budget);
-        }
         // `--auto-recover-memory` (#1397): after a prompt step ran out of GPU memory, smaller
         // ones until the engine idles (no cap otherwise: the plan is as before).
         let oom_cap = self.auto_recover.as_ref().map_or(0, |a| a.cap());
         let chunk = auto_recover::capped(chunk, oom_cap);
         budget = auto_recover::capped(budget, oom_cap);
+        // `--itl-target` / `--ttft-target`: the budget the targets allow, prompts at risk first,
+        // judged at the steps they get (within the cap above).
+        if self.slo.is_some() {
+            budget = self.slo_budget(decoding, prefilling, n_tok, chunk, budget);
+        }
         // Prompts always make some progress, even under a full decode batch.
         if budget == 0 && !prefilling.is_empty() {
             budget = KV_BLOCK;
+        }
+        // But after a long prompt step the writing chats have some steps alone (#1409).
+        if !decoding.is_empty() && self.floor_owes(decoding) {
+            budget = 0;
         }
         let mut chunks = Vec::new();
         let mut cuts = Vec::new();
@@ -14662,6 +14855,7 @@ impl Worker {
             chunks.push((i, len));
         }
         // Images longer than the prompt steps the cache was sized beside (#1488).
+        let mut image = false;
         if self.image_step > self.ring_step {
             let long = |&&(i, len): &&(usize, usize)| {
                 bidir && len > self.ring_step && prefilling[i].media().is_some()
@@ -14673,8 +14867,11 @@ impl Worker {
                 let bytes = self.exec.compute_bytes_all();
                 self.before_image.get_or_insert(bytes);
                 self.make_image_room(&depths, chunks.len() > depths.len())?;
+                image = true;
             }
         }
+        // Prompts that read further back than the planned buffers copy (#1409).
+        self.make_copy_room(prefilling, &chunks, image);
         // The lead last: its micro-chunks follow the riders' (rows in the order of groups,
         // which are the chunks').
         if riders && chunks.len() > 1 {
@@ -14731,6 +14928,8 @@ impl Worker {
             chunks,
             ..
         } = plan;
+        #[cfg(test)]
+        let out = (self.faults).apply(out, decoding, prefilling, &chunks, n_tok);
         let mut at = Instant::now();
         let sampling = at;
         // A decode or verify step alone (no prompt chunk) times the target for the depth policy.
@@ -14750,8 +14949,7 @@ impl Worker {
         // Or the same rows still on the device ([`ModelDrafter::step_device`]).
         let hidden_dev = out.hidden_dev;
         let tail_error = out.tail_error;
-        // A device argmax that is no token never comes back as one (#1266): steps read such rows
-        // back for the host argmax; a split head's join has no row to read.
+        // A row without a pick has `NO_TOKEN` in its place (#1266, #1496).
         let n_vocab = self.exec.model().hp.n_vocab as usize;
         let mut rows = (out.argmax.into_iter())
             .map(|t| super::sampling::device_token(t, n_vocab))
@@ -14786,7 +14984,7 @@ impl Worker {
                 .collect();
             let stop = &self.stop_tokens[..];
             let ends = (decoding.iter().zip(&verified_early))
-                .any(|(s, v)| early_commit::may_end(&s.active, s.n_past, &v.o.appended, stop));
+                .any(|(s, v)| early_commit::may_end(&s.active, s.n_past, &v.o, stop));
             if !ends {
                 let pairs = early_commit::pairs(base, &verified_early);
                 if self.exec.mirror_commit(&pairs) {
@@ -14827,8 +15025,9 @@ impl Worker {
                     Some(v) => v,
                     None => verify_drafts(seq, &mut rows, n_tok, exact, &self.stop_tokens),
                 };
-                // Drafts after an accepted end-of-generation token were never verified (the
-                // step ended on an accepted draft: no token was picked after it).
+                // Drafts after an accepted end-of-generation token (or a tool call's opener)
+                // were never verified (the step ended on an accepted draft: no token was
+                // picked after it).
                 let verified = if o.appended.len() == o.accepted {
                     o.accepted
                 } else {
@@ -14891,6 +15090,13 @@ impl Worker {
                         }
                     }
                 }
+                // Not where the budget's close replaced a token: the rows after it are void.
+                if o.poisoned && !finished && appended == o.appended {
+                    seq.n_past += 1;
+                    let row = StepRow::Poisoned;
+                    (seq.active).advance(row, seq.n_past, &self.stop_tokens, &mut self.outbox);
+                    finished = true;
+                }
                 if !finished {
                     commits.push((base + i, appended.len()));
                     let n_past = seq.n_past;
@@ -14919,7 +15125,7 @@ impl Worker {
                     verify, committed, start, seq.n_past,
                 ));
             }
-            sampled += appended.len() as u64 + u64::from(finished);
+            sampled += appended.len() as u64 + u64::from(finished && !seq.active.poisoned);
             ran.push((start, appended.len()));
         }
         let mut joined = Vec::new();
@@ -14930,8 +15136,9 @@ impl Worker {
             .map(|_| if verify { n_tok } else { 1 })
             .sum();
         let scores = self.step_scores.take();
-        // Of `ended`: requests whose prompt scores found no memory.
-        let mut tail_failed = 0;
+        // Of `ended`: requests that sampled nothing, for want of memory for their prompt scores or
+        // on a poisoned row.
+        let mut failed = 0;
         // Preempted sequences that joined again (they sampled nothing).
         let mut rejoined = 0;
         for &(i, len) in &chunks {
@@ -14968,7 +15175,15 @@ impl Worker {
                         e.unwrap_or_else(|| "the prompt's log probabilities are missing".into());
                     seq.active.fail(&mut self.outbox, e);
                     ended.push(i);
-                    tail_failed += 1;
+                    failed += 1;
+                    continue;
+                }
+                // Scored by a row of NaNs (then the prompt's K/V holds them too).
+                if scored.iter().any(|s| s.logprob.is_nan()) {
+                    seq.n_past += len;
+                    seq.active.poison(&mut self.outbox, seq.n_past);
+                    ended.push(i);
+                    failed += 1;
                     continue;
                 }
                 seq.active.send_prompt_logprobs(scored);
@@ -15100,6 +15315,37 @@ impl Worker {
             if seq.n_past < seq.prompt.len() {
                 continue;
             }
+            let row = last.or_else(|| rows.next());
+            let (t, mut row) = row.expect("a logits row per finished prompt");
+            if seq.resuming {
+                // Read again after a preemption: `next` was sampled before it.
+                seq.resuming = false;
+                joined.push(i);
+                rejoined += 1;
+            } else {
+                let row = seq.active.row(t, &mut row, exact, &self.stop_tokens);
+                match seq
+                    .active
+                    .advance(row, seq.n_past, &self.stop_tokens, &mut self.outbox)
+                {
+                    Some(t) => {
+                        seq.next = t;
+                        joined.push(i);
+                        if keep_history {
+                            seq.history.push(t);
+                            if let Some(d) = &mut seq.drafter {
+                                d.accepted(&[t]);
+                            }
+                        }
+                    }
+                    None => ended.push(i),
+                }
+                // Before the prompt goes into the caches: the next one would resume from it.
+                if seq.active.poisoned {
+                    failed += 1;
+                    continue;
+                }
+            }
             if let Some(radix) = &mut self.radix {
                 radix.insert(&mut self.pool, seq.cache_key(), seq.table.blocks());
             }
@@ -15117,32 +15363,6 @@ impl Worker {
             if !self.ring_ckpts.is_empty() {
                 self.save_checkpoint(seq.ring, seq.n_past);
             }
-            let row = last.or_else(|| rows.next());
-            let (t, mut row) = row.expect("a logits row per finished prompt");
-            if seq.resuming {
-                // Read again after a preemption: `next` was sampled before it.
-                seq.resuming = false;
-                joined.push(i);
-                rejoined += 1;
-                continue;
-            }
-            let row = seq.active.row(t, &mut row, exact, &self.stop_tokens);
-            match seq
-                .active
-                .advance(row, seq.n_past, &self.stop_tokens, &mut self.outbox)
-            {
-                Some(t) => {
-                    seq.next = t;
-                    joined.push(i);
-                    if keep_history {
-                        seq.history.push(t);
-                        if let Some(d) = &mut seq.drafter {
-                            d.accepted(&[t]);
-                        }
-                    }
-                }
-                None => ended.push(i),
-            }
         }
         // The step's text, to the stream thread before the device calls below.
         self.outbox.flush();
@@ -15159,7 +15379,7 @@ impl Worker {
         if let Ok(mut s) = self.stats.lock() {
             s.prompt_tokens += chunks.iter().map(|(_, len)| *len as u64).sum::<u64>();
             s.generated_tokens +=
-                sampled + (joined.len() - rejoined) as u64 + (ended.len() - tail_failed) as u64;
+                sampled + (joined.len() - rejoined) as u64 + (ended.len() - failed) as u64;
             if verify {
                 s.spec.add(&step_spec);
             }
@@ -15190,6 +15410,7 @@ impl Worker {
                 "verify step"
             );
             if let (Some(d), Some(rows)) = (&mut self.depth, timed_rows) {
+                d.set_batch(batch);
                 d.set_context(span);
                 let ms = step_ms + commit_ms + sample_ms;
                 let built = crate::ggml::stage_graph::stats::step_work() != self.work_before;
@@ -15204,6 +15425,7 @@ impl Worker {
                 }
             }
         } else if let (Some(d), Some(rows)) = (&mut self.depth, timed_rows) {
+            d.set_batch(batch);
             d.set_context(span);
             let ms = step_ms + sample_ms;
             let built = crate::ggml::stage_graph::stats::step_work() != self.work_before;
@@ -15280,6 +15502,7 @@ impl Worker {
                     .map(|s| (0..=k_max).map(|j| gain(&s.adaptive, j)).collect())
                     .collect();
                 // The next step reads about this step's span, and the prompts joining it.
+                d.set_batch(drafting.len());
                 d.set_context(draft_span);
                 // The two rules below replace the choice.
                 let fixed = crate::spec::adaptive::fixed_at(draft_batch, &self.spec_config);
@@ -15692,10 +15915,14 @@ impl Worker {
         for (&i, &state_at) in done.iter().zip(&done_at).rev() {
             let mut seq = decoding.swap_remove(i);
             self.log_done(&seq);
-            if let Some(state_at) = state_at {
-                self.save_end(&seq, state_at, &mut copies);
+            if seq.active.poisoned {
+                self.drop_poisoned(&mut seq);
+            } else {
+                if let Some(state_at) = state_at {
+                    self.save_end(&seq, state_at, &mut copies);
+                }
+                self.release(&mut seq);
             }
-            self.release(&mut seq);
             if i < decoding.len() {
                 copies.push((Pool::Seq, base + decoding.len(), Pool::Seq, base + i));
                 decoding[i].slot = base + i;
@@ -15714,6 +15941,10 @@ impl Worker {
                 joining.push(seq);
             } else {
                 self.log_done(&seq);
+                if seq.active.poisoned {
+                    self.drop_poisoned(&mut seq);
+                    continue;
+                }
                 let state_at = seq.n_past;
                 self.save_end(&seq, state_at, &mut copies);
                 self.release(&mut seq);
@@ -15983,12 +16214,15 @@ fn done_timings(
 
 /// A sequence's share of a step's output.
 enum StepRow<'a> {
-    Logits(&'a mut [f32]),
+    /// The row and its device argmax ([`super::sampling::device_token`]).
+    Logits(&'a mut [f32], u32),
     /// The argmax, for sequences that sample greedily ([`Active::logits_kind`]).
     Argmax(u32),
     /// A token speculative acceptance picked (and recorded in the sampler), with its row's raw
     /// logits when log probabilities are asked for.
     Picked(u32, Option<Vec<f32>>),
+    /// A verify row nothing can be picked from ([`accept::Outcome::poisoned`]).
+    Poisoned,
 }
 
 /// What a step returns for a sequence that has `generated` of its `min_tokens` tokens:
@@ -16016,6 +16250,29 @@ fn verify_logits(kind: Logits, n: usize, generated: u32, min_tokens: u32) -> Log
         }
         _ => Logits::First(n),
     }
+}
+
+/// Ends `draft` at the first `open`, the token that opens a strict tool call, which is then a
+/// step's last token: before it where the drafts are point masses (the row there picks it), after
+/// it where they were drawn. Dropping a drawn opener unjudged would make openers rarer than the
+/// model has them (#1495); the verify step ends on it once accepted ([`verify_drafts`]).
+fn cut_at_opener(draft: &mut Draft, open: u32) {
+    if let Some(at) = draft.tokens.iter().position(|&t| t == open) {
+        let judged = usize::from(!draft.probs.is_empty());
+        draft.tokens.truncate(at + judged);
+    }
+}
+
+/// Whether an accepted token ends its verify step: a stop token, unless ignored, or the opener
+/// of a strict tool call ([`cut_at_opener`]), whose next token is sampled under the call's
+/// grammar.
+fn ends_step(
+    constraint: Option<&Constraint>,
+    ignore_eos: bool,
+    stop_tokens: &[u32],
+) -> impl Fn(u32) -> bool {
+    let open = constraint.and_then(Constraint::trigger);
+    move |t| (!ignore_eos && stop_tokens.contains(&t)) || open == Some(t)
 }
 
 /// A sequence's drafts verified against its rows of a verify step ([`verify_drafts`]).
@@ -16049,10 +16306,8 @@ fn verify_drafts(
         mask_rows: a.min_tokens.saturating_sub(a.generated) as usize,
         stop_tokens,
     };
-    let ignore_eos = a.ignore_eos;
-    let o = accept::verify(&mut target, &drafts.tokens, &drafts.probs, |t| {
-        !ignore_eos && stop_tokens.contains(&t)
-    });
+    let ends = ends_step(a.constraint.as_ref(), a.ignore_eos, stop_tokens);
+    let o = accept::verify(&mut target, &drafts.tokens, &drafts.probs, ends);
     let raw = target.raw;
     Verified { drafts, o, raw }
 }
@@ -16098,6 +16353,8 @@ struct Active<'t> {
     /// `--stop-on-reasoning-close` for a chat reply in a format with reasoning
     /// ([`reasoning_stop`]).
     reasoning_stop: Option<reasoning_stop::ReasoningStop>,
+    /// It ended on a row no token can be picked from ([`nan_row`]): nothing of it stays cached.
+    poisoned: bool,
 }
 
 impl<'t> Active<'t> {
@@ -16200,6 +16457,7 @@ impl<'t> Active<'t> {
             first: None,
             budget,
             reasoning_stop,
+            poisoned: false,
         }
     }
 
@@ -16229,7 +16487,7 @@ impl<'t> Active<'t> {
         if logits.is_empty() || (exact && self.device_pick(t, stop_tokens)) {
             StepRow::Argmax(t)
         } else {
-            StepRow::Logits(logits)
+            StepRow::Logits(logits, t)
         }
     }
 
@@ -16249,13 +16507,11 @@ impl<'t> Active<'t> {
         self.constraint.as_ref().is_some_and(Constraint::active)
     }
 
-    /// Drafts stop before the token that opens a strict tool call, so the call's tokens are
-    /// sampled under its grammar (the opener is then a step's last token).
-    fn cut_at_trigger(&self, drafts: &mut Vec<u32>) {
-        if let Some(open) = self.constraint.as_ref().and_then(Constraint::trigger)
-            && let Some(at) = drafts.iter().position(|&t| t == open)
-        {
-            drafts.truncate(at);
+    /// Drafts stop at the token that opens a strict tool call, so the call's tokens are
+    /// sampled under its grammar ([`cut_at_opener`]).
+    fn cut_at_trigger(&self, draft: &mut Draft) {
+        if let Some(open) = self.constraint.as_ref().and_then(Constraint::trigger) {
+            cut_at_opener(draft, open);
         }
     }
 
@@ -16293,7 +16549,8 @@ impl<'t> Active<'t> {
 
     /// Picks the next token from `logits` and streams its text (through `outbox` when the text
     /// is away). Returns the token to feed back, or `None` once the sequence has finished (and
-    /// sent `Finished`). `n_past` is the sequence length so far, for the context limit.
+    /// sent `Finished`, or an `Error` for a poisoned row: [`nan_row`]). `n_past` is the sequence
+    /// length so far, for the context limit.
     fn advance(
         &mut self,
         out: StepRow<'_>,
@@ -16315,8 +16572,21 @@ impl<'t> Active<'t> {
         }
         let forced = self.budget.as_ref().and_then(|b| b.forced());
         let (token, raw) = match (out, forced) {
-            (StepRow::Logits(logits), Some(t)) => (t, self.logprobs.map(|_| logits.to_vec())),
-            (StepRow::Logits(logits), None) => {
+            (StepRow::Poisoned, _)
+            | (StepRow::Argmax(NO_TOKEN), _)
+            | (StepRow::Logits(_, NO_TOKEN), Some(_)) => {
+                self.poison(outbox, n_past);
+                return None;
+            }
+            (StepRow::Logits(logits, _), Some(t)) => {
+                // The CPU's argmax names a token for a row of NaNs too.
+                if best_token(logits).is_none() {
+                    self.poison(outbox, n_past);
+                    return None;
+                }
+                (t, self.logprobs.map(|_| logits.to_vec()))
+            }
+            (StepRow::Logits(logits, argmax), None) => {
                 let raw = self.logprobs.map(|_| logits.to_vec());
                 // Below `min_tokens` stop tokens cannot be produced: mask them before sampling.
                 // `logits_kind` guarantees the full row whenever masking is needed.
@@ -16331,11 +16601,20 @@ impl<'t> Active<'t> {
                     && constraint.active()
                     && !constraint.mask(logits)
                 {
+                    // The model's NaNs, not the grammar? What the mask left of the row tells.
+                    if argmax == NO_TOKEN || logits.iter().any(|l| l.is_nan()) {
+                        self.poison(outbox, n_past);
+                        return None;
+                    }
                     tracing::warn!("no token allowed by the grammar");
                     self.end(outbox, FinishReason::Stop, false);
                     return None;
                 }
-                (self.sampler.sample(logits), raw)
+                let Some(token) = self.sampler.sample(logits) else {
+                    self.poison(outbox, n_past);
+                    return None;
+                };
+                (token, raw)
             }
             (StepRow::Argmax(token), forced) => (forced.unwrap_or(token), None),
             (StepRow::Picked(token, raw), forced) => (forced.unwrap_or(token), raw),

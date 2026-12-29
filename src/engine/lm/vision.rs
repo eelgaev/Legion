@@ -1,6 +1,6 @@
-//! Images in prompts (#146, `--mmproj`; #1195; #1217; #1219): the vision tower of a Qwen3.5 /
-//! Qwen3.6 / Qwen3.8-Flash-Next, Gemma 4 or GLM-5.3-Flash mmproj, or the one an HF checkpoint
-//! ships (`model.visual.*`, `model.vision_tower.*`), and how a request's images become its
+//! Images in prompts (#146, `--mmproj`; #1195; #1217; #1219; #1489): the vision tower of a
+//! Qwen3.5 / Qwen3.6 / Qwen3.8-Flash-Next, Gemma 4, GLM-5.3-Flash or Pixtral (NemoChonk Nano)
+//! mmproj, or the one an HF checkpoint ships (`model.visual.*`, `model.vision_tower.*`), and how a request's images become its
 //! tokens and their input rows.
 //!
 //! Qwen's chat template renders one `<|vision_start|><|image_pad|><|vision_end|>` per image, in
@@ -8,7 +8,9 @@
 //! merged patch. Gemma 4's renders one `<|image|>`, which becomes `<|image>`, `nx × ny` of
 //! itself and `<image|>` (as llama.cpp's mtmd places Gemma 4's images). GLM-5.3-Flash's
 //! (#1219) renders `<|begin_of_image|><|image|><|end_of_image|>`; its `<|image|>` becomes
-//! `nx × ny` of itself, one position each. [`Vision::expand`] needs
+//! `nx × ny` of itself, one position each. Pixtral's (#1489) is one `[IMG]`: `ny` lines of `nx`
+//! of itself with `[IMG_BREAK]` between them (a row of the tower too), then `[IMG_END]`, one
+//! position each. [`Vision::expand`] needs
 //! only the preprocessed size, so token counting does not run the tower. [`Vision::encode`]
 //! then runs it, giving the sequence's [`Media`] (the rows and positions the model reads) and
 //! its prefix-cache key: the prompt with every image token replaced by an id from the image's
@@ -70,13 +72,40 @@ const GEMMA_ARCH: &str = "gemma4";
 const GLM_ARCH: &str = "glm5-next";
 const GLM_IMAGE: &str = "<|image|>";
 
-/// The tower each language model architecture takes.
+/// Pixtral (#1489): the placeholder, the token after each line of image tokens but the last, and
+/// the one after the image (llama.cpp's mtmd, `PROJECTOR_TYPE_PIXTRAL`).
+const PIXTRAL_IMAGE: &str = "[IMG]";
+const PIXTRAL_BREAK: &str = "[IMG_BREAK]";
+const PIXTRAL_CLOSE: &str = "[IMG_END]";
+
+/// The tower each language model architecture takes. One not named here takes a `pixtral` tower
+/// if its tokenizer has that one's tokens ([`check_pair`]): the tower asks nothing else of it.
 fn projector_of(arch: &str) -> Option<Projector> {
     match arch {
         GEMMA_ARCH => Some(Projector::Gemma4v),
         GLM_ARCH => Some(Projector::Glm5v),
         a if ARCHS.contains(&a) => Some(Projector::Qwen3vl),
         _ => None,
+    }
+}
+
+/// Whether a language model of architecture `arch` reads images through a `projector` tower.
+fn check_pair(arch: &str, projector: Projector) -> Result<(), String> {
+    let name = match projector {
+        Projector::Qwen3vl => "Qwen-VL",
+        Projector::Gemma4v => "Gemma 4",
+        Projector::Glm5v => "GLM-5.3-Flash",
+        Projector::Pixtral => "Pixtral",
+    };
+    match projector_of(arch) {
+        Some(p) if p == projector => Ok(()),
+        None if projector == Projector::Pixtral => Ok(()),
+        Some(_) => Err(format!("a {name} vision tower for a {arch} language model")),
+        None => Err(format!(
+            "a {name} vision tower needs a Qwen3.5 / Qwen3.6 / Qwen3.8-Flash-Next, Gemma 4 or \
+             GLM-5.3-Flash language model ({}, {GEMMA_ARCH}, {GLM_ARCH}), not {arch}",
+            ARCHS.join(", ")
+        )),
     }
 }
 
@@ -98,31 +127,43 @@ struct Marks {
     /// Tokens put before and after an image's tokens (the template's placeholder has none).
     open: Option<u32>,
     close: Option<u32>,
+    /// The token between an image's lines of tokens, a row of the tower's too (Pixtral).
+    line_break: Option<u32>,
     layout: ImageLayout,
 }
 
 impl Marks {
-    /// The marks of language models of architecture `arch`, from `tokenizer`.
-    fn of(arch: &str, tokenizer: &Tokenizer) -> Result<Self, String> {
+    /// The marks of language models that take a `projector` tower, from `tokenizer`.
+    fn of(projector: Projector, tokenizer: &Tokenizer) -> Result<Self, String> {
         let id =
             |t: &str| (tokenizer.token_id(t)).ok_or_else(|| format!("the tokenizer has no {t}"));
-        Ok(match arch {
-            GEMMA_ARCH => Marks {
+        Ok(match projector {
+            Projector::Gemma4v => Marks {
                 pad: id(GEMMA_IMAGE)?,
                 open: Some(id(GEMMA_IMAGE_OPEN)?),
                 close: Some(id(GEMMA_IMAGE_CLOSE)?),
+                line_break: None,
                 layout: ImageLayout::Sequential,
             },
-            GLM_ARCH => Marks {
+            Projector::Glm5v => Marks {
                 pad: id(GLM_IMAGE)?,
                 open: None,
                 close: None,
+                line_break: None,
                 layout: ImageLayout::Sequential,
             },
-            _ => Marks {
+            Projector::Pixtral => Marks {
+                pad: id(PIXTRAL_IMAGE)?,
+                open: None,
+                close: Some(id(PIXTRAL_CLOSE)?),
+                line_break: Some(id(PIXTRAL_BREAK)?),
+                layout: ImageLayout::Sequential,
+            },
+            Projector::Qwen3vl => Marks {
                 pad: id(IMAGE_PAD)?,
                 open: None,
                 close: None,
+                line_break: None,
                 layout: ImageLayout::MRope,
             },
         })
@@ -136,7 +177,7 @@ fn expand_tokens(
     marks: &Marks,
     grids: &[(usize, usize)],
 ) -> (Vec<u32>, Vec<usize>) {
-    let n: usize = grids.iter().map(|&(x, y)| x * y + 2).sum();
+    let n: usize = grids.iter().map(|&(x, y)| (x + 1) * y + 2).sum();
     let mut out = Vec::with_capacity(tokens.len() + n);
     let mut starts = Vec::with_capacity(grids.len());
     let mut grids = grids.iter();
@@ -148,7 +189,12 @@ fn expand_tokens(
         let &(nx, ny) = grids.next().expect("a grid per placeholder");
         out.extend(marks.open);
         starts.push(out.len());
-        out.extend(std::iter::repeat_n(marks.pad, nx * ny));
+        for line in 0..ny {
+            if line > 0 {
+                out.extend(marks.line_break);
+            }
+            out.extend(std::iter::repeat_n(marks.pad, nx));
+        }
         out.extend(marks.close);
     }
     (out, starts)
@@ -203,6 +249,19 @@ fn first_that_loads<T, E: std::fmt::Display>(
         }
         Ok(None) => Err(not_taken()),
         Err(e) => Err(format!("{why}; with its weights in GPU memory: {e}")),
+    }
+}
+
+/// An image's rows, or an error where one is not a number or infinite: the request ends there,
+/// before the rows reach the row cache or the KV.
+fn finite(e: ImageEmbedding) -> Result<ImageEmbedding, VisionError> {
+    match e.data.iter().position(|v| !v.is_finite()) {
+        None => Ok(e),
+        Some(i) => Err(VisionError::Compute(format!(
+            "the image's row {} of {} is not finite",
+            i / e.n_embd.max(1),
+            e.n_tokens()
+        ))),
     }
 }
 
@@ -395,6 +454,7 @@ impl RowCache {
 /// An image of a prompt, placed and preprocessed, not yet encoded.
 pub(super) struct Pending {
     start: usize,
+    /// Its rows, `nx × ny` as the tower gives them ([`VisionHparams::rows_of`]).
     nx: usize,
     ny: usize,
     pixels: Preprocessed,
@@ -416,7 +476,6 @@ impl Vision {
         mode: MmprojMode,
     ) -> Result<Self, LoadError> {
         let err = |e: String| LoadError::Device(format!("--mmproj {}: {e}", path.display()));
-        Self::check_arch(arch).map_err(err)?;
         let g = open_mmproj(path).map_err(err)?;
         Self::from_gguf(&g, arch, n_embd, tokenizer, threads, gpu, mode).map_err(err)
     }
@@ -433,24 +492,13 @@ impl Vision {
         gpu: Option<usize>,
         mode: MmprojMode,
     ) -> Result<Option<Self>, String> {
-        if Self::check_arch(arch).is_err() {
+        if projector_of(arch).is_none() {
             return Ok(None);
         }
         let Some(g) = crate::hf::open_vision(dir).map_err(|e| e.to_string())? else {
             return Ok(None);
         };
         Self::from_gguf(&g, arch, n_embd, tokenizer, threads, gpu, mode).map(Some)
-    }
-
-    fn check_arch(arch: &str) -> Result<(), String> {
-        if projector_of(arch).is_some() {
-            return Ok(());
-        }
-        Err(format!(
-            "images need a Qwen3.5 / Qwen3.6 / Qwen3.8-Flash-Next, Gemma 4 or GLM-5.3-Flash \
-             language model ({}, {GEMMA_ARCH}, {GLM_ARCH}), not {arch}",
-            ARCHS.join(", ")
-        ))
     }
 
     /// The tower `g` (an mmproj, or a checkpoint's tower opened as one) for a language model
@@ -464,19 +512,12 @@ impl Vision {
         gpu: Option<usize>,
         mode: MmprojMode,
     ) -> Result<Self, String> {
-        let marks = Marks::of(arch, tokenizer)?;
         let mut backend = Backend::cpu().map_err(|e| e.to_string())?;
         backend.set_threads(threads.clamp(1, MAX_THREADS));
         let encoder = Encoder::from_gguf(g, backend).map_err(|e| e.to_string())?;
         let projector = encoder.hparams().projector;
-        if projector_of(arch) != Some(projector) {
-            let name = match projector {
-                Projector::Qwen3vl => "Qwen-VL",
-                Projector::Gemma4v => "Gemma 4",
-                Projector::Glm5v => "GLM-5.3-Flash",
-            };
-            return Err(format!("a {name} vision tower for a {arch} language model"));
-        }
+        check_pair(arch, projector)?;
+        let marks = Marks::of(projector, tokenizer)?;
         let out = encoder.config().n_out;
         if out != n_embd {
             return Err(format!(
@@ -511,6 +552,11 @@ impl Vision {
     /// The mode its tower runs in.
     pub(super) fn mode(&self) -> MmprojMode {
         self.tower.lock().unwrap_or_else(|e| e.into_inner()).mode()
+    }
+
+    /// The kind of its tower.
+    pub(super) fn projector(&self) -> Projector {
+        self.hp.projector
     }
 
     /// Images ask for VRAM of the chats' history from now on, at the desk returned: the
@@ -548,7 +594,7 @@ impl Vision {
         // as it is when its own encode starts.
         let was_alone = alone();
         let t = Instant::now();
-        let e = tower.encode(p, was_alone)?;
+        let e = finite(tower.encode(p, was_alone)?)?;
         let (copy, reach) = tower.last_reach();
         Ok((e, was_alone, t.elapsed(), copy, reach))
     }
@@ -564,13 +610,18 @@ impl Vision {
         self.tower.lock().unwrap().steps_room()
     }
 
+    /// Waits for the image being read, if any.
+    pub(super) fn wait(&self) {
+        drop(self.tower());
+    }
+
     /// [`Tower::whole_leaves`].
     pub(super) fn whole_leaves(&self) -> Option<Arc<AtomicUsize>> {
         self.tower().whole_leaves()
     }
 
     /// Expands each image placeholder of `tokens` (one per image, in order) to its image's
-    /// tokens (with Gemma 4's `<|image>` and `<image|>` around them).
+    /// tokens (with Gemma 4's `<|image>` and `<image|>` around them, or Pixtral's row breaks).
     pub(super) fn expand(
         &self,
         tokens: Vec<u32>,
@@ -586,6 +637,7 @@ impl Vision {
         let hp = &self.hp;
         let merge = hp.spatial_merge_size as usize;
         let mut pending = Vec::with_capacity(images.len());
+        let mut grids = Vec::with_capacity(images.len());
         for img in images {
             let pixels = crate::vision::preprocess(hp, &img.bytes)
                 .map_err(|e| EngineError::InvalidRequest(format!("image: {e}")))?;
@@ -603,6 +655,8 @@ impl Vision {
                     hp.max_image_tokens()
                 )));
             }
+            grids.push((nx, ny));
+            let (nx, ny) = hp.rows_of(nx, ny);
             let mut h = std::collections::hash_map::DefaultHasher::new();
             img.bytes.hash(&mut h);
             pending.push(Pending {
@@ -613,7 +667,6 @@ impl Vision {
                 hash: h.finish(),
             });
         }
-        let grids: Vec<_> = pending.iter().map(|p| (p.nx, p.ny)).collect();
         let (out, starts) = expand_tokens(&tokens, &self.marks, &grids);
         for (p, s) in pending.iter_mut().zip(starts) {
             p.start = s;

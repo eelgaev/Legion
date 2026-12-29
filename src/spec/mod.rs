@@ -95,6 +95,12 @@ pub mod suffix;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// Whether a draft head's pick is kept as a draft: a token (`u32::MAX`: none) the head gives at
+/// least `p_min`. A NaN is not.
+pub(crate) fn keeps_draft(token: u32, confidence: f32, p_min: f32) -> bool {
+    token != crate::engine::sampling::NO_TOKEN && confidence >= p_min
+}
+
 /// Shared by every model-free drafter.
 pub trait TokenDrafter: Send {
     /// Appends up to `max` draft tokens continuing `tokens` (the sequence so far: prompt + generated)
@@ -153,7 +159,9 @@ pub struct Draft {
     /// when the drafter samples.
     pub probs: Vec<Vec<f32>>,
     /// `confidence[i]`: the drafter's probability for `tokens[i]`, when it reports one (MTP
-    /// heads; the depth policy calibrates its confidence floor on them, [`depth`]).
+    /// heads; the depth policy calibrates its confidence floor on them, [`depth`]). Of drafts
+    /// drawn from `probs`, a chance that does not depend on any of the draws (DFlash 2: its
+    /// greedy path's), as drafts are dropped by it.
     pub confidence: Vec<f32>,
 }
 

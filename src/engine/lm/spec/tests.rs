@@ -105,19 +105,35 @@ fn device_picks_skip_the_scan_unless_a_masked_stop_token_won() {
     };
     let mut s = greedy();
     let mut t = greedy_target(&mut s, vec![(5, row(3)), (7, row(3))], true);
-    assert_eq!(t.dist(0), Dist::Greedy(5));
-    assert_eq!(t.dist(1), Dist::Greedy(7));
+    assert_eq!(t.dist(0), Some(Dist::Greedy(5)));
+    assert_eq!(t.dist(1), Some(Dist::Greedy(7)));
     // Device argmax 9 is a stop token below min_tokens (row 0): the row is masked and scanned.
     let mut s = greedy();
     let mut t = greedy_target(&mut s, vec![(9, row(3)), (9, row(3))], true);
-    assert_eq!(t.dist(0), Dist::Greedy(3));
+    assert_eq!(t.dist(0), Some(Dist::Greedy(3)));
     // Past min_tokens (row 1) a stop token is the pick.
-    assert_eq!(t.dist(1), Dist::Greedy(9));
+    assert_eq!(t.dist(1), Some(Dist::Greedy(9)));
     // Without device picks the rows are scanned as before.
     let mut s = greedy();
     let mut t = greedy_target(&mut s, vec![(5, row(3)), (7, row(3))], false);
-    assert_eq!(t.dist(0), Dist::Greedy(3));
-    assert_eq!(t.dist(1), Dist::Greedy(3));
+    assert_eq!(t.dist(0), Some(Dist::Greedy(3)));
+    assert_eq!(t.dist(1), Some(Dist::Greedy(3)));
+}
+
+/// A verify row of NaNs is no distribution (#1496): from the device argmax alone, and scanned.
+#[test]
+fn a_row_of_nans_has_no_distribution() {
+    for device_picks in [false, true] {
+        for row in [vec![], vec![f32::NAN; 16]] {
+            let mut s = greedy();
+            let rows = vec![(3, vec![]), (NO_TOKEN, row)];
+            let mut t = greedy_target(&mut s, rows, device_picks);
+            assert_eq!(t.dist(0), Some(Dist::Greedy(3)));
+            assert_eq!(t.dist(1), None);
+        }
+    }
+    assert!(keeps_draft(3, 0.5, 0.5) && !keeps_draft(3, 0.4, 0.5));
+    assert!(!keeps_draft(3, f32::NAN, 0.0) && !keeps_draft(NO_TOKEN, 1.0, 0.0));
 }
 
 #[test]
