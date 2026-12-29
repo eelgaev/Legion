@@ -114,6 +114,7 @@ Supported devices: `cpu` or `cuda`.
 | `--cors` | - | - | Allow this origin in CORS responses, e.g. `http://localhost:3000`. |
 | `--no-webui` | - | `false` | Do not serve the built-in web UI at `/`. |
 | `--max-request-mb` | - | `64` | Refuse request bodies larger than this many megabytes. |
+| `--max-image-megapixels` | - | `256` | Refuse an image of more than this many megapixels (1 to 500) with 400. The size is read from the file's header, before the image is unpacked, so a small file that claims a huge image costs no memory. All images of a request together may have twice that. A PNG with alpha or a palette ends at 268 megapixels whatever the option says (the decoder's own limit). While it is decoded an image takes 3 to 30 bytes of host memory per pixel, depending on its format. |
 | `--shutdown-timeout-secs` | - | `30` | On SIGINT/SIGTERM, wait this many seconds for in-flight requests, then end the responses still streaming cleanly and exit. `--conv-disk` writes its queue until the same limit. A second signal, a second or more later, ends the process at once. |
 | `--served-model-name` | - | - | Name to serve the model under; replaces the engine id in `/v1/models`. |
 | `--sampling-defaults` | `LEGION_SAMPLING_DEFAULTS` | `model` | Defaults for the sampling parameters a request leaves out (see [Sampling defaults](#sampling-defaults)): `model` = the model's own, then OpenAI's; `openai` = OpenAI's (temperature 1, top_p 1, no top-k / min-p, no penalties). |

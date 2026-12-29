@@ -61,6 +61,7 @@ pub const SILENT: &[&str] = &[
     "status-line",
     "tui",
     "max-request-mb",
+    "max-image-megapixels",
     "shutdown-timeout-secs",
     "default-max-tokens",
 ];
