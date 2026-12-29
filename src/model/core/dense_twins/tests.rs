@@ -1,27 +1,34 @@
 use super::*;
 
+/// The names of a file with copies of these weights ([`DenseTwins::from_gguf`]).
+fn listed(weights: &[&str]) -> HashMap<String, String> {
+    weights.iter().flat_map(|n| copy_entries(n)).collect()
+}
+
 #[test]
 fn copies_are_named_for_weights_and_scales() {
-    assert_eq!(
-        copy_name("blk.3.attn_qkv.weight").as_deref(),
-        Some("blk.3.attn_qkv.fp8.weight")
-    );
-    assert_eq!(
-        copy_name("blk.3.attn_qkv.scale").as_deref(),
-        Some("blk.3.attn_qkv.fp8.scale")
-    );
-    assert_eq!(
-        copy_name("blk.47.ffn_down_shexp.scale").as_deref(),
-        Some("blk.47.ffn_down_shexp.fp8.scale")
-    );
+    let t = DenseTwins {
+        bare: true,
+        // Any matrix the file lists, whatever its name: an imported model's have numbers.
+        names: listed(&["blk.3.attn_qkv.weight", "blk.7.w41.weight"]),
+        ..DenseTwins::default()
+    };
+    for (name, copy) in [
+        ("blk.3.attn_qkv.weight", "blk.3.attn_qkv.fp8.weight"),
+        ("blk.3.attn_qkv.scale", "blk.3.attn_qkv.fp8.scale"),
+        ("blk.7.w41.weight", "blk.7.w41.fp8.weight"),
+        ("blk.7.w41.scale", "blk.7.w41.fp8.scale"),
+    ] {
+        assert_eq!(t.copy_of(name).as_deref(), Some(copy));
+    }
     for name in [
         "blk.3.attn_qkv.input_scale",
-        "blk.3.ssm_a.weight",
+        "blk.4.attn_qkv.weight",
         "blk.3.ffn_up_exps.scale",
         "blk.3.attn_qkv.fp8.weight",
         "output.weight",
     ] {
-        assert_eq!(copy_name(name), None, "{name}");
+        assert_eq!(t.copy_of(name), None, "{name}");
     }
 }
 
@@ -31,6 +38,7 @@ fn only_small_steps_of_a_file_with_copies_read_them() {
     assert!(!takes_step(65) && !takes_step(4096));
     let on = DenseTwins {
         on: true,
+        names: listed(&["blk.0.attn_q.weight"]),
         prompt: false,
         bare: false,
         ..DenseTwins::default()
@@ -68,6 +76,7 @@ fn prompt_rows_keep_bf16_at_any_length() {
     assert!(!prompt_rows([]));
     let on = DenseTwins {
         on: true,
+        names: listed(&["blk.0.attn_q.weight"]),
         prompt: false,
         bare: false,
         ..DenseTwins::default()
@@ -93,6 +102,7 @@ fn prompt_rows_keep_bf16_at_any_length() {
 fn prompt_mode_reads_the_copies_in_every_step() {
     let mut on = DenseTwins {
         on: true,
+        names: listed(&["blk.0.attn_q.weight"]),
         prompt: false,
         bare: false,
         ..DenseTwins::default()
@@ -125,6 +135,7 @@ fn prompt_mode_reads_the_copies_in_every_step() {
 fn a_bare_load_reads_the_copies_everywhere() {
     let mut bare = DenseTwins {
         on: true,
+        names: listed(&["blk.0.attn_q.weight"]),
         prompt: false,
         bare: true,
         ..DenseTwins::default()
@@ -147,8 +158,6 @@ fn a_bare_load_reads_the_copies_everywhere() {
         assert!(bare.copy_of(w).is_some(), "{n} tokens, prompt rows {rows}");
     }
     assert!(bare.copy_of(w).is_some(), "after the builds");
-    // (The MTP layer's projections are named for a copy the file lacks: `Model::w` then reads
-    // the weight itself.)
     for name in ["blk.0.ssm_a.weight", "output.weight", "token_embd.weight"] {
         assert_eq!(bare.copy_of(name), None, "{name}");
     }
@@ -265,6 +274,7 @@ fn the_mode_says_which_steps_read_the_copies() {
 fn the_head_reads_its_copy_in_copy_steps_only() {
     let mut t = DenseTwins {
         on: true,
+        names: listed(&["blk.0.attn_q.weight"]),
         prompt: false,
         bare: true,
         ..DenseTwins::default()

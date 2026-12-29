@@ -1,5 +1,7 @@
 //! `legion tokenize`: show how a model tokenizes text, like llama.cpp's `llama-tokenize`.
-//! Only the GGUF tokenizer metadata is read; no weights are loaded.
+//! Only the GGUF tokenizer metadata is read; no weights are loaded. With `--form`, a safetensors
+//! checkpoint is opened as `legion serve` does it, up to its weights: the importer ends with this,
+//! so that a form or a tokenizer Legion refuses is refused there.
 
 use std::io::Read;
 use std::path::PathBuf;
@@ -11,9 +13,13 @@ use serde_json::json;
 
 #[derive(Args)]
 pub struct TokenizeArgs {
-    /// GGUF file to load the tokenizer from.
+    /// GGUF file to load the tokenizer from, or with --form a safetensors checkpoint directory.
     #[arg(long)]
     model: PathBuf,
+    /// The importer's directory for a safetensors checkpoint, as `serve --form`: its form.json,
+    /// where.json and tokens.json are checked against the checkpoint too.
+    #[arg(long, value_name = "DIR")]
+    form: Option<PathBuf>,
     /// Parse special tokens (`<|im_start|>`-style) in the text as single ids.
     #[arg(long)]
     special: bool,
@@ -37,7 +43,11 @@ pub fn run(args: TokenizeArgs) -> anyhow::Result<()> {
         }
     };
 
-    let gguf = GgufFile::open(&args.model)?;
+    let opts = legion::hf::OpenOptions {
+        form: args.form,
+        ..Default::default()
+    };
+    let gguf = GgufFile::open_with(&args.model, &opts)?;
     let tok = Tokenizer::from_gguf(&gguf)?;
     // Never add BOS/EOS: this shows the text's own tokens.
     let ids = tok.encode_with(&text, false, args.special);

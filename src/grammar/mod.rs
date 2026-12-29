@@ -212,7 +212,7 @@ impl TokenTable {
         edge_start.push(edge_byte.len() as u32);
         tok_start.push(toks.len() as u32);
 
-        let mut stop: Vec<u32> = [tok.eos_id(), tok.eot_id()].into_iter().flatten().collect();
+        let mut stop: Vec<u32> = tok.end_ids().collect();
         stop.sort_unstable();
         stop.dedup();
         TokenTable {

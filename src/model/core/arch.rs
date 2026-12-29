@@ -169,6 +169,17 @@ pub trait Arch: Debug + Send + Sync + Any {
         false
     }
 
+    /// Why not, where [`Self::control_vectors`] says so.
+    fn no_control_vectors(&self) -> String {
+        format!("not supported for {} models yet", self.name())
+    }
+
+    /// Weights that lie where layer `il` runs, for an architecture without the usual names: a
+    /// control vector's directions go to the first of them.
+    fn weights_at(&self, _il: usize) -> Vec<String> {
+        vec![]
+    }
+
     /// The matrices (`<name>` of `blk.<il>.<name>.weight`) whose products sum to what layer
     /// `il`'s sub-layers write, with nothing but the sum after them: what
     /// `--control-vector-override` changes ([`super::cvec::weights`]). Or why it cannot.
@@ -188,6 +199,12 @@ pub trait Arch: Debug + Send + Sync + Any {
         1
     }
 
+    /// Whether the kernels that take the end of a layer together with the mixer behind it
+    /// (`--decode-fuse`, `--hc-fuse`) fit its layers.
+    fn fuses_tails(&self) -> bool {
+        false
+    }
+
     /// Width of the per-token embedding rows a pipeline stage running `layers` reads (filled on
     /// the host, [`Inputs::ple`]), 0 for none.
     fn token_rows(&self, _hp: &Hparams, _layers: &Range<usize>) -> i64 {
@@ -203,6 +220,14 @@ pub trait Arch: Debug + Send + Sync + Any {
     /// The per-token conv state kept per slot, if any.
     fn token_conv(&self, _hp: &Hparams) -> Option<TokenConv> {
         None
+    }
+
+    /// Tensors layer `il` keeps per sequence beside a recurrent layer's and the per-token conv
+    /// ([`StatePool::own_slots`]), each `[a, b, c]` F32: zeros where a text starts, saved, copied
+    /// and cleared with the slot. Not for layers of speculative verify steps, whose replay
+    /// buffers know nothing of them.
+    fn own_states(&self, _il: usize) -> &[[i64; 3]] {
+        &[]
     }
 
     /// Whether the rows of [`Self::token_rows`] come from a hashed n-gram table that can be
@@ -244,6 +269,12 @@ pub trait Arch: Debug + Send + Sync + Any {
     /// The sliding window of the sliding-window layers, 0 for none.
     fn swa_window(&self) -> usize {
         0
+    }
+
+    /// The longest text the model has positions for, where it is not right (or has no numbers at
+    /// all) beyond it: the engine lowers a longer context to it.
+    fn longest_text(&self) -> Option<usize> {
+        None
     }
 
     /// Input tensors per group (sparse-attention tables), each step; 0 for none.
@@ -390,6 +421,12 @@ pub trait Arch: Debug + Send + Sync + Any {
     /// The token embeddings as the first layer reads them.
     fn embed<'a>(&self, _m: &'a Model, _ctx: &'a Context, x: Tensor<'a>) -> Tensor<'a> {
         x
+    }
+
+    /// Why the layers from `il` on cannot run on another device than those before them, if they
+    /// cannot: asked for every stage of a layer split when the model loads.
+    fn starts_at(&self, _il: usize) -> Result<(), String> {
+        Ok(())
     }
 
     /// The layers `layers` over the residual `x` (the embeddings, or the residual a previous

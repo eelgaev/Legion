@@ -114,7 +114,7 @@ const PLE_ROWS_PER_THREAD_FETCHED: usize = 4096;
 
 /// Threads [`Model::gather_ple`] dequantizes `rows` table rows on: one for a few, at most
 /// [`PLE_GATHER_THREADS`]; `fetched` when the n-gram store read the rows (into RAM).
-fn ple_gather_threads(rows: usize, fetched: bool) -> usize {
+pub(crate) fn ple_gather_threads(rows: usize, fetched: bool) -> usize {
     let per = if fetched {
         PLE_ROWS_PER_THREAD_FETCHED
     } else {
@@ -124,7 +124,7 @@ fn ple_gather_threads(rows: usize, fetched: bool) -> usize {
 }
 
 /// Hyper-connection shape.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HcParams {
     /// Residual streams.
     pub n: i64,
@@ -206,12 +206,17 @@ pub fn ple_row_f32(
 ) -> Vec<f32> {
     match fp8_scale {
         Some(s) if ty == types::I8 => src.iter().map(|&b| E4M3[b as usize] * s).collect(),
+        // An imported model's own numbers.
+        _ if ty == types::F32 => {
+            let one = |b: &[u8; 4]| f32::from_le_bytes(*b);
+            src.as_chunks().0.iter().map(one).collect()
+        }
         _ => crate::ggml::dequantize(ty, src, dim),
     }
 }
 
 /// Every E4M3 code's value.
-static E4M3: std::sync::LazyLock<[f32; 256]> =
+pub(crate) static E4M3: std::sync::LazyLock<[f32; 256]> =
     std::sync::LazyLock::new(|| std::array::from_fn(|b| crate::hf::nvfp4::e4m3_to_f32(b as u8)));
 
 impl PleParams {
@@ -221,11 +226,21 @@ impl PleParams {
     }
 
     /// Whether a step of `n` tokens gets its table rows as FP8 codes ([`ple_codes`]).
-    fn rows_as_codes(&self, n: i64) -> bool {
+    pub(crate) fn rows_as_codes(&self, n: i64) -> bool {
         n >= ple_codes::MIN_TOKENS
             && self.fp8_scale.is_some()
             && self.table_type == Some(types::I8)
             && self.head_dim % 4 == 0
+    }
+
+    /// What is kept per sequence, with `hc` streams.
+    pub(crate) fn token_conv(&self, hc: i64, hp: &Hparams) -> TokenConv {
+        TokenConv {
+            layer: self.layer,
+            history: self.history(),
+            width: hc * hp.n_embd,
+            n_hist: self.ngram - 1,
+        }
     }
 
     /// Conv history in tokens: `(kernel - 1)` taps dilated by the n-gram size.
@@ -284,10 +299,134 @@ pub struct QsaParams {
     pub head: usize,
 }
 
+/// [`Arch::group_depth`] of sparse attention: how many position passes the prompt attention of a
+/// group of more than [`qsa_attn::DECODE_TOKENS`] tokens needs at its deepest position.
+pub(crate) fn sparse_depth(g: &Group<'_>) -> usize {
+    pass_depth(g, qsa_attn::pass_positions())
+}
+
 impl QsaParams {
+    /// Inputs per group of a step ([`QsaInputs`]).
+    pub(crate) const INPUTS: usize = 8;
+
     /// Whether layer `il` attends sparsely.
     pub fn layer(&self, il: usize) -> bool {
         self.ratios.get(il).is_some_and(|&r| r > 0)
+    }
+
+    pub(crate) fn inputs<'a>(&self, ctx: &'a Context, g: &GroupShape, i: usize) -> [Tensor<'a>; 8] {
+        QsaInputs::new(ctx, self.kpool, g, i).list()
+    }
+
+    /// Fills `t`, a group's inputs with these first.
+    pub(crate) fn fill(
+        &self,
+        t: &[Tensor<'_>],
+        g: &Group<'_>,
+        sh: &GroupShape,
+        kv: &KvPool,
+        sink: &mut dyn InputSink,
+    ) {
+        QsaInputs::from_slice(t).fill(self.kpool, g, sh, kv, sink);
+    }
+
+    /// See [`Arch::group_pools`].
+    pub(crate) fn pools(&self, g: &Group<'_>) -> (usize, usize) {
+        let listed = step_pools_listed(g, self.kpool, STEP_POOL_STEPS.load(Ordering::Relaxed));
+        (
+            one_seq_pools(g, listed, ONE_SEQ_POOL_PAD.load(Ordering::Relaxed)),
+            step_pools_new(g, self.kpool),
+        )
+    }
+
+    /// See [`Arch::group_picks_all`]. A token sees at most its sequence's complete pools,
+    /// `(n_past + n_tok) / kpool` at the step's end; when no sequence has more than the indexer
+    /// picks (`top_k / kpool`: contexts up to `top_k` positions), `top_k` keeps every visible
+    /// pool.
+    pub(crate) fn picks_all(&self, g: &Group<'_>) -> bool {
+        let n_tok = g.seqs.first().map_or(0, |s| s.tokens.len());
+        let all = |s: usize| (s + n_tok) / self.kpool <= self.top_k / self.kpool;
+        qsa_attn::pick_all() && self.kpool > 0 && g.seqs.iter().all(|s| all(s.n_past))
+    }
+
+    /// See [`Arch::chunks_step_scores`].
+    pub(crate) fn chunks(&self, hp: &Hparams, tokens: usize) -> bool {
+        // `qsa_select`'s chunks (#1183) on the CUDA paged path: [`QSA_SCORE_CHUNK`] tokens at
+        // most, with the exact scores and the own `top_k` (not ggml's, nor Volta's
+        // tensor-core scores), where the sparse layers take the paged op at all
+        // ([`Self::pages`]'s Auto rule).
+        let chunk = QSA_SCORE_CHUNK as i64;
+        tokens >= QSA_SCORE_CHUNK
+            && qsa_attn::supported(hp.head_dim, hp.n_head, hp.n_head_kv)
+            && self.top_k / self.kpool <= qsa_attn::CUDA_MAX_TOP
+            && !qsa_attn::scores_fit(self.n_head, self.head_dim, chunk)
+            && qsa_attn::scores_exact_fit(self.n_head, self.head_dim, chunk)
+            && qsa_attn::own_top_k()
+    }
+
+    /// See [`Arch::sparse_reads`]: the sparse attention kernels read F16, or q8_0 / q4_0 K and V
+    /// (#263); dense attention layers (none in Qwen3.8-Flash-Next) what the paged kernels read.
+    pub(crate) fn reads(&self, hp: &Hparams, types: crate::model::core::KvTypes) -> bool {
+        let dense = (0..hp.n_layer)
+            .filter(|&il| hp.is_attention(il))
+            .any(|il| !self.layer(il));
+        qsa_attn::reads_types(types)
+            && (!dense || crate::model::core::paged::reads_types(types, false))
+    }
+
+    /// See [`Arch::paged_for`]. The paged path is the [`qsa_attn`] op, which reads each query's
+    /// selected keys only; the gather path computes dense attention over the span and masks
+    /// it, which needs `span × tokens × heads` scores (gigabytes per layer for a decode batch
+    /// at long context). With [`Attention::Auto`] every step pages on CUDA: prompt chunks one
+    /// CTA per token and kv head, decode and verify steps with each token's selection split
+    /// over several CTAs (see [`qsa_attn::attention`]).
+    pub(crate) fn pages(&self, m: &Model, kv: &KvPool) -> bool {
+        let hp = &m.hp;
+        match m.attention_mode() {
+            Attention::Gather => false,
+            Attention::Paged => true,
+            Attention::Auto => {
+                // Dense attention layers (if any) would take the paged kernels.
+                let layers_ok = (0..hp.n_layer).filter(|&il| hp.is_attention(il)).all(|il| {
+                    self.layer(il)
+                        || (crate::model::core::paged::supported(
+                            hp.head_dim,
+                            hp.n_head,
+                            hp.n_head_kv,
+                        ) && crate::model::core::paged::reads_types(kv.types(), false))
+                });
+                cfg!(feature = "cuda")
+                    && !kv.is_host()
+                    && layers_ok
+                    && qsa_attn::supported(hp.head_dim, hp.n_head, hp.n_head_kv)
+                    && self.top_k / self.kpool <= qsa_attn::CUDA_MAX_TOP
+            }
+        }
+    }
+}
+
+impl Model {
+    /// See [`Arch::sparse_paged`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn qsa_paged<'a>(
+        &'a self,
+        pass: &Pass<'a>,
+        il: usize,
+        gi: usize,
+        iq: Tensor<'a>,
+        [q, k, v]: [Tensor<'a>; 3],
+        table: Tensor<'a>,
+    ) -> Result<Tensor<'a>, ModelError> {
+        let sel = self.qsa_select(pass, il, gi, iq)?;
+        let (depth, verify) = pass
+            .groups()
+            .nth(gi)
+            .map_or((0, false), |(_, sh)| (sh.depth, sh.verify));
+        let span = depth as i64 * qsa_attn::pass_positions() as i64;
+        let span = span.min(i32::MAX as i64) as i32;
+        Ok(qsa_attn::attention_within(
+            pass.ctx, q, k, v, table, sel, span, verify,
+        ))
     }
 }
 
@@ -1080,11 +1219,48 @@ impl<'a> QsaInputs<'a> {
 }
 
 impl Model {
+    /// The residual streams the mixers below read: this architecture's, or what an imported
+    /// form's groups of parts have ([`crate::model::form::fuse::Fused::streams`]).
+    fn streams(&self) -> HcParams {
+        let form = (self.hp.arch.as_any()).downcast_ref::<crate::model::form::parts::Form>();
+        (form.and_then(|f| f.fused.streams)).unwrap_or_else(|| self.qwen4().hc)
+    }
+
+    /// Whether a step of `n` tokens may keep the streams in BF16 between its mixers.
+    pub(crate) fn hc_streams_bf16(&self, pass: &Pass<'_>, n: i64) -> bool {
+        !pass.tap.on && (hc_norm::hc_bf16() && pass.prompt_bf16() || hc_fp8::streams16(n))
+    }
+
+    /// The streams `res` as F32, with the block output and inject `pending` combined into
+    /// them; `gpu`: [`Self::hc_on_gpu`].
+    pub(crate) fn hc_settle<'a>(
+        &'a self,
+        ctx: &'a Context,
+        res: Tensor<'a>,
+        pending: Option<(Tensor<'a>, Tensor<'a>)>,
+        gpu: bool,
+    ) -> Tensor<'a> {
+        let res = if res.ty() == types::BF16 {
+            ctx.cast(res, types::F32)
+        } else {
+            res
+        };
+        match pending {
+            Some((out, inject)) => self.hc_combine(ctx, res, out, inject, gpu),
+            None => res,
+        }
+    }
+
+    /// Whether mixer `prefix` runs on one GPU.
+    pub(crate) fn hc_on_gpu(&self, prefix: &str) -> Result<bool, ModelError> {
+        Ok(hc_chain::on_gpu(self.w(&format!("{prefix}_up.weight"))?))
+    }
+
     /// Mixes the `hc` streams of `x` (`[n_embd, hc, n]`) into one block input `[n_embd, n]`
     /// with the weights `{prefix}_{norm,down,up}` and, if `{prefix}_inject` is given, also
     /// returns the per-stream weights `[hc, n]` for [`Self::hc_combine`]. `fused` uses ggml's
     /// gated hc_pre op, as llama.cpp does for every layer's mixer but not the final one.
-    fn hc_mix<'a>(
+    pub(crate) fn hc_mix<'a>(
         &'a self,
         ctx: &'a Context,
         x: Tensor<'a>,
@@ -1093,7 +1269,7 @@ impl Model {
         fused: bool,
     ) -> Result<(Tensor<'a>, Option<Tensor<'a>>), ModelError> {
         let hp = &self.hp;
-        let hc = &self.qwen4().hc;
+        let hc = self.streams();
         let (e, n) = (hp.n_embd, x.ne()[2]);
         let w = |s: &str| self.w(&format!("{prefix}_{s}.weight"));
         // Small steps on a GPU: the whole mixer as one op (see [`hc`]).
@@ -1311,7 +1487,7 @@ impl Model {
         inject: bool,
         fused: bool,
     ) -> Result<(Tensor<'a>, Option<Tensor<'a>>), ModelError> {
-        let hc = self.qwen4().hc.n;
+        let hc = self.streams().n;
         let n = xn.ne()[1];
         let w = |s: &str| self.w(&format!("{prefix}_{s}.weight"));
         let up = w("up")?;
@@ -1350,7 +1526,7 @@ impl Model {
         fused: bool,
         n: i64,
     ) -> Result<Tensor<'a>, ModelError> {
-        let hc = &self.qwen4().hc;
+        let hc = self.streams();
         let w = |s: &str| self.w(&format!("{prefix}_{s}.weight"));
         let scale = 1.0 / hc.n as f32;
         // `--hc-fp8` (#1375): steps of 1-8 tokens that read the dense copies (any such step
@@ -1434,7 +1610,7 @@ impl Model {
         fused: bool,
         inj: Tensor<'a>,
     ) -> Option<(Tensor<'a>, Tensor<'a>)> {
-        let hc = self.qwen4().hc.n;
+        let hc = self.streams().n;
         let name = |s: &str| format!("{prefix}_{s}.weight");
         if self.mixer_twin(&name("down")).is_some() {
             return None;
@@ -1460,7 +1636,7 @@ impl Model {
         fused: bool,
         n: i64,
     ) -> Result<Tensor<'a>, ModelError> {
-        let hc = &self.qwen4().hc;
+        let hc = self.streams();
         let w = |s: &str| self.w(&format!("{prefix}_{s}.weight"));
         // On a GB10, the up matmul and the gated mix as one op: ggml's bits (#526).
         if fused && hc_up_mix::fits(w("up")?, lo, xn, hc.n) {
@@ -1487,7 +1663,7 @@ impl Model {
         n: i64,
         on_gpu: bool,
     ) -> Tensor<'a> {
-        let hc = &self.qwen4().hc;
+        let hc = self.streams();
         let e = self.hp.n_embd;
         if fused {
             let (x3, g3) = (
@@ -1516,7 +1692,7 @@ impl Model {
     /// the streams `res`, then the `prefix` mixer with its inject: `(streams, mixed, inject)`.
     /// On a GPU, in a small step, one op does both (see [`hc`]). `bf16`: the step may keep the
     /// streams in BF16 ([`set_hc_bf16`], #1183; a prompt-only pass).
-    fn hc_mix_after<'a>(
+    pub(crate) fn hc_mix_after<'a>(
         &'a self,
         ctx: &'a Context,
         res: Tensor<'a>,
@@ -1566,7 +1742,7 @@ impl Model {
                 f16.is_none() && mmq_preq::fits(down, n) && (res.ne()[0] * res.ne()[1]) % 512 == 0;
             // And the up matmul and mix as one op that rebuilds xn from the streams and their
             // norm scales, so the norm does not write xn (#526).
-            let hc_n = self.qwen4().hc.n;
+            let hc_n = self.streams().n;
             if quant
                 && hc_up_mix::rebuild()
                 && hc_up_mix::fits_up(up, n, hc_n)
@@ -1878,7 +2054,7 @@ impl Model {
     ) -> bool {
         let off = !hc_norm::fused_post_norm();
         let e = self.hp.n_embd;
-        let hc = self.qwen4().hc.n;
+        let hc = self.streams().n;
         let f32_rows = |t: Tensor<'_>| t.ty() == types::F32 && t.nb()[0] == 4;
         // On a GPU only: the CPU graph stays ggml's chain (the reference path). Not for steps
         // the small-step op would take (one block per token: slower than the chain there).
@@ -1912,7 +2088,7 @@ impl Model {
         inject: Tensor<'a>,
         gpu: bool,
     ) -> Tensor<'a> {
-        let hc = self.qwen4().hc.n;
+        let hc = self.streams().n;
         if hc_chain::combine_fits(out, res, inject, gpu) {
             return hc_chain::combine(ctx, out, res, inject);
         }
@@ -2018,7 +2194,7 @@ impl Model {
         // `--hc-bf16` (#1183): BF16 streams between the mixers, in prompt-only passes; under
         // [`Self::shares`] in each rank's share (#1456; not in `--tp-overlap`'s micro-batches).
         // `--hc-bf16-steps` (#1456): any step the tensor-core FP8 mixers take.
-        let bf16 = !tap.on && (hc_norm::hc_bf16() && pass.prompt_bf16() || hc_fp8::streams16(n));
+        let bf16 = self.hc_streams_bf16(pass, n);
         let ple_layer = q4.ple.as_ref().map(|p| p.layer);
         let (mut split, n_all) = (false, n);
         // `--tp-overlap` (#758): the split layers in two micro-batches.
@@ -2283,7 +2459,7 @@ impl Model {
     /// Layer `il`'s weights of `names` that the checkpoint has, each as the kernels of a step of
     /// `n` tokens read it: a mixer's FP8 copy (`--hc-fp8`, unless the fused BF16 mixer runs) and
     /// the router's BF16 one in place of the weight, which nothing reads then (#1467).
-    fn read_ahead_named(&self, il: usize, names: &[&str], n: i64) -> Vec<Tensor<'_>> {
+    pub(crate) fn read_ahead_named(&self, il: usize, names: &[&str], n: i64) -> Vec<Tensor<'_>> {
         use crate::model::core::router_mv;
         let (mixer_copy, router_copy) = (
             !hc::mix_bf16(),
@@ -2367,7 +2543,7 @@ impl Model {
     }
 
     /// Adds the per-layer n-gram embedding to the residual streams `res` in layer `il`.
-    fn ple<'a>(
+    pub(crate) fn ple<'a>(
         &'a self,
         pass: &Pass<'a>,
         il: usize,
@@ -2375,8 +2551,8 @@ impl Model {
     ) -> Result<Tensor<'a>, ModelError> {
         let (ctx, tap, n) = (pass.ctx, &pass.tap, pass.n);
         let hp = &self.hp;
-        let hc = self.qwen4().hc.n;
-        let ple = self.qwen4().ple.as_ref().expect("per-layer embedding");
+        let hc = self.streams().n;
+        let ple = self.memory().expect("per-layer embedding");
         let e = hp.n_embd;
         let hc_dim = hc * e;
         let emb = pass.ple.expect("per-layer embedding input");
@@ -2427,6 +2603,14 @@ impl Model {
         // Depthwise causal conv dilated by the n-gram size, as a sum of shifted copies over
         // [history | this chunk]; tap k reads (kernel - 1 - k) × n-gram positions back.
         let w = self.lw(il, "ple_conv1d.weight")?;
+        if w.ne()[0] != ple.conv_kernel || w.elements() as i64 != ple.conv_kernel * hc_dim {
+            return Err(ModelError::Unsupported(format!(
+                "{} of the shape {:?} for {hc_dim} channels of {} weights",
+                w.name(),
+                w.ne(),
+                ple.conv_kernel
+            )));
+        }
         let mut outs = Vec::new();
         for (off, sh) in pass.groups() {
             let (nt, ns) = (sh.n_tok as i64, sh.n_seqs as i64);
@@ -2483,8 +2667,8 @@ impl Model {
         }
         let ctx = pass.ctx;
         let e = self.hp.n_embd;
-        let hc = self.qwen4().hc.n;
-        let ple = self.qwen4().ple.as_ref().expect("per-layer embedding");
+        let hc = self.streams().n;
+        let ple = self.memory().expect("per-layer embedding");
         let gammas = [
             self.lw(il, "ple_norm_key.weight")?,
             self.lw(il, "ple_norm_query.weight")?,
@@ -2627,7 +2811,7 @@ impl Model {
     /// one read-ahead batch for all of them, as a draft pass's tokens (#1176: one ask of rank
     /// 0 per pass instead of one per sequence).
     pub fn prefetch_ngram_seqs(&self, seqs: &[(&[u32], &[u32])]) {
-        let ple = params(&self.hp).and_then(|p| p.ple.as_ref());
+        let ple = self.memory();
         let (Some(ple), Some(store)) = (ple, &self.ngram) else {
             return;
         };
@@ -2652,7 +2836,7 @@ impl Model {
     }
 
     fn prefetch_ngram_for(&self, before: &[u32], tokens: &[u32], next: bool) {
-        let ple = params(&self.hp).and_then(|p| p.ple.as_ref());
+        let ple = self.memory();
         let (Some(ple), Some(store)) = (ple, &self.ngram) else {
             return;
         };
@@ -2675,7 +2859,7 @@ impl Model {
     /// predecessors kept per slot in `rec`, which this advances; a verify group leaves them and
     /// records its tokens in `spec` for the commit) and dequantizes the table rows, fetched
     /// through the n-gram store when one is set, else read from the weights' host memory.
-    fn fill_ple(
+    pub(crate) fn fill_ple(
         &self,
         inputs: &Inputs<'_>,
         groups: &[Group<'_>],
@@ -2683,7 +2867,7 @@ impl Model {
         spec: Option<&crate::model::core::SpecPool>,
         sink: &mut dyn InputSink,
     ) {
-        let ple = params(&self.hp).and_then(|p| p.ple.as_ref());
+        let ple = self.memory();
         let (Some(ple), Some(t)) = (ple, inputs.ple) else {
             return;
         };
@@ -2753,7 +2937,7 @@ impl Model {
     /// ([`ple_ahead`]): a pipelined prompt's next micro-chunk, while the stages compute.
     /// Nothing for a model without the embedding or for verify groups.
     pub(crate) fn gather_ple_ahead(&self, groups: &[Group<'_>], rec: &StatePool) {
-        let Some(ple) = params(&self.hp).and_then(|p| p.ple.as_ref()) else {
+        let Some(ple) = self.memory() else {
             return;
         };
         if groups.iter().any(|g| g.verify) {
@@ -2784,7 +2968,7 @@ impl Model {
     /// ram tier whose lock failed (its pages may be reclaimed), whose reads can come from the
     /// disk.
     pub(crate) fn ple_rows_resident(&self) -> bool {
-        if params(&self.hp).and_then(|p| p.ple.as_ref()).is_none() {
+        if self.memory().is_none() {
             return true;
         }
         self.ngram.as_ref().is_some_and(|s| {
@@ -2866,9 +3050,7 @@ impl Model {
     /// [`Self::gather_ple`], the store's bytes from `late`'s reads where given (`late` holds
     /// `rows`).
     fn gather_ple_rows(&self, rows: &[i32], late: Option<LateRows>) -> ple_ahead::PleBuf {
-        let ple = params(&self.hp)
-            .and_then(|p| p.ple.as_ref())
-            .expect("per-layer embedding");
+        let ple = self.memory().expect("per-layer embedding");
         // A table the weights left out ([`ngram_table_gathered`]) is read through the store.
         let table = self.weights.get(NGRAM_TABLE);
         let (ty, n_rows) = match (table, &self.ngram) {
@@ -3024,13 +3206,13 @@ impl Model {
     /// For a sparse-attention layer: caches this step's raw indexer keys
     /// ([`Self::qsa_raw_keys`]) and returns every token's indexer query
     /// `[d, heads, n]`, normed and rotated. None for dense layers.
-    fn qsa_prepare<'a>(
+    pub(crate) fn qsa_prepare<'a>(
         &'a self,
         pass: &Pass<'a>,
         il: usize,
         h: Tensor<'a>,
     ) -> Result<Option<Tensor<'a>>, ModelError> {
-        let Some(q) = self.qwen4().qsa.as_ref().filter(|q| q.layer(il)) else {
+        let Some(q) = self.qsa().filter(|q| q.layer(il)) else {
             return Ok(None);
         };
         let (ctx, n) = (pass.ctx, pass.n);
@@ -3101,7 +3283,7 @@ impl Model {
         gi: usize,
     ) -> Result<Tensor<'a>, ModelError> {
         let hp = &self.hp;
-        let q = self.qwen4().qsa.as_ref().expect("sparse attention");
+        let q = self.qsa().expect("sparse attention");
         let ctx = pass.ctx;
         let inp = QsaInputs::from_slice(&pass.group[gi]);
         let (d, kpool) = (q.head_dim, q.kpool as i64);
@@ -3158,7 +3340,7 @@ impl Model {
         share: Option<(i64, i64)>,
     ) -> Result<(Tensor<'a>, Tensor<'a>), ModelError> {
         let (off, sh) = pass.groups().nth(gi).expect("group index");
-        let q = self.qwen4().qsa.as_ref().expect("sparse attention");
+        let q = self.qsa().expect("sparse attention");
         let ctx = pass.ctx;
         let inp = QsaInputs::from_slice(&pass.group[gi]);
         let (d, kpool) = (q.head_dim, q.kpool as i64);
@@ -3271,7 +3453,18 @@ impl Model {
             )
         } else {
             let mask = qsa_attn::pool_mask(ctx, inp.pool_vis, n_pool);
-            ctx.add(ctx.lightning_indexer(qg, keys(), w, mask), inp.pool_bias)
+            // ggml's CUDA kernels take 4 or 32 heads of 128 (an imported form's may differ).
+            let score = if d == 128 && matches!(q.n_head, 4 | 32) || pooled.is_host() {
+                ctx.lightning_indexer(qg, keys(), w, mask)
+            } else {
+                let k = ctx.reshape_2d(keys(), d, n_pool);
+                let kq = ctx.mul_mat(k, ctx.cont_2d(qg, d, q.n_head * ng));
+                let kq = ctx.scale(ctx.relu(kq), 1.0 / (d as f32).sqrt());
+                let kq = ctx.reshape_3d(kq, n_pool, q.n_head, ng);
+                let sum = ctx.sum_rows(ctx.cont(ctx.permute(kq, [1, 0, 2, 3])));
+                ctx.add(ctx.reshape_2d(sum, n_pool, ng), ctx.cast(mask, types::F32))
+            };
+            ctx.add(score, inp.pool_bias)
         };
         pass.tap.tap("indexer_score", il, score);
 
@@ -3308,7 +3501,7 @@ impl Model {
         if sh.pick_all && !pass.tap.on {
             // Every token attends to every pool it sees: no indexer query, scores or top_k
             // (the same selection; the pool keys are still cached for later steps).
-            let q = self.qwen4().qsa.as_ref().expect("sparse attention");
+            let q = self.qsa().expect("sparse attention");
             self.qsa_pool_keys(pass, il, gi)?;
             let n_top = (sh.n_pool as i64).min((q.top_k / q.kpool) as i64);
             return Ok(qsa_attn::select_all(
@@ -3366,7 +3559,7 @@ impl Model {
     /// order, its picks one CTA's), which [`Self::qsa_share`] and [`Self::qsa_select_chunked`]
     /// rely on.
     fn qsa_takes_own(&self, tokens: usize, n_pool: usize) -> bool {
-        let Some(q) = self.qwen4().qsa.as_ref() else {
+        let Some(q) = self.qsa() else {
             return false;
         };
         let ng = tokens as i64;
@@ -3378,7 +3571,7 @@ impl Model {
     /// Whether such a group's picks are [`qsa_attn::top_k`]'s, each row's its own: that op is on
     /// and the group has more rows than the cluster `top_k` takes.
     fn qsa_own_top_k(&self, tokens: usize, n_pool: usize) -> bool {
-        let Some(q) = self.qwen4().qsa.as_ref() else {
+        let Some(q) = self.qsa() else {
             return false;
         };
         let (ng, np) = (tokens as i64, n_pool as i64);
@@ -3413,7 +3606,7 @@ impl Model {
         chunks: &[(usize, usize)],
     ) -> Result<Tensor<'a>, ModelError> {
         let (off, sh) = pass.groups().nth(gi).expect("group index");
-        let q = self.qwen4().qsa.as_ref().expect("sparse attention");
+        let q = self.qsa().expect("sparse attention");
         let ctx = pass.ctx;
         let inp = QsaInputs::from_slice(&pass.group[gi]);
         let (d, kpool) = (q.head_dim, q.kpool as i64);
@@ -3495,7 +3688,7 @@ impl Model {
             return None;
         }
         let (_, sh) = pass.groups().nth(gi).expect("group index");
-        let q = self.qwen4().qsa.as_ref()?;
+        let q = self.qsa()?;
         let ng = sh.tokens();
         let s = self.shares(il, ng as i64)?;
         let cut = if sh.n_seqs == 1 {
@@ -3527,7 +3720,7 @@ impl Model {
     /// The attention mask of group `gi` in sparse-attention layer `il` for the gather path: its
     /// causal mask `mask` plus -inf on every key not selected ([`Self::qsa_top`]'s pools plus
     /// the token's incomplete pool), as llama.cpp's `build_qsa_sel` builds it.
-    fn qsa_mask<'a>(
+    pub(crate) fn qsa_mask<'a>(
         &'a self,
         pass: &Pass<'a>,
         il: usize,
@@ -3537,7 +3730,7 @@ impl Model {
     ) -> Result<Tensor<'a>, ModelError> {
         let (score, top) = self.qsa_top(pass, il, gi, iq, false, None)?;
         let (_, sh) = pass.groups().nth(gi).expect("group index");
-        let q = self.qwen4().qsa.as_ref().expect("sparse attention");
+        let q = self.qsa().expect("sparse attention");
         let ctx = pass.ctx;
         let inp = QsaInputs::from_slice(&pass.group[gi]);
         let kpool = q.kpool as i64;
@@ -3589,6 +3782,26 @@ impl Model {
 }
 
 impl Model {
+    /// The sparse attention of this architecture, or of an imported form that has it
+    /// ([`crate::model::form::sparse`]).
+    fn qsa(&self) -> Option<&QsaParams> {
+        let form = (self.hp.arch.as_any()).downcast_ref::<crate::model::form::parts::Form>();
+        match form {
+            Some(f) => f.fused.sparse.as_ref().map(|s| &s.params),
+            None => self.qwen4().qsa.as_ref(),
+        }
+    }
+
+    /// The per-layer embedding of this architecture, or of an imported form that has it
+    /// ([`crate::model::form::memory`]).
+    fn memory(&self) -> Option<&PleParams> {
+        let form = (self.hp.arch.as_any()).downcast_ref::<crate::model::form::parts::Form>();
+        match form {
+            Some(f) => f.fused.memory.as_ref().map(|x| &x.params),
+            None => params(&self.hp)?.ple.as_ref(),
+        }
+    }
+
     /// The qwen4exp hyperparameters of this model.
     fn qwen4(&self) -> &Qwen4Params {
         params(&self.hp).expect("a qwen4exp model")
@@ -3598,7 +3811,7 @@ impl Model {
 impl Qwen4Params {
     /// The sparse-attention tables of a group's inputs (the first ones).
     fn qsa_inputs_len(&self) -> usize {
-        if self.qsa.is_some() { 8 } else { 0 }
+        self.qsa.as_ref().map_or(0, |_| QsaParams::INPUTS)
     }
 
     /// The MoE row map of a pass that is one verify group ([`pad_rows`]); `None` otherwise.
@@ -3655,6 +3868,10 @@ impl Arch for Qwen4Params {
         self.hc.n
     }
 
+    fn fuses_tails(&self) -> bool {
+        true
+    }
+
     fn token_rows(&self, _hp: &Hparams, layers: &Range<usize>) -> i64 {
         self.ple
             .as_ref()
@@ -3667,12 +3884,7 @@ impl Arch for Qwen4Params {
     }
 
     fn token_conv(&self, hp: &Hparams) -> Option<TokenConv> {
-        self.ple.as_ref().map(|p| TokenConv {
-            layer: p.layer,
-            history: p.history(),
-            width: self.hc.n * hp.n_embd,
-            n_hist: p.ngram - 1,
-        })
+        self.ple.as_ref().map(|p| p.token_conv(self.hc.n, hp))
     }
 
     fn ngram_table(&self) -> bool {
@@ -3686,7 +3898,7 @@ impl Arch for Qwen4Params {
 
     fn group_inputs<'a>(&self, ctx: &'a Context, g: &GroupShape, i: usize) -> Vec<Tensor<'a>> {
         let mut v = match &self.qsa {
-            Some(q) => QsaInputs::new(ctx, q.kpool, g, i).list().to_vec(),
+            Some(q) => q.inputs(ctx, g, i).to_vec(),
             None => Vec::new(),
         };
         if pad_rows::on() {
@@ -3701,26 +3913,11 @@ impl Arch for Qwen4Params {
     }
 
     fn group_pools(&self, g: &Group<'_>) -> (usize, usize) {
-        let kpool = self.qsa.as_ref().map_or(0, |q| q.kpool);
-        let listed = step_pools_listed(g, kpool, STEP_POOL_STEPS.load(Ordering::Relaxed));
-        (
-            one_seq_pools(g, listed, ONE_SEQ_POOL_PAD.load(Ordering::Relaxed)),
-            step_pools_new(g, kpool),
-        )
+        self.qsa.as_ref().map_or((0, 0), |q| q.pools(g))
     }
 
-    /// A token sees at most its sequence's complete pools, `(n_past + n_tok) / kpool` at the
-    /// step's end; when no sequence has more than the indexer picks (`top_k / kpool`: contexts
-    /// up to `top_k` positions), `top_k` keeps every visible pool.
     fn group_picks_all(&self, g: &Group<'_>) -> bool {
-        let n_tok = g.seqs.first().map_or(0, |s| s.tokens.len());
-        self.qsa.as_ref().is_some_and(|q| {
-            qsa_attn::pick_all()
-                && q.kpool > 0
-                && g.seqs
-                    .iter()
-                    .all(|s| (s.n_past + n_tok) / q.kpool <= q.top_k / q.kpool)
-        })
+        self.qsa.as_ref().is_some_and(|q| q.picks_all(g))
     }
 
     /// How many position passes the prompt attention of a group of more than
@@ -3732,7 +3929,7 @@ impl Arch for Qwen4Params {
         if self.qsa.is_none() {
             return 0;
         }
-        pass_depth(g, qsa_attn::pass_positions())
+        sparse_depth(g)
     }
 
     /// The sparse-attention tables and the per-layer embedding rows.
@@ -3749,7 +3946,7 @@ impl Arch for Qwen4Params {
     ) {
         if let Some(q) = &self.qsa {
             for ((g, sh), t) in groups.iter().zip(shape).zip(&inputs.group) {
-                QsaInputs::from_slice(t).fill(q.kpool, g, sh, kv, sink);
+                q.fill(t, g, sh, kv, sink);
             }
         }
         for ((g, sh), t) in groups.iter().zip(shape).zip(&inputs.group) {
@@ -3778,29 +3975,11 @@ impl Arch for Qwen4Params {
     }
 
     fn chunks_step_scores(&self, hp: &Hparams, tokens: usize) -> bool {
-        // `qsa_select`'s chunks (#1183) on the CUDA paged path: [`QSA_SCORE_CHUNK`] tokens at
-        // most, with the exact scores and the own `top_k` (not ggml's, nor Volta's
-        // tensor-core scores).
-        let chunk = QSA_SCORE_CHUNK as i64;
-        tokens >= QSA_SCORE_CHUNK
-            && self.qsa.as_ref().is_some_and(|q| {
-                // The sparse layers take the paged op at all ([`Self::paged_for`]'s Auto rule).
-                qsa_attn::supported(hp.head_dim, hp.n_head, hp.n_head_kv)
-                    && q.top_k / q.kpool <= qsa_attn::CUDA_MAX_TOP
-                    && !qsa_attn::scores_fit(q.n_head, q.head_dim, chunk)
-                    && qsa_attn::scores_exact_fit(q.n_head, q.head_dim, chunk)
-                    && qsa_attn::own_top_k()
-            })
+        self.qsa.as_ref().is_some_and(|q| q.chunks(hp, tokens))
     }
 
-    /// The sparse attention kernels read F16, or q8_0 / q4_0 K and V (#263); dense attention
-    /// layers (none in Qwen3.8-Flash-Next) what the paged kernels read.
     fn sparse_reads(&self, hp: &Hparams, types: crate::model::core::KvTypes) -> bool {
-        let dense = (0..hp.n_layer)
-            .filter(|&il| hp.is_attention(il))
-            .any(|il| !self.qsa.as_ref().is_some_and(|q| q.layer(il)));
-        qsa_attn::reads_types(types)
-            && (!dense || crate::model::core::paged::reads_types(types, false))
+        self.qsa.as_ref().is_some_and(|q| q.reads(hp, types))
     }
 
     fn sparse_keys(&self) -> Option<(usize, usize)> {
@@ -3815,36 +3994,10 @@ impl Arch for Qwen4Params {
         m.paged_default(kv)
     }
 
-    /// For sparse attention the paged path is the [`qsa_attn`] op, which reads each query's
-    /// selected keys only; the gather path computes dense attention over the span and masks
-    /// it, which needs `span × tokens × heads` scores (gigabytes per layer for a decode batch
-    /// at long context). With [`Attention::Auto`] every step pages on CUDA: prompt chunks one
-    /// CTA per token and kv head, decode and verify steps with each token's selection split
-    /// over several CTAs (see [`qsa_attn::attention`]).
     fn paged_for(&self, m: &Model, kv: &KvPool, _groups: &[Group<'_>]) -> bool {
-        let hp = &m.hp;
-        let Some(q) = self.qsa.as_ref() else {
-            return self.paged(m, kv);
-        };
-        match m.attention_mode() {
-            Attention::Gather => false,
-            Attention::Paged => true,
-            Attention::Auto => {
-                // Dense attention layers (if any) would take the paged kernels.
-                let layers_ok = (0..hp.n_layer).filter(|&il| hp.is_attention(il)).all(|il| {
-                    q.layer(il)
-                        || (crate::model::core::paged::supported(
-                            hp.head_dim,
-                            hp.n_head,
-                            hp.n_head_kv,
-                        ) && crate::model::core::paged::reads_types(kv.types(), false))
-                });
-                cfg!(feature = "cuda")
-                    && !kv.is_host()
-                    && layers_ok
-                    && qsa_attn::supported(hp.head_dim, hp.n_head, hp.n_head_kv)
-                    && q.top_k / q.kpool <= qsa_attn::CUDA_MAX_TOP
-            }
+        match &self.qsa {
+            Some(q) => q.pages(m, kv),
+            None => self.paged(m, kv),
         }
     }
 
@@ -3868,16 +4021,7 @@ impl Arch for Qwen4Params {
         [q, k, v]: [Tensor<'a>; 3],
         table: Tensor<'a>,
     ) -> Result<Tensor<'a>, ModelError> {
-        let sel = m.qsa_select(pass, il, gi, iq)?;
-        let (depth, verify) = pass
-            .groups()
-            .nth(gi)
-            .map_or((0, false), |(_, sh)| (sh.depth, sh.verify));
-        let span = depth as i64 * qsa_attn::pass_positions() as i64;
-        let span = span.min(i32::MAX as i64) as i32;
-        Ok(qsa_attn::attention_within(
-            pass.ctx, q, k, v, table, sel, span, verify,
-        ))
+        m.qsa_paged(pass, il, gi, iq, [q, k, v], table)
     }
 
     fn sparse_mask<'a>(

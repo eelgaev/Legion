@@ -1845,6 +1845,9 @@ pub struct StatePool {
     n_slots: usize,
     /// The recurrent layers.
     layers: Vec<usize>,
+    /// `(layer, tensors)` of the layers with states of the architecture's own
+    /// ([`super::Arch::own_states`]).
+    own: Vec<(usize, usize)>,
     /// The per-layer-embedding layer, if any.
     ple_layer: Option<usize>,
     /// Per slot, the last `n-gram - 1` tokens, oldest first ([`NO_TOKEN`] before the start).
@@ -1914,7 +1917,13 @@ impl StatePool {
             .filter(|&il| il < hp.n_layer && hp.is_recurrent(il))
             .collect();
         let conv_here = hp.arch.token_conv(hp).filter(|c| layers.contains(&c.layer));
-        let ctx = Context::new(3 * rec.len().max(1) + 1, 0);
+        let own: Vec<(usize, usize)> = (layers.clone())
+            .filter(|&il| il < hp.n_layer)
+            .map(|il| (il, hp.arch.own_states(il).len()))
+            .filter(|o| o.1 > 0)
+            .collect();
+        let n_own: usize = own.iter().map(|o| o.1).sum();
+        let ctx = Context::new(3 * rec.len().max(1) + 1 + n_own, 0);
         let conv_dim = hp.ssm_d_inner + 2 * hp.ssm_n_group * hp.ssm_d_state;
         let [a, b, c] = hp.ssm_state_ne();
         let s = n_slots as i64;
@@ -1954,6 +1963,12 @@ impl StatePool {
             ctx.new_tensor(types::F32, &[c.history, c.width, 1, s])
                 .named(&format!("ple_state-{}", c.layer));
         }
+        for &(il, _) in &own {
+            for (i, &[a, b, c]) in hp.arch.own_states(il).iter().enumerate() {
+                ctx.new_tensor(types::F32, &[a, b, c, s])
+                    .named(&format!("own_state-{il}-{i}"));
+            }
+        }
         ctx.alloc_tensors(buft)?;
         ctx.clear_buffers(0);
         // Graph builds look the states up by name, per layer.
@@ -1963,6 +1978,7 @@ impl StatePool {
             ctx,
             n_slots,
             layers: rec,
+            own,
             ple_layer: conv_here.map(|c| c.layer),
             tokens: std::sync::Mutex::new(vec![NO_TOKEN; n_hist * n_slots]),
             steer: std::sync::Mutex::new(vec![0.0; n_slots]),
@@ -1990,6 +2006,7 @@ impl StatePool {
             })
             .sum::<usize>()
             + self.ple_layer.map_or(0, |il| self.ple(il).nbytes())
+            + self.owns().map(|t| t.nbytes()).sum::<usize>()
     }
 
     /// Bytes of one slot over all layers.
@@ -2015,7 +2032,13 @@ impl StatePool {
         } else {
             4
         };
-        n_rec * (4 * ((hp.ssm_d_conv - 1) * conv_dim) as usize + state_es * state as usize) + ple
+        let own = (layers.filter(|&il| il < hp.n_layer))
+            .flat_map(|il| hp.arch.own_states(il))
+            .map(|s| 4 * s.iter().product::<i64>() as usize)
+            .sum::<usize>();
+        n_rec * (4 * ((hp.ssm_d_conv - 1) * conv_dim) as usize + state_es * state as usize)
+            + ple
+            + own
     }
 
     pub fn n_slots(&self) -> usize {
@@ -2027,6 +2050,32 @@ impl StatePool {
             .iter()
             .flat_map(move |&il| [self.conv(il), self.ssm(il)])
             .chain(self.ple_layer.map(|il| self.ple(il)))
+            .chain(self.owns())
+    }
+
+    /// The states of the architecture's own, of all slots.
+    fn owns(&self) -> impl Iterator<Item = Tensor<'_>> + '_ {
+        (self.own.iter()).flat_map(move |&(il, n)| (0..n).map(move |i| self.own(il, i)))
+    }
+
+    fn own(&self, il: usize, i: usize) -> Tensor<'_> {
+        self.ctx
+            .tensor(&format!("own_state-{il}-{i}"))
+            .unwrap_or_else(|| panic!("layer {il} has no state {i} of its own"))
+    }
+
+    /// State `i` of layer `il`'s own ([`super::Arch::own_states`]), slots `slot..slot + n`:
+    /// `[a, b, c, n]`.
+    pub fn own_slots<'a>(
+        &'a self,
+        ctx: &'a Context,
+        il: usize,
+        i: usize,
+        slot: usize,
+        n: usize,
+    ) -> Tensor<'a> {
+        assert!(slot + n <= self.n_slots, "slots {slot}+{n} out of range");
+        Self::slots(ctx, self.own(il, i), slot, n)
     }
 
     fn ple(&self, il: usize) -> Tensor<'_> {

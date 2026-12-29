@@ -1439,3 +1439,35 @@ fn output_moving_flags_are_compared_between_ranks_or_say_why_not() {
     }
     assert!(FREE.iter().all(|f| !f.1.is_empty()));
 }
+
+/// Every option of `serve` says what it needs of an imported model, so that none is ignored in
+/// silence with `--form` (#1446).
+#[test]
+fn every_option_says_what_it_needs_of_an_imported_model() {
+    use legion::engine::lm::form_options::need;
+
+    let unknown = crate::cli::on_big_stack(|| {
+        let cli = crate::cli::command();
+        let all = cli.find_subcommand("serve").unwrap().get_arguments();
+        let names = all.filter_map(|a| a.get_long().map(str::to_string));
+        names.filter(|n| need(n).is_none()).collect::<Vec<_>>()
+    });
+    assert!(
+        unknown.is_empty(),
+        "{unknown:?}: add each to src/engine/lm/form_options.rs with what it needs"
+    );
+    let argv = [
+        "legion",
+        "serve",
+        "--model",
+        "m",
+        "--hc-bf16",
+        "--max-seqs",
+        "4",
+    ];
+    let given = public_command::given(argv.map(Into::into).into(), "serve");
+    for want in ["--model", "--hc-bf16", "--max-seqs"] {
+        assert!(given.iter().any(|g| g == want), "{want}: {given:?}");
+    }
+    assert!(!given.iter().any(|g| g == "--port"), "{given:?}");
+}

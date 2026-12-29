@@ -139,7 +139,7 @@ impl ControlVector {
 
     fn from_gguf(g: &GgufFile, o: &Options, hp: &Hparams, model: &str) -> Result<Self, String> {
         if !hp.arch.control_vectors() {
-            return Err(format!("not supported for {model} models yet"));
+            return Err(hp.arch.no_control_vectors());
         }
         match g.architecture().as_deref() {
             Some(ARCH) => {}
@@ -354,6 +354,10 @@ impl Model {
             let w = ["attn_norm.weight", "hc_attn_up.weight", "attn_norm.bias"]
                 .iter()
                 .find_map(|name| self.lw(il, name).ok())
+                .or_else(|| {
+                    let names = self.hp.arch.weights_at(il);
+                    names.iter().find_map(|name| self.w(name).ok())
+                })
                 .map_or_else(|| self.w("output_norm.weight"), Ok)?;
             // SAFETY: a loaded weight's buffer; reads its type.
             let buft = unsafe {
@@ -466,13 +470,34 @@ impl<'a> Pass<'a> {
         out: Tensor<'a>,
         rows: Option<Tensor<'a>>,
     ) -> Tensor<'a> {
-        let (Some(rows), Some((dirs, coef, mode))) = (rows, self.steering(m, il)) else {
+        if rows.is_none() || self.steering(m, il).is_none() {
             return self.sublayer_out(m, il, sub, out);
-        };
+        }
+        self.steered_rows(m, il, out, rows)
+    }
+
+    /// The factors `coef` of the rows `rows` only.
+    fn coef_of(&self, coef: Tensor<'a>, rows: Option<Tensor<'a>>) -> Tensor<'a> {
         let ctx = self.ctx;
+        let Some(rows) = rows else { return coef };
         let coef = ctx.get_rows(ctx.reshape_2d(coef, 1, coef.ne()[0]), rows);
-        let coef = ctx.reshape_1d(coef, coef.ne()[1]);
-        apply(ctx, out, dirs, coef, mode, None)
+        ctx.reshape_1d(coef, coef.ne()[1])
+    }
+
+    /// [`Self::steered`] where `out` may hold the step's output rows `rows` only.
+    pub(crate) fn steered_rows(
+        &self,
+        m: &'a Model,
+        il: usize,
+        out: Tensor<'a>,
+        rows: Option<Tensor<'a>>,
+    ) -> Tensor<'a> {
+        match (self.steering(m, il), rows) {
+            (Some((dirs, coef, mode)), Some(_)) => {
+                apply(self.ctx, out, dirs, self.coef_of(coef, rows), mode, None)
+            }
+            _ => self.steered(m, il, out),
+        }
     }
 
     /// [`Self::sublayer_out`] where `out` holds one rank's share of the step's tokens only:
@@ -546,8 +571,23 @@ impl<'a> Pass<'a> {
         x: Tensor<'a>,
         r: Tensor<'a>,
     ) -> Tensor<'a> {
+        self.added_rows(m, il, x, r, None)
+    }
+
+    /// [`Self::added`] where `x` and `r` may hold the step's output rows `rows` only.
+    pub(crate) fn added_rows(
+        &self,
+        m: &'a Model,
+        il: usize,
+        x: Tensor<'a>,
+        r: Tensor<'a>,
+        rows: Option<Tensor<'a>>,
+    ) -> Tensor<'a> {
         match self.steering(m, il).filter(|_| self.tap.last.is_none()) {
-            Some((dirs, coef, mode)) => apply(self.ctx, r, dirs, coef, mode, Some(x)),
+            Some((dirs, coef, mode)) => {
+                let coef = self.coef_of(coef, rows);
+                apply(self.ctx, r, dirs, coef, mode, Some(x))
+            }
             None => r,
         }
     }

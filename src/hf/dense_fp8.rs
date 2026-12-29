@@ -60,7 +60,8 @@ use std::sync::{Arc, OnceLock};
 
 use super::Builder;
 use super::nvfp4::{Transform, gather, par_items};
-use crate::gguf::{Compute, Recipe};
+use crate::ggml::types;
+use crate::gguf::{Compute, FileRange, Recipe};
 use crate::safetensors::{Checkpoint, Dtype, TensorInfo};
 
 /// GGUF metadata: the names of the weights with an FP8 copy ([`copy_names`]).
@@ -402,127 +403,10 @@ impl Builder {
         if int8 && (name.contains("_shexp.") || !crate::model::dense_i8::takes_shape(k, m)) {
             return Ok(());
         }
-        let elem = t.nbytes() / t.numel();
-        let row_bytes = k * elem;
-        let dtype = t.dtype.clone();
+        let row_bytes = t.nbytes() / t.numel() * k;
         let rows: Option<Arc<Vec<(u64, u64)>>> = rows.map(|r| Arc::new(r.to_vec()));
-        let ckpt = self.ckpt.clone();
-        let src = src.to_string();
-        if self.dense_nvfp4 && !head && !mixer {
-            if dtype != Dtype::BF16 {
-                return Ok(());
-            }
-            self.nvfp4_copy(name, ckpt, src, rows, bytes, m, k, row_bytes);
-            self.dense_fp8_names.push((name.to_string(), shape));
-            return Ok(());
-        }
-        if int8 {
-            self.int8_copy(name, (ckpt, src, rows, bytes), dtype, [m, k, row_bytes]);
-            self.dense_fp8_names.push((name.to_string(), shape));
-            return Ok(());
-        }
-        // The rows' scales, read once for both tensors.
-        let memo: Arc<OnceLock<Result<Vec<f32>, String>>> = Arc::default();
-        let scales = {
-            let (ckpt, src, rows, bytes, dtype) = (
-                ckpt.clone(),
-                src.clone(),
-                rows.clone(),
-                bytes.clone(),
-                dtype.clone(),
-            );
-            Arc::new(move || -> Result<Vec<f32>, String> {
-                memo.get_or_init(|| {
-                    with_rows(
-                        &ckpt,
-                        &src,
-                        rows.as_deref().map(Vec::as_slice),
-                        bytes.as_ref(),
-                        row_bytes,
-                        |data| {
-                            let mut out = vec![0f32; m];
-                            par_items(&mut out, 1, &|r, o| {
-                                let x = row_values(&dtype, data, r, row_bytes)?;
-                                o[0] =
-                                    row_scale(&x).map_err(|e| format!("`{src}` row {r}: {e}"))?;
-                                Ok(())
-                            })?;
-                            Ok(out)
-                        },
-                    )
-                })
-                .clone()
-            })
-        };
-        let codes: Compute = {
-            let scales = scales.clone();
-            Arc::new(move || {
-                let s = scales()?;
-                with_rows(
-                    &ckpt,
-                    &src,
-                    rows.as_deref().map(Vec::as_slice),
-                    bytes.as_ref(),
-                    row_bytes,
-                    |data| {
-                        let mut out = vec![0u8; m * k];
-                        par_items(&mut out, k, &|r, o| {
-                            quantize_row(&row_values(&dtype, data, r, row_bytes)?, s[r], o);
-                            Ok(())
-                        })?;
-                        Ok(out)
-                    },
-                )
-            })
-        };
-        let (codes_name, scale_name) = copy_names(name);
-        self.recipes.insert(codes_name, Recipe::Computed(codes));
-        self.recipes.insert(
-            scale_name,
-            Recipe::Computed(Arc::new(move || {
-                Ok(scales()?.iter().flat_map(|v| v.to_le_bytes()).collect())
-            })),
-        );
-        if head {
-            self.head_fp8_shape = Some(shape);
-        } else if mixer {
-            self.hc_fp8_names.push((name.to_string(), shape));
-        } else {
-            self.dense_fp8_names.push((name.to_string(), shape));
-        }
-        Ok(())
-    }
-}
-
-/// Rows a thread of [`Builder::nvfp4_copy`] quantizes at a time (at most).
-const NVFP4_ROWS: usize = 256;
-
-/// What [`Builder::nvfp4_copy`] makes of a source's selected rows (row-major BF16 bytes).
-type FromRows<'a> = &'a dyn Fn(&[u8]) -> Result<Vec<u8>, String>;
-
-/// A copy's source: the checkpoint, the tensor's name, the rows it takes and what its bytes go
-/// through ([`with_rows`]).
-type Source = (
-    Arc<Checkpoint>,
-    String,
-    Option<Arc<Vec<(u64, u64)>>>,
-    Option<Transform>,
-);
-
-impl Builder {
-    /// `--dense-int8` (#1375): the copy of `name` as int8 codes and block scales
-    /// ([`crate::model::dense_i8`]), `m` rows of `k` values (`row_bytes` bytes of `dtype`). Its
-    /// recipes only; [`Self::finish`] pushes the tensors.
-    fn int8_copy(
-        &mut self,
-        name: &str,
-        source: Source,
-        dtype: Dtype,
-        [m, k, row_bytes]: [usize; 3],
-    ) {
-        use crate::model::dense_i8::{BLOCK, block_scale, quantize, scale_at};
-        let (ckpt, src, rows, bytes) = source;
-        let read = Arc::new(move |f: FromRows<'_>| -> Result<Vec<u8>, String> {
+        let (ckpt, src) = (self.ckpt.clone(), src.to_string());
+        let read: Read = Arc::new(move |f| {
             with_rows(
                 &ckpt,
                 &src,
@@ -532,6 +416,164 @@ impl Builder {
                 f,
             )
         });
+        let kind = match (head, mixer) {
+            (true, _) => Kind::Head,
+            (_, true) => Kind::Mixer,
+            _ => Kind::Dense,
+        };
+        self.copy(name, read, t.dtype, [m, k, row_bytes], kind);
+        Ok(())
+    }
+
+    /// The copy of the weight `name`, which is already added, from what it loads as: for models
+    /// whose own graph says which weights get one ([`super::form`]). Whether it can have one: a
+    /// 2-D float tensor with rows of a multiple of 64, for `--dense-int8` one its kernel takes.
+    pub(super) fn copy_loaded(&mut self, name: &str, kind: Kind) -> Result<bool, String> {
+        let t = (self.tensors.iter().find(|t| t.name == name))
+            .ok_or_else(|| format!("no weight `{name}` to copy"))?;
+        let dtype = match t.ggml_type {
+            types::BF16 => Dtype::BF16,
+            types::F16 => Dtype::F16,
+            types::F32 => Dtype::F32,
+            _ => return Ok(false),
+        };
+        let [k, m] = t.shape[..] else {
+            return Ok(false);
+        };
+        let (k, m) = (k as usize, m as usize);
+        let int8 = self.dense_int8 && kind == Kind::Dense;
+        if !k.is_multiple_of(64) || int8 && !crate::model::dense_i8::takes_shape(k, m) {
+            return Ok(false);
+        }
+        let row_bytes = t.size as usize / m;
+        let whole = FileRange {
+            file: t.file_index,
+            offset: t.offset,
+            len: t.size,
+        };
+        let parts = match self.recipes.get(name) {
+            None => vec![whole],
+            Some(Recipe::Gather(parts)) => parts.clone(),
+            Some(Recipe::Computed(make)) => {
+                let make = make.clone();
+                let read: Read = Arc::new(move |f| f(&make()?));
+                self.copy(name, read, dtype, [m, k, row_bytes], kind);
+                return Ok(true);
+            }
+        };
+        let ckpt = self.ckpt.clone();
+        let read: Read = Arc::new(move |f| {
+            let mut data = Vec::with_capacity(m * row_bytes);
+            for p in &parts {
+                let shard = &ckpt.shards()[p.file];
+                data.extend_from_slice(
+                    shard
+                        .range(p.offset, p.len)
+                        .ok_or("a range past its file")?,
+                );
+            }
+            f(&data)
+        });
+        self.copy(name, read, dtype, [m, k, row_bytes], kind);
+        Ok(true)
+    }
+
+    /// Adds the copy of the weight `name`, `m` rows of `k` numbers (`row_bytes` bytes of `dtype`)
+    /// that `read` hands out: its recipes, its tensors pushed by [`Self::finish`].
+    fn copy(
+        &mut self,
+        name: &str,
+        read: Read,
+        dtype: Dtype,
+        [m, k, row_bytes]: [usize; 3],
+        kind: Kind,
+    ) {
+        let shape = vec![k as u64, m as u64];
+        if self.dense_nvfp4 && kind == Kind::Dense {
+            if dtype != Dtype::BF16 {
+                return;
+            }
+            self.nvfp4_copy(name, read, [m, k, row_bytes]);
+            self.dense_fp8_names.push((name.to_string(), shape));
+            return;
+        }
+        if self.dense_int8 && kind == Kind::Dense {
+            self.int8_copy(name, read, dtype, [m, k, row_bytes]);
+            self.dense_fp8_names.push((name.to_string(), shape));
+            return;
+        }
+        // The rows' scales, read once for both tensors.
+        let memo: Arc<OnceLock<Result<Vec<u8>, String>>> = Arc::default();
+        let scales = {
+            let (read, dtype, of) = (read.clone(), dtype.clone(), name.to_string());
+            Arc::new(move || -> Result<Vec<u8>, String> {
+                memo.get_or_init(|| {
+                    read(&|data| {
+                        let mut out = vec![0f32; m];
+                        par_items(&mut out, 1, &|r, o| {
+                            let x = row_values(&dtype, data, r, row_bytes)?;
+                            o[0] = row_scale(&x).map_err(|e| format!("`{of}` row {r}: {e}"))?;
+                            Ok(())
+                        })?;
+                        Ok(out.iter().flat_map(|v| v.to_le_bytes()).collect())
+                    })
+                })
+                .clone()
+            })
+        };
+        let codes: Compute = {
+            let scales = scales.clone();
+            Arc::new(move || {
+                let s: Vec<f32> = (scales()?.chunks_exact(4))
+                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                    .collect();
+                read(&|data| {
+                    let mut out = vec![0u8; m * k];
+                    par_items(&mut out, k, &|r, o| {
+                        quantize_row(&row_values(&dtype, data, r, row_bytes)?, s[r], o);
+                        Ok(())
+                    })?;
+                    Ok(out)
+                })
+            })
+        };
+        let (codes_name, scale_name) = copy_names(name);
+        self.recipes.insert(codes_name, Recipe::Computed(codes));
+        self.recipes.insert(scale_name, Recipe::Computed(scales));
+        match kind {
+            Kind::Head => self.head_fp8_shape = Some(shape),
+            Kind::Mixer => self.hc_fp8_names.push((name.to_string(), shape)),
+            Kind::Dense => self.dense_fp8_names.push((name.to_string(), shape)),
+        }
+    }
+}
+
+/// Rows a thread of [`Builder::nvfp4_copy`] quantizes at a time (at most).
+const NVFP4_ROWS: usize = 256;
+
+/// What [`Builder::nvfp4_copy`] makes of a source's selected rows (row-major BF16 bytes).
+type FromRows<'a> = &'a dyn Fn(&[u8]) -> Result<Vec<u8>, String>;
+
+/// A copy's source: hands out its rows' bytes, back to back.
+type Read = Arc<dyn Fn(FromRows<'_>) -> Result<Vec<u8>, String> + Send + Sync>;
+
+/// Which flag picks a copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// `--dense-fp8`, `--dense-int8` or `--dense-nvfp4`.
+    Dense,
+    /// `--hc-fp8`.
+    Mixer,
+    /// `--head-fp8`.
+    Head,
+}
+
+impl Builder {
+    /// `--dense-int8` (#1375): the copy of `name` as int8 codes and block scales
+    /// ([`crate::model::dense_i8`]), `m` rows of `k` values (`row_bytes` bytes of `dtype`). Its
+    /// recipes only; [`Self::finish`] pushes the tensors.
+    fn int8_copy(&mut self, name: &str, read: Read, dtype: Dtype, [m, k, row_bytes]: [usize; 3]) {
+        use crate::model::dense_i8::{BLOCK, block_scale, quantize, scale_at};
         let codes: Compute = {
             let (read, dtype) = (read.clone(), dtype.clone());
             Arc::new(move || {
@@ -581,30 +623,9 @@ impl Builder {
     /// copy holds ([`super::nvfp4::bf16_nvfp4_scale2`]) as its one-value `.fp8.scale`, which
     /// the NVFP4 matmul multiplies its output by. Its recipes only; [`Self::finish`] pushes the
     /// tensors.
-    #[allow(clippy::too_many_arguments)]
-    fn nvfp4_copy(
-        &mut self,
-        name: &str,
-        ckpt: Arc<Checkpoint>,
-        src: String,
-        rows: Option<Arc<Vec<(u64, u64)>>>,
-        bytes: Option<Transform>,
-        m: usize,
-        k: usize,
-        row_bytes: usize,
-    ) {
+    fn nvfp4_copy(&mut self, name: &str, read: Read, [m, k, row_bytes]: [usize; 3]) {
         use super::nvfp4::{bf16_nvfp4_scale2, quantize_bf16_nvfp4};
         let memo: Arc<OnceLock<Result<f32, String>>> = Arc::default();
-        let read = Arc::new(move |f: FromRows<'_>| -> Result<Vec<u8>, String> {
-            with_rows(
-                &ckpt,
-                &src,
-                rows.as_deref().map(Vec::as_slice),
-                bytes.as_ref(),
-                row_bytes,
-                f,
-            )
-        });
         let scale2 = {
             let read = read.clone();
             Arc::new(move || -> Result<f32, String> {

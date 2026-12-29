@@ -32,6 +32,7 @@
 //! and a token's logits do not depend on whether a prompt shares its step.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 
 use crate::ggml::{Context, Tensor, types};
 use crate::gguf::GgufFile;
@@ -47,6 +48,8 @@ pub(crate) const STEP_MAX_TOKENS: i64 = super::linear::NVFP4_A4_MIN_N;
 pub(crate) struct DenseTwins {
     /// The file has copies ([`dense_fp8::KEY`]).
     on: bool,
+    /// Per weight with a copy, and per name its row scales would have, the copy's tensor.
+    names: HashMap<String, String>,
     /// Prompt steps read the copies too ([`Self::set_prompt`]).
     prompt: bool,
     /// The weights with copies were left out of the load (`--dense-fp8-prompt`,
@@ -67,13 +70,18 @@ impl DenseTwins {
     /// ([`originals_left_out`]).
     pub(crate) fn from_gguf(g: &GgufFile, loaded: impl Fn(&str) -> bool) -> Self {
         let on = g.get(dense_fp8::KEY).is_some();
-        let has = |name: &str| g.tensor(&dense_fp8::copy_names(name).0).is_some();
+        let listed = dense_fp8::listed(g);
+        let mixer = |t: &crate::gguf::TensorInfo| t.name.ends_with("_up.fp8.weight");
+        let has_head = g
+            .tensor(&dense_fp8::copy_names(dense_fp8::HEAD).0)
+            .is_some();
         Self {
             on,
             prompt: false,
             int8: g.get(dense_fp8::INT8_KEY).is_some(),
-            alone: !on && (has(dense_fp8::HEAD) || has(dense_fp8::LAST_MIXER)),
-            bare: on && originals_left_out(&dense_fp8::listed(g), loaded),
+            alone: !on && (has_head || g.tensors().iter().any(mixer)),
+            bare: on && originals_left_out(&listed, loaded),
+            names: listed.iter().flat_map(|n| copy_entries(n)).collect(),
             active: Cell::new(false),
         }
     }
@@ -123,7 +131,7 @@ impl DenseTwins {
         self.active.get()
     }
 
-    /// The tensor to read for `name` now: its copy's ([`copy_name`]) in the graph of a step
+    /// The tensor to read for `name` now: its copy's ([`copy_entries`]) in the graph of a step
     /// that reads them, or always where the originals were left out ([`Self::from_gguf`]), else
     /// `None` (the tensor itself). A name the file has no copy of (the MTP layer's) is then
     /// looked up as itself.
@@ -131,7 +139,7 @@ impl DenseTwins {
         if !(self.on && self.active.get() || self.bare) {
             return None;
         }
-        copy_name(name)
+        self.names.get(name).cloned()
     }
 }
 
@@ -290,14 +298,12 @@ pub(crate) fn originals_left_out(listed: &[String], loaded: impl Fn(&str) -> boo
     !listed.is_empty() && !listed.iter().any(|n| loaded(n.as_str()))
 }
 
-/// The copy's tensor for `name`: the codes for a copied weight `<base>.weight`, the row scales
-/// for its `<base>.scale` ([`dense_fp8::copy_names`]); `None` for any other name.
-pub(crate) fn copy_name(name: &str) -> Option<String> {
-    if dense_fp8::takes_int8(name) {
-        return Some(dense_fp8::copy_names(name).0);
-    }
-    let weight = format!("{}.weight", name.strip_suffix(".scale")?);
-    dense_fp8::takes_int8(&weight).then(|| dense_fp8::copy_names(&weight).1)
+/// What reads of the copied weight `<base>.weight` and of its `<base>.scale` give: the copy's codes
+/// and its row scales ([`dense_fp8::copy_names`]).
+fn copy_entries(name: &str) -> [(String, String); 2] {
+    let (codes, scale) = dense_fp8::copy_names(name);
+    let base = name.strip_suffix(".weight").unwrap_or(name);
+    [(name.to_string(), codes), (format!("{base}.scale"), scale)]
 }
 
 #[cfg(test)]

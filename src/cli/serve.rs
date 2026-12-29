@@ -139,6 +139,13 @@ pub(super) struct ModelArgs {
         conflicts_with = "model"
     )]
     pub hfmodel: Option<String>,
+    /// Run a safetensors checkpoint whose architecture Legion does not know, from what the
+    /// importer (import.py) made of the checkpoint's own files: the directory with form.json
+    /// and where.json. Make it once on this machine, for the checkpoint given with --model. A part
+    /// of the model without a graph here is refused by name when it loads. Not with --tp, --tp-rank
+    /// or a drafter model.
+    #[arg(long, value_name = "DIR")]
+    pub form: Option<PathBuf>,
     /// A vision projector (mmproj GGUF, e.g. unsloth's `mmproj-F16.gguf` or `mmproj-BF16.gguf`)
     /// for a Qwen3.5 / Qwen3.6 / Qwen3.8-27B / Qwen3.8-Flash-Next (`qwen3vl_merger`), Gemma 4
     /// / Nemotron 3.5 Bolt (`gemma4v`) or NemoChonk Nano (`pixtral`) model, or the directory of the model's HF checkpoint,
@@ -2909,6 +2916,11 @@ pub async fn run(
                 hc_fp8: e.model.fp8_copies()[3],
                 dense_nvfp4: e.model.dense_nvfp4,
                 glm_hc_f32: e.model.glm_hc_f32,
+                form: e.model.form.clone(),
+                given: match e.model.form {
+                    Some(_) => public_command::given(std::env::args_os().collect(), "serve"),
+                    None => Vec::new(),
+                },
                 residency,
                 gpus: e.model.gpus,
                 tp: e.model.tp,

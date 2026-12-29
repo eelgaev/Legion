@@ -163,11 +163,21 @@ thread_local! {
 /// (`paged_prefill_pair`, each query column's output over two warps) instead of
 /// `paged_prefill_mma` where the group is small ([`d512_pair`], #1181): a speculative verify
 /// step of one sequence is 4 CTAs on a GB10's 48 SMs, and there the pair kernel's shorter
-/// per-warp MMA chains run 1.3-1.6x faster per call; on bigger grids it loses. Gemma 4 turns it
-/// on (`LEGION_DEBUG_PAGED_D512_PAIR=0` keeps it off); off for every other model. The same bits
+/// per-warp MMA chains run 1.3-1.6x faster per call; on bigger grids it loses. Models with
+/// such heads turn it on ([`use_d512_pair`]); off for every other model. The same bits
 /// either way.
 pub fn set_d512_pair(on: bool) {
     D512_PAIR.store(on, Ordering::Relaxed);
+}
+
+/// [`set_d512_pair`] for a model with heads of 512, unless `LEGION_DEBUG_PAGED_D512_PAIR=0`. Read
+/// once.
+pub(crate) fn use_d512_pair() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let off = std::env::var("LEGION_DEBUG_PAGED_D512_PAIR").is_ok_and(|v| v == "0");
+        set_d512_pair(!off);
+    });
 }
 
 /// [`set_d512_pair`] for the calling thread's launches (benches): `Some(0)` `paged_prefill_mma`,

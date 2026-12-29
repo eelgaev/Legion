@@ -692,6 +692,24 @@ impl Builder {
         Ok(())
     }
 
+    /// Lists the weight `name` (`I8`) as FP8 bytes.
+    pub(super) fn raw_fp8(&mut self, name: &str) {
+        if let Some(opt) = &mut self.modelopt {
+            opt.fp8_raw.push(name.to_string());
+        }
+    }
+
+    /// Lists the NVFP4 weight `name`, made of `src` and others, as one whose activations keep
+    /// more than 4 bits, if the checkpoint says so of `src`.
+    pub(super) fn keeps_wide_activations(&mut self, name: &str, src: &str) {
+        let module = src.strip_suffix(".weight").unwrap_or(src);
+        if let Some(opt) = &mut self.modelopt
+            && opt.algo(module) == Some("W4A16_NVFP4")
+        {
+            opt.prec_a4.insert(name.to_string(), false);
+        }
+    }
+
     pub(super) fn add_computed(
         &mut self,
         name: &str,

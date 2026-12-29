@@ -18,6 +18,7 @@
 
 mod deepseek41;
 pub mod dense_fp8;
+mod form;
 mod gemma4;
 mod glm5next;
 mod glm_dsa;
@@ -64,7 +65,7 @@ pub enum Fp8Mode {
 }
 
 /// Options for opening a checkpoint.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OpenOptions {
     pub fp8: Fp8Mode,
     /// GLM-5.3-Flash's MTP block: its BF16 routed experts quantized to NVFP4 at load (the
@@ -98,6 +99,9 @@ pub struct OpenOptions {
     /// as shipped) widened to F32 at load, exactly ([`glm5next`]). Other architectures ignore
     /// it.
     pub glm_hc_f32: bool,
+    /// `--form`: the directory with the importer's `form.json` and `where.json` of this
+    /// checkpoint. The model is built from them, whatever its `model_type` ([`form`]).
+    pub form: Option<PathBuf>,
 }
 
 impl OpenOptions {
@@ -140,10 +144,17 @@ pub(crate) fn open(dir: &Path, opts: &OpenOptions) -> Result<GgufFile, GgufError
     }
     b.mtp_nvfp4 = opts.mtp_nvfp4;
     b.glm_hc_f32 = opts.glm_hc_f32;
-    [b.dense_fp8_on, b.dense_nvfp4, b.dense_int8] = opts.dense_copies(&model_type);
-    b.head_fp8 = opts.head_fp8 && matches!(model_type.as_str(), QWEN4_TYPES!());
-    b.hc_fp8 = opts.hc_fp8 && matches!(model_type.as_str(), QWEN4_TYPES!());
+    // An imported model's graph says which weights get copies ([`form::copies`]).
+    if opts.form.is_none() {
+        [b.dense_fp8_on, b.dense_nvfp4, b.dense_int8] = opts.dense_copies(&model_type);
+        b.head_fp8 = opts.head_fp8 && matches!(model_type.as_str(), QWEN4_TYPES!());
+        b.hc_fp8 = opts.hc_fp8 && matches!(model_type.as_str(), QWEN4_TYPES!());
+    }
     match model_type.as_str() {
+        _ if opts.form.is_some() => {
+            let form = opts.form.as_deref().unwrap_or(dir);
+            form::build(&mut b, dir, form, &config, opts).map_err(err)?
+        }
         "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text" => {
             qwen35::build(&mut b, &config).map_err(err)?
         }
@@ -163,14 +174,14 @@ pub(crate) fn open(dir: &Path, opts: &OpenOptions) -> Result<GgufFile, GgufError
         "muse_glimmer" | "muse_glimmer_text" => muse::build(&mut b, &config).map_err(err)?,
         other => {
             return Err(err(format!(
-                "model_type `{other}` is not supported from safetensors yet (supported: qwen3_5, qwen3_5_moe, qwen4_exp, qwen4_moe, nemotron_h, gemma4, glm5_next, glm_moe_dsa, deepseek_v41, inkling2_loop, kimi_k3, muse_glimmer)"
+                "model_type `{other}` is not supported from safetensors yet (supported: qwen3_5, qwen3_5_moe, qwen4_exp, qwen4_moe, nemotron_h, gemma4, glm5_next, glm_moe_dsa, deepseek_v41, inkling2_loop, kimi_k3, muse_glimmer; any other: import it once, then --form DIR)"
             )));
         }
     }
     // The sampling defaults the checkpoint declares, as `general.sampling.*` keys.
     if let Ok(text) = std::fs::read_to_string(dir.join("generation_config.json")) {
-        let j: Json =
-            serde_json::from_str(&text).map_err(|e| err(format!("generation_config.json: {e}")))?;
+        let j = crate::safetensors::python_json(text.as_bytes())
+            .map_err(|e| err(format!("generation_config.json: {e}")))?;
         let layer = crate::engine::sampling_defaults::SamplingLayer::from_generation_config(&j);
         for (k, v) in layer.metadata() {
             b.set(k, v).map_err(err)?;

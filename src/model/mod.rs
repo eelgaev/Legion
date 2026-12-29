@@ -7,6 +7,7 @@ pub mod core;
 pub mod deepseek41;
 pub mod dense_i8;
 pub mod dense_mv;
+pub mod form;
 pub mod fp8;
 pub mod fp8_act;
 pub mod fp8_block;
@@ -52,6 +53,7 @@ pub(crate) fn parse_hparams(g: &GgufFile, arch: &str) -> Result<Hparams, ModelEr
         muse::ARCH => muse::parse(g),
         kimik3::ARCH => kimik3::parse(g),
         nemochonk::ARCH => nemochonk::parse(g),
+        form::ARCH => form::parse(g),
         _ => Err(ModelError::Architecture(arch.into())),
     }
 }

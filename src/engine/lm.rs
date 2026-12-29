@@ -38,6 +38,7 @@ mod early_commit;
 mod even;
 mod first_rows;
 mod fit;
+pub mod form_options;
 mod grid;
 mod host_tier;
 mod host_time;
@@ -1247,7 +1248,48 @@ fn hf_options(cfg: &LmConfig) -> crate::hf::OpenOptions {
         dense_int8: cfg.dense_int8,
         mtp_sparse_head: cfg.mtp_sparse_head,
         glm_hc_f32: cfg.glm_hc_f32,
+        form: cfg.form.clone(),
     }
+}
+
+/// `--form` runs whole layers on one device each: tensor parallelism cuts weights by rules an
+/// architecture gives, and drafters read parts of the model by name.
+fn check_form(cfg: &LmConfig) -> Result<(), String> {
+    if cfg.form.is_none() {
+        return Ok(());
+    }
+    let no = [
+        (cfg.tp > 1 || cfg.tp_per_gpu, "--tp"),
+        (cfg.tp_net.is_some(), "--tp-rank"),
+        (cfg.node.is_some(), "a model split over machines"),
+        (cfg.spec.draft.is_some(), "--spec-draft"),
+        (drafts_with_mtp_head(&cfg.spec), "--spec mtp"),
+        (cfg.mmproj.is_some(), "--mmproj"),
+        (cfg.pair_tp, "--pair-tp"),
+        (cfg.glm_parallel_decode, "--glm-parallel-decode"),
+        (cfg.dense_nvfp4, "--dense-nvfp4"),
+    ];
+    match no.into_iter().find(|(on, _)| *on) {
+        Some((_, what)) => Err(format!("--form does not run with {what}")),
+        None => Ok(()),
+    }
+}
+
+/// Refuses `--form` with a model file that is not the checkpoint a form is made from: it would
+/// be opened by its own architecture and the form ignored.
+fn check_form_model(cfg: &LmConfig) -> Result<(), String> {
+    use crate::model_file::Format;
+    let what = match crate::model_file::detect(&cfg.model_path) {
+        _ if cfg.form.is_none() => return Ok(()),
+        Format::Safetensors => return Ok(()),
+        Format::Gguf => "a GGUF file",
+        Format::Basalt => "a Basalt pack",
+    };
+    Err(format!(
+        "--form needs the safetensors checkpoint it was made from, and {} is {what}: give --model \
+         the checkpoint's folder, or leave --form out",
+        cfg.model_path.display()
+    ))
 }
 
 /// The first of `--dense-fp8`, `--head-fp8` and `--hc-fp8` in `cfg`, for an error's text.
@@ -2115,6 +2157,12 @@ pub enum DeviceChoice {
 #[derive(Debug, Clone)]
 pub struct LmConfig {
     pub model_path: std::path::PathBuf,
+    /// `--form`: what the importer made of the checkpoint in `model_path`, for a model without
+    /// an architecture of its own here ([`crate::hf::OpenOptions::form`]).
+    pub form: Option<std::path::PathBuf>,
+    /// The options of the command line (`--name`), for [`form_options`]: those an imported model
+    /// has nothing for are named at the start. Empty without a command line.
+    pub given: Vec<String>,
     /// `--mmproj`: a vision tower for the model (Qwen3.5 / Qwen3.6, #146; Qwen3.8-Flash-Next,
     /// #1195; Gemma 4 and Nemotron 3.5 Bolt, #1217 / #1220; NemoChonk Nano, #1489), an mmproj
     /// GGUF or an HF checkpoint directory whose tower is taken; requests may then carry images.
@@ -2881,6 +2929,8 @@ impl LmConfig {
             dense_nvfp4: false,
             dense_int8: false,
             glm_hc_f32: false,
+            form: None,
+            given: Vec::new(),
             residency: Default::default(),
             gpus: 1,
             tp: 1,
@@ -6333,6 +6383,8 @@ impl LmEngine {
         node::check_config(&cfg)?;
         tp_node::check_config(&cfg)?;
         check_dense_fp8(&cfg).map_err(LoadError::Device)?;
+        check_form(&cfg).map_err(LoadError::Device)?;
+        check_form_model(&cfg).map_err(LoadError::Device)?;
         slo::check(cfg.slo, cfg.pipeline_groups, cfg.node.is_some()).map_err(LoadError::Device)?;
         crate::model::core::paged::set_m884_prefill(cfg.paged_prefill_m884);
         crate::model::qwen4::qsa_attn::set_ggml_paths(cfg.qsa_scores_ggml, cfg.qsa_topk_ggml);
@@ -6353,6 +6405,7 @@ impl LmEngine {
             );
         }
         let mut gguf = GgufFile::open_with(&cfg.model_path, &hf_options(&cfg))?;
+        form_options::check(&cfg, &gguf).map_err(LoadError::Device)?;
         // A GPU pair's meta device: Gemma 4 steers in its one graph.
         if cfg.control_vector.is_some()
             && cfg.tp > 1
@@ -6402,6 +6455,17 @@ impl LmEngine {
                 ctx_size = cfg.ctx_size,
                 "context: the model's native one (--ctx-size lowers it)"
             );
+        }
+        // A model that is only right for shorter texts (an imported one with a table of positions).
+        let longest = (crate::model::core::Hparams::from_gguf(&gguf).ok())
+            .and_then(|hp| hp.arch.longest_text());
+        if let Some(n) = longest.filter(|&n| n < cfg.ctx_size) {
+            tracing::warn!(
+                asked = cfg.ctx_size,
+                ctx_size = n,
+                "context: lowered to the longest text the model is right for"
+            );
+            cfg.ctx_size = n;
         }
         let sampling = crate::engine::sampling_defaults::ModelSampling::from_gguf(&gguf);
         let tokenizer = Arc::new(Tokenizer::from_gguf(&gguf)?);
@@ -10256,6 +10320,11 @@ impl LmEngine {
             Prompt::Chat { .. } => self.tokenizer.encode_chat(&text),
             Prompt::Text(_) => self.tokenizer.encode_with(&text, true, true),
         };
+        if let Some(token) = self.tokenizer.beyond(&tokens) {
+            return Err(EngineError::InvalidRequest(format!(
+                "the prompt has the token {token:?}, which this model has no numbers for"
+            )));
+        }
         let images: Vec<&super::ImageInput> = match &req.prompt {
             Prompt::Chat { messages, .. } => messages.iter().flat_map(|m| &m.images).collect(),
             Prompt::Text(_) => Vec::new(),

@@ -10,6 +10,9 @@ use serde_json::Value as Json;
 use super::Builder;
 use crate::gguf::Value;
 
+mod stated;
+pub(super) use stated::as_stated;
+
 /// llama.cpp's token types.
 const NORMAL: i32 = 1;
 const CONTROL: i32 = 3;

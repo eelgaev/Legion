@@ -2430,3 +2430,40 @@ fn nvfp4_experts_outside_the_cache_name_the_flag() {
         assert!(what.contains(part), "{what}");
     }
 }
+
+#[test]
+fn form_needs_the_checkpoint_it_was_made_from() {
+    let dir = std::env::temp_dir().join(format!("legion-form-model-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.json"), "{}").unwrap();
+    std::fs::write(dir.join("model.safetensors"), "").unwrap();
+    let with = |model: &std::path::Path, form: bool| LmConfig {
+        form: form.then(|| "form".into()),
+        ..LmConfig::new(model, DeviceChoice::Cpu)
+    };
+    let gguf = dir.join("model.gguf");
+    std::fs::write(&gguf, "GGUF").unwrap();
+    assert_eq!(check_form_model(&with(&dir, true)), Ok(()));
+    assert_eq!(check_form_model(&with(&gguf, false)), Ok(()));
+    let e = check_form_model(&with(&gguf, true)).unwrap_err();
+    for part in ["--form", "safetensors", "model.gguf is a GGUF file"] {
+        assert!(e.contains(part), "{e}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn form_refuses_what_an_architecture_must_say() {
+    let ok = || LmConfig {
+        form: Some("form".into()),
+        ..LmConfig::new("m", DeviceChoice::Cpu)
+    };
+    assert_eq!(check_form(&ok()), Ok(()));
+    let e = check_form(&LmConfig { tp: 2, ..ok() }).unwrap_err();
+    assert!(e.contains("--form does not run with --tp"), "{e}");
+    let mut c = ok();
+    c.mmproj = Some("tower".into());
+    assert!(check_form(&c).unwrap_err().contains("--mmproj"));
+    c.form = None;
+    assert_eq!(check_form(&c), Ok(()));
+}
