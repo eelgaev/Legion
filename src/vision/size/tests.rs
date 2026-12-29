@@ -130,7 +130,7 @@ fn a_webp_is_as_large_as_its_largest_frame() {
 }
 
 #[test]
-fn a_file_cut_short_has_no_size_and_does_not_panic() {
+fn a_file_cut_short_has_no_pixels_and_does_not_panic() {
     let frame = webp(&[vp8x(9, 9, 2), anmf(&vp8(9, 9))]);
     for file in [
         png((9, 9), (8, 2, false), &[]),
@@ -142,7 +142,8 @@ fn a_file_cut_short_has_no_size_and_does_not_panic() {
         for end in 0..file.len() {
             let _ = unpacked(&file[..end]);
         }
-        assert_eq!(unpacked(&file[..8]), None);
+        // stb reads zeros past the end of a GIF's header.
+        assert_eq!(unpacked(&file[..8]).map_or(0, Size::pixels), 0);
     }
     assert_eq!(unpacked(b""), None);
 }
