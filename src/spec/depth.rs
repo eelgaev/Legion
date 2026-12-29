@@ -54,7 +54,9 @@
 //! so a long prompt's steps do not make every depth look dear to the short chats after it
 //! (and a depth not visited since would stay dear until probed). A block drafter's widths a
 //! bucket has not timed are priced from the ones it has, scaled as another bucket's steps grow
-//! between them ([`DepthModel::price_in`]).
+//! between them ([`DepthModel::price_in`]). With steady prices, a MTP head's lone sequence has
+//! costs of its own, apart from several sequences' steps of as many rows
+//! ([`DepthModel::set_batch`], #1491).
 //!
 //! Within the chosen cap, the head keeps drafting while its probability for the draft pays for
 //! the pass ([`DepthModel::confidence_floor`]): `--spec-p-min` becomes a ceiling. A dense
@@ -649,6 +651,11 @@ pub struct DepthModel {
     /// Per context bucket ([`context_bucket`]): target step time by rows (sequences x tokens
     /// per sequence), and draft pass time by sequences in the pass.
     buckets: Vec<Costs>,
+    /// With [`Self::steady_prices`], the costs of the batches not measured now
+    /// ([`Self::set_batch`]): several sequences' while [`Self::buckets`] holds one sequence's
+    /// (`alone`), and the other way round.
+    others: Vec<Costs>,
+    alone: bool,
     /// The bucket of the steps being measured and chosen for ([`Self::set_context`]).
     active: usize,
     /// The last depth chosen by throughput (not a probe).
@@ -753,6 +760,8 @@ impl DepthModel {
             by_depth: None,
             steady: false,
             buckets: vec![Costs::default()],
+            others: vec![Costs::default()],
+            alone: true,
             active: 0,
             current: None,
             by_batch: Vec::new(),
@@ -1161,6 +1170,25 @@ impl DepthModel {
         if self.block && self.times_first && was != self.active && timing {
             self.retime = None;
         }
+    }
+
+    /// The steps measured and chosen for from now on are those of `seqs` sequences decoding
+    /// together. With [`Self::steady_prices`], one sequence's costs are kept apart from those
+    /// of several: a price goes by rows, and two sequences' 2 x 2 rows run far dearer than one
+    /// sequence's 4 (Gemma 4 31B on two V100s: 31 ms against 23). A chat after a few rounds of
+    /// several users found its depth 3 at their price, stayed at depth 2, and was 10-15% slower
+    /// than on a new server (#1491).
+    pub fn set_batch(&mut self, seqs: usize) {
+        if !self.steady || self.block || seqs == 0 || self.alone == (seqs == 1) {
+            return;
+        }
+        self.alone = seqs == 1;
+        std::mem::swap(&mut self.buckets, &mut self.others);
+        if self.buckets.len() <= self.active {
+            self.buckets.resize(self.active + 1, Costs::default());
+        }
+        // As many rows as the last step's are another graph now.
+        self.last_rows = None;
     }
 
     /// Whether every sequence of the next round can draft as deep as [`Self::choose`] says. Where

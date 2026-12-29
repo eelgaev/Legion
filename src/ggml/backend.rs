@@ -611,11 +611,12 @@ impl Backend {
 
     /// With `--meta-co-init` on a meta backend: `kept` is one of one sequence's verify graphs,
     /// initialized together with the step's graphs from now on even when it has not run lately
-    /// ([`super::co_init::State::pin`]), so a change of draft depth finds it ready. Host
-    /// bookkeeping only: the same graphs run with the same tensors.
-    pub fn pin_kept(&self, kept: &super::KeptGraph) {
+    /// ([`super::co_init::State::pin`]), so a change of draft depth finds it ready. `family`:
+    /// the same for the graphs a change of depth moves between; only the family pinned last
+    /// goes along. Host bookkeeping only: the same graphs run with the same tensors.
+    pub fn pin_kept(&self, kept: &super::KeptGraph, family: u64) {
         if super::co_init::on() && self.is_meta() {
-            self.kept_state().co.pin(kept.serial());
+            self.kept_state().co.pin(kept.serial(), family);
         }
     }
 

@@ -147,8 +147,8 @@ fn pinned_verify_graphs_go_along_while_one_of_them_runs() {
     s.co_at = s.computes;
     assert!(!s.active(VERIFY4, s.co_at));
     assert_eq!(s.companions(VERIFY, s.co_at), vec![DRAFT]);
-    s.pin(VERIFY);
-    s.pin(VERIFY4);
+    s.pin(VERIFY, 0);
+    s.pin(VERIFY4, 0);
     let mut c = s.companions(VERIFY, s.co_at);
     c.sort_unstable();
     assert_eq!(c, vec![DRAFT, VERIFY4]);
@@ -160,7 +160,7 @@ fn pinned_verify_graphs_go_along_while_one_of_them_runs() {
     s.init(VERIFY4, resident(VERIFY4));
     assert_eq!(s.companions(VERIFY, s.co_at), vec![DRAFT]);
     s.forget(VERIFY4);
-    assert!(!s.pinned.contains(&VERIFY4));
+    assert!(!s.pinned.contains_key(&VERIFY4));
 }
 
 #[test]
@@ -170,7 +170,7 @@ fn pinned_graphs_stay_behind_when_none_of_them_runs() {
     const BATCH: u64 = 5;
     let mut s = State::default();
     s.computed(Some((VERIFY4, used(VERIFY))));
-    s.pin(VERIFY4);
+    s.pin(VERIFY4, 0);
     for _ in 0..ACTIVE {
         s.computed(Some((BATCH, used(VERIFY))));
         s.computed(Some((DRAFT, used(DRAFT))));
@@ -179,6 +179,111 @@ fn pinned_graphs_stay_behind_when_none_of_them_runs() {
     let mut c = s.companions(BATCH, s.co_at);
     c.sort_unstable();
     assert_eq!(c, vec![DRAFT]);
+}
+
+#[test]
+fn verify_graphs_of_earlier_chats_do_not_pile_up() {
+    // Chat after chat, each with two draft depths' graphs of its own, all still kept (#1491).
+    let mut s = State::default();
+    let chat = |c: u64| [10 + 2 * c, 11 + 2 * c];
+    for c in 0..8 {
+        for _ in 0..ACTIVE {
+            for g in chat(c) {
+                s.pin(g, c);
+                s.computed(Some((g, used(VERIFY))));
+            }
+            s.computed(Some((DRAFT, used(DRAFT))));
+        }
+        // A change of depth, or the head's graph made ready: this chat's graphs only, also
+        // when the last co-initialization is long ago.
+        let [a, b] = chat(c);
+        assert_eq!(s.companions(a, 0), vec![b, DRAFT], "chat {c}");
+        assert_eq!(s.companions(DRAFT, 0), vec![a, b], "chat {c}");
+    }
+    // Back at the first chat's context: all of its graphs go along again.
+    let [a, b] = chat(0);
+    s.pin(a, 0);
+    let mut c = s.companions(a, s.computes);
+    c.sort_unstable();
+    assert_eq!(c, [&[DRAFT, b][..], &chat(7)].concat());
+}
+
+#[test]
+fn a_co_initialization_forgets_dropped_graphs_of_any_family() {
+    use crate::ggml::{ComputeAllocator, Context, KeptParts, device_by_kind, types};
+    let cpu = device_by_kind(crate::ggml::DeviceKind::Cpu).unwrap();
+    let backend = cpu.init().unwrap();
+    let kept = || {
+        let ctx = Context::new(8, 8);
+        let parts = {
+            let x = ctx.new_tensor(types::F32, &[8]).as_input();
+            let y = ctx.scale_bias(x, 2.0, 1.0).as_output();
+            let mut graph = ctx.new_graph(8);
+            graph.expand(y);
+            ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+                .unwrap();
+            KeptParts::new(&graph, &[x, y])
+        };
+        // SAFETY: the graph reads no tensor outside its own context.
+        unsafe { KeptGraph::new(ctx, parts) }
+    };
+    let (runs, idle) = (kept(), kept());
+    // `idle` in the registry whatever `--meta-co-init` is; declared after it, so removed first.
+    let entry = Entry {
+        graph: NonNull::new(idle.graph().raw()).unwrap(),
+        tensors: Vec::new(),
+        resident: Vec::new(),
+    };
+    reg()
+        .get_or_insert_with(HashMap::new)
+        .insert(idle.serial(), entry);
+    let _filed = Registration(Some(idle.serial()));
+
+    let mut s = State::default();
+    // Earlier chats' verify graphs and a prompt's, all dropped; no family of theirs runs again.
+    let gone: Vec<u64> = (0..100).map(|i| u64::MAX - 1 - i).collect();
+    for (&g, family) in gone.iter().zip(1..) {
+        s.pin(g, family);
+        s.init(g, resident(VERIFY));
+        s.known.insert(g);
+        s.computed(Some((g, used(VERIFY))));
+    }
+    s.solo(gone[0]);
+    s.pin(idle.serial(), 1);
+    s.computed(Some((idle.serial(), used(VERIFY))));
+    s.pin(runs.serial(), 0);
+    // SAFETY: no graph runs.
+    unsafe { co_init(&mut s, &runs).unwrap() };
+    let mut left: Vec<u64> = s.pinned.keys().copied().collect();
+    left.sort_unstable();
+    assert_eq!(left, vec![runs.serial(), idle.serial()]);
+    for g in gone {
+        assert!(!s.last.contains_key(&g) && !s.recs.contains_key(&g));
+        assert!(!s.known.contains(&g) && !s.solo.contains(&g) && !s.recent.contains(&g));
+    }
+    // A live graph keeps its records, though its family does not run.
+    assert!(s.last.contains_key(&idle.serial()) && s.recent.contains(&idle.serial()));
+}
+
+#[test]
+fn a_verify_graph_of_another_family_goes_along_while_it_takes_turns() {
+    // Near a padded length's end the depths' contexts differ: both keep running.
+    const LONGER: u64 = 4;
+    let mut s = State::default();
+    for _ in 0..ACTIVE {
+        for (g, family) in [(VERIFY, 0), (LONGER, 1)] {
+            s.pin(g, family);
+            s.computed(Some((g, used(VERIFY))));
+        }
+    }
+    s.pin(VERIFY, 0);
+    assert_eq!(s.companions(VERIFY, s.computes), vec![LONGER]);
+    // Past it, the shorter one stays behind.
+    for _ in 0..ACTIVE {
+        s.pin(LONGER, 1);
+        s.computed(Some((LONGER, used(VERIFY))));
+    }
+    assert_eq!(s.companions(LONGER, 0), Vec::<u64>::new());
 }
 
 #[test]
