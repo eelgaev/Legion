@@ -14160,17 +14160,18 @@ impl Worker {
                 if let Some((_, drafts)) = self.warm_depths.as_ref().and_then(|w| w.now) {
                     seq.draft.tokens.truncate(drafts);
                 }
-                seq.active.cut_at_trigger(&mut seq.draft.tokens);
+                let made = seq.draft.tokens.len();
+                seq.active.cut_at_trigger(&mut seq.draft);
                 seq.active.cut_at_budget(&mut seq.draft.tokens);
                 let mut n = seq.draft.tokens.len();
                 // `--spec-block-window`: a lone sequence's block, verified only as far as its
                 // drafts' stated chances pay for their rows.
                 if let (true, Some(d), None) = (block_window, &self.depth, &seq.drafter)
                     && n > 0
-                    && seq.draft.confidence.len() >= n
+                    && seq.draft.confidence.len() >= made
                 {
                     let block = n;
-                    n = d.block_window(&seq.draft.confidence[..n]);
+                    n = d.draft_window(&seq.draft, made);
                     draft_log(|| {
                         let c = &seq.draft.confidence[..block];
                         let cs: Vec<String> = c.iter().map(|x| format!("{x:.4}")).collect();
@@ -14762,8 +14763,9 @@ impl Worker {
                     Some(v) => v,
                     None => verify_drafts(seq, &mut rows, n_tok, exact, &self.stop_tokens),
                 };
-                // Drafts after an accepted end-of-generation token were never verified (the
-                // step ended on an accepted draft: no token was picked after it).
+                // Drafts after an accepted end-of-generation token (or a tool call's opener)
+                // were never verified (the step ended on an accepted draft: no token was
+                // picked after it).
                 let verified = if o.appended.len() == o.accepted {
                     o.accepted
                 } else {
@@ -15953,6 +15955,29 @@ fn verify_logits(kind: Logits, n: usize, generated: u32, min_tokens: u32) -> Log
     }
 }
 
+/// Ends `draft` at the first `open`, the token that opens a strict tool call, which is then a
+/// step's last token: before it where the drafts are point masses (the row there picks it), after
+/// it where they were drawn. Dropping a drawn opener unjudged would make openers rarer than the
+/// model has them (#1495); the verify step ends on it once accepted ([`verify_drafts`]).
+fn cut_at_opener(draft: &mut Draft, open: u32) {
+    if let Some(at) = draft.tokens.iter().position(|&t| t == open) {
+        let judged = usize::from(!draft.probs.is_empty());
+        draft.tokens.truncate(at + judged);
+    }
+}
+
+/// Whether an accepted token ends its verify step: a stop token, unless ignored, or the opener
+/// of a strict tool call ([`cut_at_opener`]), whose next token is sampled under the call's
+/// grammar.
+fn ends_step(
+    constraint: Option<&Constraint>,
+    ignore_eos: bool,
+    stop_tokens: &[u32],
+) -> impl Fn(u32) -> bool {
+    let open = constraint.and_then(Constraint::trigger);
+    move |t| (!ignore_eos && stop_tokens.contains(&t)) || open == Some(t)
+}
+
 /// A sequence's drafts verified against its rows of a verify step ([`verify_drafts`]).
 struct Verified {
     drafts: Draft,
@@ -15984,10 +16009,8 @@ fn verify_drafts(
         mask_rows: a.min_tokens.saturating_sub(a.generated) as usize,
         stop_tokens,
     };
-    let ignore_eos = a.ignore_eos;
-    let o = accept::verify(&mut target, &drafts.tokens, &drafts.probs, |t| {
-        !ignore_eos && stop_tokens.contains(&t)
-    });
+    let ends = ends_step(a.constraint.as_ref(), a.ignore_eos, stop_tokens);
+    let o = accept::verify(&mut target, &drafts.tokens, &drafts.probs, ends);
     let raw = target.raw;
     Verified { drafts, o, raw }
 }
@@ -16184,13 +16207,11 @@ impl<'t> Active<'t> {
         self.constraint.as_ref().is_some_and(Constraint::active)
     }
 
-    /// Drafts stop before the token that opens a strict tool call, so the call's tokens are
-    /// sampled under its grammar (the opener is then a step's last token).
-    fn cut_at_trigger(&self, drafts: &mut Vec<u32>) {
-        if let Some(open) = self.constraint.as_ref().and_then(Constraint::trigger)
-            && let Some(at) = drafts.iter().position(|&t| t == open)
-        {
-            drafts.truncate(at);
+    /// Drafts stop at the token that opens a strict tool call, so the call's tokens are
+    /// sampled under its grammar ([`cut_at_opener`]).
+    fn cut_at_trigger(&self, draft: &mut Draft) {
+        if let Some(open) = self.constraint.as_ref().and_then(Constraint::trigger) {
+            cut_at_opener(draft, open);
         }
     }
 

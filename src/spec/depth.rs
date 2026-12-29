@@ -844,6 +844,16 @@ impl DepthModel {
         best_t
     }
 
+    /// [`Self::block_window`] of a block of `made` drafts, `draft` holding those left of it by
+    /// the cuts that read the drafts themselves (a tool call's opener, the thinking budget).
+    /// Drawn drafts get the whole block's window, then the cut: a window over what the cut left
+    /// would depend on the draws, and drop a draft for what it is (#1495).
+    pub fn draft_window(&self, draft: &crate::spec::Draft, made: usize) -> usize {
+        let left = draft.tokens.len();
+        let of = if draft.probs.is_empty() { left } else { made };
+        self.block_window(&draft.confidence[..of]).min(left)
+    }
+
     /// What [`Self::block_window`] weighed for `chance` (`LEGION_DEBUG_DRAFT_LOG`): per window of
     /// `1 + t` rows, `rows:rate:tokens:ms`.
     pub fn block_window_debug(&self, chance: &[f32]) -> String {
