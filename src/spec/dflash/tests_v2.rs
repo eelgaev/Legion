@@ -1249,7 +1249,7 @@ struct BigramTarget<'a> {
 }
 
 impl crate::spec::accept::Target for BigramTarget<'_> {
-    fn dist(&mut self, _: usize) -> crate::spec::accept::Dist {
+    fn dist(&mut self, _: usize) -> Option<crate::spec::accept::Dist> {
         self.sampler
             .dist(&mut self.logits[self.last as usize].clone())
     }
@@ -1354,7 +1354,7 @@ fn the_block_window_keeps_the_targets_distribution() {
                     };
                     let chance: Vec<Vec<f64>> = (0..4)
                         .map(|p| {
-                            let d = t.sampler.dist(&mut logits[p].clone());
+                            let d = t.sampler.dist(&mut logits[p].clone()).unwrap();
                             (0..4).map(|c| d.prob(c)).collect()
                         })
                         .collect();

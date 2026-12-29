@@ -1902,3 +1902,61 @@ fn a_skipped_dump_can_be_queued_again() {
     drop(tier);
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// #1496: a poisoned sequence's blocks and states go, those stored and those still queued; its
+/// prefix that stays and other chains are kept.
+#[test]
+fn forget_drops_stored_and_queued_chains() {
+    let sig = Signature {
+        model: "m".into(),
+        pack: "p".into(),
+        digest: "d".into(),
+        quant: "q".into(),
+        block_bytes: 8,
+        block_tokens: 64,
+    };
+    let bytes = [[1u8; 8], [2u8; 8], [3u8; 8]];
+    let chain = |i: usize| format!("ab000{i}");
+    let job = |i: usize| BlockJob {
+        id: i as u32,
+        slices: vec![Slice {
+            ptr: bytes[i].as_ptr() as usize,
+            len: 8,
+            mem: Mem::Host,
+        }],
+        tokens: vec![1; 64],
+        chain: chain(i),
+        prev: (i > 0).then(|| chain(i - 1)),
+    };
+    let dir = tier_dir(&Manifest {
+        format: FORMAT,
+        blocks: vec![],
+        states: vec![],
+    });
+    let cfg = tier_cfg(&dir);
+    let tier = ConvTier::start(cfg, HashMap::new(), Foreign::default(), sig.clone()).unwrap();
+    tier.queue_blocks(vec![job(0), job(1)]);
+    let mut acks = Vec::new();
+    while acks.len() < 2 {
+        std::thread::sleep(Duration::from_millis(5));
+        acks.extend(tier.drain_acks());
+    }
+    tier.queue_blocks(vec![job(2)]);
+    tier.queue_state(StateJob {
+        bytes: vec![9; 16],
+        tokens: 64,
+        chain: chain(2),
+    });
+    tier.forget(vec![chain(1), chain(2)]);
+    tier.close();
+    assert_eq!(tier.drain_acks(), [2], "its block reference comes back");
+    drop(tier);
+    let (found, _, st) = scan(&tier_cfg(&dir), Some(&sig));
+    assert_eq!(found.keys().collect::<Vec<_>>(), [&chain(0)]);
+    assert_eq!(st.missing, 0);
+    let kept: Manifest =
+        serde_json::from_slice(&fs::read(dir.join(shard_name("ab"))).unwrap()).unwrap();
+    assert_eq!((kept.blocks.len(), kept.states.len()), (1, 0));
+    assert!(!blob_path(&dir, &chain(1)).exists() && !state_path(&dir, &chain(2)).exists());
+    let _ = fs::remove_dir_all(&dir);
+}

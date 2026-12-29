@@ -171,7 +171,8 @@ pub fn grow(
 /// Verifies `tree` against `target`'s rows (row 0: after the sequence's last token; row `i + 1`:
 /// after node `i`). At each row the target's own token is taken, its greedy pick or a draw from
 /// its distribution; if a child holds it, that child is accepted and its row comes next. Also
-/// returns the rows walked, the root's first.
+/// returns the rows walked, the root's first; a poisoned row ends the walk, and no token was
+/// taken there.
 ///
 /// With candidates that were picked, not drawn, this is recursive rejection sampling: trying
 /// child `c` keeps it with chance `p(c)` and else leaves `p` without `c`, for the next child, and
@@ -186,7 +187,11 @@ pub fn verify_tree(
     let mut path = vec![0];
     loop {
         let row = path[path.len() - 1];
-        let token = match target.dist(row) {
+        let Some(dist) = target.dist(row) else {
+            out.poisoned = true;
+            break;
+        };
+        let token = match dist {
             Dist::Greedy(t) => t,
             Dist::Probs(p) => draw(p.iter().copied(), target.uniform()),
         };
@@ -420,8 +425,8 @@ impl TreePolicy {
 
     /// What became of a verified tree, whose walk took `path` ([`verify_tree`]).
     pub fn learn_tree(&mut self, tree: &DraftTree, path: &[usize], out: &Outcome) {
-        for (j, &row) in path.iter().enumerate() {
-            let token = out.appended[j];
+        // A poisoned last row took no token and teaches nothing.
+        for (&row, &token) in path.iter().zip(&out.appended) {
             for i in (row..tree.len()).filter(|&i| tree.parents[i] == row) {
                 let hit = tree.tokens[i] == token;
                 if self.is_first(tree, i) {

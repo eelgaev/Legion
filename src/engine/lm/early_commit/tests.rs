@@ -74,6 +74,7 @@ fn verified(appended: &[u32]) -> Verified {
         o: Outcome {
             appended: appended.to_vec(),
             accepted: appended.len().saturating_sub(1),
+            poisoned: false,
         },
         raw: Vec::new(),
         path: Vec::new(),

@@ -334,6 +334,20 @@ impl SavedStates {
         out
     }
 
+    /// Drops the states after the prefixes of `tokens` longer than `keep` tokens, copied yet or
+    /// not: a sequence whose cache may be bad (#1496). Returns their tail blocks (the caller
+    /// gives their references back).
+    pub fn forget(&mut self, tokens: &[u32], keep: usize) -> Vec<BlockId> {
+        let mut out = Vec::new();
+        for s in &mut self.slots {
+            if (s.as_ref()).is_some_and(|s| s.prefix.len() > keep && tokens.starts_with(&s.prefix))
+            {
+                out.extend(s.take().and_then(|s| s.tail));
+            }
+        }
+        out
+    }
+
     /// The tokens `slot`'s entry holds the state after, if it holds one.
     pub fn prefix_len(&self, slot: usize) -> Option<usize> {
         self.slots.get(slot)?.as_ref().map(|s| s.prefix.len())

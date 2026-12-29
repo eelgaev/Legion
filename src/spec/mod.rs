@@ -96,6 +96,12 @@ pub mod tree;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// Whether a draft head's pick is kept as a draft: a token (`u32::MAX`: none) the head gives at
+/// least `p_min`. A NaN is not.
+pub(crate) fn keeps_draft(token: u32, confidence: f32, p_min: f32) -> bool {
+    token != crate::engine::sampling::NO_TOKEN && confidence >= p_min
+}
+
 /// Shared by every model-free drafter.
 pub trait TokenDrafter: Send {
     /// Appends up to `max` draft tokens continuing `tokens` (the sequence so far: prompt + generated)

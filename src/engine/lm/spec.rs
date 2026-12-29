@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::engine::sampling::{Dist, Sampler};
+use crate::engine::sampling::{Dist, NO_TOKEN, Sampler};
 use crate::model::core::{Executor, Group, Logits, Media, PassRow, SeqInput};
 use crate::spec::accept::Target;
 use crate::spec::depth::ChainStop;
@@ -14,7 +14,7 @@ use crate::spec::dflash::{DflashDrafter, DflashOptions, TpShare};
 use crate::spec::draft::DraftModel;
 use crate::spec::dspark::{DsparkDrafter, DsparkOptions};
 use crate::spec::eagle3::{Eagle3Drafter, Eagle3Options};
-use crate::spec::{DeviceHidden, DraftRequest, SeqId};
+use crate::spec::{DeviceHidden, DraftRequest, SeqId, keeps_draft};
 use crate::spec::{
     ModelDrafter, SpecConfig, SpecKind, TargetInfo, TokenDrafter, TokenDrafterFactory,
 };
@@ -194,12 +194,12 @@ pub(super) struct SeqTarget<'s> {
 }
 
 impl Target for SeqTarget<'_> {
-    fn dist(&mut self, i: usize) -> Dist {
+    fn dist(&mut self, i: usize) -> Option<Dist> {
         let (argmax, row) = &mut self.rows[i];
         let masked = i < self.mask_rows && self.stop_tokens.contains(argmax);
         if row.is_empty() || (self.device_picks && !masked) {
             self.raw.push(None);
-            return Dist::Greedy(*argmax);
+            return (*argmax != NO_TOKEN).then_some(Dist::Greedy(*argmax));
         }
         self.raw.push(self.keep_raw.then(|| row.clone()));
         if i < self.mask_rows {
@@ -786,7 +786,7 @@ impl MtpDrafter {
             }
             let k = out_row[i];
             let (chance, pays) = self.chain_pays(1.0, true, out.pmax[k]);
-            if out.pmax[k] >= self.first_p_min && pays {
+            if keeps_draft(out.argmax[k], out.pmax[k], self.first_p_min) && pays {
                 r.out.tokens.push(out.argmax[k]);
                 r.out.confidence.push(out.pmax[k]);
                 Self::prefetch_rows(exec, r);
@@ -833,7 +833,7 @@ impl MtpDrafter {
             let mut next = Vec::new();
             for (k, (i, _, chance)) in live.into_iter().enumerate() {
                 let (chance, pays) = self.chain_pays(chance, false, out.pmax[k]);
-                if out.pmax[k] < self.p_min || !pays {
+                if !keeps_draft(out.argmax[k], out.pmax[k], self.p_min) || !pays {
                     continue;
                 }
                 let r = &mut batch[i];
@@ -1030,7 +1030,7 @@ impl MtpDrafter {
             passes += 1;
             let mut next = Vec::new();
             for (k, (i, _, _)) in live.into_iter().enumerate() {
-                if out.pmax[k] < self.p_min {
+                if !keeps_draft(out.argmax[k], out.pmax[k], self.p_min) {
                     continue;
                 }
                 let r = &mut batch[i];

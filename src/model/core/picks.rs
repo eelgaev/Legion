@@ -1,7 +1,7 @@
 //! Greedy picks below `min_tokens` without reading whole logits rows back (#1176).
 //!
 //! A greedy sequence below `min_tokens` must not pick a stop token, so its pick is the argmax of
-//! its row with the stop tokens masked, first of ties ([`crate::engine::sampling::argmax`]).
+//! its row with the stop tokens masked, first of ties ([`crate::engine::sampling::best_token`]).
 //! The step's device argmax already is that pick whenever it is not a masked stop token and
 //! nothing ties with it before it: it is the row's largest value, and the host takes the first
 //! column holding that value. So such a row ([`Logits::Pick`], [`Logits::FirstPick`]) comes back
@@ -19,6 +19,7 @@
 use std::ops::Range;
 
 use super::Logits;
+use crate::engine::sampling::NO_TOKEN;
 
 /// What [`Need`] and [`pick`] need besides a row: the stop tokens a masked row may not pick and
 /// whether the device argmax is the first of ties.
@@ -29,6 +30,17 @@ pub(crate) struct Picks<'s> {
     /// The step's argmaxes are a split head's candidates (`head_split`), not tokens: a greedy
     /// row never comes back for them.
     pub split: bool,
+    /// The argmaxes are ggml's CPU ones, which name some column for a row without a pick too
+    /// (`[NaN, -inf, NaN]`: 1), where CUDA's say -1. So every pick's row is looked at, which on
+    /// the CPU is a copy in host memory.
+    pub cpu: bool,
+}
+
+impl Picks<'_> {
+    /// Whether device argmax `t` may stand for a row without a pick: such a row is read back.
+    fn doubts(&self, t: u32, n_vocab: usize) -> bool {
+        self.cpu || t as usize >= n_vocab
+    }
 }
 
 /// How much of a logits row a step reads back.
@@ -40,6 +52,9 @@ pub(crate) enum Need {
     Row,
     /// The first `len` values, for [`pick`] (`masked`: the stop tokens may not be picked).
     Pick { len: usize, masked: bool },
+    /// The whole row, to see whether it has a pick: the device argmax stays if it is one of the
+    /// row's largest values, whichever of a tie it names.
+    Check,
 }
 
 impl Need {
@@ -47,22 +62,22 @@ impl Need {
     ///
     /// A greedy row whose device argmax is not a token (-1, no value above `-FLT_MAX`: an
     /// all-NaN row, or one of only -inf and `-FLT_MAX`) comes back whole and takes the host's
-    /// argmax, what sampling the row would pick (#1266). Rare; every other greedy row reads
-    /// nothing back.
+    /// pick, what sampling the row would pick (#1266), or none (#1496). Rare; every other greedy
+    /// row reads nothing back from a GPU. On the CPU every row is looked at ([`Picks::cpu`]).
     pub(crate) fn of(logits: Logits, i: usize, t: u32, n_vocab: usize, picks: Picks<'_>) -> Self {
         let masked = match logits {
             // A split head's masked rows pick again on their own rank ([`super::head_split`]).
             Logits::Pick | Logits::FirstPick(..) if picks.split => return Need::Nothing,
             Logits::Pick => true,
             Logits::FirstPick(_, m) => i < m,
-            Logits::Greedy | Logits::FirstGreedy(_) if picks.split || (t as usize) < n_vocab => {
+            Logits::Greedy | Logits::FirstGreedy(_) if picks.split || !picks.doubts(t, n_vocab) => {
                 return Need::Nothing;
             }
-            Logits::Greedy | Logits::FirstGreedy(_) => false,
+            Logits::Greedy | Logits::FirstGreedy(_) => return Need::Check,
             _ => return Need::Row,
         };
         let stopped = masked && picks.stop.contains(&t);
-        if stopped || t as usize >= n_vocab {
+        if stopped || picks.doubts(t, n_vocab) {
             Need::Pick {
                 len: n_vocab,
                 masked,
@@ -81,34 +96,30 @@ impl Need {
     pub(crate) fn len(self, n_vocab: usize) -> usize {
         match self {
             Need::Nothing => 0,
-            Need::Row => n_vocab,
+            Need::Row | Need::Check => n_vocab,
             Need::Pick { len, .. } => len,
         }
     }
 }
 
-/// The host's greedy pick ([`crate::engine::sampling::argmax`] of the row with the stop tokens
-/// set to -inf when `masked`) from `row`, the row's first values ([`Need::Pick`]), for device
+/// The host's greedy pick ([`crate::engine::sampling::best_token`] of the row with the stop tokens
+/// set to -inf when `masked`, [`NO_TOKEN`] when it has none) from `row`, the row's first values ([`Need::Pick`]), for device
 /// argmax `t`. `None` when `row` is too short to tell: then the whole row decides.
 ///
 /// A whole row is masked and scanned as the engine would. A shorter one ends at `t` (not a
 /// masked stop token): the pick is the first column up to `t` holding `row[t]`, the row's
-/// largest value. The few cases where that may not hold (`row[t]` NaN or -inf, a NaN first value,
-/// a larger value before `t`) need the whole row.
+/// largest value. The few cases where that may not hold (`row[t]` -inf, a NaN or a larger value
+/// up to `t`) need the whole row.
 pub(crate) fn pick(row: &[f32], t: u32, masked: bool, n_vocab: usize, stop: &[u32]) -> Option<u32> {
     let blocked = |c: usize| masked && stop.contains(&(c as u32));
     let t = t as usize;
     if row.len() < n_vocab {
         let v = *row.get(t)?;
-        if row.len() != t + 1
-            || blocked(t)
-            || v.is_nan()
-            || v == f32::NEG_INFINITY
-            || row[0].is_nan()
-        {
+        if row.len() != t + 1 || blocked(t) || v == f32::NEG_INFINITY {
             return None;
         }
-        if row.iter().any(|&x| x > v) {
+        // Not `x > v`: a NaN is not at most `v` either.
+        if !row.iter().all(|&x| x <= v) {
             return None;
         }
         return (0..=t)
@@ -123,7 +134,7 @@ pub(crate) fn pick(row: &[f32], t: u32, masked: bool, n_vocab: usize, stop: &[u3
             }
         }
     }
-    Some(crate::engine::sampling::argmax(&row) as u32)
+    Some(crate::engine::sampling::best_token(&row).unwrap_or(NO_TOKEN))
 }
 
 /// Puts the part of a row read back for `need` (`values`, [`Need::len`] long) where a step's
@@ -141,6 +152,14 @@ pub(crate) fn took(
         Need::Nothing => true,
         Need::Row => {
             *row = values.to_vec();
+            true
+        }
+        Need::Check => {
+            let best = crate::engine::sampling::best_token(values);
+            let tied = best.is_some_and(|b| values.get(*t as usize) == Some(&values[b as usize]));
+            if !tied {
+                *t = best.unwrap_or(NO_TOKEN);
+            }
             true
         }
         Need::Pick { masked, .. } => match pick(values, *t, masked, n_vocab, picks.stop) {

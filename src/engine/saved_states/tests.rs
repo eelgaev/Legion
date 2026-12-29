@@ -409,3 +409,17 @@ fn spaced_saves_take_each_start_once_and_only_whole_blocks() {
     assert!(spaced_saves(&points, &[3172, 6244], 64).is_empty());
     assert!(spaced_saves(&points, &[], 64).is_empty());
 }
+
+#[test]
+fn forget_drops_a_sequences_states_past_what_stays_cached() {
+    let mut s = SavedStates::new(5);
+    s.store(&[1, 2], Kind::Anchor, None).unwrap();
+    s.store(&[1, 2, 3], Kind::Anchor, Some(BlockId(3))).unwrap();
+    s.store(&[1, 2, 3, 4], Kind::Anchor, None).unwrap();
+    s.store(&[1, 2, 9], Kind::Anchor, Some(BlockId(9))).unwrap();
+    assert_eq!(s.forget(&[1, 2, 3, 4, 5], 2), vec![BlockId(3)]);
+    assert!(s.contains(&[1, 2]) && s.contains(&[1, 2, 9]));
+    assert!(!s.contains(&[1, 2, 3]) && !s.contains(&[1, 2, 3, 4]));
+    assert!(s.forget(&[1, 2], 0).is_empty());
+    assert!(!s.contains(&[1, 2]));
+}

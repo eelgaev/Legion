@@ -15,8 +15,8 @@ struct Fixed {
 }
 
 impl Target for Fixed {
-    fn dist(&mut self, i: usize) -> Dist {
-        self.rows[i].clone()
+    fn dist(&mut self, i: usize) -> Option<Dist> {
+        self.rows.get(i).cloned()
     }
     fn uniform(&mut self) -> f64 {
         self.rng.next_f64()
@@ -63,6 +63,24 @@ fn the_likeliest_nodes_come_first_and_every_prefix_is_a_tree() {
     // The depth holds.
     let flat = grow(7, 6, 1, next);
     assert_eq!((flat.tokens, flat.parents), (vec![1, 2], vec![0, 0]));
+}
+
+/// A row nothing can be picked from ends the walk with what came before it (#1496), and the
+/// policy learns from the rows that took a token only.
+#[test]
+fn a_poisoned_row_ends_the_walk() {
+    // root - 5 - 6
+    let t = tree(&[(5, 0, 0.5), (6, 1, 0.9)]);
+    // No row behind the first node: it is poisoned.
+    let (o, path) = verify_tree(&mut fixed(vec![Dist::Greedy(5)], 0), &t, |_| false);
+    assert!(o.poisoned);
+    assert_eq!((&o.appended, o.accepted, &path), (&vec![5], 1, &vec![0, 1]));
+    TreePolicy::new(8).learn_tree(&t, &path, &o);
+    // The root's own row.
+    let (o, path) = verify_tree(&mut fixed(vec![], 0), &t, |_| false);
+    assert!(o.poisoned && o.appended.is_empty());
+    assert_eq!((o.accepted, &path), (0, &vec![0]));
+    TreePolicy::new(8).learn_tree(&t, &path, &o);
 }
 
 #[test]
@@ -313,10 +331,12 @@ fn chances_follow_what_was_accepted() {
     let miss = Outcome {
         appended: vec![9],
         accepted: 0,
+        poisoned: false,
     };
     let second = Outcome {
         appended: vec![2, 9],
         accepted: 1,
+        poisoned: false,
     };
     for _ in 0..50 {
         p.learn_tree(&t, &[0], &miss);

@@ -248,7 +248,7 @@ impl Executor {
             // Per row of the pass: (k, drafted one more, done).
             let mut ran: Vec<(usize, bool, bool)> = Vec::with_capacity(cur_rows.len());
             for (j, &k) in cur_rows.iter().enumerate() {
-                if o.pmax[j] < p_min {
+                if !crate::spec::keeps_draft(o.argmax[j], o.pmax[j], p_min) {
                     all_on = false;
                     ran.push((k, false, true));
                     continue;
