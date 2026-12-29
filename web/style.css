@@ -610,6 +610,18 @@
     gap: 6px;
 
     & img { max-width: 160px; max-height: 160px; border: 1px solid var(--border); border-radius: 10px; }
+    & .no-preview { max-width: 160px; padding: 10px; }
+  }
+
+  /* In place of a picture the browser can't show: its file's name. */
+  .no-preview {
+    display: block;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+    color: var(--muted);
+    font-size: 0.75rem;
+    border: 1px solid var(--border);
+    border-radius: 10px;
   }
 
   /* ---------- Markdown inside assistant messages ----------
@@ -987,6 +999,7 @@
         display: block; width: 60px; height: 60px; object-fit: cover;
         border: 1px solid var(--border); border-radius: 10px;
       }
+      & .no-preview { width: 60px; height: 60px; padding: 4px; }
 
       & button {
         position: absolute; top: -6px; right: -6px; width: 20px; height: 20px;

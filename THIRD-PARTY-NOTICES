@@ -49,6 +49,12 @@ Strata-AC922
   expert share, Volta (sm_70) attention and expert kernels, prefetched decode
   expert kernels.
 
+heic-rs
+  https://github.com/tbraun96/heic-rs
+  Copyright (c) 2026 Thomas Braun
+  Test pictures (tests/data/vision/rgb-strips-96.*, full-range-no-colr.*). The
+  crate itself decodes HEIC photos and comes through Cargo.
+
 Basalt
   https://github.com/jesdga95/basalt
   Copyright (c) 2026 Jesús Gulfo

@@ -1,17 +1,24 @@
 // Image attachments for vision models: paperclip button, paste and drag-and-drop.
 // The paperclip only shows while the selected model's /v1/models entry has
 // `capabilities.image_input.supported`. Pending images appear as thumbnails above the textarea (max 16, each
-// <= 20 MiB, png/jpeg/webp/gif); on send chat.js takes them as {mime, blob, dataUrl} items
+// <= 20 MiB, png/jpeg/webp/gif/heic); on send chat.js takes them as {mime, blob, dataUrl} items
 // and stores {mime, blob} on the message record (store.js), so stored bubbles keep them.
 // The pure helpers are tested by node --test tests/web_attach.test.mjs.
 import { on } from "./bus.js";
 import { state } from "./state.js";
 
-export const IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+export const IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif", "image/heic", "image/heif"];
 export const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 export const MAX_IMAGES = 16;
 
 const make = (tag, attrs) => Object.assign(document.createElement(tag), attrs);
+
+// Most systems know no type for an iPhone's .heic, so the browser gives none: named here by its
+// ending, as the server wants an image type. The file itself is kept as it is.
+export function typedFile(file) {
+  const ending = !file.type && /\.(heic|heif)$/i.exec(file.name ?? "");
+  return ending ? new File([file], file.name, { type: `image/${ending[1].toLowerCase()}` }) : file;
+}
 
 // Error message for a candidate file, or null when it can be added. `pending` is how many
 // images are already queued for this message.
@@ -54,14 +61,25 @@ export async function requestMessage(m) {
   return { role: m.role, content: buildContent(items, m.content) };
 }
 
+// Only Safari shows HEIC: elsewhere the picture's name takes its place.
+function thumbnail(blob, src) {
+  const img = make("img", { src, alt: blob.name ?? blob.type });
+  img.addEventListener("error", () => {
+    img.replaceWith(make("span", { className: "no-preview", textContent: img.alt, title: img.alt }));
+  }, { once: true });
+  return img;
+}
+
 // Thumbnail row for a stored user message (chat.js renders the bubbles). Each img revokes its
 // object URL once loaded so re-rendering a long chat with images does not leak them.
 export function imagesRow(images) {
   const row = document.createElement("div");
   row.className = "bubble-images";
-  for (const { mime, blob } of images) {
-    const img = make("img", { src: URL.createObjectURL(blob), alt: mime });
-    img.addEventListener("load", () => URL.revokeObjectURL(img.src), { once: true });
+  for (const { blob } of images) {
+    const img = thumbnail(blob, URL.createObjectURL(blob));
+    for (const end of ["load", "error"]) {
+      img.addEventListener(end, () => URL.revokeObjectURL(img.src), { once: true });
+    }
     row.append(img);
   }
   return row;
@@ -88,7 +106,7 @@ function addFiles(files) {
     return;
   }
   const errors = [];
-  for (const file of files) {
+  for (const file of files.map(typedFile)) {
     const err = validateImage(file, pending.length);
     if (err) {
       errors.push(err);
@@ -103,7 +121,7 @@ function addFiles(files) {
       refresh();
     });
     item.cell = make("div", { className: "thumb" });
-    item.cell.append(make("img", { src: item.url, alt: file.name }), remove);
+    item.cell.append(thumbnail(file, item.url), remove);
     thumbs.append(item.cell);
     pending.push(item);
   }
