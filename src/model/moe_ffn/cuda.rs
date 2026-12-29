@@ -138,13 +138,13 @@ fn launched(what: &str, code: c_int) -> Result<(), String> {
 /// error here rather than a misaligned load or an out-of-bounds index on the GPU.
 /// - `plan_kernel` scans at most 4096 experts; `prep_kernel` reads ids with 256 threads.
 /// - `prep_kernel` reads X as `float2`: 8-aligned columns of an even length.
-/// - Weight blocks are read in 16-byte pieces for K-quants (144/176-byte blocks), 8-byte ones
+/// - Weight blocks are read in 16-byte pieces for K-quants (144/176-byte blocks) and BF16, 8-byte ones
 ///   for Q5_1 (24 bytes) and IQ4_XS (136), 4-byte ones for Q2_K (84) and 2-byte ones for Q8_0 (34),
 ///   Q6_K (210) and the other IQ formats: the base, the row and the expert strides must keep that
 ///   alignment.
 fn check(a: &Args, x: &ffi::ggml_tensor, weights: [&ffi::ggml_tensor; 3]) -> Result<(), String> {
     let align = |t: &ffi::ggml_tensor| match t.type_ {
-        types::Q4_K | types::Q5_K => 16,
+        types::Q4_K | types::Q5_K | types::BF16 => 16,
         types::Q5_1 | types::IQ4_XS => 8,
         // 36-byte blocks, so a block starts 0, 4, 8 or 12 mod 16 in turn: the pieces are u32
         types::Q2_K | types::NVFP4 => 4,

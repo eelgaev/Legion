@@ -420,6 +420,26 @@ fn cases() -> Vec<Case> {
             n_tok: 5,
             ..base
         },
+        // The BF16 experts of imported models (#1446): full tiles and a few tokens, and BF16 on one
+        // side only.
+        Case {
+            gu: types::BF16,
+            down: types::BF16,
+            ..base
+        },
+        Case {
+            gu: types::BF16,
+            down: types::BF16,
+            n_embd: 1024,
+            n_ff: 512,
+            n_tok: 5,
+            ..base
+        },
+        Case {
+            gu: types::BF16,
+            down: types::Q8_0,
+            ..base
+        },
         // The unsloth DeepSeek-V4.1-Flash-1214 UD-IQ2_XXS's IQ1_S gate/up (#1408).
         Case {
             gu: types::IQ1_S,
@@ -1340,6 +1360,38 @@ fn maya_types_are_glm_only() {
     assert_eq!(check(types::IQ4_NL, types::IQ2_S), (false, true));
     // Still not a format the kernels read.
     assert_eq!(check(types::Q4_0, types::IQ2_S), (false, false));
+    // BF16 has a check of its own (`supported_bf16`), which no model written by hand asks.
+    assert_eq!(check(types::BF16, types::BF16), (false, false));
+}
+
+/// BF16 experts (#1446) need the model's word and a GPU they were measured on: the shapes and the
+/// permission here, on tensors without memory, which are on no GPU.
+#[test]
+fn bf16_experts_need_a_permission_and_a_gpu() {
+    let ctx = Context::new(16, 0);
+    let stack = |gu, down, n_ff: i64| ExpertRefs {
+        up: ctx.new_tensor(gu, &[1024, n_ff, 4]),
+        gate: ctx.new_tensor(gu, &[1024, n_ff, 4]),
+        down: ctx.new_tensor(down, &[n_ff, 1024, 4]),
+        table: None,
+        scale: None,
+    };
+    let e = stack(types::BF16, types::BF16, 512);
+    assert!(supported_as(&e, false, true));
+    assert!(!supported_as(&e, false, false) && !supported_as(&e, true, false));
+    assert!(!supported_bf16(&e));
+    // 96 rows are no whole steps of 64 values for down.
+    assert!(!supported_as(
+        &stack(types::BF16, types::BF16, 96),
+        false,
+        true
+    ));
+    // The permission is for BF16 alone.
+    assert!(!supported_as(
+        &stack(types::BF16, types::F16, 512),
+        false,
+        true
+    ));
 }
 
 /// #1430: the layers whose prompt steps run on ggml's `mul_mat_id` are the stacks the fused op
@@ -2104,6 +2156,8 @@ fn low_bit_limits_go_by_compute_capability() {
         (types::Q2_K, types::Q3_K, 192, 128),
         (types::Q2_K, types::Q2_K, 0, 128),
         (types::Q3_K, types::Q3_K, i64::MAX, 4096),
+        (types::BF16, types::BF16, 192, 192),
+        (types::Q4_K, types::BF16, 192, 192),
     ] {
         assert_eq!(ada(gu, down), on_ada, "types {gu}/{down} on 8.9");
         assert_eq!(gb10(gu, down), on_gb10, "types {gu}/{down} on 12.1");
@@ -2286,6 +2340,15 @@ fn cuda_low_bit_speed_flash_next() {
             (types::IQ2_XXS, types::Q2_0),
         ],
     );
+}
+
+/// [`low_bit_sweep`] with BF16 experts at Granite-3.1-1B-A400M's and Qwen4-35B-A3B's shapes.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU; timing"]
+fn cuda_bf16_speed() {
+    low_bit_sweep([1024, 512, 32, 8], &[(types::BF16, types::BF16)]);
+    low_bit_sweep([2048, 512, 128, 8], &[(types::BF16, types::BF16)]);
 }
 
 /// [`low_bit_sweep`] at Qwen4-35B-A3B's.

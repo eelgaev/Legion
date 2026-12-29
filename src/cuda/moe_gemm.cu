@@ -169,6 +169,7 @@ constexpr int T_IQ2_XXS = 16, T_IQ2_XS = 17, T_IQ2_S = 22, T_IQ1_S = 19, T_IQ1_M
 constexpr int T_Q2_K = 10, T_Q3_K = 11, T_IQ3_XXS = 18, T_IQ3_S = 21, T_IQ4_XS = 23, T_IQ4_NL = 20;
 // GGML_TYPE_NVFP4: the AC922 pack's routed experts (docs/ac922-nvfp4-phase4.md).
 constexpr int T_NVFP4 = 40;
+constexpr int T_BF16 = 30;
 
 constexpr int BK = 64;   // K step (halves): 8 16-byte chunks per smem row
 
@@ -1127,6 +1128,32 @@ template <> struct Piece<T_IQ4_NL> {
 // The X tile is [rows][BK] halves, its 16-byte chunks XOR-swizzled by row so that a quarter
 // warp's fragment loads (rows r..r+3 and r+8..r+11 of one chunk) hit 8 distinct chunks, and the
 // loader's stores (8 chunks of one row) too.
+// BF16: 32 values are 64 bytes, on 16-byte boundaries (`check` in src/model/moe_ffn/cuda.rs). As
+// the halves the products take: exact from 2^-14 up (BF16 keeps 8 bits, a half 11) and down to
+// 2^-17, rounded below that, infinite past a half's 65,504.
+template <> struct Piece<T_BF16> {
+    uint32_t w[16];
+    __device__ __forceinline__ void fetch(const uint8_t * row, int64_t k) {
+        const uint4 * b = (const uint4 *) (row + 2 * k);
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const uint4 v = b[i];
+            w[4 * i] = v.x;
+            w[4 * i + 1] = v.y;
+            w[4 * i + 2] = v.z;
+            w[4 * i + 3] = v.w;
+        }
+    }
+    __device__ __forceinline__ void prepare(int64_t) {}
+    __device__ __forceinline__ void part(int i, uint32_t * o) const {
+#pragma unroll
+        for (int j = 0; j < 2; j++) {
+            const uint32_t x = w[2 * i + j];
+            o[j] = h2_as_u32(__floats2half2_rn(__uint_as_float(x << 16), __uint_as_float(x & 0xFFFF0000u)));
+        }
+    }
+};
+
 __device__ __forceinline__ int swz(int r) { return (r & 3) | (((r >> 3) & 1) << 2); }
 // byte offset of chunk 0 of X row r: chunk c is at row_base(r) ^ (c << 4)
 __device__ __forceinline__ int row_base(int r) { return r * (BK * 2) | (swz(r) << 4); }
@@ -1857,6 +1884,7 @@ int launch_typed(const legion_moe_args & a, int wtype, dim3 grid, cudaStream_t s
     switch (wtype) {
         case T_Q4_K: return launch_gemm<T_Q4_K, K>(a, grid, st);
         case T_NVFP4: return launch_gemm<T_NVFP4, K>(a, grid, st);
+        case T_BF16: return launch_gemm<T_BF16, K>(a, grid, st);
         case T_Q5_K: return launch_gemm<T_Q5_K, K>(a, grid, st);
         case T_Q6_K: return launch_gemm<T_Q6_K, K>(a, grid, st);
         case T_Q8_0: return launch_gemm<T_Q8_0, K>(a, grid, st);

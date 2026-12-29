@@ -368,6 +368,12 @@ pub trait Arch: Debug + Send + Sync + Any {
         false
     }
 
+    /// Whether BF16 experts take the grouped expert op where [`crate::model::moe_ffn::supported_bf16`]
+    /// says so. Off for the architectures written by hand: it is other bits than ggml's product.
+    fn bf16_experts_grouped(&self) -> bool {
+        false
+    }
+
     /// Whether the attention always reads the cache in place through the block tables (its own
     /// ops, whatever `--attention` says): its sliding-window layers can be rings then.
     fn always_paged(&self) -> bool {

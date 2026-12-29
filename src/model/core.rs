@@ -7370,7 +7370,8 @@ impl Model {
                 && (fused.is_some() || ep_fused)
                 && !scaled
                 && place_ok
-                && moe_ffn::supported(&refs)
+                && (moe_ffn::supported(&refs)
+                    || hp.arch.bf16_experts_grouped() && moe_ffn::supported_bf16(&refs))
                 // (`--moe-low-bit`'s types: from where the op beats ggml, unless it is forced.)
                 && (ep_fused
                     || fused == Some(MoeKernel::Fused)
