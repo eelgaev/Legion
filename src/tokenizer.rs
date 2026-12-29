@@ -21,6 +21,7 @@ use crate::gguf::{GgufFile, Value};
 mod ascii;
 mod gemma4;
 mod parallel;
+pub mod steps;
 
 #[derive(Debug, thiserror::Error)]
 pub enum TokenizerError {
@@ -32,6 +33,8 @@ pub enum TokenizerError {
     UnsupportedModel(String),
     #[error("unsupported pre-tokenizer `{0}`")]
     UnsupportedPre(String),
+    #[error("{0}")]
+    Steps(String),
     #[error("invalid pre-tokenizer regex: {0}")]
     Regex(String),
 }
@@ -208,6 +211,8 @@ pub struct Tokenizer {
     /// `regex` is a pattern [`ascii::word_end`] knows.
     ascii_words: bool,
     gemma4: bool,
+    /// The checkpoint's own steps ([`steps::PRE`]) instead of `regex` and `splits`.
+    steps: Option<steps::Steps>,
     byte_to_char: [char; 256],
     /// Special-token candidates for `parse_special`, longest text first (llama.cpp's special cache).
     specials: Vec<u32>,
@@ -216,6 +221,8 @@ pub struct Tokenizer {
     eot: Option<u32>,
     pad: Option<u32>,
     unk: Option<u32>,
+    /// More tokens that end a reply (`tokenizer.ggml.eos_token_ids`).
+    ends: Vec<u32>,
     add_bos: bool,
     add_eos: bool,
 }
@@ -236,7 +243,9 @@ impl Tokenizer {
             return Err(TokenizerError::UnsupportedModel(model));
         }
         let pre = gguf.get_str("tokenizer.ggml.pre").unwrap_or_default();
-        let (re, ignore_merges) = if gemma4 {
+        let own_steps = pre == steps::PRE;
+        // The steps cut the text themselves: the expression is never used.
+        let (re, ignore_merges) = if gemma4 || own_steps {
             (gemma4::REGEX, false)
         } else {
             pre_regex(&pre).ok_or_else(|| TokenizerError::UnsupportedPre(pre.clone()))?
@@ -252,9 +261,21 @@ impl Tokenizer {
                 .collect::<Result<_, _>>()?
         };
 
-        let tokens = string_array(gguf, "tokenizer.ggml.tokens")?;
-        let merges = string_array(gguf, "tokenizer.ggml.merges")?;
+        let mut tokens = string_array(gguf, "tokenizer.ggml.tokens")?;
         let n = tokens.len();
+        let stated = own_steps
+            .then(|| {
+                let json = gguf
+                    .get_str(steps::STEPS_KEY)
+                    .ok_or(TokenizerError::MissingKey(steps::STEPS_KEY))?;
+                steps::stated(&json, &mut tokens).map_err(TokenizerError::Steps)
+            })
+            .transpose()?;
+        let merges = if own_steps {
+            Vec::new()
+        } else {
+            string_array(gguf, "tokenizer.ggml.merges")?
+        };
 
         let kinds: Vec<TokenKind> = match gguf.get("tokenizer.ggml.token_type") {
             Some(Value::Array(a)) if a.len() >= n => a
@@ -281,6 +302,11 @@ impl Tokenizer {
             token_text.push(t);
         }
 
+        let steps = (stated.as_ref())
+            .map(|j| steps::Steps::read(j, gguf, &token_text, &kinds))
+            .transpose()
+            .map_err(TokenizerError::Steps)?;
+
         // llama.cpp splits each merge at the first space after position 0; a merge without one
         // becomes the pair ("", ""), which can never match, so it is skipped here.
         let mut ranks = HashMap::with_capacity(merges.len());
@@ -299,7 +325,9 @@ impl Tokenizer {
         let pieces = token_text
             .iter()
             .zip(&kinds)
-            .map(|(t, k)| match k {
+            .enumerate()
+            .map(|(i, (t, k))| match k {
+                _ if let Some(s) = &steps => s.piece(i, t),
                 TokenKind::Normal if gemma4 => t.replace('▁', " ").into_bytes(),
                 TokenKind::Normal => decode_bytes(t, &char_to_byte),
                 TokenKind::Byte => parse_byte_token(t)
@@ -314,7 +342,7 @@ impl Tokenizer {
             let id = gguf.get_u64(key)?;
             (id < n as u64).then_some(id as u32)
         };
-        let legacy = (!gemma4 && n > 11).then_some(11u32);
+        let legacy = (!gemma4 && steps.is_none() && n > 11).then_some(11u32);
         let bos = id_key("tokenizer.ggml.bos_token_id").or(legacy);
         let eos = id_key("tokenizer.ggml.eos_token_id").or(legacy);
         let pad = id_key("tokenizer.ggml.padding_token_id");
@@ -333,8 +361,18 @@ impl Tokenizer {
         });
         let flag = |key: &str| gguf.get(key).and_then(|v| v.as_bool());
         // llama.cpp src/llama-vocab.cpp forces add_bos for Gemma 4, even if metadata says false.
-        let add_bos = gemma4 || flag("tokenizer.ggml.add_bos_token").unwrap_or(false);
+        let add_bos = match &steps {
+            Some(s) => s.puts(bos),
+            None => gemma4 || flag("tokenizer.ggml.add_bos_token").unwrap_or(false),
+        };
         let add_eos = flag("tokenizer.ggml.add_eos_token").unwrap_or(false);
+
+        let ends = match gguf.get("tokenizer.ggml.eos_token_ids") {
+            Some(Value::Array(a)) => (a.iter().filter_map(as_i64))
+                .filter_map(|id| u32::try_from(id).ok().filter(|&id| (id as usize) < n))
+                .collect(),
+            _ => Vec::new(),
+        };
 
         let mut specials: Vec<u32> = (0..n as u32)
             .filter(|&i| {
@@ -346,7 +384,7 @@ impl Tokenizer {
             .collect();
         specials.sort_by_key(|&i| Reverse(token_text[i as usize].len()));
 
-        Ok(Tokenizer {
+        let tok = Tokenizer {
             token_text,
             pieces,
             kinds,
@@ -357,6 +395,7 @@ impl Tokenizer {
             ignore_merges,
             ascii_words: re == RE_QWEN2 || re == RE_QWEN35,
             gemma4,
+            steps,
             byte_to_char,
             specials,
             bos,
@@ -364,9 +403,14 @@ impl Tokenizer {
             eot,
             pad,
             unk,
+            ends,
             add_bos,
             add_eos,
-        })
+        };
+        if let Some(j) = &stated {
+            tok.check(j).map_err(TokenizerError::Steps)?;
+        }
+        Ok(tok)
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -384,6 +428,12 @@ impl Tokenizer {
     /// End-of-turn token (`<|im_end|>` for Qwen).
     pub fn eot_id(&self) -> Option<u32> {
         self.eot
+    }
+
+    /// Every token that ends a reply: EOS, end of turn, and the others the checkpoint names.
+    pub fn end_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        let named = [self.eos, self.eot].into_iter().flatten();
+        named.chain(self.ends.iter().copied())
     }
 
     pub fn pad_id(&self) -> Option<u32> {
@@ -462,6 +512,9 @@ impl Tokenizer {
 
     /// Like llama.cpp's `llama_tokenize(text, add_special, parse_special)`.
     pub fn encode_with(&self, text: &str, add_special: bool, parse_special: bool) -> Vec<u32> {
+        if let Some(st) = &self.steps {
+            return st.encode(text, add_special, parse_special);
+        }
         let mut out = Vec::with_capacity(text.len() / 3 + 2);
         if add_special && self.add_bos {
             out.extend(self.bos);
@@ -481,8 +534,12 @@ impl Tokenizer {
 
     /// The tokens of a rendered chat template. Many templates write the BOS token themselves
     /// (Gemma 4, Muse Glimmer, NemoChonk): such a text gets no second one, as in llama.cpp and
-    /// vLLM. A tokenizer that appends EOS still does.
+    /// vLLM. A tokenizer that appends EOS still does. One with its own steps adds neither, as
+    /// transformers and vLLM: the template writes all there is.
     pub fn encode_chat(&self, text: &str) -> Vec<u32> {
+        if let Some(st) = &self.steps {
+            return st.encode(text, false, true);
+        }
         let mut out = self.encode_with(text, false, true);
         // By its id: a vocabulary without token types reads the BOS's spelling as plain text.
         if let Some(bos) = self.bos.filter(|b| self.add_bos && out.first() != Some(b)) {
@@ -595,7 +652,17 @@ impl Tokenizer {
     /// cuts every piece on its own into its matches and the text between them, and the pieces
     /// left at the end are the pre-tokens. Long texts merge their pre-tokens on several threads.
     fn encode_split(&self, text: &str, scratch: &mut Scratch, out: &mut Vec<u32>) {
-        let words = self.split_words(text);
+        self.encode_words(text, &self.split_words(text), scratch, out);
+    }
+
+    /// The tokens of the pre-tokens `words` of `text`, long texts on several threads.
+    fn encode_words(
+        &self,
+        text: &str,
+        words: &[(usize, usize)],
+        scratch: &mut Scratch,
+        out: &mut Vec<u32>,
+    ) {
         let threads = if text.len() >= parallel::MIN_BYTES {
             std::thread::available_parallelism()
                 .map_or(1, |n| n.get())
@@ -604,7 +671,7 @@ impl Tokenizer {
             1
         };
         if threads < 2 {
-            for &(s, e) in &words {
+            for &(s, e) in words {
                 self.encode_word(&text[s..e], scratch, out);
             }
             return;
@@ -774,6 +841,9 @@ impl Tokenizer {
 
     /// Like [`decode`](Self::decode); with `render_special` control tokens print their text.
     pub fn decode_with(&self, ids: &[u32], render_special: bool) -> String {
+        if let Some(st) = &self.steps {
+            return self.decode_steps(st, ids, render_special);
+        }
         let mut bytes = Vec::with_capacity(ids.len() * 4);
         for &id in ids {
             if render_special || !self.hidden(id) {
@@ -817,6 +887,8 @@ pub struct DecodeStream<'a> {
     render_special: bool,
     /// Control tokens printed anyway (a chat format's markup, which its parsers read).
     shown: Vec<u32>,
+    /// Of a tokenizer with its own steps.
+    flow: Option<steps::Flow>,
 }
 
 impl<'a> DecodeStream<'a> {
@@ -826,7 +898,15 @@ impl<'a> DecodeStream<'a> {
             pending: Vec::new(),
             render_special: false,
             shown: Vec::new(),
+            flow: (tok.steps.as_ref()).map(|s| steps::Flow::new(s, false)),
         }
+    }
+
+    /// The first token is the text's first, not one that goes on from a prompt: what the
+    /// tokenizer's own decoder drops at a text's start (a space) is dropped.
+    pub fn begins(mut self) -> Self {
+        self.flow = (self.tok.steps.as_ref()).map(|s| steps::Flow::new(s, true));
+        self
     }
 
     /// Also print control tokens such as `<|im_end|>` (hidden by default).
@@ -844,7 +924,10 @@ impl<'a> DecodeStream<'a> {
     /// Feed one token; returns the text that is now complete (possibly empty).
     pub fn push(&mut self, id: u32) -> String {
         if self.render_special || !self.tok.hidden(id) || self.shown.contains(&id) {
-            self.pending.extend_from_slice(self.tok.token_to_piece(id));
+            match (&self.tok.steps, &mut self.flow) {
+                (Some(s), Some(f)) => self.pending.extend(&*f.piece(self.tok, s, id)),
+                _ => self.pending.extend_from_slice(self.tok.token_to_piece(id)),
+            }
         }
         self.take(false)
     }
@@ -886,7 +969,10 @@ impl<'a> DecodeStream<'a> {
             }
         }
         self.pending.drain(..consumed);
-        text
+        match (&self.tok.steps, &mut self.flow) {
+            (Some(s), Some(f)) => f.pass(s, text, flush),
+            _ => text,
+        }
     }
 }
 

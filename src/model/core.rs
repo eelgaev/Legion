@@ -313,9 +313,12 @@ impl Hparams {
     }
 
     /// Whether a sequence has state in its slot beyond its KV cache: recurrent layers or a
-    /// per-token conv ([`Arch::token_conv`]).
+    /// per-token conv ([`Arch::token_conv`]) or states of the architecture's own
+    /// ([`Arch::own_states`]).
     pub fn has_slot_state(&self) -> bool {
-        self.has_recurrent() || self.arch.token_conv(self).is_some()
+        self.has_recurrent()
+            || self.arch.token_conv(self).is_some()
+            || (0..self.n_layer).any(|il| !self.arch.own_states(il).is_empty())
     }
 
     /// `(head size, kv heads)` of attention layer `il`'s KV cache: the model's own, unless the
@@ -612,8 +615,9 @@ pub enum Placement {
     /// Host memory, mapped from the file. The per-layer embedding table always: only the host
     /// reads it (a few hundred random rows per step), and mapped it costs page cache rather than
     /// 27 GiB that could not be reclaimed. DeepSeek-V4.1-Flash's Engram tables (hashed rows the
-    /// host gathers). Routed experts when asked to, for GPUs that read host
-    /// memory in place (unified memory: GB10, GH200), so the file's pages are the only copy.
+    /// host gathers) and imported models' tables by token id ([`crate::model::form`]). Routed
+    /// experts when asked to, for GPUs that read host memory in place (unified memory: GB10,
+    /// GH200), so the file's pages are the only copy.
     Host,
 }
 
@@ -625,8 +629,11 @@ impl Model {
         let engram = name.starts_with("engram_")
             || name.ends_with(".engram_embd.weight")
             || name.ends_with(".engram_embd.scale");
+        // An imported model's tables that are read by token id alone.
+        let rows = name.starts_with(crate::model::form::parts::HOST_ROWS);
         if name == "per_layer_token_embd.weight"
             || engram
+            || rows
             || (host_experts && name.contains("_exps."))
         {
             Placement::Host
@@ -1747,6 +1754,8 @@ pub struct Pass<'a> {
     /// Replay buffers for verify groups.
     pub(crate) spec: Option<&'a SpecPool>,
     pub(crate) shape: &'a [GroupShape],
+    /// The tokens' ids (I32 `[n]`), in a pass from the first layer on.
+    pub(crate) tokens: Option<Tensor<'a>>,
     pub(crate) pos: Tensor<'a>,
     pub(crate) cells: Tensor<'a>,
     /// With rings: the tokens' ring cells ([`Inputs`]).
@@ -4248,10 +4257,21 @@ impl Model {
         x: Tensor<'a>,
         ids: Tensor<'a>,
     ) -> Result<Tensor<'a>, ModelError> {
-        let name = format!("blk.{il}.{name}");
-        let w = self.w(&name)?;
-        let scale = linear::scale_name(&name).and_then(|s| self.w(&s).ok());
-        self.linear.mul_mat_id(ctx, &name, w, scale, x, ids)
+        self.mm_id(ctx, &format!("blk.{il}.{name}"), x, ids)
+    }
+
+    /// Of the stack of matrices `name`, those that `ids` lists for each token times its rows `x`
+    /// ([`linear::Linear::mul_mat_id`]).
+    pub(crate) fn mm_id<'a>(
+        &'a self,
+        ctx: &'a Context,
+        name: &str,
+        x: Tensor<'a>,
+        ids: Tensor<'a>,
+    ) -> Result<Tensor<'a>, ModelError> {
+        let w = self.w(name)?;
+        let scale = linear::scale_name(name).and_then(|s| self.w(&s).ok());
+        self.linear.mul_mat_id(ctx, name, w, scale, x, ids)
     }
 
     /// Layer `il`'s routed gate and up matmuls of `x` and their SwiGLU on
@@ -4720,6 +4740,7 @@ impl Model {
             saved: opts.saved,
             spec: opts.spec,
             shape,
+            tokens: (layers.start == 0).then_some(inputs.tokens),
             pos: inputs.pos,
             cells: inputs.cells,
             ring_cells: inputs.ring_cells,
@@ -5673,20 +5694,8 @@ impl Model {
                 continue;
             }
             // Output rows: the tokens' [head_v * n_v], then the final states.
-            let delta_rule = |[q, k, v, g, beta]: [Tensor<'a>; 5], state: Tensor<'a>, nt: i64| {
-                if gdn_scan::fits(q, v, g, state, nt, true) {
-                    gdn_scan::gdn_scan(ctx, q, k, v, g, beta, state)
-                } else if gdn_mma::fits(q, k, v, g, beta, state) {
-                    // `--gdn-mma` (#781): ggml-cuda's chunked kernel for head counts it keeps
-                    // on its per-token one (a tensor parallel rank's share).
-                    gdn_mma::gdn_mma(ctx, q, k, v, g, beta, state)
-                } else if gdn::decode_fits(q, k, v, g, beta, state) {
-                    // One token per sequence (#836): ggml's output and bits, the states moved
-                    // in 16-byte vectors.
-                    gdn::decode(ctx, q, k, v, g, beta, state)
-                } else {
-                    ctx.gated_delta_net(q, k, v, g, beta, state, 1)
-                }
+            let delta_rule = |parts: [Tensor<'a>; 5], state: Tensor<'a>, nt: i64| {
+                gdn::delta_rule(ctx, parts, state, nt)
             };
             // A BF16 state (`--gdn-state bf16`, #1375) as F32 for the ops that read F32 states
             // only (made once, where one needs it); their final states are copied (rounded)
@@ -6834,8 +6843,9 @@ impl Model {
         let hp = &self.hp;
         let used = hp.n_expert_used;
         let router = !tap.on && hp.n_expert <= fused::ROUTER_MAX_EXPERTS;
-        let gate_w = self.lw(il, "ffn_gate_inp_shexp.weight")?;
-        let gate_op = !tap.on && fused::shexp_gate_on(gate_w);
+        // `None`: no shared expert beside the routed ones (an imported form's).
+        let gate_w = self.lw(il, "ffn_gate_inp_shexp.weight").ok();
+        let gate_op = !tap.on && gate_w.is_some_and(fused::shexp_gate_on);
         // `--tp-moe-ep` (#798): this rank holds a share of the layer's experts.
         let ep = self.tp_ep.as_ref().filter(|ep| {
             self.lw(il, "ffn_up_exps.weight")
@@ -6852,8 +6862,7 @@ impl Model {
         let df = ep.is_none()
             && router
             && decode_fuse::takes(hp, n)
-            && !gate_w.is_host()
-            && !gate_w.is_meta();
+            && gate_w.is_some_and(|w| !w.is_host() && !w.is_meta());
         // One quantization of h for its MMQ projections on a GB10 (#526).
         let users = [
             "ffn_gate_inp.weight",
@@ -6877,6 +6886,7 @@ impl Model {
         let mut shexp_side = None;
         let mut shexp_built = None;
         if shexp_side::on()
+            && gate_w.is_some()
             && !tap.on
             && fused.is_none()
             && !df
@@ -6986,8 +6996,9 @@ impl Model {
         } else {
             // With `--nvfp4-once` the top-k kernel also writes the routing plan of the NVFP4
             // expert ops (#836), which then launch without building one.
-            let plan =
-                ep.is_none() && self.experts.is_none() && nvfp4_once::plan_fits(gate_w, used, n);
+            let plan = ep.is_none()
+                && self.experts.is_none()
+                && gate_w.is_some_and(|w| nvfp4_once::plan_fits(w, used, n));
             // Joined top-k and weights (#814): the weights go into the graph below, before
             // the experts pull the ids in (not with `--decode-fuse`, which adds the ids).
             fused::router_planned(ctx, logits, used, plan, !df)
@@ -7033,6 +7044,7 @@ impl Model {
         // then makes from the op's pairs.
         // Steps the fused op takes only: smaller (decode) steps keep main's graph.
         let hc_fuse = fused.is_some()
+            && gate_w.is_some()
             && !tap.on
             && !gate_op
             && !df
@@ -7045,6 +7057,7 @@ impl Model {
         // then). The same kernels, so the same bits.
         if let Some((ids, wts)) = routed
             && router_mv::side()
+            && gate_w.is_some()
             && fused.is_none()
             && !df
             && ep.is_none()
@@ -7422,7 +7435,9 @@ impl Model {
             } else if fuses {
                 // On a GB10, the gated shared expert added in the op's sum (#526); with
                 // `--hc-fuse` too (above).
-                let shexp = if hc_fuse || (!tap.on && !gate_op && moe_ffn::shexp_sum()) {
+                let shexp = if hc_fuse
+                    || (!tap.on && !gate_op && gate_w.is_some() && moe_ffn::shexp_sum())
+                {
                     let (sh, g) = self.shexp(ctx, il, h, hq, gate_logit)?;
                     shexp_built = Some((sh, g));
                     Some(moe_ffn::Shexp { sh, g }).filter(|s| moe_ffn::shexp_fits(s, hp.n_embd, n))
@@ -7546,9 +7561,9 @@ impl Model {
             (None, None) => unreachable!("one of the paths ran"),
         };
         tap.tap("ffn_moe_out", il, out);
-        if shexp_summed {
+        let Some(gate_w) = gate_w.filter(|_| !shexp_summed) else {
             return Ok(out);
-        }
+        };
 
         let (sh, g) = match shexp_built {
             Some(s) => s,
@@ -7801,7 +7816,7 @@ fn mtp_values(t: Tensor<'_>) -> Vec<f32> {
 }
 
 /// L2 normalization along dim 0, written the way llama.cpp's `build_gdn_l2_norm` does.
-fn l2_norm<'a>(ctx: &'a Context, x: Tensor<'a>, eps: f32) -> Tensor<'a> {
+pub(crate) fn l2_norm<'a>(ctx: &'a Context, x: Tensor<'a>, eps: f32) -> Tensor<'a> {
     let d = x.ne()[0] as f32;
     ctx.scale(ctx.rms_norm(x, eps / d), 1.0 / d.sqrt())
 }

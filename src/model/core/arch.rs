@@ -205,6 +205,14 @@ pub trait Arch: Debug + Send + Sync + Any {
         None
     }
 
+    /// Tensors layer `il` keeps per sequence beside a recurrent layer's and the per-token conv
+    /// ([`StatePool::own_slots`]), each `[a, b, c]` F32: zeros where a text starts, saved, copied
+    /// and cleared with the slot. Not for layers of speculative verify steps, whose replay
+    /// buffers know nothing of them.
+    fn own_states(&self, _il: usize) -> &[[i64; 3]] {
+        &[]
+    }
+
     /// Whether the rows of [`Self::token_rows`] come from a hashed n-gram table that can be
     /// read through a lookup store ([`crate::residency::lookup_table`]).
     fn ngram_table(&self) -> bool {
@@ -244,6 +252,12 @@ pub trait Arch: Debug + Send + Sync + Any {
     /// The sliding window of the sliding-window layers, 0 for none.
     fn swa_window(&self) -> usize {
         0
+    }
+
+    /// The longest text the model has positions for, where it is not right (or has no numbers at
+    /// all) beyond it: the engine lowers a longer context to it.
+    fn longest_text(&self) -> Option<usize> {
+        None
     }
 
     /// Input tensors per group (sparse-attention tables), each step; 0 for none.
@@ -390,6 +404,12 @@ pub trait Arch: Debug + Send + Sync + Any {
     /// The token embeddings as the first layer reads them.
     fn embed<'a>(&self, _m: &'a Model, _ctx: &'a Context, x: Tensor<'a>) -> Tensor<'a> {
         x
+    }
+
+    /// Why the layers from `il` on cannot run on another device than those before them, if they
+    /// cannot: asked for every stage of a layer split when the model loads.
+    fn starts_at(&self, _il: usize) -> Result<(), String> {
+        Ok(())
     }
 
     /// The layers `layers` over the residual `x` (the embeddings, or the residual a previous

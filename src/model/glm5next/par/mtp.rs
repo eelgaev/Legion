@@ -98,6 +98,7 @@ impl Model {
             saved: None,
             spec: None,
             shape,
+            tokens: None,
             pos: inputs.pos,
             cells: inputs.cells,
             ring_cells: inputs.ring_cells,

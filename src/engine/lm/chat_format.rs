@@ -456,9 +456,7 @@ impl ChatFormat {
     }
 
     pub(super) fn stop_tokens(&self, tok: &Tokenizer) -> Vec<u32> {
-        [tok.eos_id(), tok.eot_id()]
-            .into_iter()
-            .flatten()
+        tok.end_ids()
             .chain(self.extra_stop_tokens.iter().copied())
             .filter(|t| !self.not_stop.contains(t))
             .collect()

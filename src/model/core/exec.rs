@@ -1273,6 +1273,9 @@ impl Executor {
             next = r.end;
         }
         assert!(next <= hp.n_layer, "stages past the last layer");
+        for (_, r) in stages.iter().filter(|(_, r)| r.start > 0) {
+            hp.arch.starts_at(r.start).map_err(ModelError::Layout)?;
+        }
         let stages = stages
             .into_iter()
             .enumerate()

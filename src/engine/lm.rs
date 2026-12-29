@@ -1246,7 +1246,46 @@ fn hf_options(cfg: &LmConfig) -> crate::hf::OpenOptions {
         dense_int8: cfg.dense_int8,
         mtp_sparse_head: cfg.mtp_sparse_head,
         glm_hc_f32: cfg.glm_hc_f32,
+        form: cfg.form.clone(),
     }
+}
+
+/// `--form` runs whole layers on one device each: tensor parallelism cuts weights by rules an
+/// architecture gives, and drafters read parts of the model by name.
+fn check_form(cfg: &LmConfig) -> Result<(), String> {
+    if cfg.form.is_none() {
+        return Ok(());
+    }
+    let no = [
+        (cfg.tp > 1 || cfg.tp_per_gpu, "--tp"),
+        (cfg.tp_net.is_some(), "--tp-rank"),
+        (cfg.node.is_some(), "a model split over machines"),
+        (cfg.spec.draft.is_some(), "--spec-draft"),
+        (drafts_with_mtp_head(&cfg.spec), "--spec mtp"),
+        (cfg.control_vector.is_some(), "--control-vector"),
+        (cfg.mmproj.is_some(), "--mmproj"),
+    ];
+    match no.into_iter().find(|(on, _)| *on) {
+        Some((_, what)) => Err(format!("--form does not run with {what}")),
+        None => Ok(()),
+    }
+}
+
+/// Refuses `--form` with a model file that is not the checkpoint a form is made from: it would
+/// be opened by its own architecture and the form ignored.
+fn check_form_model(cfg: &LmConfig) -> Result<(), String> {
+    use crate::model_file::Format;
+    let what = match crate::model_file::detect(&cfg.model_path) {
+        _ if cfg.form.is_none() => return Ok(()),
+        Format::Safetensors => return Ok(()),
+        Format::Gguf => "a GGUF file",
+        Format::Basalt => "a Basalt pack",
+    };
+    Err(format!(
+        "--form needs the safetensors checkpoint it was made from, and {} is {what}: give --model \
+         the checkpoint's folder, or leave --form out",
+        cfg.model_path.display()
+    ))
 }
 
 /// The first of `--dense-fp8`, `--head-fp8` and `--hc-fp8` in `cfg`, for an error's text.
@@ -2114,6 +2153,9 @@ pub enum DeviceChoice {
 #[derive(Debug, Clone)]
 pub struct LmConfig {
     pub model_path: std::path::PathBuf,
+    /// `--form`: what the importer made of the checkpoint in `model_path`, for a model without
+    /// an architecture of its own here ([`crate::hf::OpenOptions::form`]).
+    pub form: Option<std::path::PathBuf>,
     /// `--mmproj`: a vision tower for the model (Qwen3.5 / Qwen3.6, #146; Qwen3.8-Flash-Next,
     /// #1195; Gemma 4 and Nemotron 3.5 Bolt, #1217 / #1220), an mmproj GGUF or an HF
     /// checkpoint directory whose tower is taken; requests may then carry images. Without it,
@@ -2880,6 +2922,7 @@ impl LmConfig {
             dense_nvfp4: false,
             dense_int8: false,
             glm_hc_f32: false,
+            form: None,
             residency: Default::default(),
             gpus: 1,
             tp: 1,
@@ -6306,6 +6349,8 @@ impl LmEngine {
         node::check_config(&cfg)?;
         tp_node::check_config(&cfg)?;
         check_dense_fp8(&cfg).map_err(LoadError::Device)?;
+        check_form(&cfg).map_err(LoadError::Device)?;
+        check_form_model(&cfg).map_err(LoadError::Device)?;
         slo::check(cfg.slo, cfg.pipeline_groups, cfg.node.is_some()).map_err(LoadError::Device)?;
         crate::model::core::paged::set_m884_prefill(cfg.paged_prefill_m884);
         crate::model::qwen4::qsa_attn::set_ggml_paths(cfg.qsa_scores_ggml, cfg.qsa_topk_ggml);
@@ -6375,6 +6420,17 @@ impl LmEngine {
                 ctx_size = cfg.ctx_size,
                 "context: the model's native one (--ctx-size lowers it)"
             );
+        }
+        // A model that is only right for shorter texts (an imported one with a table of positions).
+        let longest = (crate::model::core::Hparams::from_gguf(&gguf).ok())
+            .and_then(|hp| hp.arch.longest_text());
+        if let Some(n) = longest.filter(|&n| n < cfg.ctx_size) {
+            tracing::warn!(
+                asked = cfg.ctx_size,
+                ctx_size = n,
+                "context: lowered to the longest text the model is right for"
+            );
+            cfg.ctx_size = n;
         }
         let sampling = crate::engine::sampling_defaults::ModelSampling::from_gguf(&gguf);
         let tokenizer = Arc::new(Tokenizer::from_gguf(&gguf)?);

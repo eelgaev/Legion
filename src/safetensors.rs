@@ -259,6 +259,10 @@ fn parse_header(buf: &[u8]) -> Result<Header, String> {
     let mut metadata = BTreeMap::new();
     let mut tensors = Vec::new();
     for (name, v) in obj {
+        // `null` is what some writers put for none.
+        if name == "__metadata__" && v.is_null() {
+            continue;
+        }
         if name == "__metadata__" {
             let m = v.as_object().ok_or("__metadata__ is not an object")?;
             for (k, v) in m {
@@ -564,6 +568,38 @@ pub struct Checkpoint {
     index_total_size: Option<u64>,
 }
 
+/// JSON as Python's `json` writes it: also with `Infinity`, read as the largest number there is
+/// (infinity as an `f32`), and `NaN`, read as null. A byte order mark in front is left out.
+pub(crate) fn python_json(bytes: &[u8]) -> serde_json::Result<Value> {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let strict = serde_json::from_slice(bytes);
+    let (Err(_), Ok(text)) = (&strict, std::str::from_utf8(bytes)) else {
+        return strict;
+    };
+    // Every other piece between quotes is a string; an escaped quote does not end one.
+    let (mut out, mut string, mut escaped) = (String::new(), false, false);
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        let word = [("Infinity", "1.7976931348623157e308"), ("NaN", "null")]
+            .into_iter()
+            .find(|(w, _)| !string && rest.starts_with(w));
+        if let Some((w, number)) = word {
+            out.push_str(number);
+            rest = &rest[w.len()..];
+            continue;
+        }
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = string,
+            '"' => string = !string,
+            _ => {}
+        }
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    serde_json::from_str(&out).or(strict)
+}
+
 impl Checkpoint {
     /// Open `dir`: `model.safetensors.index.json` if present (every shard it names is opened and
     /// checked against `weight_map`), else `model.safetensors`. `config.json` is optional.
@@ -583,7 +619,7 @@ impl Checkpoint {
         let config_path = dir.join("config.json");
         let config = if config_path.exists() {
             let bytes = read(&config_path)?;
-            Some(serde_json::from_slice(&bytes).map_err(|e| invalid(&config_path, e.to_string()))?)
+            Some(python_json(&bytes).map_err(|e| invalid(&config_path, e.to_string()))?)
         } else {
             None
         };
@@ -809,6 +845,18 @@ mod tests {
     }
 
     #[test]
+    fn metadata_may_be_null() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(
+            dir.path(),
+            "x.safetensors",
+            &raw_image(b"{\"__metadata__\":null}", b""),
+        );
+        let f = SafetensorsFile::open(p).unwrap();
+        assert!(f.metadata().is_empty() && f.tensors().is_empty());
+    }
+
+    #[test]
     fn rejects_corrupt_headers() {
         assert!(open_err(&[1, 2, 3]).contains("shorter"));
         assert!(open_err(&u64::MAX.to_le_bytes()).contains("exceeds"));
@@ -965,6 +1013,17 @@ mod tests {
             &[0; 3],
         );
         assert!(parse_header(&bad).unwrap_err().contains("needs 4 bytes"));
+    }
+
+    /// Python writes numbers JSON does not have; a string that says the same stays one.
+    #[test]
+    fn a_config_may_have_the_numbers_python_writes() {
+        let c =
+            python_json(br#"{"a": [0.0, Infinity, -Infinity], "b": NaN, "c": "\"NaN"}"#).unwrap();
+        assert_eq!(c["a"], serde_json::json!([0.0, f64::MAX, f64::MIN]));
+        assert_eq!(c["a"][1].as_f64().unwrap() as f32, f32::INFINITY);
+        assert!(c["b"].is_null() && c["c"] == "\"NaN");
+        assert!(python_json(b"{\"a\": Inf}").is_err());
     }
 
     #[test]

@@ -26,6 +26,7 @@ pub const SPECIAL: &[(&str, Show)] = &[
     ("model", Show::Weights),
     ("hfmodel", Show::HfName),
     ("spec-draft", Show::Weights),
+    ("form", Show::Folder),
     ("mmproj", Show::File),
     ("chat-template-file", Show::File),
     ("control-vector", Show::FileAndScale),

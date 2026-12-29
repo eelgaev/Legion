@@ -18,6 +18,7 @@ pub mod model_bytes;
 #[cfg(feature = "cuda")]
 mod op_profile;
 mod ops;
+mod ops_form;
 mod ops_gemma4;
 mod ops_hc;
 mod ops_mamba;

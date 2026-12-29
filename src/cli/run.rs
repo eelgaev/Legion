@@ -94,6 +94,7 @@ pub async fn run(args: RunArgs) -> anyhow::Result<()> {
     cfg.dense_fp8 |= m.dense_int8;
     cfg.dense_int8 = m.dense_int8;
     cfg.glm_hc_f32 = m.glm_hc_f32;
+    cfg.form = m.form.clone();
     cfg.attention = m.attention;
     cfg.moe_kernel = m.moe_kernel;
     cfg.split_batches = m.split_batches;

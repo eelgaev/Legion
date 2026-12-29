@@ -1,0 +1,62 @@
+use super::*;
+
+/// A tensor `name` of this shape.
+fn whole(name: &str, shape: &[usize]) -> Pieces {
+    Pieces {
+        shape: shape.to_vec(),
+        runs: vec![Run {
+            src: name.into(),
+            at: 0,
+            n: shape.iter().product(),
+        }],
+    }
+}
+
+fn runs(p: &Pieces) -> Vec<(&str, usize, usize)> {
+    p.runs.iter().map(|r| (&*r.src, r.at, r.n)).collect()
+}
+
+#[test]
+fn tensors_put_together() {
+    let (a, b) = (whole("a", &[2, 3]), whole("b", &[2, 3]));
+    let s = Pieces::stack(0, vec![a.clone(), b.clone()]).unwrap();
+    assert_eq!(s.shape, [2, 2, 3]);
+    assert_eq!(runs(&s), [("a", 0, 6), ("b", 0, 6)]);
+    // Along the columns the rows take turns.
+    let c = Pieces::cat(1, vec![a.clone(), b.clone()]).unwrap();
+    assert_eq!(c.shape, [2, 6]);
+    assert_eq!(
+        runs(&c),
+        [("a", 0, 3), ("b", 0, 3), ("a", 3, 3), ("b", 3, 3)]
+    );
+    // And those again, one behind the other: neighbours become one piece.
+    let d = Pieces::stack(0, vec![c.clone(), c]).unwrap();
+    assert_eq!((d.shape.as_slice(), d.runs.len()), (&[2, 2, 6][..], 8));
+    let whole_again = Pieces::cat(0, vec![a.clone(), whole("b", &[1, 3])]).unwrap();
+    assert_eq!(whole_again.shape, [3, 3]);
+    assert!(Pieces::cat(0, vec![a, whole("b", &[2, 4])]).is_err());
+}
+
+#[test]
+fn rows_and_columns_exchanged() {
+    // Two matrices of 2 × 3 numbers of two bytes.
+    let x: Vec<u8> = (0..12u16).flat_map(u16::to_le_bytes).collect();
+    let want: Vec<u8> = [0u16, 3, 1, 4, 2, 5, 6, 9, 7, 10, 8, 11]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    assert_eq!(turn(&x, 2, 3, 2), want);
+}
+
+#[test]
+fn rows_and_columns_in_another_order() {
+    let p = Pieces::cat(0, vec![whole("a", &[2, 3]), whole("b", &[2, 3])]).unwrap();
+    let r = p.rows(&[0..1, 3..4, 1..3]).unwrap();
+    assert_eq!(r.shape, [4, 3]);
+    let want = [("a", 0, 3), ("b", 3, 3), ("a", 3, 3), ("b", 0, 3)];
+    assert_eq!(runs(&r), want);
+    assert_eq!(
+        columns(b"aabbccddAABBCCDD", 8, &[2..4, 0..2], 2),
+        b"ccddaabbCCDDAABB"
+    );
+}

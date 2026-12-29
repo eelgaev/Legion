@@ -30,6 +30,7 @@
 use std::os::raw::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use super::{gdn_mma, gdn_scan};
 use crate::ggml::{Context, ExternalOp, Tensor, ffi, types};
 
 static GDN: ExternalOp = ExternalOp {
@@ -582,6 +583,42 @@ pub(super) fn commit_replay<'a>(
         &[q, k, v, g, beta, state, keep],
         &[MODE_STATE | MODE_KEEP],
     )
+}
+
+/// ggml's `gated_delta_net(q, k, v, g, beta, state, 1)` of a group of `nt` tokens per sequence, on
+/// the kernel that is chosen for its heads and tokens: the tokens' rows, then the final states.
+pub(crate) fn delta_rule<'a>(
+    ctx: &'a Context,
+    [q, k, v, g, beta]: [Tensor<'a>; 5],
+    state: Tensor<'a>,
+    nt: i64,
+) -> Tensor<'a> {
+    if gdn_scan::fits(q, v, g, state, nt, true) {
+        gdn_scan::gdn_scan(ctx, q, k, v, g, beta, state)
+    } else if gdn_mma::fits(q, k, v, g, beta, state) {
+        // `--gdn-mma` (#781): ggml-cuda's chunked kernel for head counts it keeps on its
+        // per-token one (a tensor parallel rank's share).
+        gdn_mma::gdn_mma(ctx, q, k, v, g, beta, state)
+    } else if decode_fits(q, k, v, g, beta, state) {
+        // One token per sequence (#836): ggml's output and bits, the states moved in 16-byte
+        // vectors.
+        decode(ctx, q, k, v, g, beta, state)
+    } else {
+        ctx.gated_delta_net(q, k, v, g, beta, state, 1)
+    }
+}
+
+/// [`delta_rule`]'s token rows, its final states written over `state` ([`rows_in_place`]), in the
+/// steps that neither of the prompt kernels takes; `None` elsewhere.
+pub(crate) fn left_in_place<'a>(
+    ctx: &'a Context,
+    [q, k, v, g, beta]: [Tensor<'a>; 5],
+    state: Tensor<'a>,
+    nt: i64,
+) -> Option<Tensor<'a>> {
+    let prompt = gdn_scan::fits(q, v, g, state, nt, true) || gdn_mma::fits(q, k, v, g, beta, state);
+    (!prompt && rows_in_place_fits(q, k, v, g, beta, state))
+        .then(|| rows_in_place(ctx, q, k, v, g, beta, state))
 }
 
 /// ggml's `gated_delta_net(q, k, v, g, beta, state, 1)` for one token per sequence: the same

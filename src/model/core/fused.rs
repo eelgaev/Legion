@@ -369,7 +369,7 @@ const CONV_NORM_MIN_TOKENS: i64 = 64;
 /// Whether a group of `n` tokens of a layer [`delta_prep`] takes ([`delta_prep_fits`]) runs
 /// [`conv_silu_norm`] and [`delta_gates`] instead of [`conv_silu`] and [`delta_prep`]: a
 /// non-verify prompt group with heads of [`CONV_BLOCK`].
-pub(super) fn conv_norm_fits(heads: DeltaHeads, n: i64, verify: bool) -> bool {
+pub(crate) fn conv_norm_fits(heads: DeltaHeads, n: i64, verify: bool) -> bool {
     !verify && heads.0 == CONV_BLOCK && n > CONV_NORM_MIN_TOKENS
 }
 
@@ -378,7 +378,7 @@ pub(super) fn conv_norm_fits(heads: DeltaHeads, n: i64, verify: bool) -> bool {
 /// for bit: the conv output's q and k rows are then [`delta_prep`]'s q and k, without the pass
 /// that reads and writes them again ([`delta_gates`] computes the rest). `eps` is
 /// [`delta_prep`]'s. Heads of [`CONV_BLOCK`] only ([`conv_norm_fits`]).
-pub(super) fn conv_silu_norm<'a>(
+pub(crate) fn conv_silu_norm<'a>(
     ctx: &'a Context,
     x: Tensor<'a>,
     state: Tensor<'a>,
@@ -476,14 +476,14 @@ pub(crate) const GEMM_FUSED: i32 = 2;
 
 /// Whether a group of `n` tokens is a prompt group whose conv [`allow_gemm`] may take: more
 /// tokens than the GEMMs of up to 64 (the GEMVs and skinny GEMMs) take.
-pub(super) fn gemm_fits(n: i64) -> bool {
+pub(crate) fn gemm_fits(n: i64) -> bool {
     n > 64
 }
 
 /// Lets the GEMM making the input of the conv whose output is `out` ([`conv_silu`] or
 /// [`conv_silu_norm`]) run it in its epilogue ([`P_GEMM`]; a prompt group's conv, not under
 /// tensor parallelism). Whether it does is up to [`super::node_fuse`] and the GPU.
-pub(super) fn allow_gemm(out: Tensor<'_>) {
+pub(crate) fn allow_gemm(out: Tensor<'_>) {
     // SAFETY: a view of a conv_silu node (checked), whose params P_GEMM is one of.
     unsafe {
         let node = (*out.raw()).view_src;
@@ -739,7 +739,7 @@ unsafe fn cuda_conv_silu(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<
 }
 
 /// The shapes of a gated DeltaNet layer's heads: `(head_k, n_k, head_v, n_v)`.
-pub(super) type DeltaHeads = (i64, i64, i64, i64);
+pub(crate) type DeltaHeads = (i64, i64, i64, i64);
 
 /// Whether graphs built from now on use [`delta_prep`].
 static DELTA_PREP_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -754,7 +754,7 @@ pub fn set_delta_prep(on: bool) {
 /// Whether [`delta_prep`] takes this layer: on a GPU only (the CPU graph keeps ggml's chain,
 /// the reference), heads of at most 256, F32 weights in device memory, and switched on
 /// ([`set_delta_prep`]).
-pub(super) fn delta_prep_fits(
+pub(crate) fn delta_prep_fits(
     heads: DeltaHeads,
     dt_bias: Tensor<'_>,
     a: Tensor<'_>,
@@ -786,7 +786,7 @@ pub(super) fn delta_prep_fits(
 /// with rows contiguous), the op writes those too, instead of four copies. (ggml takes nine
 /// sources; v, a view of `conv`, is the caller's to copy.)
 #[allow(clippy::too_many_arguments)]
-pub(super) fn delta_prep<'a>(
+pub(crate) fn delta_prep<'a>(
     ctx: &'a Context,
     conv: Tensor<'a>,
     alpha: Tensor<'a>,
@@ -821,7 +821,7 @@ pub(super) fn delta_prep<'a>(
 /// [`delta_prep`]'s `g` and `beta` only, for a conv output whose q and k heads
 /// [`conv_silu_norm`] normalized already (they are its q and k).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn delta_gates<'a>(
+pub(crate) fn delta_gates<'a>(
     ctx: &'a Context,
     conv: Tensor<'a>,
     alpha: Tensor<'a>,
@@ -1118,7 +1118,7 @@ pub(super) fn gated_norm_shapes(o: Tensor<'_>, w: Tensor<'_>, z: Tensor<'_>, hea
 /// Whether [`gated_norm_bf16`] takes this layer's output norm for a prompt step of `n` tokens
 /// (more than [`NORM_BF16_MIN_N`]) on a GPU with BF16 tensor cores (whatever `--gated-norm`
 /// says).
-pub(super) fn gated_norm_bf16_fits(
+pub(crate) fn gated_norm_bf16_fits(
     o: Tensor<'_>,
     w: Tensor<'_>,
     z: Tensor<'_>,
@@ -1151,7 +1151,7 @@ pub(super) fn gated_norm<'a>(
 
 /// [`gated_norm`] rounded to BF16 as ggml's cast rounds it: `cast(gated_norm(..), BF16)`'s
 /// values, without the F32 rows.
-pub(super) fn gated_norm_bf16<'a>(
+pub(crate) fn gated_norm_bf16<'a>(
     ctx: &'a Context,
     o: Tensor<'a>,
     w: Tensor<'a>,
