@@ -296,6 +296,7 @@ pub const FREE: &[(&str, &str)] = &[
         "on with or without the flag, kept for older scripts",
     ),
     ("--spec-block-window", DRAFTS),
+    ("--spec-batch-window", DRAFTS),
     ("--spec-chain-stop", DRAFTS),
     ("--spec-draft-hold-take-ins", DRAFTS),
     ("--spec-draft-one-pass", DRAFTS),
