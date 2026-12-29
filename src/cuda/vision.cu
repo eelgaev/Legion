@@ -69,6 +69,7 @@ struct Op {
     int            ld;   // im2col's row stride (0: 3 p p), padded with zeros
     float          lim;  // the SwiGLU clamp
     int            cs2;  // cs's rows before the columns' own table (0: the rows' is theirs)
+    int            i0;   // rope_kernel: the patch of x's first row, `cm` rows of it (0: all n)
 };
 
 constexpr int BM = 128, BN = 128, BK = 32, LDS = BK + 8;
@@ -328,12 +329,12 @@ __global__ void norm_kernel(const Op o) {
 
 // Patch i of x = qkv [n][3 e] (q, k, v of `heads` heads of d): q and k rotated by the patch's row
 // (first d/4 pairs) and column (next d/4), pairs (j, j + d/2), cos / sin from cs [max(gx, gy)][d/4];
-// q to h0 and k to h1 as [head][n][d], v to h2 as [head][d][kpad].
+// q to h0 and k to h1 as [head][n][d], v to h2 as [head][d][kpad]. x starts at patch i0.
 __device__ __forceinline__ void rope_patch(const Op & o, int i) {
     int row, col;
     patch_rc(i, o.gx, row, col);
     const int     half = o.d / 2, quarter = o.d / 4;
-    const float * src  = o.x + (long long) i * 3 * o.e;
+    const float * src  = o.x + (long long) (i - o.i0) * 3 * o.e;
     for (int t = threadIdx.x; t < o.heads * half; t += blockDim.x) {
         const int    h = t / half, j = t % half;
         const float2 c = j < quarter ? o.cs[row * quarter + j] : o.cs[(o.cs2 + col) * quarter + j - quarter];
@@ -351,10 +352,11 @@ __device__ __forceinline__ void rope_patch(const Op & o, int i) {
     }
 }
 
-// A block per patch: rope_patch.
+// A block per patch (the cm from i0, or all n): rope_patch.
 __global__ void rope_kernel(const Op o) {
-    for (int i = blockIdx.x; i < o.n; i += gridDim.x) {
-        rope_patch(o, i);
+    const int m = o.cm > 0 ? o.cm : o.n;
+    for (int i = blockIdx.x; i < m; i += gridDim.x) {
+        rope_patch(o, o.i0 + i);
     }
 }
 

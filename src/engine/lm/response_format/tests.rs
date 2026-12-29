@@ -646,8 +646,8 @@ fn a_drawn_tool_call_opener_is_judged() {
     const OPEN: u32 = 1;
     struct Fixed(Rng);
     impl accept::Target for Fixed {
-        fn dist(&mut self, _: usize) -> Dist {
-            Dist::Probs(vec![(0, 0.6), (OPEN, 0.4)])
+        fn dist(&mut self, _: usize) -> Option<Dist> {
+            Some(Dist::Probs(vec![(0, 0.6), (OPEN, 0.4)]))
         }
         fn uniform(&mut self) -> f64 {
             self.0.next_f64()

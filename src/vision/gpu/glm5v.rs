@@ -104,6 +104,11 @@ pub(super) struct Dims {
     pub(super) mw: usize,
     pub(super) mff: usize,
     pub(super) n_out: usize,
+    /// The patches a block's wide products (the patch embedding, q / k / v, the SwiGLU's gate
+    /// and up) take at a time, a multiple of [`TILE`]: `big` holds that many, the SwiGLU's
+    /// output is where q and k are and the pixels are where the normed rows go. `None`: all of
+    /// an image's patches at once, every part on its own.
+    pub(super) step: Option<usize>,
 }
 
 impl Dims {
@@ -134,24 +139,40 @@ impl Dims {
             at += bytes.next_multiple_of(256);
             o
         };
-        let pix = take(n_pix * 4);
+        let shared = self.step.is_some();
+        // The patches `big` holds.
+        let m = self.step.map_or(n, |s| s.min(n));
+        let pix = take(if shared { 0 } else { n_pix * 4 });
         let cs = take(n_cs * 4);
         let x = take(n * e * 4);
-        let h = take((n * e * 2).max(n_tok * mw * 2));
+        let h_bytes = (n * e * 2).max(n_tok * mw * 2);
+        let h = take(if shared {
+            h_bytes.max(n_pix * 4)
+        } else {
+            h_bytes
+        });
+        let pix = if shared { h } else { pix };
         let big = take(
-            (n * self.patch_k * 2)
-                .max(n * 3 * e * 4)
-                .max(n * 2 * self.n_ff * 2)
+            (m * self.patch_k * 2)
+                .max(m * 3 * e * 4)
+                .max(m * 2 * self.n_ff * 2)
                 .max(n_tok * mw * 4)
                 .max(n_tok * 2 * mff * 2),
         );
-        let ff = take(
-            (n * self.n_ff * 2)
-                .max(n_tok * self.merger * 2)
-                .max(n_tok * mff * 2),
-        );
-        let q = take(heads * n * d * 2);
-        let k = take(heads * n * d * 2);
+        let ff_bytes = (n * self.n_ff * 2)
+            .max(n_tok * self.merger * 2)
+            .max(n_tok * mff * 2);
+        let qk = (heads * n * d * 2).next_multiple_of(256);
+        let ff = take(if shared {
+            ff_bytes.max(2 * qk)
+        } else {
+            ff_bytes
+        });
+        let (q, k) = if shared {
+            (ff, ff + qk)
+        } else {
+            (take(qk), take(qk))
+        };
         let vt = take(heads * d * kpad * 2);
         let s = take(heads * chunk * kpad * 4);
         let p = take(heads * chunk * kpad * 2);
@@ -262,10 +283,28 @@ impl Run<'_> {
         res: *const f32,
         flags: i32,
     ) -> Result<(), VisionError> {
+        let w = self.weights.matrix(lin.w)?;
+        self.linear_at(lin, w, alpha, x, m, y, res, flags)
+    }
+
+    /// [`Self::linear_scaled`] with `lin`'s matrix at `w` ([`Weights::matrix`]): for products over
+    /// parts of the rows, which the matrix is brought once for.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn linear_at(
+        &self,
+        lin: &Lin,
+        w: *const c_void,
+        alpha: f32,
+        x: *const c_void,
+        m: usize,
+        y: *mut c_void,
+        res: *const f32,
+        flags: i32,
+    ) -> Result<(), VisionError> {
         self.gemm(
             Gemm {
                 a: x,
-                b: self.weights.matrix(lin.w)?,
+                b: w,
                 c: y,
                 bias: (lin.b).map_or(std::ptr::null(), |b| self.weights.vector(b)),
                 res,
@@ -631,6 +670,7 @@ impl GlmGpu {
             mw: self.fc.n,
             mff: self.mm_down.k,
             n_out: self.cfg.n_out,
+            step: None,
         }
     }
 
