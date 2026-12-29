@@ -10,6 +10,7 @@
 //! - [`Experts`]: a router, the experts it names and their weighted sum.
 //! - [`Sparse`]: gated attention to groups of tokens a score chooses.
 //! - [`Memory`]: rows of a hashed table added to the streams.
+//! - [`Rule`]: a whole layer around a delta rule.
 //! - Parts of a row that are all scaled by one number: the row is scaled once ([`Fused::scaled`]).
 //!
 //! The parts keep their places in [`Form::ops`]: the last one of a group is built with all of it
@@ -27,8 +28,10 @@ use std::ops::Range;
 use super::experts::Experts;
 use super::memory::Memory;
 use super::parts::{Act, Delta, Fit, Form, Num, Op, Two, Val};
+use super::rule::Rule;
 use super::sparse::Sparse;
 use super::streams::{Combine, Mix};
+use crate::hf::dense_fp8::{HEAD, Kind, takes_int8};
 use crate::model::qwen4::HcParams;
 
 /// The longest convolution `fused::conv_silu` takes.
@@ -70,6 +73,13 @@ pub struct Fused {
     pub sparse: Option<Sparse>,
     /// Rows of a hashed table that are added to the streams.
     pub memory: Option<Memory>,
+    /// Whole layers around a delta rule: the part that makes its row, and what it is of; what they
+    /// have in common; the parts whose numbers the state pool's own kind of layer keeps.
+    pub rules: BTreeMap<Val, Val>,
+    pub rule: Option<Rule>,
+    pub kept: BTreeSet<Val>,
+    /// Matrices of one input that load one behind the other: prompts read them as one.
+    pub beside: Vec<Vec<Num>>,
     /// Matrices that load as several, some rows each.
     pub parts: BTreeMap<usize, Vec<Range<usize>>>,
     /// Per layer of a form with streams, the matrices of its parts up to the one that looks at
@@ -225,6 +235,9 @@ impl Form {
                 all.inner.extend(inner);
             }
         }
+        if !plain("rule") {
+            find.rules(&mut all);
+        }
         for at in 0..self.ops.len() {
             if !all.gated.contains_key(&at)
                 && !all.mixes.contains_key(&at)
@@ -289,6 +302,53 @@ impl Form {
                 .filter(|n| !n.ends_with("_inject.weight"))
                 .collect()
         })
+    }
+
+    /// The numbers that load as tensors, in the order they load in ([`Fused::beside`]).
+    pub(crate) fn in_order(&self) -> Vec<Num> {
+        let mut out = Vec::new();
+        let mut seen = BTreeSet::new();
+        for n in self.tensors() {
+            let run = self.fused.beside.iter().find(|r| r.contains(&n));
+            let all = run.map_or(std::slice::from_ref(&n), |r| r);
+            out.extend(all.iter().copied().filter(|&n| seen.insert(n)));
+        }
+        out
+    }
+
+    /// The names of the matrices that get an 8-bit copy of `kind`, by what they do: the mixers' of
+    /// the residual streams, the output head's, and every other one a layer multiplies its own row
+    /// with. Of the groups' own only those the kernels read as such copies: no routers, no score of
+    /// groups of tokens and no matrices behind a hashed table.
+    pub fn copied(&self, kind: Kind) -> Vec<String> {
+        let streams: BTreeSet<String> = (self.fused.mixes.values())
+            .flat_map(|m| ["down", "up"].map(|w| format!("{}_{w}.weight", m.prefix)))
+            .collect();
+        let mut out = BTreeMap::new();
+        for (at, op) in self.ops.iter().enumerate() {
+            let &Op::Linear { w, .. } = op else { continue };
+            let n = Num::Weight(w);
+            let own = |o: &Op| matches!(o, Op::Linear { .. }) || !o.numbers().contains(&n);
+            let several = self.fused.parts.contains_key(&w) || self.fused.wide.contains(&n);
+            if several || !self.ops.iter().all(own) {
+                continue;
+            }
+            let name = self.name(n);
+            let is = match (at == self.head, self.fused.names.contains_key(&n)) {
+                (true, _) if name == HEAD => Kind::Head,
+                (true, _) => continue,
+                _ if streams.contains(&name) => Kind::Mixer,
+                (_, true) if !takes_int8(&name) => continue,
+                _ => Kind::Dense,
+            };
+            if is == kind {
+                out.entry(name).or_insert(at);
+            }
+        }
+        // In the order of the parts that read them.
+        let mut out: Vec<(usize, String)> = out.into_iter().map(|(n, at)| (at, n)).collect();
+        out.sort();
+        out.into_iter().map(|(_, name)| name).collect()
     }
 
     /// The tables that stay in host memory. Not the model's own token table, which the output

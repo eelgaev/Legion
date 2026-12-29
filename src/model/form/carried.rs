@@ -29,10 +29,14 @@ pub(super) fn delta_table(keys: usize, width: usize) -> Option<(usize, usize)> {
     Some((side, width.div_ceil(side)))
 }
 
+/// What a step that checks drafts is refused with.
+pub(super) const NO_DRAFTS: &str = "drafts for a model that carries numbers from token to token";
+
 impl Form {
     /// What part `at` carries, per sequence.
     pub(super) fn carries(&self, at: Val) -> Option<[i64; 3]> {
         match &self.ops[at] {
+            _ if self.fused.kept.contains(&at) => None,
             Op::Recent { .. } if self.fused.inner.contains(&at) => None,
             Op::Recent { x, n } => Some([*n as i64 - 1, self.size[*x] as i64, 1]),
             Op::ShortConv { .. } if self.fused.memory.as_ref().is_some_and(|m| m.conv == at) => {
@@ -48,6 +52,11 @@ impl Form {
             }
             _ => None,
         }
+    }
+
+    /// Whether some part carries numbers of a sequence from token to token.
+    pub fn carries_any(&self) -> bool {
+        self.states.iter().any(|s| !s.is_empty()) || !self.fused.rules.is_empty()
     }
 
     /// Whether some part's scan may run in `ggml_ssm_scan`, which reads its slots by their ids.
@@ -72,9 +81,7 @@ impl Form {
         let mut out = Vec::new();
         for (off, sh) in pass.groups() {
             if sh.verify {
-                return Err(ModelError::Unsupported(
-                    "drafts for a model that carries numbers from token to token".into(),
-                ));
+                return Err(ModelError::Unsupported(NO_DRAFTS.into()));
             }
             let slots = |at: Val| (pass.rec).own_slots(pass.ctx, il, nth(at), sh.slot, sh.n_seqs);
             let state = slots(at);

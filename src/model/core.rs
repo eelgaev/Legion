@@ -7049,7 +7049,7 @@ impl Model {
             && !gate_op
             && !df
             && crate::model::qwen4::hc_fuse()
-            && crate::model::qwen4::params(hp).is_some();
+            && hp.arch.fuses_tails();
         // `--router-side` (#1371; the default on an RTX 40): the router's kernel on a side
         // stream while the shared expert, which reads only h too, goes into the graph here,
         // before the routed experts, on the compute stream; a join before the routed experts

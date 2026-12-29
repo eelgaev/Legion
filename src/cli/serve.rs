@@ -2903,6 +2903,10 @@ pub async fn run(
                 dense_nvfp4: e.model.dense_nvfp4,
                 glm_hc_f32: e.model.glm_hc_f32,
                 form: e.model.form.clone(),
+                given: match e.model.form {
+                    Some(_) => public_command::given(std::env::args_os().collect(), "serve"),
+                    None => Vec::new(),
+                },
                 residency,
                 gpus: e.model.gpus,
                 tp: e.model.tp,

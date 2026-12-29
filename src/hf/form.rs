@@ -18,7 +18,9 @@ use std::sync::Arc;
 use serde_json::Value as Json;
 
 use super::Builder;
+use super::OpenOptions;
 use super::Recipe;
+use super::dense_fp8::{Kind, takes, takes_int8};
 use crate::ggml::types;
 use crate::gguf::Value;
 use crate::model::form::folds::{self, Arg};
@@ -109,6 +111,7 @@ pub(super) fn build(
     dir: &Path,
     form_dir: &Path,
     config: &Json,
+    opts: &OpenOptions,
 ) -> Result<(), String> {
     let (form_text, form_json) = read(form_dir, "form.json")?;
     let (_, where_json) = read(form_dir, "where.json")?;
@@ -188,7 +191,7 @@ pub(super) fn build(
         ckpt: b.ckpt.clone(),
     });
     let form = &all.form;
-    for n in form.tensors() {
+    for n in form.in_order() {
         if form.in_ram.iter().any(|t| Num::Weight(t.w) == n) {
             continue;
         }
@@ -245,10 +248,15 @@ pub(super) fn build(
                 };
                 let taps = form.fused.memory.as_ref();
                 let taps = taps.filter(|x| n == Num::Weight(x.taps));
+                let conv = form.name(n).ends_with(".ssm_conv1d.weight");
+                let conv = form.fused.rule.filter(|_| conv);
                 let shape: Vec<u64> = match how {
                     _ if let Some(x) = taps => {
                         let each = x.params.conv_kernel as u64;
                         vec![each, form.count(n) as u64 / each]
+                    }
+                    _ if let Some(r) = conv => {
+                        vec![r.n as u64, (form.count(n) / r.n) as u64]
                     }
                     // One number after the other, whatever their shape.
                     ReadAs::Numbers => vec![shape.iter().product::<usize>().max(1) as u64],
@@ -274,5 +282,52 @@ pub(super) fn build(
         let factors = form.freqs[freq].iter().map(|f| 1.0 / f).collect();
         b.constant_f32(&form.freq_name(il, freq), factors)?;
     }
+    copies(b, form, opts)?;
     super::vocab::as_stated(b, dir, Some(form_dir), config, form.vocab() as u64)
+}
+
+/// The 8-bit copies of the model's matrices that `--dense-fp8`, `--dense-int8`, `--head-fp8` and
+/// `--hc-fp8` ask for, by what each matrix does in the form ([`Form::copied`]). A flag that finds
+/// nothing to copy is named in the log.
+fn copies(b: &mut Builder, form: &Form, opts: &OpenOptions) -> Result<(), String> {
+    b.dense_fp8_on = opts.dense_fp8;
+    b.dense_int8 = opts.dense_fp8 && opts.dense_int8;
+    b.dense_fp8_layers = Some((form.layers.len() as u64, 0));
+    let dense = match (opts.dense_fp8, opts.dense_int8) {
+        (false, _) => None,
+        (_, true) => Some("--dense-int8"),
+        _ => Some("--dense-fp8"),
+    };
+    let flags = [
+        (dense, Kind::Dense),
+        (opts.hc_fp8.then_some("--hc-fp8"), Kind::Mixer),
+        (opts.head_fp8.then_some("--head-fp8"), Kind::Head),
+    ];
+    for (flag, kind) in flags {
+        let Some(flag) = flag else { continue };
+        let mut made = 0;
+        for name in form.copied(kind) {
+            // Few bytes, and read beside the routed experts (`--shexp-side`).
+            if b.dense_int8 && name.contains("_shexp.") {
+                continue;
+            }
+            // Small, and only worth it in one launch with the others of their input, which FP8
+            // copies have no kernel for.
+            if kind == Kind::Dense && !b.dense_int8 && takes_int8(&name) && !takes(&name) {
+                continue;
+            }
+            made += usize::from(b.copy_loaded(&name, kind)?);
+        }
+        if made == 0 {
+            tracing::warn!(
+                "{flag} has no effect: the imported model has no {} it can copy",
+                match kind {
+                    Kind::Dense => "BF16 matrix in its layers",
+                    Kind::Mixer => "BF16 mixers of residual streams",
+                    Kind::Head => "BF16 output head of its own",
+                }
+            );
+        }
+    }
+    Ok(())
 }

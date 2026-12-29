@@ -3868,6 +3868,10 @@ impl Arch for Qwen4Params {
         self.hc.n
     }
 
+    fn fuses_tails(&self) -> bool {
+        true
+    }
+
     fn token_rows(&self, _hp: &Hparams, layers: &Range<usize>) -> i64 {
         self.ple
             .as_ref()

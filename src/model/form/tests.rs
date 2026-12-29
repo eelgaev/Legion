@@ -2549,9 +2549,96 @@ fn a_delta_rule_is_found_with_what_is_around_it() {
         assert!(f.fused.learns.values().all(|l| l.ordered == ordered), "{i}");
         assert_eq!(f.fused.orders.len(), if ordered { 16 } else { 0 }, "{i}");
         assert!(f.fused.learns.values().all(|l| l.gates.is_none() == r.wide));
-        check(&m, &form);
+        // The whole layer where one matrix makes the row and the tables are square.
+        let whole = r.one && r.keys == r.width && !r.wide;
+        assert_eq!(f.fused.rules.len(), if whole { 2 } else { 0 }, "{i}");
+        let hp = check(&m, &form).hp;
+        assert_eq!((hp.is_recurrent(1), hp.has_slot_state()), (whole, true));
+        assert_eq!(hp.arch.own_states(1).is_empty(), whole);
+        if whole {
+            assert_eq!(hp.arch.sigmoid_gate(), !r.silu);
+            assert_eq!(
+                hp.ssm_state_ne(),
+                [r.width, r.width, r.keyed * r.each].map(|n| n as i64)
+            );
+            // A joined run is one matrix only where its parts load side by side.
+            let order: Vec<String> = f.in_order().into_iter().map(|n| f.name(n)).collect();
+            let at = order
+                .iter()
+                .position(|n| n == "blk.1.attn_gate.weight")
+                .unwrap();
+            let run = [
+                "blk.1.attn_gate.weight",
+                "blk.1.ssm_alpha.weight",
+                "blk.1.ssm_beta.weight",
+            ];
+            assert_eq!(order[at..at + 3], run);
+            assert_eq!(order.len(), f.tensors().len());
+        }
         check_long(&m, &form, Backend::cpu().unwrap());
     }
+}
+
+/// `--dense-fp8`, `--hc-fp8` and `--head-fp8` with a form: which matrices get a copy says the form,
+/// not their names, and a copy has the numbers its weight loads with.
+#[test]
+fn matrices_get_copies_by_what_they_do() {
+    use crate::hf::dense_fp8::{Kind, copy_names, listed};
+    let floats = |b: &[u8]| -> Vec<f32> {
+        let all = b.as_chunks().0.iter();
+        all.map(|b| f32::from_le_bytes(*b)).collect()
+    };
+    // Those with rows of whole blocks of 64: the outputs', whose columns load in another order,
+    // and a whole layer's or not.
+    for (r, own) in [(RULES[0], true), (RULES[4], false)] {
+        let (m, form) = learning_parts(r, false);
+        let dir = tempfile::tempdir().unwrap();
+        m.write(dir.path(), &form);
+        let opts = crate::hf::OpenOptions {
+            form: Some(dir.path().into()),
+            dense_fp8: true,
+            head_fp8: true,
+            hc_fp8: true,
+            ..Default::default()
+        };
+        let gguf = GgufFile::open_with(dir.path(), &opts).unwrap();
+        let names = listed(&gguf);
+        assert_eq!(names.len(), 2);
+        assert_eq!(names.contains(&"blk.1.ssm_out.weight".to_string()), own);
+        // The rates' small matrices only in int8, as by hand.
+        let small = |n: &String| n.contains("ssm_alpha") || n.contains("ssm_beta");
+        assert!(!names.iter().any(small), "{names:?}");
+        let cpu = Backend::cpu().unwrap();
+        let model = Model::load(&gguf, |_| cpu.buffer_type()).unwrap();
+        let of = |n: &str| model.weights.get(n).unwrap().host_bytes().unwrap();
+        for name in names {
+            let (codes, scales) = copy_names(&name);
+            let (want, by) = (floats(of(&name)), floats(of(&scales)));
+            let row = want.len() / by.len();
+            for (i, (&c, w)) in of(&codes).iter().zip(&want).enumerate() {
+                let got = crate::model::fp8::e4m3_to_f32(c) * by[i / row];
+                let near = (w.abs() / 16.0).max(by[i / row] / 512.0);
+                assert!((got - w).abs() <= near * 1.001, "{name} {i}: {got} {w}");
+            }
+        }
+    }
+    // The mixers' matrices are of `--hc-fp8`, the head's of `--head-fp8`; no router, no score of
+    // chosen groups and no matrix behind a hashed table is of any.
+    let (m, form) = streamed_parts(false);
+    let f = read(&m, &form).unwrap();
+    let [dense, mixers, head] = [Kind::Dense, Kind::Mixer, Kind::Head].map(|k| f.copied(k));
+    assert_eq!(head, ["output.weight"]);
+    assert_eq!(mixers.len(), 2 * f.fused.mixes.len());
+    let parts = |n: &String| n.contains("hc_") && (n.contains("_down.") || n.contains("_up."));
+    assert!(mixers.iter().all(parts));
+    let has = |x: &str| dense.iter().any(|n| n.ends_with(x));
+    assert!(
+        has(".attn_q.weight") && has(".attn_output.weight"),
+        "{dense:?}"
+    );
+    let none = ["indexer", "ple_", "gate_inp", "hc_", "_exps"];
+    let bad = |n: &&String| *n == "output.weight" || none.iter().any(|x| n.contains(x));
+    assert_eq!(dense.iter().find(bad), None);
 }
 
 #[test]

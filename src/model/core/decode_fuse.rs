@@ -54,7 +54,7 @@ pub(crate) const MAX_USED: i64 = 32;
 pub(crate) fn takes(hp: &Hparams, n: i64) -> bool {
     ON.load(Ordering::Relaxed)
         && cfg!(feature = "cuda")
-        && crate::model::qwen4::params(hp).is_some()
+        && hp.arch.fuses_tails()
         && (1..=MAX_TOKENS).contains(&n)
 }
 

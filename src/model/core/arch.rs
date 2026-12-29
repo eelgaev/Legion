@@ -188,6 +188,12 @@ pub trait Arch: Debug + Send + Sync + Any {
         1
     }
 
+    /// Whether the kernels that take the end of a layer together with the mixer behind it
+    /// (`--decode-fuse`, `--hc-fuse`) fit its layers.
+    fn fuses_tails(&self) -> bool {
+        false
+    }
+
     /// Width of the per-token embedding rows a pipeline stage running `layers` reads (filled on
     /// the host, [`Inputs::ple`]), 0 for none.
     fn token_rows(&self, _hp: &Hparams, _layers: &Range<usize>) -> i64 {

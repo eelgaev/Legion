@@ -144,13 +144,16 @@ pub(crate) fn open(dir: &Path, opts: &OpenOptions) -> Result<GgufFile, GgufError
     }
     b.mtp_nvfp4 = opts.mtp_nvfp4;
     b.glm_hc_f32 = opts.glm_hc_f32;
-    [b.dense_fp8_on, b.dense_nvfp4, b.dense_int8] = opts.dense_copies(&model_type);
-    b.head_fp8 = opts.head_fp8 && matches!(model_type.as_str(), QWEN4_TYPES!());
-    b.hc_fp8 = opts.hc_fp8 && matches!(model_type.as_str(), QWEN4_TYPES!());
+    // An imported model's graph says which weights get copies ([`form::copies`]).
+    if opts.form.is_none() {
+        [b.dense_fp8_on, b.dense_nvfp4, b.dense_int8] = opts.dense_copies(&model_type);
+        b.head_fp8 = opts.head_fp8 && matches!(model_type.as_str(), QWEN4_TYPES!());
+        b.hc_fp8 = opts.hc_fp8 && matches!(model_type.as_str(), QWEN4_TYPES!());
+    }
     match model_type.as_str() {
         _ if opts.form.is_some() => {
             let form = opts.form.as_deref().unwrap_or(dir);
-            form::build(&mut b, dir, form, &config).map_err(err)?
+            form::build(&mut b, dir, form, &config, opts).map_err(err)?
         }
         "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text" => {
             qwen35::build(&mut b, &config).map_err(err)?

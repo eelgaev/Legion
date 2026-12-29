@@ -21,6 +21,32 @@ pub struct PublicCommand {
     pub changes_output: Vec<String>,
 }
 
+/// The options (`--name`) of command `name` that `argv` or the environment gives and that are not
+/// switches left off.
+pub fn given(argv: Vec<std::ffi::OsString>, name: &'static str) -> Vec<String> {
+    let of = move || {
+        let mut cli = super::super::Cli::command();
+        let matches = cli.try_get_matches_from_mut(argv).ok()?;
+        let given = matches.subcommand_matches(name)?;
+        let on = |arg: &&clap::Arg| {
+            let id = arg.get_id().as_str();
+            let said = matches!(
+                given.try_contains_id(id).map(|_| given.value_source(id)),
+                Ok(Some(ValueSource::CommandLine | ValueSource::EnvVariable))
+            );
+            said && (!matches!(arg.get_action(), ArgAction::SetTrue) || given.get_flag(id))
+        };
+        let all = cli.find_subcommand(name)?.get_arguments().filter(on);
+        Some(
+            all.filter_map(|a| Some(format!("--{}", a.get_long()?)))
+                .collect(),
+        )
+    };
+    let made = std::thread::Builder::new().stack_size(64 << 20).spawn(of);
+    let all = made.ok().and_then(|t| t.join().ok()).flatten();
+    all.unwrap_or_default()
+}
+
 /// The public form of a `legion serve` command line that parsed (`argv` with the program's name).
 /// On a thread of its own: the parser of all options needs a big stack in a debug build.
 pub fn of(argv: Vec<std::ffi::OsString>) -> PublicCommand {

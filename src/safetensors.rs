@@ -230,6 +230,12 @@ impl SafetensorsFile {
             .ok_or_else(|| SafetensorsError::NoTensor(name.to_string()))?;
         Ok(&self.mmap[t.data_range.clone()])
     }
+
+    /// `len` bytes of the file from byte `offset` on, if it has them.
+    pub fn range(&self, offset: u64, len: u64) -> Option<&[u8]> {
+        self.mmap
+            .get(offset as usize..offset.checked_add(len)? as usize)
+    }
 }
 
 type Header = (BTreeMap<String, String>, Vec<TensorInfo>);

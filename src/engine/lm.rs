@@ -37,6 +37,7 @@ mod early_commit;
 mod even;
 mod first_rows;
 mod fit;
+pub mod form_options;
 mod grid;
 mod host_tier;
 mod host_time;
@@ -1264,6 +1265,9 @@ fn check_form(cfg: &LmConfig) -> Result<(), String> {
         (drafts_with_mtp_head(&cfg.spec), "--spec mtp"),
         (cfg.control_vector.is_some(), "--control-vector"),
         (cfg.mmproj.is_some(), "--mmproj"),
+        (cfg.pair_tp, "--pair-tp"),
+        (cfg.glm_parallel_decode, "--glm-parallel-decode"),
+        (cfg.dense_nvfp4, "--dense-nvfp4"),
     ];
     match no.into_iter().find(|(on, _)| *on) {
         Some((_, what)) => Err(format!("--form does not run with {what}")),
@@ -2156,6 +2160,9 @@ pub struct LmConfig {
     /// `--form`: what the importer made of the checkpoint in `model_path`, for a model without
     /// an architecture of its own here ([`crate::hf::OpenOptions::form`]).
     pub form: Option<std::path::PathBuf>,
+    /// The options of the command line (`--name`), for [`form_options`]: those an imported model
+    /// has nothing for are named at the start. Empty without a command line.
+    pub given: Vec<String>,
     /// `--mmproj`: a vision tower for the model (Qwen3.5 / Qwen3.6, #146; Qwen3.8-Flash-Next,
     /// #1195; Gemma 4 and Nemotron 3.5 Bolt, #1217 / #1220), an mmproj GGUF or an HF
     /// checkpoint directory whose tower is taken; requests may then carry images. Without it,
@@ -2923,6 +2930,7 @@ impl LmConfig {
             dense_int8: false,
             glm_hc_f32: false,
             form: None,
+            given: Vec::new(),
             residency: Default::default(),
             gpus: 1,
             tp: 1,
@@ -6371,6 +6379,7 @@ impl LmEngine {
             );
         }
         let mut gguf = GgufFile::open_with(&cfg.model_path, &hf_options(&cfg))?;
+        form_options::check(&cfg, &gguf).map_err(LoadError::Device)?;
         // A GPU pair's meta device: Gemma 4 steers in its one graph.
         if cfg.control_vector.is_some()
             && cfg.tp > 1

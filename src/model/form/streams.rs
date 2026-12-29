@@ -406,7 +406,7 @@ impl Form {
         t
     }
 
-    /// The streams `v` as F32 with nothing left to add.
+    /// The streams `v` as F32 with nothing left to add: for what reads them as numbers.
     pub(super) fn settled<'a>(
         &self,
         m: &'a Model,
@@ -465,7 +465,13 @@ impl Form {
         c: &Combine,
         made: &mut Made<'a>,
     ) -> Result<(), ModelError> {
-        let rows = self.settled(m, pass, c.res, made);
+        // Streams with nothing left to add stay in the type they are in: the next mixer reads BF16
+        // ones as they are (`--hc-bf16`).
+        let s = self.stream(pass, c.res, made);
+        let rows = match s.more {
+            None => s.rows,
+            Some(_) => self.settled(m, pass, c.res, made),
+        };
         let more = Some((super::whole(pass.ctx, made[&c.out]), made[&c.inject]));
         let gpu = m.hc_on_gpu(&c.prefix)?;
         made.streams.insert(at, Stream { rows, more, gpu });

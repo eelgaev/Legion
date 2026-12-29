@@ -20,6 +20,7 @@ pub mod memory;
 pub mod parts;
 mod read;
 mod rows;
+pub mod rule;
 pub mod sparse;
 pub mod streams;
 
@@ -38,7 +39,8 @@ use crate::model::core::{
 };
 use crate::model::qwen4;
 use fuse::{Gated, Unit};
-use parts::{Act, Attention, Files, Fit, Form, Hash, Num, Op, Pairs, Sink, Turn, Two, Val};
+pub use parts::Form;
+use parts::{Act, Attention, Files, Fit, Hash, Num, Op, Pairs, Sink, Turn, Two, Val};
 use streams::Made;
 
 /// The architecture id.
@@ -73,6 +75,8 @@ pub(super) fn parse(g: &GgufFile) -> Result<Hparams, ModelError> {
     let n_vocab = form.size[form.head] as i64;
     let sparse = form.fused.sparse.clone();
     let turn = sparse.as_ref().map_or(0, |s| s.dims as i32 / 2);
+    let rule = form.fused.rule;
+    let of_rule = |f: fn(&rule::Rule) -> usize| rule.as_ref().map_or(0, f) as i64;
     let heads = (0..form.layers.len()).filter_map(|il| Some(form.attends(il)?.heads));
     Ok(Hparams {
         n_layer: form.layers.len(),
@@ -92,13 +96,13 @@ pub(super) fn parse(g: &GgufFile) -> Result<Hparams, ModelError> {
         n_expert: form.fused.kind.map_or(0, |k| k.0) as i64,
         n_expert_used: form.fused.kind.map_or(0, |k| k.1) as i64,
         full_attention_interval: 1,
-        // What parts carry is `own_states`; the pools' own kinds of recurrent layer stay empty
+        // Of whole layers around a delta rule ([`rule`]). What other parts carry is `own_states`
         // (the divisor stays non-zero).
-        ssm_d_conv: 0,
-        ssm_d_state: 0,
-        ssm_n_group: 0,
-        ssm_dt_rank: 1,
-        ssm_d_inner: 0,
+        ssm_d_conv: of_rule(|r| r.n),
+        ssm_d_state: of_rule(|r| r.keys),
+        ssm_n_group: of_rule(|r| r.keyed),
+        ssm_dt_rank: of_rule(|r| r.heads).max(1),
+        ssm_d_inner: of_rule(|r| r.heads * r.width),
         n_vocab,
         arch: ArchRef::new(form),
     })
@@ -117,8 +121,13 @@ impl Arch for Form {
         same_as(self, other)
     }
 
-    fn is_recurrent(&self, _hp: &Hparams, _il: usize) -> bool {
-        false
+    fn is_recurrent(&self, _hp: &Hparams, il: usize) -> bool {
+        let layer = self.layers.get(il);
+        layer.is_some_and(|l| self.fused.rules.range(l.clone()).next().is_some())
+    }
+
+    fn sigmoid_gate(&self) -> bool {
+        self.fused.rule.is_some_and(|r| !r.silu)
     }
 
     fn is_attention(&self, _hp: &Hparams, il: usize) -> bool {
@@ -128,6 +137,10 @@ impl Arch for Form {
 
     fn residual_streams(&self) -> i64 {
         self.streams as i64
+    }
+
+    fn fuses_tails(&self) -> bool {
+        self.fused.streams.is_some()
     }
 
     fn own_states(&self, il: usize) -> &[[i64; 3]] {
@@ -719,6 +732,7 @@ impl Form {
     fn last_look(&self, il: usize) -> Option<Val> {
         self.layers[il].clone().rfind(|&at| match &self.ops[at] {
             _ if self.fused.attends.contains_key(&at) => true,
+            _ if self.fused.rules.contains_key(&at) => true,
             _ if self.fused.memory.as_ref().is_some_and(|x| x.last == at) => true,
             Op::Embed { .. }
             | Op::Positions { .. }
@@ -766,6 +780,12 @@ impl Form {
         }
         if let Some(x) = self.fused.attends.get(&at) {
             return Ok((m.attention(pass, il, whole(ctx, made[x]))?, None));
+        }
+        if let Some(x) = self.fused.rules.get(&at) {
+            if pass.shape.iter().any(|g| g.verify) {
+                return Err(ModelError::Unsupported(carried::NO_DRAFTS.into()));
+            }
+            return Ok((m.delta_net(pass, il, whole(ctx, made[x]))?, None));
         }
         if let Some(e) = self.fused.experts.get(&at) {
             return Ok((self.mixture(m, pass, il, e, made)?, None));

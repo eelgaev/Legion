@@ -220,6 +220,7 @@ impl Find<'_> {
             name(f.router, "ffn_gate_inp");
             name(f.down, "ffn_down_exps");
             if let Some([gate, up, down, own]) = f.beside {
+                all.beside.push(vec![Num::Weight(gate), Num::Weight(up)]);
                 name(gate, "ffn_gate_shexp");
                 name(up, "ffn_up_shexp");
                 name(down, "ffn_down_shexp");

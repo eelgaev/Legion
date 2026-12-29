@@ -303,6 +303,8 @@ impl Find<'_> {
                     }
                 }
             }
+            all.beside
+                .push(f.main[..3].iter().map(|&w| Num::Weight(w)).collect());
             all.inner.extend(f.inner);
             all.attends.insert(f.last, f.x);
         }
