@@ -191,6 +191,13 @@ fn tree_rows_are_their_branches() {
                 })
                 .fold(0f32, f32::max)
         };
+        // The gathered path sums a tree's row with the masked ones between its own, and the F16
+        // cache can make a whole step of its last bit: 1.2e-4 on POWER9, where the paged path
+        // is equal to the bit after the same moves and a wrong row is 0.56 off.
+        let limit = match attention {
+            Attention::Gather => 1e-3,
+            _ => limit,
+        };
         // Rows 0 and 1 stand where they belong: no key moves. The last keep takes a row of
         // another branch at its end.
         let stay = worst(&tree.path(1), 1);
