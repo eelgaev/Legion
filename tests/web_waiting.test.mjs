@@ -3,14 +3,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { postWithUpload } from "../web/js/upload.js";
-import { QUIET_MS, answeredMessage, waitPhases } from "../web/js/waiting.js";
+import { QUIET_MS, answeredMessage, carriesPictures, waitPhases } from "../web/js/waiting.js";
 
 // A wait under mocked timers: `lines` is what it showed, `run(ms)` lets time pass.
-function wait(t, hasPictures) {
+function wait(t, uploads, quiet = !uploads) {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   let clock = 0;
   const lines = [];
-  const phases = waitPhases(hasPictures, (s) => lines.push(`${s.text} ${s.detail}`.trim()), () => clock);
+  const phases = waitPhases({ uploads, quiet }, (s) => lines.push(`${s.text} ${s.detail}`.trim()), () => clock);
   const run = (ms) => {
     for (let i = 0; i < ms; i += 10) {
       clock += 10;
@@ -50,6 +50,32 @@ test("no pictures: nothing for the first half second, then processing since the 
   assert.deepEqual(w.lines, []);
   w.run(510);
   assert.deepEqual(w.lines, ["Processing…", "Processing… 1 s"]);
+});
+
+test("a follow-up in a chat with pictures: quiet first, then uploading, then processing", (t) => {
+  const slow = wait(t, true, true);
+  slow.progress(0.1);
+  slow.run(QUIET_MS - 10);
+  assert.deepEqual(slow.lines, []);
+  slow.run(20);
+  slow.progress(0.4);
+  slow.sent();
+  slow.run(1000);
+  assert.deepEqual(slow.lines, ["Uploading… 10%", "Uploading… 40%", "Processing…", "Processing… 1 s"]);
+  slow.stop();
+  t.mock.timers.reset();
+  const quick = wait(t, true, true);
+  quick.run(200);
+  quick.sent(); // sent before the line shows: it stays quiet
+  assert.deepEqual(quick.lines, []);
+  quick.run(QUIET_MS);
+  assert.deepEqual(quick.lines, ["Processing…"]);
+  quick.stop();
+});
+
+test("carriesPictures looks at the whole history", () => {
+  assert.equal(carriesPictures([{ role: "user", images: [{}] }, { role: "assistant" }, { role: "user" }]), true);
+  assert.equal(carriesPictures([{ role: "user", images: [] }, { role: "assistant" }]), false);
 });
 
 test("stop leaves no timer, in any phase", (t) => {

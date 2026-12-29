@@ -23,7 +23,7 @@ import { getSettings } from "./settings.js";
 import { computeStats, formatStats, thinkingLabel } from "./stats.js";
 import { state } from "./state.js";
 import * as store from "./store.js";
-import { answeredMessage, showWait } from "./waiting.js";
+import { answeredMessage, carriesPictures, showWait } from "./waiting.js";
 
 const list = document.querySelector("#messages");
 const form = document.querySelector("#composer");
@@ -180,11 +180,14 @@ async function saveMessage(msg, parentId, convId = state.convId) {
 
 // A reply is under way from the click on, before anything is stored or read: Send is off (a second
 // click does nothing), Stop works and the wait shows in the reply's place, above `answer`.
-function beginReply(asked, answer) {
+// `history`: the messages the reply answers.
+function beginReply(history, answer) {
   controller = new AbortController();
   state.busy = true;
   emit("busy", { busy: true });
-  waiting = showWait(answer, asked?.images?.length ? elements.get(asked) : null, controller.signal);
+  const asked = answeredMessage(history);
+  const withBand = asked?.images?.length ? elements.get(asked) : null;
+  waiting = showWait(answer, withBand, carriesPictures(history), controller.signal);
 }
 
 function endReply() {
@@ -232,7 +235,7 @@ async function streamReply(messages, reply, el, answer) {
     signal.throwIfAborted(); // stopped while the pictures were read
     vectorStrength = strengthOf(body.control_vector, vector?.cap); // custom JSON may have set it
     maxTokens = body.max_completion_tokens ?? body.max_tokens ?? null;
-    const upload = answeredMessage(history)?.images?.length
+    const upload = carriesPictures(history)
       ? { onProgress: (sent) => waiting?.progress(sent), onSent: () => waiting?.sent() }
       : null;
     for await (const chunk of streamChat(body, signal, upload)) {
@@ -309,7 +312,7 @@ async function newReply(asked, prepare) {
   const messages = state.messages; // stays this conversation's, whatever is opened meanwhile
   const reply = { role: "assistant", content: "", reasoning: "" };
   const { el, content } = assistantBubble(reply);
-  beginReply(asked, content);
+  beginReply(messages, content);
   scroll();
   try {
     await prepare();
@@ -412,7 +415,7 @@ async function regenerate(m) {
   content.className = "content";
   el.replaceChildren(content, actionsBar(m));
   const messages = state.messages;
-  beginReply(answeredMessage(messages.slice(0, messages.indexOf(m))), content);
+  beginReply(messages.slice(0, messages.indexOf(m)), content);
   await streamReply(messages, m, el, content);
 }
 

@@ -98,14 +98,22 @@ function addFiles(files) {
     }
     const item = { mime: file.type, blob: file, url: URL.createObjectURL(file) };
     const remove = make("button", { type: "button", textContent: "×", title: "Remove" });
-    remove.addEventListener("click", () => {
+    const drop = () => {
       pending = pending.filter((p) => p !== item);
       URL.revokeObjectURL(item.url);
       item.cell.remove();
       refresh();
+    };
+    remove.addEventListener("click", drop);
+    const thumb = make("img", { src: item.url, alt: file.name });
+    // Sent, a file that is no picture would fail this message and, being in the history, each later one.
+    thumb.addEventListener("error", () => {
+      if (!pending.includes(item)) return; // sent or removed: its URL is revoked
+      drop();
+      showError(`${file.name || "pasted image"}: not a readable image`);
     });
     item.cell = make("div", { className: "thumb" });
-    item.cell.append(make("img", { src: item.url, alt: file.name }), remove);
+    item.cell.append(thumb, remove);
     thumbs.append(item.cell);
     pending.push(item);
   }
