@@ -213,6 +213,9 @@ async fn check(vector: bool) -> Vec<(String, u32)> {
     let (rows, off) = *worst.lock().unwrap();
     assert!(rows > 300 && off < 1e-3, "{rows} rows, {off:.1e} off");
     // Below `min_tokens`, which bans stop tokens, the line.
+    // Twice: a reply ends before its last step is counted, so the count of the tree rounds above
+    // is whole only after another run.
+    assert_eq!(run(&e, &greedy, 48).await, at_least);
     let before = e.stats().spec_tree.rounds;
     assert_eq!(run(&e, &greedy, 48).await, at_least);
     assert_eq!(e.stats().spec_tree.rounds, before);

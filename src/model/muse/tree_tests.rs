@@ -93,6 +93,7 @@ fn tree_rows_are_their_branches() {
     let tree = TreeRows::new(&[0, 0, 1, 2, 1, 3, 4]).unwrap();
     let tokens = [9u32, 4, 31, 7, 12, 40, 22, 5];
     let line = [3u32, 17, 28];
+    let (mut report, mut failed) = (Vec::new(), false);
     for (attention, ring, cells) in [
         (Attention::Paged, false, false),
         (Attention::Paged, true, false),
@@ -119,7 +120,7 @@ fn tree_rows_are_their_branches() {
             prefill(&mut e, &mut s, &[prompt(61, 7), prompt(130, 11)], 32);
             (e, s)
         };
-        let (mut e, mut s) = new();
+        let (mut e, s) = new();
         // The gathered path's matmuls round by where a row stands in the step.
         let limit = match attention {
             Attention::Gather => 1e-4,
@@ -157,33 +158,52 @@ fn tree_rows_are_their_branches() {
             let (diff, _) = super::tests::max_diff(&both.rows[i], &whole.rows[i]);
             assert!(diff > 100.0 * limit, "{label}, row {i} unmasked: {diff}");
         }
-        // The path to the last row kept, its keys moved together: the next step is the line's.
-        step(&mut e, &s[..1], &[as_tree], Logits::All);
-        let kept = tree.path(7);
-        e.keep_tree_paths(&[TreeKeep {
-            blocks: &s[0].blocks,
-            ring: s[0].ring,
-            n_past: s[0].n_past,
-            path: &kept,
-        }])
-        .unwrap();
-        s[0].n_past += kept.len();
-        let after = step(&mut e, &s[..1], &[(&line, None)], Logits::All);
-        let (mut e, mut s) = new();
-        // As long a line as the tree has rows here too; the next step writes over the filling.
-        let mut b = branch(&tree, &tokens, 7);
-        b.resize(tokens.len(), 1);
-        step(&mut e, &s[..1], &[(&b, None)], Logits::All);
-        s[0].n_past += kept.len();
-        let want = step(&mut e, &s[..1], &[(&line, None)], Logits::All);
-        for i in 0..line.len() {
-            near(
-                &after.rows[i],
-                &want.rows[i],
-                &format!("after a kept path, row {i}"),
-            );
-        }
+        // A path kept, its keys moved together: the next step is the line's.
+        let after = |keep: &[usize]| {
+            let (mut e, mut s) = new();
+            step(&mut e, &s[..1], &[as_tree], Logits::All);
+            e.keep_tree_paths(&[TreeKeep {
+                blocks: &s[0].blocks,
+                ring: s[0].ring,
+                n_past: s[0].n_past,
+                path: keep,
+            }])
+            .unwrap();
+            s[0].n_past += keep.len();
+            step(&mut e, &s[..1], &[(&line, None)], Logits::All)
+        };
+        let want = |i: usize| {
+            let (mut e, mut s) = new();
+            // As long a line as the tree has rows here too; the next step writes over the filling.
+            let mut b = branch(&tree, &tokens, i);
+            let n = b.len();
+            b.resize(tokens.len(), 1);
+            step(&mut e, &s[..1], &[(&b, None)], Logits::All);
+            s[0].n_past += n;
+            step(&mut e, &s[..1], &[(&line, None)], Logits::All)
+        };
+        let worst = |keep: &[usize], i: usize| {
+            let (a, b) = (after(keep), want(i));
+            (0..line.len())
+                .map(|r| {
+                    let (diff, scale) = super::tests::max_diff(&a.rows[r], &b.rows[r]);
+                    diff / scale.max(1.0)
+                })
+                .fold(0f32, f32::max)
+        };
+        // Rows 0 and 1 stand where they belong: no key moves. The last keep takes a row of
+        // another branch at its end.
+        let stay = worst(&tree.path(1), 1);
+        let moved = worst(&tree.path(7), 7);
+        let wrong = worst(&[0, 2, 4, 6], 7);
+        report.push(format!(
+            "{label}: no moves {stay:.2e}, moved {moved:.2e}, wrong row {wrong:.2e} (limit {limit:.0e})"
+        ));
+        failed |= stay > limit || moved > limit || wrong < 100.0 * limit;
     }
+    let report = report.join("\n");
+    println!("{report}");
+    assert!(!failed, "the step after a kept path:\n{report}");
 }
 
 /// The real model, for #1494's first question: how close a tree's rows are to their branches as
