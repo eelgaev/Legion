@@ -30,16 +30,16 @@ pub(crate) struct Picks<'s> {
     /// The step's argmaxes are a split head's candidates (`head_split`), not tokens: a greedy
     /// row never comes back for them.
     pub split: bool,
-    /// The argmaxes are ggml's CPU ones, which name a column (the first or the last) for a row
-    /// without a pick too, where CUDA's say -1.
+    /// The argmaxes are ggml's CPU ones, which name some column for a row without a pick too
+    /// (`[NaN, -inf, NaN]`: 1), where CUDA's say -1. So every pick's row is looked at, which on
+    /// the CPU is a copy in host memory.
     pub cpu: bool,
 }
 
 impl Picks<'_> {
     /// Whether device argmax `t` may stand for a row without a pick: such a row is read back.
     fn doubts(&self, t: u32, n_vocab: usize) -> bool {
-        let t = t as usize;
-        t >= n_vocab || (self.cpu && (t == 0 || t + 1 == n_vocab))
+        self.cpu || t as usize >= n_vocab
     }
 }
 
@@ -52,6 +52,9 @@ pub(crate) enum Need {
     Row,
     /// The first `len` values, for [`pick`] (`masked`: the stop tokens may not be picked).
     Pick { len: usize, masked: bool },
+    /// The whole row, to see whether it has a pick: the device argmax stays if it is one of the
+    /// row's largest values, whichever of a tie it names.
+    Check,
 }
 
 impl Need {
@@ -60,7 +63,7 @@ impl Need {
     /// A greedy row whose device argmax is not a token (-1, no value above `-FLT_MAX`: an
     /// all-NaN row, or one of only -inf and `-FLT_MAX`) comes back whole and takes the host's
     /// pick, what sampling the row would pick (#1266), or none (#1496). Rare; every other greedy
-    /// row reads nothing back.
+    /// row reads nothing back from a GPU. On the CPU every row is looked at ([`Picks::cpu`]).
     pub(crate) fn of(logits: Logits, i: usize, t: u32, n_vocab: usize, picks: Picks<'_>) -> Self {
         let masked = match logits {
             // A split head's masked rows pick again on their own rank ([`super::head_split`]).
@@ -70,7 +73,7 @@ impl Need {
             Logits::Greedy | Logits::FirstGreedy(_) if picks.split || !picks.doubts(t, n_vocab) => {
                 return Need::Nothing;
             }
-            Logits::Greedy | Logits::FirstGreedy(_) => false,
+            Logits::Greedy | Logits::FirstGreedy(_) => return Need::Check,
             _ => return Need::Row,
         };
         let stopped = masked && picks.stop.contains(&t);
@@ -93,7 +96,7 @@ impl Need {
     pub(crate) fn len(self, n_vocab: usize) -> usize {
         match self {
             Need::Nothing => 0,
-            Need::Row => n_vocab,
+            Need::Row | Need::Check => n_vocab,
             Need::Pick { len, .. } => len,
         }
     }
@@ -149,6 +152,14 @@ pub(crate) fn took(
         Need::Nothing => true,
         Need::Row => {
             *row = values.to_vec();
+            true
+        }
+        Need::Check => {
+            let best = crate::engine::sampling::best_token(values);
+            let tied = best.is_some_and(|b| values.get(*t as usize) == Some(&values[b as usize]));
+            if !tied {
+                *t = best.unwrap_or(NO_TOKEN);
+            }
             true
         }
         Need::Pick { masked, .. } => match pick(values, *t, masked, n_vocab, picks.stop) {

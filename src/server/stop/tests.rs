@@ -142,8 +142,12 @@ async fn dead_thread_child() {
     assert_eq!(health(addr).await.0, 200);
     assert!(!server.is_finished());
 
+    // Its first step does not end before `go` drops.
+    let (go, hold) = std::sync::mpsc::channel();
+    *engine.faults().hold.lock().unwrap() = Some(hold);
     let running = ask(&*engine, "running", 400).unwrap();
     (engine.faults().panic).store(true, std::sync::atomic::Ordering::Release);
+    drop(go);
     end(running).await.unwrap_err();
     while engine.stopped().is_none() {
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;

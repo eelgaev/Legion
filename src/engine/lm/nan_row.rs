@@ -27,7 +27,11 @@ impl Active<'_> {
 
 impl Worker {
     /// Lets a poisoned sequence go: logged, its own cache given back, and what the prefix caches
-    /// hold of it (or resumed it from) dropped, but for prefixes other prompts go on from.
+    /// hold of it (or resumed it from) dropped, but for prefixes other prompts go on from in the
+    /// RAM cache. The cold tier's own branches do not count: a block there is written once, by
+    /// the first prompt that has it, so another prompt that goes on from it may have computed its
+    /// own copy, and a bad one kept would poison every retry, over restarts too. Dropped, the
+    /// next prompt with that start computes it and writes it again.
     pub(super) fn drop_poisoned(&mut self, seq: &mut Seq<'_>) {
         tracing::error!(
             request = seq.request,
@@ -66,8 +70,11 @@ impl Worker {
 #[derive(Default)]
 pub(crate) struct Faults {
     /// (prompt tokens, tokens): the row after that many tokens of a sequence with that prompt
-    /// comes back as NaNs, and its device argmax as none.
+    /// comes back as NaNs, and its argmax as the CPU gives it: 0 beside a row read back whole,
+    /// none where the step looked at the row itself.
     pub nan_after: std::sync::Mutex<Option<(usize, usize)>>,
+    /// The next step's end waits until the other end is dropped (before the other faults are read).
+    pub hold: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     /// The next step's end panics.
     pub panic: std::sync::atomic::AtomicBool,
 }
@@ -83,6 +90,10 @@ impl Faults {
         chunks: &[(usize, usize)],
         n_tok: usize,
     ) -> crate::model::core::StepOutput {
+        let hold = self.hold.lock().unwrap().take();
+        if let Some(hold) = hold {
+            let _ = hold.recv();
+        }
         if self.panic.swap(false, std::sync::atomic::Ordering::AcqRel) {
             panic!("broken by the test");
         }
@@ -96,7 +107,7 @@ impl Faults {
             }));
         for (r, n) in rows.enumerate() {
             if after == Some(n) {
-                out.argmax[r] = u32::MAX;
+                out.argmax[r] = if out.rows[r].is_empty() { u32::MAX } else { 0 };
                 out.rows[r].fill(f32::NAN);
             }
         }

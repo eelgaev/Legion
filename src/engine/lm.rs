@@ -90,7 +90,7 @@ use tokio_util::sync::CancellationToken;
 use super::model_meta::ModelMeta;
 use super::queue::{Scheduling, SchedulingPolicy, Ticket, WaitQueue};
 use super::ring_checkpoints::{self, RingCheckpoints};
-use super::sampling::{NO_TOKEN, Sampler};
+use super::sampling::{NO_TOKEN, Sampler, best_token};
 use super::saved_states::{
     Kind as SaveKind, SavedStates, message_save_due, save_points, step_save_due,
 };
@@ -16335,7 +16335,14 @@ impl<'t> Active<'t> {
                 self.poison(outbox, n_past);
                 return None;
             }
-            (StepRow::Logits(logits, _), Some(t)) => (t, self.logprobs.map(|_| logits.to_vec())),
+            (StepRow::Logits(logits, _), Some(t)) => {
+                // The CPU's argmax names a token for a row of NaNs too.
+                if best_token(logits).is_none() {
+                    self.poison(outbox, n_past);
+                    return None;
+                }
+                (t, self.logprobs.map(|_| logits.to_vec()))
+            }
             (StepRow::Logits(logits, argmax), None) => {
                 let raw = self.logprobs.map(|_| logits.to_vec());
                 // Below `min_tokens` stop tokens cannot be produced: mask them before sampling.

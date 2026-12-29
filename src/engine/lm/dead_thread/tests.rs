@@ -59,11 +59,14 @@ async fn a_panic_ends_every_request_and_the_engine() {
         })
         .unwrap();
         assert_eq!(e.stopped(), None);
-        // One runs, one waits for its slot.
+        // One runs (its first step does not end before `go` drops), one waits for its slot.
+        let (go, hold) = std::sync::mpsc::channel();
+        *e.faults().hold.lock().unwrap() = Some(hold);
         let mut running = ask(&e, "running").unwrap();
         running.next().await.unwrap();
         let queued = ask(&e, "queued").unwrap();
         e.faults().panic.store(true, Ordering::Release);
+        drop(go);
         for s in [running, queued] {
             let why = error(s).await;
             assert!(why.contains("the request was not finished"), "{why}");
