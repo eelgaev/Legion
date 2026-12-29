@@ -512,7 +512,8 @@ pub(super) struct ModelArgs {
     /// cache, each kind with a scale pool the remapped ids read, so a cached product reads
     /// its experts' own scalars. A layer whose pool cannot exist stays out of the cache: read
     /// from the host, as without the flag. Off: such models keep plain experts, read from the
-    /// host every window. Replaces `LEGION_NVFP4_CACHE=1`. The design and its gates:
+    /// host every window. A cache of a given size (--expert-cache-gib) takes them in without this
+    /// flag. Replaces `LEGION_NVFP4_CACHE=1`. The design and its gates:
     /// `docs/ac922-nvfp4-residency.md`.
     #[arg(long)]
     pub nvfp4_cache: bool,
@@ -1403,7 +1404,9 @@ impl ModelArgs {
             lend_more: None,
             route_gate: 0,
             stage_below: None,
-            nvfp4_cache: self.nvfp4_cache,
+            // A size asked for is one to fill: without the scale pool an NVFP4 model's cache holds
+            // nothing, and the same size of VRAM stays empty.
+            nvfp4_cache: self.nvfp4_cache || self.expert_cache_gib.is_some_and(|g| g > 0.0),
             nvfp4_stage: self.nvfp4_stage,
             lend_audit: self.lend_audit,
             learn_long: !self.no_prefill_learn,
