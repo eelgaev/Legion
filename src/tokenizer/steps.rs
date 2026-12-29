@@ -14,6 +14,7 @@ mod cut;
 mod merge;
 mod text;
 mod unigram;
+pub(crate) mod words;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -47,6 +48,7 @@ pub const SCORES_KEY: &str = "tokenizer.ggml.scores";
 enum Model {
     Merge(Box<merge::Merge>),
     Unigram(unigram::Unigram),
+    Whole(words::Whole),
 }
 
 #[derive(Debug)]
@@ -300,7 +302,9 @@ impl Steps {
             Value::F64(x) => Some(*x),
             _ => None,
         });
-        let model = if scores.is_empty() {
+        let model = if words::is_whole(settings) {
+            Model::Whole(words::Whole::read(settings, &vocab)?)
+        } else if scores.is_empty() {
             let merges = array(gguf, MERGES_KEY, |v| as_i64(v).map(|i| i as u32));
             Model::Merge(Box::new(merge::Merge::read(settings, &vocab, &merges)?))
         } else {
@@ -380,6 +384,10 @@ impl Steps {
                         u.word(&self.vocab, &change::byte_letters(word), out);
                     }
                     Model::Unigram(u) => u.word(&self.vocab, word, out),
+                    Model::Whole(l) if w.bytes => {
+                        l.word(&self.vocab, &change::byte_letters(word), out);
+                    }
+                    Model::Whole(l) => l.word(&self.vocab, word, out),
                 }
             }
         };

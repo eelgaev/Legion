@@ -443,7 +443,9 @@ fn unknown_steps_are_refused_by_name() {
     unknown["unk_token"] = serde_json::json!("?");
     assert!(refusal(Json::Null, bytes, &unknown).contains("unknown token `?`"));
     let words = serde_json::json!({"type": "WordPiece", "vocab": {"a": 0}});
-    assert!(refusal(Json::Null, Json::Null, &words).contains("`WordPiece` model"));
+    assert!(refusal(Json::Null, Json::Null, &words).contains("unknown token `[UNK]`"));
+    let other = serde_json::json!({"type": "Unheard", "vocab": {"a": 0}});
+    assert!(refusal(Json::Null, Json::Null, &other).contains("`Unheard` model"));
     let named = serde_json::json!({"type": "Split", "pattern": {"Regex": "[[:punct:]]"}});
     assert!(refusal(Json::Null, named, &model).contains("a named class"));
 }
@@ -459,6 +461,37 @@ fn says(tok: Json, vocab: u64, cases: &[(&str, &[u32], &str)]) {
         out += &stream.finish();
         assert_eq!(out, *back, "{text:?} token by token");
     }
+}
+
+/// The longest piece from a word's start on, then from there; a word that cannot be made whole, or
+/// is too long, is unknown. Or every word is one token.
+#[test]
+fn words_are_made_of_their_longest_pieces() {
+    let vocab = serde_json::json!({"[UNK]": 0, "un": 1, "##able": 2, "##a": 3, "able": 4, "una": 5,
+        "##b": 6, "unable": 7});
+    let file = |model: Json| {
+        serde_json::json!({
+            "pre_tokenizer": {"type": "Whitespace"},
+            "decoder": {"type": "WordPiece", "prefix": "##", "cleanup": false},
+            "model": model
+        })
+    };
+    let mut model = serde_json::json!({"type": "WordPiece", "unk_token": "[UNK]",
+        "continuing_subword_prefix": "##", "max_input_chars_per_word": 6, "vocab": vocab});
+    let cases: &[(&str, &[u32], &str)] = &[
+        ("able unable", &[4, 7], "able unable"),
+        ("unab una", &[5, 6, 5], "unab una"),
+        // `una` is longer than `un`, and nothing goes on with `x`: no way back.
+        ("unax able", &[0, 4], "[UNK] able"),
+        ("unababa", &[0], "[UNK]"),
+    ];
+    says(file(model.clone()), 8, cases);
+    // Older files do not say the type.
+    model.as_object_mut().unwrap().remove("type");
+    says(file(model), 8, cases);
+    let level = serde_json::json!({"type": "WordLevel", "unk_token": "[UNK]", "vocab": vocab});
+    let cases: &[(&str, &[u32], &str)] = &[("unable unab able", &[7, 0, 4], "unable [UNK] able")];
+    says(file(level), 8, cases);
 }
 
 /// The largest sum of scores, not the longest tokens; unknown characters side by side are one.

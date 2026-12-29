@@ -10,6 +10,7 @@ use serde_json::{Value as Json, json};
 use super::{Builder, CONTROL, NORMAL, SPECIAL, UNUSED, USER_DEFINED, template_file};
 use crate::gguf::Value;
 use crate::safetensors::python_json;
+use crate::tokenizer::steps::words::is_whole;
 use crate::tokenizer::steps::{MERGES_KEY, PRE, SCORES_KEY, STEPS_KEY};
 
 /// llama.cpp's type of a `<0xXX>` token.
@@ -41,7 +42,7 @@ fn vocabulary(model: &Json) -> Result<(BTreeMap<u64, String>, Vec<Value>), Strin
     let merges = kind == Some("BPE") || kind.is_none() && model.get("merges").is_some();
     let scores = kind == Some("Unigram") || kind.is_none() && model.get("unk_id").is_some();
     match model.get("vocab") {
-        Some(Json::Object(v)) if merges => {
+        Some(Json::Object(v)) if merges || is_whole(model) => {
             let one = |(t, id): (&String, &Json)| Some((id.as_u64()?, t.clone()));
             let all: Option<BTreeMap<_, _>> = v.iter().map(one).collect();
             let all = all.ok_or("tokenizer.json: non-integer vocab id")?;

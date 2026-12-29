@@ -68,3 +68,28 @@ fn the_front_of_a_text_is_where_it_was() {
         assert_eq!(words, want);
     }
 }
+
+/// A table with `a` and `ab`: the library takes the shortest beginning it knows, sentencepiece
+/// itself (`longest`) the longest.
+#[test]
+fn a_table_is_read_from_the_shortest_or_the_longest() {
+    use base64::Engine;
+    let mut trie = vec![0u32; 769];
+    let node = |at: usize, next: usize| ((at ^ next) as u32) << 10 | 1 << 8;
+    trie[0] = 256 << 10;
+    let (a, b) = (256 ^ usize::from(b'a'), 512 ^ usize::from(b'b'));
+    trie[a] = node(a, 512) | u32::from(b'a');
+    trie[512] = 1 << 31;
+    trie[b] = node(b, 768) | u32::from(b'b');
+    trie[768] = 1 << 31 | 2;
+    let mut bytes = (trie.len() as u32 * 4).to_le_bytes().to_vec();
+    bytes.extend(trie.iter().flat_map(|u| u.to_le_bytes()));
+    bytes.extend(b"x\0y\0");
+    let map = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let read = |longest: bool| {
+        let n = json!({"type": "Precompiled", "precompiled_charsmap": map, "longest": longest});
+        change::read(Some(&n)).unwrap()
+    };
+    assert_eq!(change::apply(&read(false), "abacé"), "xbxcé");
+    assert_eq!(change::apply(&read(true), "abacé"), "yxcé");
+}

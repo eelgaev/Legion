@@ -66,7 +66,7 @@ fn one(n: &Json) -> Result<Change, String> {
         "ByteLevel" => Change::Bytes,
         "Precompiled" => {
             let map = text(n, "precompiled_charsmap")?;
-            Change::Table(Charsmap::read(&map).or_else(refuse)?)
+            Change::Table(Charsmap::read(&map, on(n, "longest", false)).or_else(refuse)?)
         }
         "Replace" => {
             let to = text(n, "content")?;
