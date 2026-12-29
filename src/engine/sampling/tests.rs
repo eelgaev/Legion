@@ -165,6 +165,81 @@ fn penalties_push_seen_tokens_down() {
 }
 
 #[test]
+fn repetition_penalty_counts_the_prompt_once_per_token() {
+    let p = SamplingParams {
+        repetition_penalty: 2.0,
+        ..params(0.0)
+    };
+    // 0 twice in the prompt, 9 is past the row; 0 and 3 generated.
+    let mut s = Sampler::for_prompt(&p, &[9, 1, 0, 0]);
+    let row = [8.0f32, -1.0, 3.0, 5.0];
+    let mut logits = row;
+    assert_eq!(s.sample(&mut logits), 3);
+    assert_eq!(logits, [4.0, -2.0, 3.0, 5.0]);
+    for t in [0, 3, 3] {
+        s.accept(t);
+    }
+    let mut logits = row;
+    assert_eq!(s.dist(&mut logits), Dist::Greedy(0));
+    assert_eq!(logits, [4.0, -2.0, 3.0, 2.5]);
+}
+
+#[test]
+fn presence_and_frequency_penalties_do_not_see_the_prompt() {
+    let p = SamplingParams {
+        presence_penalty: 0.5,
+        frequency_penalty: 0.25,
+        ..params(0.0)
+    };
+    let row = [2.0f32, 1.0, -1.0];
+    let mut s = Sampler::for_prompt(&p, &[0, 0, 1]);
+    let mut logits = row;
+    s.sample(&mut logits);
+    assert_eq!(logits, row);
+    s.accept(0);
+    s.sample(&mut logits);
+    assert_eq!(logits, [1.25, 1.0, -1.0]);
+
+    // With all three, the repetition penalty first; the prompt's tokens get only that one.
+    let mut s = Sampler::for_prompt(
+        &SamplingParams {
+            repetition_penalty: 2.0,
+            ..p
+        },
+        &[0, 2],
+    );
+    s.accept(0);
+    let mut logits = row;
+    s.sample(&mut logits);
+    assert_eq!(logits, [0.25, 1.0, -2.0]);
+}
+
+#[test]
+fn a_repetition_penalty_of_one_builds_and_changes_nothing() {
+    let mut s = Sampler::for_prompt(&params(0.0), &[0, 1, 2, 3]);
+    s.accept(1);
+    assert_eq!(s.seen.capacity(), 0);
+    assert!(s.is_greedy());
+    let row = [-0.0f32, f32::MIN_POSITIVE / 2.0, f32::NEG_INFINITY, -3.7];
+    let mut logits = row;
+    s.sample(&mut logits);
+    assert_eq!(logits.map(f32::to_bits), row.map(f32::to_bits));
+}
+
+#[test]
+fn distinct_ids_are_sorted_and_unique() {
+    let mut rng = Rng::new(5);
+    for n in [0usize, 1, 100, 20_000] {
+        let tokens: Vec<u32> = (0..n).map(|_| (rng.next_u64() % 5000) as u32).collect();
+        let mut want = tokens.clone();
+        want.sort_unstable();
+        want.dedup();
+        assert_eq!(distinct(&tokens), want);
+    }
+    assert_eq!(distinct(&[64, 0, 63, 127, 64]), [0, 63, 64, 127]);
+}
+
+#[test]
 fn dist_is_what_sample_draws_from() {
     let logits = [1.0f32, 4.0, 3.0, 2.0, 0.0];
     let s = Sampler::new(&SamplingParams {

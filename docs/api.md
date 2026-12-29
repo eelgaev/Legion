@@ -21,9 +21,9 @@ Sampling fields a request leaves out (`temperature`, `top_p`, `top_k`, `min_p`, 
 | `top_k` | integer | Optional. |
 | `min_p` | float | Optional. |
 | `seed` | integer | Optional. |
-| `presence_penalty` | float | Optional. |
-| `frequency_penalty` | float | Optional. |
-| `repetition_penalty` | float | Optional. |
+| `presence_penalty` | float | Optional. Counts the reply's tokens only, not the prompt's. |
+| `frequency_penalty` | float | Optional. Counts the reply's tokens only, not the prompt's. |
+| `repetition_penalty` | float | Optional. Counts the reply's tokens and the prompt's: all of it, with the chat template's tokens, as in HF transformers and vLLM. `1` is off. |
 | `logprobs` | boolean | Default `false`. |
 | `top_logprobs` | integer | Optional. |
 | `n` | integer | Optional. |
@@ -137,9 +137,9 @@ leading whitespace is trimmed, as llama.cpp's chat parser does, streamed or not.
 | `top_k` | integer | Optional. |
 | `min_p` | float | Optional. |
 | `seed` | integer | Optional. |
-| `presence_penalty` | float | Optional. |
-| `frequency_penalty` | float | Optional. |
-| `repetition_penalty` | float | Optional. |
+| `presence_penalty` | float | Optional. Counts the reply's tokens only, not the prompt's. |
+| `frequency_penalty` | float | Optional. Counts the reply's tokens only, not the prompt's. |
+| `repetition_penalty` | float | Optional. Counts the reply's tokens and the prompt's: all of it, with the chat template's tokens, as in HF transformers and vLLM. `1` is off. |
 | `n` | integer | Optional. |
 | `stop` | string | array | Optional. |
 | `stream` | boolean | Default `false`. |

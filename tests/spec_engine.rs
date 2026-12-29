@@ -4,7 +4,7 @@
 //! different lengths padded into one verify group, prefill chunks alongside), penalties, and
 //! prompts that share prefix-cache blocks.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;
@@ -19,6 +19,7 @@ use legion::spec::{
     Draft, DraftRequest, ModelDrafter, SpecConfig, SpecCounters, TargetInfo, TokenDrafter,
     TokenDrafterFactory,
 };
+use legion::tokenizer::Tokenizer;
 use tokio_util::sync::CancellationToken;
 
 const K: usize = 4;
@@ -344,6 +345,85 @@ async fn penalties_apply_per_position() {
             .collect::<Vec<_>>()
     );
     assert!(totals(&replies).accepted > 0);
+}
+
+/// The [`MAX_TOKENS`] greedy tokens after `prompt` (stop tokens like any other) with a
+/// repetition penalty over the reply's tokens and, with `count_prompt`, the prompt's, computed
+/// without the engine.
+fn penalized_truth(model: &Model, prompt: &str, penalty: f32, count_prompt: bool) -> Vec<u32> {
+    let mut backend = Backend::cpu().unwrap();
+    backend.set_threads(1);
+    backend.set_use_ref(true);
+    let prompt: Vec<u32> = prompt.bytes().map(u32::from).collect();
+    let mut state = model.new_state(backend.buffer_type(), 512).unwrap();
+    let mut alloc = None;
+    let mut seen: HashSet<u32> = HashSet::new();
+    if count_prompt {
+        seen.extend(&prompt);
+    }
+    let mut out = Vec::new();
+    let mut fed = prompt;
+    for _ in 0..MAX_TOKENS {
+        let mut logits = model
+            .forward(&mut backend, &mut alloc, &mut state, &fed, false)
+            .unwrap();
+        for &t in &seen {
+            let l = &mut logits[t as usize];
+            *l = if *l > 0.0 { *l / penalty } else { *l * penalty };
+        }
+        let t = legion::engine::sampling::argmax(&logits) as u32;
+        out.push(t);
+        seen.insert(t);
+        fed = vec![t];
+    }
+    out
+}
+
+/// The repetition penalty counts the prompt's tokens (#1498), those from the prefix cache too,
+/// with and without speculation.
+#[tokio::test(flavor = "multi_thread")]
+async fn repetition_penalty_counts_the_prompt() {
+    const PENALTY: f32 = 1.5;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tiny.gguf");
+    tiny::write(&path, &TinyConfig::default()).unwrap();
+    let gguf = GgufFile::open(&path).unwrap();
+    let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
+    let want = |count_prompt| -> Vec<String> {
+        let backend = Backend::cpu().unwrap();
+        let model = Model::load(&gguf, |_| backend.buffer_type()).unwrap();
+        (prompts().iter())
+            .map(|p| {
+                let mut detok = tokenizer.decode_stream();
+                let mut text = String::new();
+                for t in penalized_truth(&model, p, PENALTY, count_prompt) {
+                    text += &detok.push(t);
+                }
+                text + &detok.finish()
+            })
+            .collect()
+    };
+    let expected = want(true);
+    assert_ne!(
+        expected,
+        want(false),
+        "the prompt's tokens make no difference"
+    );
+    let sampling = SamplingParams {
+        repetition_penalty: PENALTY,
+        ..greedy()
+    };
+    let truths = Arc::new(truths(&path));
+    for spec in [SpecConfig::default(), spec(&truths, Mode::Noisy(0.8))] {
+        let e = engine(&path, spec);
+        // The second round's prompts come from the prefix cache.
+        for round in 0..2 {
+            let replies = run_all_with(&e, sampling.clone(), |r| r.ignore_eos = true).await;
+            let got: Vec<_> = replies.into_iter().map(|r| r.text).collect();
+            assert_eq!(got, expected, "round {round}");
+        }
+        assert!(e.stats().prefix_cache_hit_tokens > 0, "no prefix reuse");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

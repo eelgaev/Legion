@@ -16112,7 +16112,7 @@ impl<'t> Active<'t> {
             .zip(job.start.reasoning)
             .map(|(marks, inside)| reasoning_stop::ReasoningStop::new(marks, inside));
         Self {
-            sampler: Sampler::new(&job.sampling),
+            sampler: Sampler::for_prompt(&job.sampling, &job.prompt),
             constraint,
             text,
             _live: live,

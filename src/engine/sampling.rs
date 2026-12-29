@@ -5,10 +5,12 @@
 //! one draw. Temperature
 //! 0 is greedy: the argmax after penalties, no randomness.
 //!
-//! Penalties look at the tokens generated so far (not the prompt), as OpenAI defines
-//! `presence_penalty` and `frequency_penalty`: `logit -= presence * [count > 0] + frequency *
-//! count`. `repetition_penalty` (HF / vLLM style) divides positive logits and multiplies
-//! negative ones of the tokens seen; 1.0 is off.
+//! `presence_penalty` and `frequency_penalty` look at the tokens generated so far, not the
+//! prompt, as OpenAI and vLLM have them: `logit -= presence * [count > 0] + frequency * count`.
+//! `repetition_penalty` also counts the prompt's tokens, as HF transformers and vLLM do: all of
+//! them, the chat template's and image placeholders included. It divides the positive logits
+//! and multiplies the negative ones of the tokens seen, once each however often they came; 1.0
+//! is off. It goes first, then the other two.
 
 use std::collections::HashMap;
 
@@ -74,11 +76,17 @@ impl Dist {
     }
 }
 
-/// Picks tokens for one sequence. Keeps the RNG and the counts of generated tokens.
+/// Picks tokens for one sequence. Keeps the RNG, the counts of generated tokens and, with a
+/// repetition penalty, the tokens it applies to.
 #[derive(Debug, Clone)]
 pub struct Sampler {
     params: SamplingParams,
     rng: Rng,
+    /// The distinct tokens of the prompt (ascending, the first `prompt_ids`), then the generated
+    /// ones that are not among them. Empty with a repetition penalty of 1.
+    seen: Vec<u32>,
+    prompt_ids: usize,
+    /// Generated tokens only.
     counts: HashMap<u32, u32>,
 }
 
@@ -87,14 +95,28 @@ pub struct Sampler {
 const TOP_P_FIRST_PASS: usize = 1024;
 
 impl Sampler {
+    /// For a sequence without a prompt.
     pub fn new(params: &SamplingParams) -> Self {
+        Self::for_prompt(params, &[])
+    }
+
+    /// For a sequence that continues `prompt` (all of it, cached tokens too), whose tokens the
+    /// repetition penalty counts. Reads `prompt` only when there is one.
+    pub fn for_prompt(params: &SamplingParams, prompt: &[u32]) -> Self {
         let rng = match params.seed {
             Some(seed) => Rng::new(seed),
             None => Rng::from_entropy(),
         };
+        let seen = if params.repetition_penalty == 1.0 {
+            Vec::new()
+        } else {
+            distinct(prompt)
+        };
         Self {
             params: params.clone(),
             rng,
+            prompt_ids: seen.len(),
+            seen,
             counts: HashMap::new(),
         }
     }
@@ -111,7 +133,14 @@ impl Sampler {
 
     /// Records a generated token for the penalties.
     pub fn accept(&mut self, token: u32) {
-        *self.counts.entry(token).or_default() += 1;
+        let count = self.counts.entry(token).or_default();
+        *count += 1;
+        if *count == 1
+            && self.params.repetition_penalty != 1.0
+            && self.seen[..self.prompt_ids].binary_search(&token).is_err()
+        {
+            self.seen.push(token);
+        }
     }
 
     /// Picks the next token. `logits` is modified (penalties, temperature).
@@ -172,17 +201,20 @@ impl Sampler {
     fn apply_penalties(&self, logits: &mut [f32]) {
         let p = &self.params;
         let rep = p.repetition_penalty;
-        if p.presence_penalty == 0.0 && p.frequency_penalty == 0.0 && rep == 1.0 {
+        if rep != 1.0 {
+            for &id in &self.seen {
+                if let Some(l) = logits.get_mut(id as usize) {
+                    *l = if *l > 0.0 { *l / rep } else { *l * rep };
+                }
+            }
+        }
+        if p.presence_penalty == 0.0 && p.frequency_penalty == 0.0 {
             return;
         }
         for (&id, &count) in &self.counts {
-            let Some(l) = logits.get_mut(id as usize) else {
-                continue;
-            };
-            if rep != 1.0 {
-                *l = if *l > 0.0 { *l / rep } else { *l * rep };
+            if let Some(l) = logits.get_mut(id as usize) {
+                *l -= p.presence_penalty + p.frequency_penalty * count as f32;
             }
-            *l -= p.presence_penalty + p.frequency_penalty * count as f32;
         }
     }
 
@@ -544,6 +576,27 @@ const SCAN_CHUNK: usize = 64;
 /// is also below it by `total_cmp`.
 fn all_below(chunk: &[f32], t: f32) -> bool {
     !chunk.iter().fold(false, |any, &l| any | !(l < t))
+}
+
+/// The distinct ids of `tokens`, ascending: a bit per id, not a sort, so a prompt of hundreds of
+/// thousands of tokens does not hold up the engine thread.
+fn distinct(tokens: &[u32]) -> Vec<u32> {
+    let Some(&max) = tokens.iter().max() else {
+        return Vec::new();
+    };
+    let mut bits = vec![0u64; max as usize / 64 + 1];
+    for &t in tokens {
+        bits[t as usize / 64] |= 1 << (t % 64);
+    }
+    let mut ids = Vec::with_capacity(bits.iter().map(|b| b.count_ones() as usize).sum());
+    for (i, &word) in bits.iter().enumerate() {
+        let mut word = word;
+        while word != 0 {
+            ids.push(i as u32 * 64 + word.trailing_zeros());
+            word &= word - 1;
+        }
+    }
+    ids
 }
 
 /// Index of the largest value (the first one on ties).

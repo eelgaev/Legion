@@ -129,7 +129,8 @@ pub struct SamplingParams {
     pub presence_penalty: f32,
     /// Penalty per occurrence of a token already generated, -2.0..=2.0 (OpenAI semantics).
     pub frequency_penalty: f32,
-    /// Multiplicative penalty on tokens already seen (llama.cpp/vLLM semantics), > 0.0; 1.0 disables.
+    /// Multiplicative penalty on tokens of the prompt and the reply so far (HF/vLLM semantics),
+    /// > 0.0; 1.0 disables.
     pub repetition_penalty: f32,
     /// Log probabilities of the generated tokens: `None` off, `Some(n)` on with the `n` most
     /// likely alternatives per position (0..=[`MAX_LOGPROBS`]; `Some(0)` = the chosen token only).
