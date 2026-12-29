@@ -249,7 +249,16 @@ const TILE_K: i64 = 64;
 
 /// Whether the CUDA kernels take these expert weights (types and shapes).
 pub fn supported(e: &ExpertRefs<'_>) -> bool {
-    supported_as(e, low_bit())
+    supported_as(e, low_bit(), false)
+}
+
+/// [`supported`] for a model that lets the op take BF16 experts
+/// ([`crate::model::core::arch::Arch::bf16_experts_grouped`], #1446), in the memory of a GPU where
+/// they were measured: compute capability 8.9 (a Hopper was never tried). The op reads each
+/// weight as F16, where ggml multiplies in F32: other output bits.
+pub fn supported_bf16(e: &ExpertRefs<'_>) -> bool {
+    let cc = e.up.cuda_device().and_then(crate::hw::per_device::cc);
+    matches!(cc, Some((8, 9))) && supported_as(e, low_bit(), true)
 }
 
 /// [`supported`] for GLM-5.3-Flash and DeepSeek-V4.1-Flash, which also take Project Maya's quants
@@ -259,7 +268,7 @@ pub fn supported(e: &ExpertRefs<'_>) -> bool {
 /// IQ4_NL (the down stacks of Qwen3.8-Flash-Next's IQ3 GGUFs, whose rows of 640 values hold no
 /// whole 256-value blocks, #1431). Other models take these with [`set_low_bit`] only.
 pub fn supported_glm(e: &ExpertRefs<'_>) -> bool {
-    supported_as(e, true)
+    supported_as(e, true, false)
 }
 
 /// The fewest tokens of a step from which experts of `e`'s types, in GPU memory, are faster on the
@@ -288,6 +297,11 @@ fn never_fused(gpus: &[Option<(i32, i32)>], gate_up: ffi::ggml_type, down: ffi::
 /// (`cuda_low_bit_speed_flash_next` and `cuda_low_bit_speed_a3b` in this module's tests) on an
 /// L40S (8.9) and on a GB10 (12.1), whose limits every other GPU gets.
 fn min_tokens_on(cc: Option<(i32, i32)>, gate_up: ffi::ggml_type, down: ffi::ggml_type) -> i64 {
+    // BF16 (`cuda_bf16_speed`, on an L40S): ggml is up to 1.3x faster at 128 tokens, the op 1.25x at
+    // 256, at 32 experts of 1,024 x 512 and 128 of 2,048 x 512.
+    if gate_up == types::BF16 || down == types::BF16 {
+        return 192;
+    }
     if cc == Some((8, 9)) {
         // ggml is faster at 160 tokens than at 128 there, so the op first wins at 128 and then
         // loses again up to about 200: these are the steps from which it stays ahead, at both
@@ -451,7 +465,7 @@ pub(crate) fn on_ggml(stacks: [(ffi::ggml_type, Vec<i64>); 3], own: bool, graph:
     !supported(&refs)
 }
 
-fn supported_as(e: &ExpertRefs<'_>, low_bit: bool) -> bool {
+fn supported_as(e: &ExpertRefs<'_>, low_bit: bool, bf16: bool) -> bool {
     let [n_embd, n_ff, _, _] = e.up.ne();
     let maya = |t| {
         low_bit
@@ -462,6 +476,7 @@ fn supported_as(e: &ExpertRefs<'_>, low_bit: bool) -> bool {
     let ok_type = |t| {
         maya(t)
             || (low_bit && t == types::IQ4_NL)
+            || (bf16 && t == types::BF16)
             || matches!(
                 t,
                 types::Q4_K
@@ -820,7 +835,10 @@ fn moe_ffn_with<'a>(
     stage: Option<(usize, usize)>,
     shexp: Option<Shexp<'a>>,
 ) -> Tensor<'a> {
-    assert!(supported_glm(&e), "moe_ffn: unsupported expert weights");
+    assert!(
+        supported_as(&e, true, true),
+        "moe_ffn: unsupported expert weights"
+    );
     assert!(
         stage.is_none() || e.table.is_none(),
         "moe_ffn: split staging waits index experts by slot"

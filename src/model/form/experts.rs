@@ -51,7 +51,51 @@ struct Middle {
     inner: Vec<Val>,
 }
 
+/// The shares of a router's largest values, one after another.
+struct Shares {
+    logits: Val,
+    ids: Val,
+    inner: Vec<Val>,
+}
+
 impl Find<'_> {
+    /// Of `n` picked values: the softmax of all values, the picked ones of it, over their sum;
+    /// or the softmax of the picked values alone. Both are `e^l / Σ e^l` over the picked ones:
+    /// the sum over all values, which the first order divides by, cancels, and `e^l` grows with
+    /// `l`, so both pick the same. With anything in between (a factor, an addition), or without
+    /// the last division, that is not so, and the parts are none of these.
+    fn shares(&self, share: Val, n: usize) -> Option<Shares> {
+        let picked = |at: Val| match *self.op(at) {
+            Op::Take { x, ids, .. } => Some((x, ids)),
+            _ => None,
+        };
+        let (from, logits, ids, inner) = match *self.op(share) {
+            Op::Softmax { x: taken, width } if width == n => {
+                let (logits, ids) = picked(taken)?;
+                (logits, logits, ids, vec![share, taken])
+            }
+            _ => {
+                let (taken, sum) = self.stands(share, Two::Div, n)?;
+                let (shares, ids) = picked(taken)?;
+                let (&Op::Sum { x: s, width: w }, &Op::Softmax { x: logits, width }) =
+                    (self.op(sum), self.op(shares))
+                else {
+                    return None;
+                };
+                if (s, w, width) != (taken, n, self.f.size[logits]) {
+                    return None;
+                }
+                (shares, logits, ids, vec![share, sum, taken, shares])
+            }
+        };
+        match *self.op(ids) {
+            Op::Top { x, n: k, .. } if (x, k) == (from, n) && self.f.size[ids] == n => {
+                Some(Shares { logits, ids, inner })
+            }
+            _ => None,
+        }
+    }
+
     fn middle(&self, at: Val) -> Option<Middle> {
         self.factors(at)?.into_iter().find_map(|(a, up)| {
             let gate = self.acts(a, Act::Silu)?;
@@ -105,28 +149,12 @@ impl Find<'_> {
         };
         let width = self.f.size[fold];
         let (rows, share) = self.stands(weighted, Two::Mul, width)?;
-        let (taken, sum) = self.stands(share, Two::Div, n)?;
-        let (Op::Sum { x: s, width: w }, &Op::Take { x: shares, ids, .. }) =
-            (self.op(sum), self.op(taken))
-        else {
-            return None;
-        };
-        let (
-            Op::Softmax {
-                x: logits,
-                width: all,
-            },
-            Op::Top { x: from, n: k, .. },
-        ) = (self.op(shares), self.op(ids))
-        else {
-            return None;
-        };
-        let (x, router) = self.own_matrix(*logits)?;
-        if (*s, *w, *k, *from) != (taken, n, n, shares)
-            || self.f.size[*logits] != *all
-            || self.f.size[x] != width
+        let shares = self.shares(share, n)?;
+        let (logits, ids, all) = (shares.logits, shares.ids, self.f.size[shares.logits]);
+        let (x, router) = self.own_matrix(logits)?;
+        if self.f.size[x] != width
             // Far above what the kernels take a sum of shares to be at least.
-            || n * 1024 < *all
+            || n * 1024 < all
         {
             return None;
         }
@@ -141,12 +169,12 @@ impl Find<'_> {
         if gate.w == up.w && (gate.rows.is_none() || up.rows.is_none() || gate.rows == up.rows) {
             return None;
         }
-        let mut inner = vec![weighted, share, sum, taken, ids, shares, *logits];
-        inner.extend([parts, m.inner, gates, ups].concat());
+        let mut inner = vec![weighted, ids, logits];
+        inner.extend([shares.inner, parts, m.inner, gates, ups].concat());
         let mut f = Found {
             last: fold,
             x,
-            all: *all,
+            all,
             used: n,
             router,
             gate,

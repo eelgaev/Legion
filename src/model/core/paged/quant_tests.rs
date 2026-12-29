@@ -89,7 +89,7 @@ fn run_op(
 
 /// [`run_op`] over the default noise against the f64 oracle, within `tol`.
 #[allow(clippy::too_many_arguments)]
-fn quant_case(
+pub(super) fn quant_case(
     backend: &mut Backend,
     d: usize,
     n_head: usize,

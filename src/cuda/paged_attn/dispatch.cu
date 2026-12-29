@@ -1,5 +1,5 @@
 // paged_attn's extern "C" entry points, the prefill kernel choice and the tiered-pool pieces (see
-// common.cuh); the kernels of each head size are compiled in d128.cu, d256.cu and d512.cu.
+// common.cuh); the kernels of each head size are compiled in d64.cu, d128.cu, d256.cu and d512.cu.
 #include "common.cuh"
 
 namespace legion_paged {
@@ -229,6 +229,7 @@ int legion_paged_attn_launch(const legion_paged_attn * p, void * stream) {
         return legion_paged::launch_compact(*p, st);
     }
     switch (p->d) {
+        case 64: return legion_paged::launch_dim<64>(*p, st);
         case 128: return legion_paged::launch_dim<128>(*p, st);
         case 256: return legion_paged::launch_dim<256>(*p, st);
         case 512: return legion_paged::launch_dim<512>(*p, st);
@@ -251,6 +252,7 @@ int legion_paged_attn_launch_part(const legion_paged_attn * p, int32_t n0, int32
     }
     cudaStream_t st = (cudaStream_t) stream;
     switch (p->d) {
+        case 64: return legion_paged::launch_part_dim<64>(*p, n0, part, st);
         case 128: return legion_paged::launch_part_dim<128>(*p, n0, part, st);
         case 256: return legion_paged::launch_part_dim<256>(*p, n0, part, st);
         case 512: return legion_paged::launch_part_dim<512>(*p, n0, part, st);

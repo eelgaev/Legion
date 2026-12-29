@@ -49,7 +49,7 @@ namespace fa {
 template <int D> struct Shape {
     static constexpr int NW      = 8;                              // warps per CTA
     static constexpr int COLS    = 8 * NW;                         // query columns per CTA
-    static constexpr int CH      = D >= 256 ? 256 : 128;           // dims per chunk
+    static constexpr int CH      = D >= 256 ? 256 : D;             // dims per chunk
     static constexpr int NS      = 3;                              // ring stages
     static constexpr int MINB    = D >= 256 ? 1 : 2;               // CTAs per SM
     static constexpr int UNITS   = CH / 8;                         // 16-byte units per row

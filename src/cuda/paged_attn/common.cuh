@@ -59,7 +59,7 @@
 // dispatch.cu.
 //
 // Files (#955: one nvcc process per head size, so they build in parallel): this header (the
-// kernels and their launch code, launch_d), d128.cu, d256.cu, d512.cu (launch_dim<D>, the
+// kernels and their launch code, launch_d), d64.cu, d128.cu, d256.cu, d512.cu (launch_dim<D>, the
 // kernels of that head size compiled there), d512_compact.cu (the compact cache's) and dispatch.cu
 // (the extern "C" entry points, the prefill kernel choice and the tiered-pool pieces).
 //
@@ -713,11 +713,17 @@ __device__ __forceinline__ void decode_blocks(int len, int window, int * b_first
 // kv head * HS + part), for launches with few kv heads and sequences (NemoChonk's one kv head of
 // 16 query heads at 1 user: one CTA per key block left most SMs idle). Each head's sums are the
 // same either way, so are the bits.
+//
+// Threads of a one-token CTA: 4 warps, 2 at heads of 64, so that a thread has at least one
+// output dim.
+template <int D>
+constexpr int DECODE_THREADS = D < 128 ? 64 : 128;
+
 template <int D, int G, bool C = false, int HS = 1>
-__global__ void __launch_bounds__(128) paged_decode(const legion_paged_attn p) {
+__global__ void __launch_bounds__(DECODE_THREADS<D>) paged_decode(const legion_paged_attn p) {
     static_assert(G % HS == 0, "the heads split evenly");
     constexpr int GH = G / HS;          // query heads per CTA
-    constexpr int NW = 4;               // warps
+    constexpr int NW = DECODE_THREADS<D> / 32;  // warps
     constexpr int E  = D / 32;          // K elements per lane
     constexpr int VE = D / (32 * NW);   // V elements (output dims) per thread
     const int kvh = blockIdx.x / HS, seq = blockIdx.y, split = blockIdx.z;
@@ -890,10 +896,10 @@ __device__ __forceinline__ void raw_halves(const half * src, half2 * out) {
 // memory once a batch and not at every row. Rows past the last position load that one again and
 // are left out of the sums. Every load has the address and the width it has in paged_decode.
 template <int D, int G, bool C = false, int HS = 1>
-__global__ void __launch_bounds__(128) paged_decode_f16(const legion_paged_attn p) {
+__global__ void __launch_bounds__(DECODE_THREADS<D>) paged_decode_f16(const legion_paged_attn p) {
     static_assert(G % HS == 0, "the heads split evenly");
     constexpr int GH = G / HS;          // query heads per CTA
-    constexpr int NW = 4;               // warps
+    constexpr int NW = DECODE_THREADS<D> / 32;  // warps
     constexpr int E  = D / 32;          // K elements per lane
     constexpr int VE = D / (32 * NW);   // V elements (output dims) per thread
     constexpr int KB = 4, VB = 16;      // K rows per warp and V rows in flight
@@ -1660,9 +1666,9 @@ void launch_decode(const legion_paged_attn & p, cudaStream_t st) {
     const dim3 grid(p.n_head_kv * HS, p.n_seqs, p.max_split);
     if (p.k_type == LEGION_KV_F16 && p.v_type == LEGION_KV_F16 && decode_batched(D)) {
         t_decode_f16_launches++;
-        paged_decode_f16<D, G, C, HS><<<grid, 128, 0, st>>>(p);
+        paged_decode_f16<D, G, C, HS><<<grid, DECODE_THREADS<D>, 0, st>>>(p);
     } else {
-        paged_decode<D, G, C, HS><<<grid, 128, 0, st>>>(p);
+        paged_decode<D, G, C, HS><<<grid, DECODE_THREADS<D>, 0, st>>>(p);
     }
 }
 
@@ -1705,8 +1711,33 @@ int launch_decode_filled(legion_paged_attn p, cudaStream_t st) {
     return cudaGetLastError() == cudaSuccess ? 0 : 2;
 }
 
+// Heads of 64 (#1446): the one-token kernel and paged_prefill_mma, with their split over the key
+// blocks, and none of the other kernels, which are neither built nor proven for this size. The
+// Rust side (paged::narrow) offers it only on the compute capabilities it was made for; here
+// everything without paged_prefill_mma is refused.
+template <int G>
+int launch_narrow(const legion_paged_attn & p, cudaStream_t st) {
+    if (!fa::available() || use_wmma() || use_m884() || use_ffma()) {
+        return 1;
+    }
+    if (p.n_tok == 1) {
+        launch_decode<64, G, false, 1>(p, st);
+        if (p.max_split > 1) {
+            paged_combine<64><<<dim3(p.n_head, p.n_seqs), 64, 0, st>>>(p);
+        }
+        return cudaGetLastError() == cudaSuccess ? 0 : 2;
+    }
+    if (p.max_split > 1 && !p.piece_blk && !p.ml && !p.span) {
+        return fa::launch_split<64, G>(p, st);
+    }
+    return fa::launch<64, G>(p, st);
+}
+
 template <int D, int G, bool C = false>
 int launch(const legion_paged_attn & p, cudaStream_t st) {
+    if constexpr (D == 64) {
+        return launch_narrow<G>(p, st);
+    } else {
     if (p.n_tok == 1 && device_is_sm70() && t_decode_f16 < 0 && p.k_type == LEGION_KV_F16 && p.v_type == LEGION_KV_F16) {
         return launch_decode_filled<D, G, C, G >= 16 ? 4 : G >= 4 ? 2 : 1>(p, st);
     }
@@ -1821,6 +1852,7 @@ int launch(const legion_paged_attn & p, cudaStream_t st) {
         paged_prefill<D, G, C><<<dim3((p.n_tok + QT - 1) / QT, p.n_head_kv, p.n_seqs), 256, smem, st>>>(p);
     }
     return cudaGetLastError() == cudaSuccess ? 0 : 2;
+    }
 }
 
 // Part `part` of a prefill group in two launches (legion_paged_attn_launch_part, #1133). A group
@@ -1937,11 +1969,12 @@ int launch_d(const legion_paged_attn & p, cudaStream_t st) {
 
 namespace legion_paged {
 
-// The kernels of head size D (launch_d), each in its own translation unit (d128.cu, d256.cu,
+// The kernels of head size D (launch_d), each in its own translation unit (d64.cu, d128.cu, d256.cu,
 // d512.cu), so nvcc builds them in parallel.
 template <int D>
 int launch_dim(const legion_paged_attn & p, cudaStream_t st);
 
+template <> int launch_dim<64>(const legion_paged_attn & p, cudaStream_t st);
 template <> int launch_dim<128>(const legion_paged_attn & p, cudaStream_t st);
 template <> int launch_dim<256>(const legion_paged_attn & p, cudaStream_t st);
 template <> int launch_dim<512>(const legion_paged_attn & p, cudaStream_t st);
@@ -1950,6 +1983,7 @@ template <> int launch_dim<512>(const legion_paged_attn & p, cudaStream_t st);
 template <int D>
 int launch_part_dim(const legion_paged_attn & p, int n0, int part, cudaStream_t st);
 
+template <> int launch_part_dim<64>(const legion_paged_attn & p, int n0, int part, cudaStream_t st);
 template <> int launch_part_dim<128>(const legion_paged_attn & p, int n0, int part, cudaStream_t st);
 template <> int launch_part_dim<256>(const legion_paged_attn & p, int n0, int part, cudaStream_t st);
 template <> int launch_part_dim<512>(const legion_paged_attn & p, int n0, int part, cudaStream_t st);

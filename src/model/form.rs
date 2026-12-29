@@ -329,6 +329,14 @@ impl Arch for Form {
         !self.gathers() && self.fused.sparse.is_none() && m.paged_default(kv)
     }
 
+    fn narrow_heads(&self) -> bool {
+        true
+    }
+
+    fn bf16_experts_grouped(&self) -> bool {
+        true
+    }
+
     fn paged_for(&self, m: &Model, kv: &KvPool, groups: &[Group<'_>]) -> bool {
         match &self.fused.sparse {
             Some(s) => s.params.pages(m, kv),
