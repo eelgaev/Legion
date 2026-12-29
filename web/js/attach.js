@@ -1,8 +1,8 @@
 // Image attachments for vision models: paperclip button, paste and drag-and-drop.
 // The paperclip only shows while the selected model's /v1/models entry has
 // `capabilities.image_input.supported`. Pending images appear as thumbnails above the textarea (max 16, each
-// <= 20 MiB, png/jpeg/webp/gif/heic); on send chat.js takes them as {mime, blob, dataUrl} items
-// and stores {mime, blob} on the message record (store.js), so stored bubbles keep them.
+// <= 20 MiB, png/jpeg/webp/gif/heic); on send chat.js takes them as {mime, blob} items
+// and stores them on the message record (store.js), so stored bubbles keep them.
 // The pure helpers are tested by node --test tests/web_attach.test.mjs.
 import { on } from "./bus.js";
 import { state } from "./state.js";
@@ -80,7 +80,9 @@ export function imagesRow(images) {
     for (const end of ["load", "error"]) {
       img.addEventListener(end, () => URL.revokeObjectURL(img.src), { once: true });
     }
-    row.append(img);
+    const cell = make("span", { className: "picture" }); // carries the band while a reply waits
+    cell.append(img);
+    row.append(cell);
   }
   return row;
 }
@@ -114,29 +116,37 @@ function addFiles(files) {
     }
     const item = { mime: file.type, blob: file, url: URL.createObjectURL(file) };
     const remove = make("button", { type: "button", textContent: "×", title: "Remove" });
-    remove.addEventListener("click", () => {
+    const drop = () => {
       pending = pending.filter((p) => p !== item);
       URL.revokeObjectURL(item.url);
       item.cell.remove();
       refresh();
+    };
+    remove.addEventListener("click", drop);
+    const thumb = thumbnail(file, item.url);
+    // Sent, a file that is no picture would fail this message and, being in the history, each later one.
+    // HEIC may just be unknown to the browser: the server reads it.
+    thumb.addEventListener("error", () => {
+      if (!pending.includes(item)) return; // sent or removed: its URL is revoked
+      if (/^image\/hei[cf]$/.test(item.mime)) return;
+      drop();
+      showError(`${file.name || "pasted image"}: not a readable image`);
     });
     item.cell = make("div", { className: "thumb" });
-    item.cell.append(thumbnail(file, item.url), remove);
+    item.cell.append(thumb, remove);
     thumbs.append(item.cell);
     pending.push(item);
   }
   showError(errors[0] ?? "");
 }
 
-// Hands the pending images to chat.js as {mime, blob, dataUrl} items and empties the strip.
-export async function takeAttachments() {
-  const items = await Promise.all(
-    pending.map(async ({ mime, blob, url }) => {
-      const dataUrl = await readDataUrl(blob);
-      URL.revokeObjectURL(url);
-      return { mime, blob, dataUrl };
-    }),
-  );
+// Hands the pending images to chat.js as {mime, blob} items and empties the strip. Nothing is
+// read here (requestMessage does), so Send reacts at once however big they are.
+export function takeAttachments() {
+  const items = pending.map(({ mime, blob, url }) => {
+    URL.revokeObjectURL(url);
+    return { mime, blob };
+  });
   pending = [];
   thumbs?.replaceChildren();
   showError("");
