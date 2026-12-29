@@ -27,12 +27,10 @@ fn deterministic_wave_key_is_opt_in_and_survives_queueing() {
 fn json_overrides_thinking_and_template_kwargs() {
     let engine = engine(None);
     let mut req = request();
-    assert_eq!(
-        engine.render(&req).unwrap(),
-        ("<think></think>".into(), None)
-    );
+    let (rendered, reasoning) = engine.render(&req).unwrap();
+    assert_eq!((&*rendered.text, reasoning), ("<think></think>", None));
     req.response_format = None;
-    assert_eq!(engine.render(&req).unwrap().0, "<think>");
+    assert_eq!(engine.render(&req).unwrap().0.text, "<think>");
 }
 
 /// A Qwen model's reply right after the think block its template closed (thinking off, or a
@@ -108,7 +106,7 @@ fn engine(arch: Option<&str>) -> LmEngine {
 /// The test vocabulary with `<think>` and `</think>` in its last two (padding) slots. The
 /// fixture is a Qwen2 vocabulary without them, so a chat format over it has no reasoning at
 /// all (and nothing to trim after).
-fn think_vocab() -> Arc<Tokenizer> {
+pub(in crate::engine::lm) fn think_vocab() -> Arc<Tokenizer> {
     use crate::gguf::{GgufWriter, Value as GgufValue};
     let path =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/ggml-vocab-qwen35.gguf");
@@ -130,7 +128,10 @@ fn think_vocab() -> Arc<Tokenizer> {
 }
 
 /// [`engine`] over `tokenizer`.
-fn engine_over(arch: Option<&str>, tokenizer: Arc<Tokenizer>) -> LmEngine {
+pub(in crate::engine::lm) fn engine_over(
+    arch: Option<&str>,
+    tokenizer: Arc<Tokenizer>,
+) -> LmEngine {
     LmEngine {
         deterministic_waves: false,
         vision: None,

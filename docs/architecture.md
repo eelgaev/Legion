@@ -34,6 +34,7 @@ HTTP clients ──► src/server ──► src/engine (trait Engine) ──► 
 | `src/bench.rs` | Concurrency benchmark client: drives an OpenAI- or Anthropic-compatible server. |
 | `src/bench/bandwidth.rs` | `/metrics` scrapes for #391: a window's model bytes by phase (device memory, host link, roofline share) and the GPUs' hardware counters. |
 | `src/chat_template.rs` | Chat template rendering: turns a conversation into the model's prompt text. |
+| `src/chat_template/client_text.rs` | Which parts of a rendered chat the client wrote as special tokens (#1500): marks them before the render and takes the marks out after it, so the tokenizer reads them as text. |
 | `src/dashboard/` | The live dashboard of `serve --tui` and `legion top` (#1198, [dashboard.md](dashboard.md)). |
 | `src/dashboard/snapshot.rs` | The `/v1/stats` snapshot (schema version 1, cumulative counters), rates between two snapshots, the quant from a model's name. |
 | `src/dashboard/hub.rs` | The few counters the engine feeds the dashboard while one is attached (step phases, accepts per draft position) and the TP exchange's bytes. |

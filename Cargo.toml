@@ -32,6 +32,7 @@ tracing = "0.1"
 tower-http = { version = "0.6", features = ["cors", "limit", "request-id", "trace", "util"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 uuid = { version = "1", features = ["v4"] }
+aho-corasick = "1.1"
 fancy-regex = "0.14"
 minijinja = { version = "3", features = ["json", "loop_controls", "preserve_order", "adjacent_loop_items", "serde"] }
 minijinja-contrib = { version = "3", features = ["pycompat", "datetime"] }

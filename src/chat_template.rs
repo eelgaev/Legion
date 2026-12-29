@@ -8,13 +8,17 @@
 //! minijinja plus its Python-method compatibility layer (`str.startswith`, `split`, ...).
 
 use minijinja::syntax::SyntaxConfig;
-use minijinja::value::{Kwargs, Serde};
+use minijinja::value::{Kwargs, Serde, ValueKind};
 use minijinja::{Environment, Error, ErrorKind, State, Value};
 use serde_json::Map;
 
 use crate::engine::{Message, Role, Tool};
 
 pub mod caps;
+mod client_text;
+
+use client_text::Place;
+pub use client_text::{Markup, Rendered};
 
 const TEMPLATE_NAME: &str = "chat_template";
 const RESERVED: [&str; 6] = [
@@ -44,6 +48,7 @@ pub struct ChatTemplate {
     env: Environment<'static>,
     bos: String,
     eos: String,
+    markup: Markup,
 }
 
 impl std::fmt::Debug for ChatTemplate {
@@ -70,7 +75,7 @@ impl ChatTemplate {
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
         env.add_function("raise_exception", raise_exception);
         env.add_function("strftime_now", strftime_now);
-        env.add_filter("tojson", tojson);
+        env.add_filter("tojson", |v: Value, k: Kwargs| tojson(v, k, false));
         env.add_filter("int", int_filter);
         env.add_test("iterable", is_iterable);
         env.add_template_owned(TEMPLATE_NAME, generation_blocks(source))
@@ -79,7 +84,20 @@ impl ChatTemplate {
             env,
             bos: bos.to_owned(),
             eos: eos.to_owned(),
+            markup: Markup::default(),
         })
+    }
+
+    /// The tokens only the template may write: [`Self::render_chat`] says where the client's
+    /// text spells one.
+    pub fn with_markup(mut self, markup: Markup) -> Self {
+        self.markup = markup;
+        // Marks may not move a string or change how it is written.
+        self.env
+            .add_filter("tojson", |v: Value, k: Kwargs| tojson(v, k, true));
+        self.env.add_filter("sort", sort);
+        self.env.add_filter("dictsort", dictsort);
+        self
     }
 
     /// Renders the conversation. `system`, if set, becomes a leading system message. `kwargs`
@@ -93,24 +111,49 @@ impl ChatTemplate {
         add_generation_prompt: bool,
         kwargs: &Map<String, serde_json::Value>,
     ) -> Result<String, ChatTemplateError> {
+        self.render_chat(system, messages, tools, add_generation_prompt, kwargs)
+            .map(|r| r.text)
+    }
+
+    /// [`Self::render`], and where in the text the client spelled a token of the template's
+    /// ([`Self::with_markup`]), which [`encode_chat_text`] reads as text.
+    ///
+    /// [`encode_chat_text`]: crate::tokenizer::Tokenizer::encode_chat_text
+    pub fn render_chat(
+        &self,
+        system: Option<&str>,
+        messages: &[Message],
+        tools: &[Tool],
+        add_generation_prompt: bool,
+        kwargs: &Map<String, serde_json::Value>,
+    ) -> Result<Rendered, ChatTemplateError> {
+        let markup = &self.markup;
         let mut hf_messages = Vec::with_capacity(messages.len() + 1);
         if let Some(system) = system {
-            hf_messages.push(Value::from_pairs([("role", "system"), ("content", system)]));
+            let system = markup.mark(system, Place::System);
+            hf_messages.push(Value::from_pairs([
+                ("role", "system"),
+                ("content", system.as_ref()),
+            ]));
         }
         for m in messages {
-            hf_messages.push(hf_message(m)?);
+            hf_messages.push(hf_message(m, markup)?);
         }
         let hf_tools = if tools.is_empty() {
             Value::from(())
         } else {
-            tools.iter().map(hf_tool).collect()
+            tools.iter().map(|t| hf_tool(t, markup)).collect()
         };
+        let kwargs = (kwargs.iter())
+            .map(|(k, v)| (k.clone(), markup.mark_json(v)))
+            .collect();
         self.render_values(
             Value::from(hf_messages),
             hf_tools,
             add_generation_prompt,
-            kwargs,
+            &kwargs,
         )
+        .map(|text| markup.unmark(text))
     }
 
     /// Where the latest user message's text starts in `text`, the render of the same arguments
@@ -219,7 +262,7 @@ fn generation_blocks(source: &str) -> String {
 
 /// Our `Message` as the dict HF templates expect. Keys are kept in HF's insertion order (the
 /// minijinja `preserve_order` feature), which matters when a template dumps a dict with `tojson`.
-fn hf_message(m: &Message) -> Result<Value, ChatTemplateError> {
+fn hf_message(m: &Message, markup: &Markup) -> Result<Value, ChatTemplateError> {
     let role = match m.role {
         Some(Role::System) => "system",
         Some(Role::User) => "user",
@@ -230,8 +273,16 @@ fn hf_message(m: &Message) -> Result<Value, ChatTemplateError> {
     // A message with images is HF's list of content parts: the images first (in model order,
     // as [`Message::images`] says), then the text. Vision templates (Qwen3.5's) render each
     // image part as its placeholder, e.g. `<|vision_start|><|image_pad|><|vision_end|>`.
+    let place = match m.role {
+        Some(Role::System) => Place::System,
+        Some(Role::User) => Place::User,
+        Some(Role::Assistant) => Place::Reply,
+        _ => Place::Other,
+    };
+    let text = markup.mark(&m.content, place);
+    let mark = |s: &str| Value::from(markup.mark(s, Place::Other).as_ref());
     let content: Value = if m.images.is_empty() {
-        m.content.as_str().into()
+        text.as_ref().into()
     } else {
         let mut parts: Vec<Value> = m
             .images
@@ -241,14 +292,14 @@ fn hf_message(m: &Message) -> Result<Value, ChatTemplateError> {
         if !m.content.is_empty() {
             parts.push(Value::from_pairs([
                 ("type", "text"),
-                ("text", m.content.as_str()),
+                ("text", text.as_ref()),
             ]));
         }
         parts.into()
     };
     let mut d: Vec<(&str, Value)> = vec![("role", role.into()), ("content", content)];
     if let Some(reasoning) = &m.reasoning {
-        d.push(("reasoning_content", reasoning.as_str().into()));
+        d.push(("reasoning_content", mark(reasoning)));
     }
     if !m.tool_calls.is_empty() {
         let calls: Vec<Value> = m
@@ -261,19 +312,16 @@ fn hf_message(m: &Message) -> Result<Value, ChatTemplateError> {
                     Value::from_pairs(Vec::<(&str, Value)>::new())
                 } else {
                     match serde_json::from_str::<serde_json::Value>(&c.arguments) {
-                        Ok(v) => Value::from(Serde(v)),
-                        Err(_) => Value::from(c.arguments.as_str()),
+                        Ok(v) => Value::from(Serde(markup.mark_json(&v))),
+                        Err(_) => mark(&c.arguments),
                     }
                 };
                 Value::from_pairs([
-                    ("id", Value::from(c.id.as_str())),
+                    ("id", mark(&c.id)),
                     ("type", Value::from("function")),
                     (
                         "function",
-                        Value::from_pairs([
-                            ("name", Value::from(c.name.as_str())),
-                            ("arguments", arguments),
-                        ]),
+                        Value::from_pairs([("name", mark(&c.name)), ("arguments", arguments)]),
                     ),
                 ])
             })
@@ -281,18 +329,22 @@ fn hf_message(m: &Message) -> Result<Value, ChatTemplateError> {
         d.push(("tool_calls", calls.into()));
     }
     if let Some(id) = &m.tool_call_id {
-        d.push(("tool_call_id", id.as_str().into()));
+        d.push(("tool_call_id", mark(id)));
     }
     Ok(Value::from_pairs(d))
 }
 
 /// A tool in the OpenAI shape that HF templates take.
-fn hf_tool(t: &Tool) -> Value {
-    let mut f: Vec<(&str, Value)> = vec![("name", t.name.as_str().into())];
+fn hf_tool(t: &Tool, markup: &Markup) -> Value {
+    let mark = |s: &str| Value::from(markup.mark(s, Place::Other).as_ref());
+    let mut f: Vec<(&str, Value)> = vec![("name", mark(&t.name))];
     if let Some(description) = &t.description {
-        f.push(("description", description.as_str().into()));
+        f.push(("description", mark(description)));
     }
-    f.push(("parameters", Value::from(Serde(&t.parameters))));
+    f.push((
+        "parameters",
+        Value::from(Serde(markup.mark_json(&t.parameters))),
+    ));
     Value::from_pairs([
         ("type", Value::from("function")),
         ("function", Value::from_pairs(f)),
@@ -340,7 +392,8 @@ fn strftime_now(state: &State, format: String) -> Result<String, Error> {
 
 /// HF's `tojson`: `json.dumps(x, ensure_ascii=False, indent=None, sort_keys=False)`, i.e.
 /// `", "` and `": "` separators, no HTML escaping, and no `safe` marking beyond what Python does.
-fn tojson(value: Value, kwargs: Kwargs) -> Result<Value, Error> {
+/// With `marks`, the strings may have a client text's marks in them.
+fn tojson(value: Value, kwargs: Kwargs, marks: bool) -> Result<Value, Error> {
     let indent: Option<usize> = match kwargs.get::<Option<Value>>("indent")? {
         None => None,
         Some(v) if v.is_none() => None,
@@ -385,7 +438,7 @@ fn tojson(value: Value, kwargs: Kwargs) -> Result<Value, Error> {
     // Serialize the minijinja value directly: going through `serde_json::Value` would sort keys.
     let json = if sort_keys {
         let mut json = serde_json::to_value(&value).map_err(ser_err)?;
-        sort_json_keys(&mut json);
+        sort_json_keys(&mut json, marks);
         Value::from(Serde(json))
     } else {
         value
@@ -401,6 +454,7 @@ fn tojson(value: Value, kwargs: Kwargs) -> Result<Value, Error> {
                         &mut out,
                         PyFormatter {
                             ensure_ascii,
+                            marks,
                             inner: pretty,
                         },
                     );
@@ -411,6 +465,7 @@ fn tojson(value: Value, kwargs: Kwargs) -> Result<Value, Error> {
                         &mut out,
                         PyFormatter {
                             ensure_ascii,
+                            marks,
                             inner: IndentFormatter { pretty, sep },
                         },
                     );
@@ -423,6 +478,7 @@ fn tojson(value: Value, kwargs: Kwargs) -> Result<Value, Error> {
                 &mut out,
                 PyFormatter {
                     ensure_ascii,
+                    marks,
                     inner: separators.unwrap_or_default(),
                 },
             );
@@ -445,17 +501,118 @@ fn tojson(value: Value, kwargs: Kwargs) -> Result<Value, Error> {
     Ok(Value::from_safe_string(text))
 }
 
-fn sort_json_keys(v: &mut serde_json::Value) {
+/// minijinja's `sort`, blind to the marks in a client's strings.
+fn sort(state: &State, value: Value, kwargs: Kwargs) -> Result<Value, Error> {
+    let value = match value.kind() {
+        // Maybe good for one pass only.
+        ValueKind::Iterable => value.try_iter()?.collect(),
+        _ => value,
+    };
+    if !matches!(value.kind(), ValueKind::Seq | ValueKind::Map) || !marked(&value) {
+        return minijinja::filters::sort(state, value, kwargs);
+    }
+    // Each item goes behind its text at "0", where its attributes are then.
+    let by = kwargs.get::<Option<&str>>("attribute")?.map(|attribute| {
+        let paths = attribute.split(',').map(|path| match path {
+            "" => String::new(),
+            path => format!("0.{}", path.trim()),
+        });
+        paths.collect::<Vec<_>>().join(",")
+    });
+    let items = value.try_iter()?.map(|v| (v.clone(), v)).collect();
+    sort_by_text(state, items, by.as_deref().unwrap_or("0"), &kwargs)
+}
+
+/// minijinja's `dictsort`, blind to the marks in a client's keys and values.
+fn dictsort(state: &State, value: Value, kwargs: Kwargs) -> Result<Value, Error> {
+    if value.kind() != ValueKind::Map || !marked(&value) {
+        return minijinja::filters::dictsort(&value, kwargs);
+    }
+    let by_value = kwargs.get::<Option<&str>>("by")? == Some("value");
+    let pairs = (value.try_iter()?)
+        .map(|k| {
+            let v = value.get_item(&k)?;
+            let pair = Value::from((k.clone(), v.clone()));
+            Ok((if by_value { v } else { k }, pair))
+        })
+        .collect::<Result<_, Error>>()?;
+    sort_by_text(state, pairs, "0", &kwargs)
+}
+
+/// Whether a string in `v` has a mark, keys too.
+fn marked(v: &Value) -> bool {
+    match v.kind() {
+        ValueKind::String => (v.as_str()).is_some_and(|s| s.contains(client_text::is_mark)),
+        ValueKind::Seq => v
+            .try_iter()
+            .is_ok_and(|mut items| items.any(|v| marked(&v))),
+        ValueKind::Map => (v.try_iter()).is_ok_and(|mut keys| {
+            keys.any(|k| marked(&k) || v.get_item(&k).is_ok_and(|v| marked(&v)))
+        }),
+        _ => false,
+    }
+}
+
+/// `v` without the marks in its strings.
+fn unmarked(v: &Value) -> Result<Value, Error> {
+    if !marked(v) {
+        return Ok(v.clone());
+    }
+    if let Some(s) = v.as_str() {
+        return Ok(client_text::without_marks(s).into());
+    }
+    if v.kind() == ValueKind::Seq {
+        let items: Vec<Value> = v
+            .try_iter()?
+            .map(|v| unmarked(&v))
+            .collect::<Result<_, _>>()?;
+        return Ok(items.into());
+    }
+    let pairs = v
+        .try_iter()?
+        .map(|k| Ok((unmarked(&k)?, unmarked(&v.get_item(&k)?)?)));
+    Ok(Value::from_pairs(
+        pairs.collect::<Result<Vec<(Value, Value)>, Error>>()?,
+    ))
+}
+
+/// The second of each pair, in the order `by` gives the pairs once the first has no marks.
+fn sort_by_text(
+    state: &State,
+    pairs: Vec<(Value, Value)>,
+    by: &str,
+    kwargs: &Kwargs,
+) -> Result<Value, Error> {
+    let keyed: Vec<Value> = (pairs.into_iter())
+        .map(|(key, item)| Ok(Value::from(vec![unmarked(&key)?, item])))
+        .collect::<Result<_, Error>>()?;
+    let mut args: Vec<(&str, Value)> = vec![("attribute", by.into())];
+    for name in ["case_sensitive", "reverse"] {
+        if let Some(v) = kwargs.get::<Option<bool>>(name)? {
+            args.push((name, v.into()));
+        }
+    }
+    kwargs.assert_all_used()?;
+    let sorted = minijinja::filters::sort(state, keyed.into(), Kwargs::from_iter(args))?;
+    let items = sorted.try_iter()?.map(|v| v.get_item_by_index(1));
+    Ok(Value::from(items.collect::<Result<Vec<_>, _>>()?))
+}
+
+fn sort_json_keys(v: &mut serde_json::Value, marks: bool) {
     match v {
         serde_json::Value::Object(map) => {
             let mut entries: Vec<_> = std::mem::take(map).into_iter().collect();
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            if marks {
+                entries.sort_by_cached_key(|(k, _)| client_text::without_marks(k).into_owned());
+            } else {
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+            }
             for (_, child) in &mut entries {
-                sort_json_keys(child);
+                sort_json_keys(child, marks);
             }
             map.extend(entries);
         }
-        serde_json::Value::Array(items) => items.iter_mut().for_each(sort_json_keys),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(|v| sort_json_keys(v, marks)),
         _ => {}
     }
 }
@@ -557,6 +714,8 @@ impl serde_json::ser::Formatter for IndentFormatter<'_> {
 /// Wraps a layout formatter and optionally escapes non-ASCII text as Python's `ensure_ascii`.
 struct PyFormatter<F> {
     ensure_ascii: bool,
+    /// The text may have marks, taken out of the render again: they stay as they are.
+    marks: bool,
     inner: F,
 }
 
@@ -584,7 +743,16 @@ impl<F: serde_json::ser::Formatter> serde_json::ser::Formatter for PyFormatter<F
             return w.write_all(fragment.as_bytes());
         }
         let mut buf = [0u16; 2];
-        for ch in fragment.chars() {
+        let mut chars = fragment.chars();
+        while let Some(mut ch) = chars.next() {
+            if self.marks && client_text::is_mark(ch) {
+                let own = (ch == client_text::ESCAPE).then(|| chars.next()).flatten();
+                let Some(own) = own else {
+                    write!(w, "{ch}")?;
+                    continue;
+                };
+                ch = own;
+            }
             if ch.is_ascii() {
                 w.write_all(&[ch as u8])?;
             } else {

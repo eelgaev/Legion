@@ -1184,6 +1184,7 @@ fn kv_floor_never_overrides_the_reserve_on_shared_memory() {
     }
 }
 
+mod chat_text;
 mod hc_inject_kl;
 mod hc_norm_fma_kl;
 mod hc_quant;

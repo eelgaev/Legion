@@ -98,7 +98,7 @@ use super::{
     Engine, EngineError, EngineStats, FinishReason, GenerateRequest, ModelInfo, Prompt, Role,
     SamplingParams, TokenEvent, TokenStream, Usage,
 };
-use crate::chat_template::ChatTemplate;
+use crate::chat_template::{ChatTemplate, Markup, Rendered};
 use crate::gguf::GgufFile;
 use crate::kv::radix::{PrefixMatch, RadixCache};
 use crate::kv::{BlockId, BlockPool, BlockTable};
@@ -1171,18 +1171,17 @@ fn template_source(
     }
 }
 
-/// `src` compiled with the model's BOS and EOS texts.
+/// `src` compiled with the model's BOS and EOS texts, and the tokens only it may write.
 fn compile_template(src: &str, tokenizer: &Tokenizer) -> Result<ChatTemplate, LoadError> {
     let text = |id: Option<u32>| {
         id.and_then(|i| tokenizer.token_text(i))
             .unwrap_or_default()
             .to_string()
     };
-    Ok(ChatTemplate::new(
-        src,
-        &text(tokenizer.bos_id()),
-        &text(tokenizer.eos_id()),
-    )?)
+    Ok(
+        ChatTemplate::new(src, &text(tokenizer.bos_id()), &text(tokenizer.eos_id()))?
+            .with_markup(Markup::new(tokenizer.markup(src))),
+    )
 }
 
 /// The template's probe ([`crate::chat_template::caps`]), the effort switch it gives and what
@@ -10177,7 +10176,8 @@ impl LmEngine {
         if req.model != self.info.id {
             return Err(EngineError::ModelNotFound(req.model.clone()));
         }
-        let (text, reasoning) = self.render(req)?;
+        let (rendered, reasoning) = self.render(req)?;
+        let text = &rendered.text;
         // An off the engine enforces answers like the template's own: without the blank line
         // its close ends in.
         let close_space =
@@ -10185,19 +10185,19 @@ impl LmEngine {
         let start = ReplyStart {
             reasoning,
             trim_content: matches!(req.prompt, Prompt::Chat { .. })
-                && (self.chat_format.trims_content(&text)
+                && (self.chat_format.trims_content(&rendered.without_spelled())
                     || (self.engine_off(req) && close_space())),
         };
         let tokens = match &req.prompt {
-            Prompt::Chat { .. } => self.tokenizer.encode_chat(&text),
-            Prompt::Text(_) => self.tokenizer.encode_with(&text, true, true),
+            Prompt::Chat { .. } => self.tokenizer.encode_chat_text(text, &rendered.plain),
+            Prompt::Text(_) => self.tokenizer.encode_with(text, true, true),
         };
         let images: Vec<&super::ImageInput> = match &req.prompt {
             Prompt::Chat { messages, .. } => messages.iter().flat_map(|m| &m.images).collect(),
             Prompt::Text(_) => Vec::new(),
         };
         if images.is_empty() {
-            let message = self.message_start(req, &text, &tokens);
+            let message = self.message_start(req, text, &tokens);
             return Ok((tokens, start, Vec::new(), message));
         }
         let vision = self.vision.as_ref().ok_or_else(|| {
@@ -10208,17 +10208,23 @@ impl LmEngine {
     }
 
     /// The prompt text, and for chats whether generation starts inside reasoning.
-    fn render(&self, req: &GenerateRequest) -> Result<(String, Option<bool>), EngineError> {
+    fn render(&self, req: &GenerateRequest) -> Result<(Rendered, Option<bool>), EngineError> {
         let (system, tools) = match &req.prompt {
-            Prompt::Text(text) => return Ok((text.clone(), None)),
+            Prompt::Text(text) => {
+                let (text, plain) = (text.clone(), Vec::new());
+                return Ok((Rendered { text, plain }, None));
+            }
             Prompt::Chat { system, tools, .. } => (system.as_deref(), tools),
         };
         let (template, messages, kwargs) = self.template_args(req)?;
-        let text = template
-            .render(system, &messages, tools, true, &kwargs)
+        let rendered = template
+            .render_chat(system, &messages, tools, true, &kwargs)
             .map_err(|e| EngineError::InvalidRequest(e.to_string()))?;
-        let reasoning = self.chat_format.prompt_reasoning(&text);
-        Ok((text, reasoning.filter(|_| req.response_format.is_none())))
+        let reasoning = (self.chat_format).prompt_reasoning(&rendered.without_spelled());
+        Ok((
+            rendered,
+            reasoning.filter(|_| req.response_format.is_none()),
+        ))
     }
 
     /// How many of `tokens`, a chat's prompt rendered as `text`, come before its latest user

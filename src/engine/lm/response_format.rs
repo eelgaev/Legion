@@ -448,4 +448,4 @@ impl MaskPool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

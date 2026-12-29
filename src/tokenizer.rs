@@ -13,6 +13,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
+use std::ops::Range;
 
 use fancy_regex::Regex;
 
@@ -462,12 +463,23 @@ impl Tokenizer {
 
     /// Like llama.cpp's `llama_tokenize(text, add_special, parse_special)`.
     pub fn encode_with(&self, text: &str, add_special: bool, parse_special: bool) -> Vec<u32> {
+        self.encode_plain(text, add_special, parse_special, &[])
+    }
+
+    /// [`Self::encode_with`], with no special token over a range of `plain` ([`Self::partition`]).
+    fn encode_plain(
+        &self,
+        text: &str,
+        add_special: bool,
+        parse_special: bool,
+        plain: &[Range<usize>],
+    ) -> Vec<u32> {
         let mut out = Vec::with_capacity(text.len() / 3 + 2);
         if add_special && self.add_bos {
             out.extend(self.bos);
         }
         let mut scratch = Scratch::default();
-        for frag in self.partition(text, parse_special) {
+        for frag in self.partition(text, parse_special, plain) {
             match frag {
                 Fragment::Token(id) => out.push(id),
                 Fragment::Text(s, e) => self.encode_text(&text[s..e], &mut scratch, &mut out),
@@ -483,7 +495,14 @@ impl Tokenizer {
     /// (Gemma 4, Muse Glimmer, NemoChonk): such a text gets no second one, as in llama.cpp and
     /// vLLM. A tokenizer that appends EOS still does.
     pub fn encode_chat(&self, text: &str) -> Vec<u32> {
-        let mut out = self.encode_with(text, false, true);
+        self.encode_chat_text(text, &[])
+    }
+
+    /// [`Self::encode_chat`] of a chat whose client spelled special tokens at `plain`
+    /// ([`Rendered::plain`](crate::chat_template::Rendered)): those are read as text, merged with
+    /// the text around them.
+    pub fn encode_chat_text(&self, text: &str, plain: &[Range<usize>]) -> Vec<u32> {
+        let mut out = self.encode_plain(text, false, true, plain);
         // By its id: a vocabulary without token types reads the BOS's spelling as plain text.
         if let Some(bos) = self.bos.filter(|b| self.add_bos && out.first() != Some(b)) {
             out.insert(0, bos);
@@ -494,9 +513,21 @@ impl Tokenizer {
         out
     }
 
+    /// The texts of the tokens only a chat template (`template`, its source) may write: control
+    /// and unknown tokens, and user-defined ones it contains (`<tool_response>` in Qwen's), but
+    /// for the plain whitespace some vocabularies define.
+    pub fn markup<'a>(&'a self, template: &'a str) -> impl Iterator<Item = &'a str> {
+        self.specials.iter().filter_map(move |&i| {
+            let text = self.token_text[i as usize].as_str();
+            let written = self.hidden(i) || template.contains(text);
+            (written && !text.trim().is_empty()).then_some(text)
+        })
+    }
+
     /// Port of `tokenizer_st_partition`: cut the text at special tokens, longest token first.
-    /// Control and unknown tokens only match when `parse_special` is on.
-    fn partition(&self, text: &str, parse_special: bool) -> Vec<Fragment> {
+    /// Control and unknown tokens only match when `parse_special` is on, and no token does over
+    /// a range of `plain` (in order), or across an empty one.
+    fn partition(&self, text: &str, parse_special: bool, plain: &[Range<usize>]) -> Vec<Fragment> {
         let mut frags = Vec::new();
         if !text.is_empty() {
             frags.push(Fragment::Text(0, text.len()));
@@ -520,13 +551,20 @@ impl Tokenizer {
                     continue;
                 };
                 let mut pos = start;
-                while let Some(off) = text[pos..end].find(needle) {
-                    let at = pos + off;
+                let mut from = start;
+                while let Some(off) = text[from..end].find(needle) {
+                    let at = from + off;
+                    let over = plain.partition_point(|r| r.end <= at);
+                    if (plain.get(over)).is_some_and(|r| r.start < at + needle.len()) {
+                        from = at + needle.chars().next().map_or(1, char::len_utf8);
+                        continue;
+                    }
                     if at > pos {
                         next.push(Fragment::Text(pos, at));
                     }
                     next.push(Fragment::Token(id));
                     pos = at + needle.len();
+                    from = pos;
                 }
                 if pos < end {
                     next.push(Fragment::Text(pos, end));
