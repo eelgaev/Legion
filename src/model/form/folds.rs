@@ -33,6 +33,8 @@ pub enum Op {
     Sqrt,
     Sigmoid,
     Tanh,
+    /// No less than the first, no more than the second.
+    Clamp(f32, f32),
     /// Over these dims.
     Sum(Vec<usize>),
     /// The numbers from here on, as many as the result has.
@@ -151,6 +153,7 @@ pub fn compute(op: &Op, args: &[Table], to: &[usize]) -> Vec<f32> {
         Op::Sqrt => one(&f32::sqrt),
         Op::Sigmoid => one(&|x| 1.0 / (1.0 + (-x).exp())),
         Op::Tanh => one(&f32::tanh),
+        &Op::Clamp(low, high) => one(&|x| x.clamp(low, high)),
         Op::Sum(dims) => {
             let (from, x) = &args[0];
             let mut out = vec![0f64; to.iter().product::<usize>().max(1)];

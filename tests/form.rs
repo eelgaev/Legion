@@ -17,6 +17,30 @@ fn dirs() -> Vec<PathBuf> {
     v.split(':').map(PathBuf::from).collect()
 }
 
+/// Logits from here on are fixed: those of tokens the model never says. They have to be the same,
+/// and are no measure for the others.
+const FIXED: f32 = 1e30;
+
+/// From a logit to the original's.
+fn distance(got: f32, want: f32) -> f32 {
+    let d = (got - want).abs();
+    match want.abs() < FIXED {
+        true if d.is_nan() => f32::INFINITY,
+        true => d,
+        false if got == want => 0.0,
+        false => f32::INFINITY,
+    }
+}
+
+#[test]
+fn what_is_no_number_is_far() {
+    assert_eq!(distance(1.5, 1.0), 0.5);
+    assert_eq!(distance(f32::NAN, 1.0), f32::INFINITY);
+    assert_eq!(distance(f32::MIN, f32::MIN), 0.0);
+    assert_eq!(distance(-1e9, f32::MIN), f32::INFINITY);
+    assert_eq!(distance(f32::NAN, f32::MIN), f32::INFINITY);
+}
+
 /// Of the largest logit: as far as a position may be from the original's.
 const LIMIT: f32 = 2e-3;
 
@@ -85,20 +109,19 @@ fn form_gives_the_originals_logits() {
             assert_eq!((logits.len(), half.len()), (ids.len() * v, ids.len() * v));
             if w.get("wide").is_some() {
                 rounding.extend(logits.chunks(v).zip(wide.chunks(v)).map(|(a, b)| {
-                    let off = a.iter().zip(b).map(|(a, b)| (a - b).abs());
-                    off.fold(0f32, f32::max)
+                    let off = a.iter().zip(b).filter(|(a, _)| a.abs() < FIXED);
+                    off.map(|(a, b)| (a - b).abs()).fold(0f32, f32::max)
                 }));
             }
-            big = logits.iter().fold(big, |m, x| m.max(x.abs()));
+            let free = logits.iter().filter(|x| x.abs() < FIXED);
+            big = free.fold(big, |m, x| m.max(x.abs()));
             let prefill = w["prefill"].as_u64().unwrap() as usize;
             let mut check = |got: &[f32], from: usize| {
                 for (p, row) in got.chunks(v).enumerate() {
                     let off = |to: &[f32]| {
                         let to = &to[(from + p) * v..];
-                        row.iter()
-                            .zip(to)
-                            .map(|(a, b)| (a - b).abs())
-                            .fold(0f32, f32::max)
+                        let all = row.iter().zip(to).map(|(&a, &b)| distance(a, b));
+                        all.fold(0f32, f32::max)
                     };
                     let (to_original, to_half) = (off(&logits), off(&half).min(off(&wide)));
                     worst = worst.max(to_original.min(to_half));

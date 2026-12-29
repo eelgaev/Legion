@@ -368,6 +368,35 @@ fn every_part() -> (Made, Json) {
     (m, form)
 }
 
+/// Rows turned by frequencies that are made of a weight at load: 0.3 e^w, 0.2 at least. In the
+/// second layer a part of each row turns, by the next weight's.
+fn trained_turns() -> (Made, Json) {
+    let mut m = Made::default();
+    let t = m.add("tokens", vec![], json!({}));
+    let w = m.weight(&[V, E]);
+    let mut x = m.add("embedding", vec![w, t], json!({}));
+    for (dims, pairs, offset) in [(8, "half", 0), (4, "next", 3)] {
+        let w = m.weight(&[dims / 2]);
+        let f = m.fold("exp", vec![w], &[dims / 2]);
+        let f = m.fold("mul", vec![f, json!(0.3)], &[dims / 2]);
+        let f = m.fold("clamp", vec![f, json!(0.2)], &[dims / 2]);
+        let turn = json!({"width": 8, "dims": dims, "pairs": pairs, "offset": offset, "every": 1,
+                          "freq": [], "scale": 1.0});
+        let q = m.linear(&x, E, 32);
+        let q = m.add("rotate", vec![q, f.clone()], turn.clone());
+        let k = m.linear(&x, E, 16);
+        let k = m.add("rotate", vec![k, f], turn);
+        let v = m.linear(&x, E, 16);
+        let how = json!({"n": 4, "stored": 2, "scale": 0.35, "sees": "all"});
+        let a = m.add("attention", vec![q, k, v], how);
+        let y = m.linear(&a, 32, E);
+        x = m.sum(&x, &y);
+    }
+    let l = m.linear(&x, E, V);
+    let form = m.form(&l);
+    (m, form)
+}
+
 /// The parts the others don't have: positions from a table, a second token table, experts, rows
 /// in blocks, a choice among them, numbers made at load; attention with a sink, with slopes, with
 /// a choice of tokens and with narrower values; values that skip a layer, a cache two layers
@@ -945,7 +974,11 @@ impl Plain<'_> {
                 scale,
             } => blocks(x, width, &|r| {
                 let mut out = r.to_vec();
-                for (i, f) in f.freqs[freq].iter().enumerate() {
+                let freqs = match freq {
+                    Turn::Known(i) => f.freqs[i].clone(),
+                    Turn::Made(n) => m.fixed(f, n).iter().map(|x| 1.0 / x).collect(),
+                };
+                for (i, f) in freqs.iter().enumerate() {
                     let (a, c) = match pairs {
                         Pairs::Half => (i, i + dims / 2),
                         Pairs::Next => (2 * i, 2 * i + 1),
@@ -1246,6 +1279,28 @@ fn every_part_gives_what_it_says() {
 }
 
 #[test]
+fn rows_turn_by_frequencies_made_of_weights() {
+    let (m, form) = trained_turns();
+    check(&m, &form);
+    let f = read(&m, &form).unwrap();
+    assert!(f.freqs.is_empty() && f.turns().is_empty());
+    // Queries and keys turn by the same numbers, made once.
+    assert_eq!(f.folds.len(), 8);
+    // Three frequencies do not turn eight numbers.
+    let mut few = form.clone();
+    few["folds"][2]["in"][0] = json!({"w": 1});
+    let at = m.parts.iter().position(|p| p["op"] == "rotate").unwrap();
+    few["parts"][at]["dims"] = json!(6);
+    let e = read(&m, &few).unwrap_err();
+    assert!(e.contains("a rotation of 6 of 8"), "{e}");
+    // Limits that are no numbers.
+    let mut open = form.clone();
+    open["folds"][2]["in"][1] = json!(null);
+    let e = read(&m, &open).unwrap_err();
+    assert!(e.contains("`clamp` without fixed limits"), "{e}");
+}
+
+#[test]
 fn the_other_parts_give_what_they_say() {
     let (m, form) = more_parts();
     let model = check(&m, &form);
@@ -1450,6 +1505,7 @@ fn every_part_gives_the_same_on_a_gpu() {
     };
     for (m, form) in [
         every_part(),
+        trained_turns(),
         more_parts(),
         carrying_parts(),
         no_attention(),
@@ -1701,6 +1757,8 @@ fn numbers_made_at_load() {
         compute(&F::From(2), std::slice::from_ref(&a), &[3]),
         [3.0, 4.0, 5.0]
     );
+    let r = of(F::Clamp(2.5, 5.0), std::slice::from_ref(&a));
+    assert_eq!(r, t(&[2, 3], &[2.5, 2.5, 3.0, 4.0, 5.0, 5.0]));
     // The last row stands for those behind the table.
     let held = compute(&F::Held(3), std::slice::from_ref(&a), &[3, 3]);
     assert_eq!(held, [4.0, 5.0, 6.0, 4.0, 5.0, 6.0, 4.0, 5.0, 6.0]);

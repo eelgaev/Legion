@@ -11,7 +11,7 @@ use std::ops::Range;
 
 use super::fuse::{Find, Fused};
 use super::parts::Fit;
-use super::parts::{Act, Attention, Form, Num, Op, Pairs, Two, Val};
+use super::parts::{Act, Attention, Form, Num, Op, Pairs, Turn, Two, Val};
 use crate::model::qwen4::QsaParams;
 
 /// What all such attention of a form has in common.
@@ -36,7 +36,7 @@ struct Found {
     /// The matrices of the score's queries and keys, or rows of one.
     q: (usize, Option<Range<usize>>),
     k: (usize, Option<Range<usize>>),
-    freq: usize,
+    freq: Turn,
     eps: f32,
     kind: Kind,
     inner: Vec<Val>,
@@ -60,7 +60,7 @@ struct Turned {
     norm: Num,
     eps: f32,
     dims: usize,
-    freq: usize,
+    freq: Turn,
     offset: i64,
 }
 
@@ -262,7 +262,11 @@ impl Find<'_> {
             return;
         };
         let alike = |f: &Found| (f.kind, f.freq, f.eps) == (kind, freq, eps);
-        let Some(base) = base_of(&self.f.freqs[freq]).filter(|_| found.iter().all(alike)) else {
+        let base = match freq {
+            Turn::Known(freq) => base_of(&self.f.freqs[freq]),
+            Turn::Made(_) => None,
+        };
+        let Some(base) = base.filter(|_| found.iter().all(alike)) else {
             return;
         };
         // The norms of the streams' mixers and these have one number between them.

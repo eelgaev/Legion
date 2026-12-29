@@ -62,6 +62,11 @@ impl Pieces {
         let Some([how, dim, parts @ ..]) = list.filter(|l| l.len() > 2) else {
             return Err(format!("where.json: no place `{from}`"));
         };
+        if how.as_str() == Some("rows") {
+            let others: Vec<[usize; 2]> = serde_json::from_value(dim.clone())
+                .map_err(|_| format!("where.json: no rows `{dim}`"))?;
+            return Self::of(b, &parts[0])?.with_rows(&others);
+        }
         let parts = (parts.iter())
             .map(|p| Self::of(b, p))
             .collect::<Result<Vec<_>, _>>()?;
@@ -71,6 +76,38 @@ impl Pieces {
             Some("cat") => Self::cat(dim, parts),
             _ => Err(format!("where.json: tensors put together by `{how}`")),
         }
+    }
+
+    /// The same table, only that row `a` has the numbers of row `b` for every `[a, b]`: what a
+    /// model reads that takes one token for another.
+    fn with_rows(self, others: &[[usize; 2]]) -> Result<Self, String> {
+        let [rows, n] = self.shape[..] else {
+            return Err(format!("where.json: rows of the shape {:?}", self.shape));
+        };
+        let mut whose: BTreeMap<usize, usize> = BTreeMap::new();
+        for &[a, b] in others {
+            if a.max(b) >= rows || whose.insert(a, b).is_some() {
+                return Err(format!("where.json: row {a} of {rows} from row {b}"));
+            }
+        }
+        // Each row by itself where one is another's, the stretches between as they are.
+        let mut ranges = Vec::new();
+        let mut from = 0;
+        for (&a, &b) in &whose {
+            ranges.extend([from..a, b..b + 1]);
+            from = a + 1;
+        }
+        ranges.push(from..rows);
+        let mut runs = Vec::new();
+        for r in ranges.into_iter().filter(|r| !r.is_empty()) {
+            let mut at = Reader::new(&self.runs);
+            at.take(r.start * n, &mut Vec::new());
+            at.take(r.len() * n, &mut runs);
+        }
+        Ok(Self {
+            shape: self.shape,
+            runs,
+        })
     }
 
     fn stack(dim: usize, mut parts: Vec<Self>) -> Result<Self, String> {

@@ -60,3 +60,25 @@ fn rows_and_columns_in_another_order() {
         b"ccddaabbCCDDAABB"
     );
 }
+
+#[test]
+fn a_row_with_the_numbers_of_another() {
+    let p = Pieces::cat(0, vec![whole("a", &[3, 2]), whole("b", &[2, 2])]).unwrap();
+    let r = p.clone().with_rows(&[[4, 0], [1, 3]]).unwrap();
+    assert_eq!(r.shape, [5, 2]);
+    let want = [
+        ("a", 0, 2),
+        ("b", 0, 2),
+        ("a", 4, 2),
+        ("b", 0, 2),
+        ("a", 0, 2),
+    ];
+    assert_eq!(runs(&r), want);
+    // Two rows that change places read what was there before.
+    let r = whole("a", &[2, 2]).with_rows(&[[0, 1], [1, 0]]).unwrap();
+    assert_eq!(runs(&r), [("a", 2, 2), ("a", 0, 2)]);
+    for wrong in [&[[5, 0]][..], &[[0, 5]], &[[1, 0], [1, 2]]] {
+        assert!(p.clone().with_rows(wrong).is_err(), "{wrong:?}");
+    }
+    assert!(whole("a", &[4]).with_rows(&[[0, 1]]).is_err());
+}

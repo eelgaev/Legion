@@ -38,7 +38,7 @@ use crate::model::core::{
 };
 use crate::model::qwen4;
 use fuse::{Gated, Unit};
-use parts::{Act, Attention, Files, Fit, Form, Hash, Num, Op, Pairs, Sink, Two, Val};
+use parts::{Act, Attention, Files, Fit, Form, Hash, Num, Op, Pairs, Sink, Turn, Two, Val};
 use streams::Made;
 
 /// The architecture id.
@@ -890,7 +890,10 @@ impl Form {
                 let w = width as i64;
                 let x = ctx.reshape_3d(whole(ctx, of(x)), w, size / w, n);
                 // Angle = position / factor: with base 1 the factors alone say the frequencies.
-                let factors = m.w(&self.freq_name(il, freq))?;
+                let factors = match freq {
+                    Turn::Known(freq) => m.w(&self.freq_name(il, freq))?,
+                    Turn::Made(factors) => fixed(factors)?,
+                };
                 let mut pos = ctx.view_1d(pass.pos, n, 0);
                 if offset != 0 {
                     let p = ctx.cast(pos, types::F32);

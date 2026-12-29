@@ -319,6 +319,16 @@ impl<'j> Reader<'j> {
         }
         let first = ins.first().unwrap_or(&Json::Null);
         let (op, n) = match name {
+            "clamp" => match (
+                float(ins.get(1).unwrap_or(&Json::Null)),
+                ins.get(2).map(float),
+            ) {
+                (Some(low), None) => (folds::Op::Clamp(low as f32, f32::INFINITY), 1),
+                (Some(low), Some(Some(high))) if ins.len() == 3 && low <= high => {
+                    (folds::Op::Clamp(low as f32, high as f32), 1)
+                }
+                _ => return refuse("numbers made by a `clamp` without fixed limits"),
+            },
             "sum" => {
                 let dims = match self.fixed(first)? {
                     Some((_, s)) => s.len() as i64,
@@ -396,7 +406,7 @@ impl<'j> Reader<'j> {
         Ok(())
     }
 
-    fn rotation(&mut self, p: &Json, x: Val, size: usize) -> Result<Op, String> {
+    fn rotation(&mut self, p: &Json, ins: &[Json], x: Val, size: usize) -> Result<Op, String> {
         let (width, dims) = (uint(p, "width")?, uint(p, "dims")?);
         let pairs = match p.get("pairs").and_then(Json::as_str) {
             Some("half") => Pairs::Half,
@@ -407,12 +417,50 @@ impl<'j> Reader<'j> {
         let Some(offset) = offset.filter(|_| uint(p, "every") == Ok(1)) else {
             return refuse("a rotation by something else than the token's position");
         };
+        let scale = num(p, "scale")?;
+        let turns = |n: usize| {
+            dims % 2 == 0
+                && dims <= width
+                && n == dims / 2
+                && width > 0
+                && size.is_multiple_of(width)
+        };
         let name = |f: &Json| {
             f.get("freq")
                 .and_then(Json::as_str)
                 .unwrap_or_default()
                 .to_string()
         };
+        if let Some(made) = ins.get(1) {
+            let Some((num, shape)) = self.fixed(made)? else {
+                return Err("form.json: a rotation by no numbers".into());
+            };
+            if !turns(shape.iter().product()) {
+                return Err(format!(
+                    "form.json: a rotation of {dims} of {width} of {size} numbers with {shape:?} frequencies"
+                ));
+            }
+            // The position is divided by these.
+            let over = Fold {
+                op: folds::Op::Div,
+                args: vec![Arg::One(1.0), Arg::Num(num, shape.clone())],
+                shape,
+            };
+            let folds = &mut self.form.folds;
+            let at = folds.iter().position(|f| *f == over).unwrap_or_else(|| {
+                folds.push(over);
+                folds.len() - 1
+            });
+            return Ok(Op::Rotate {
+                x,
+                width,
+                dims,
+                pairs,
+                offset,
+                freq: Turn::Made(Num::Fold(at)),
+                scale,
+            });
+        }
         let freq = match p.get("freq").and_then(Json::as_array).map(Vec::as_slice) {
             Some([f]) => name(f),
             // Other frequencies for texts longer than `from`, all their tokens' keys anew. Up to
@@ -424,13 +472,7 @@ impl<'j> Reader<'j> {
             _ => return Err("form.json: a rotation without frequencies".into()),
         };
         let freq = self.numbers(&freq)?;
-        let scale = num(p, "scale")?;
-        if dims % 2 != 0
-            || dims > width
-            || freq.len() != dims / 2
-            || width == 0
-            || !size.is_multiple_of(width)
-        {
+        if !turns(freq.len()) {
             return Err(format!(
                 "form.json: a rotation of {dims} of {width} of {size} numbers with {} frequencies",
                 freq.len()
@@ -447,7 +489,7 @@ impl<'j> Reader<'j> {
             dims,
             pairs,
             offset,
-            freq,
+            freq: Turn::Known(freq),
             scale,
         })
     }
@@ -1014,7 +1056,7 @@ impl<'j> Reader<'j> {
                 };
                 (op, size)
             }
-            "rotate" => (self.rotation(p, x, size)?, size),
+            "rotate" => (self.rotation(p, ins, x, size)?, size),
             "cut" => {
                 let width = width_or_all()?;
                 let (at, to) = (uint(p, "a")?, uint(p, "b")?);

@@ -42,6 +42,24 @@ pub enum Pairs {
     Next,
 }
 
+/// The frequencies of a rotation, half its `dims`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Turn {
+    /// Stated in the form: into [`Form::freqs`].
+    Known(usize),
+    /// Made of weights at load: these are one over them.
+    Made(Num),
+}
+
+impl Turn {
+    fn made(self) -> Option<Num> {
+        match self {
+            Turn::Known(_) => None,
+            Turn::Made(n) => Some(n),
+        }
+    }
+}
+
 /// Functions of one number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Act {
@@ -128,8 +146,7 @@ pub enum Op {
         pairs: Pairs,
         /// Added to the token's position.
         offset: i64,
-        /// Into [`Form::freqs`].
-        freq: usize,
+        freq: Turn,
         scale: f32,
     },
     /// `x` and numbers `y`, one by one.
@@ -446,6 +463,7 @@ impl Op {
             Op::Scan(s) => s.time.err().into_iter().chain(s.rate).collect(),
             Op::Positions { table, .. } | Op::Rows { table, .. } => vec![*table],
             Op::Fixed { y, .. } => vec![*y],
+            Op::Rotate { freq, .. } => freq.made().into_iter().collect(),
             Op::Attention(a) => {
                 let sink = match a.sink {
                     Some(Sink::Fixed(n)) => Some(n),
@@ -775,11 +793,14 @@ impl Form {
         format!("blk.{il}.turn{freq}.weight")
     }
 
-    /// `(layer, frequencies)` of every rotation.
+    /// `(layer, frequencies)` of every rotation whose frequencies the form states.
     pub fn turns(&self) -> std::collections::BTreeSet<(usize, usize)> {
         (self.ops.iter().enumerate())
             .filter_map(|(i, o)| match *o {
-                Op::Rotate { freq, .. } => Some((self.layer_of(i)?, freq)),
+                Op::Rotate {
+                    freq: Turn::Known(freq),
+                    ..
+                } => Some((self.layer_of(i)?, freq)),
                 _ => None,
             })
             .collect()
@@ -795,6 +816,7 @@ impl Form {
                     ReadAs::Turned
                 }
                 Op::Fixed { .. }
+                | Op::Rotate { .. }
                 | Op::Attention(_)
                 | Op::Blocks { .. }
                 | Op::ShortConv { .. }
