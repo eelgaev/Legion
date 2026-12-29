@@ -4,10 +4,10 @@
 use super::*;
 
 #[test]
-fn only_ada_and_hopper_take_heads_of_64() {
-    assert!(narrow_on(&[Some(89)]) && narrow_on(&[Some(90), Some(89)]));
-    // A V100, a Turing, an Ampere, a GB10; no GPU, and one that does not answer.
-    for cc in [70, 75, 80, 86, 120, 121] {
+fn only_ada_takes_heads_of_64() {
+    assert!(narrow_on(&[Some(89)]) && narrow_on(&[Some(89), Some(89)]));
+    // A V100, a Turing, an Ampere, a Hopper, a GB10; no GPU, and one that does not answer.
+    for cc in [70, 75, 80, 86, 90, 120, 121] {
         assert!(!narrow_on(&[Some(cc)]), "{cc}");
         assert!(!narrow_on(&[Some(89), Some(cc)]), "{cc} beside an L40S");
     }

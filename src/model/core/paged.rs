@@ -1972,10 +1972,10 @@ pub fn narrow(head_dim: i64, n_head: i64, n_head_kv: i64, types: super::KvTypes)
         && narrow_on(&visible_capabilities())
 }
 
-/// Whether GPUs of these compute capabilities take heads of 64: Ada and Hopper. Volta's and
-/// Turing's kernels are not built for the size, and a GB10's rounding is not tested with it.
+/// Whether GPUs of these compute capabilities take heads of 64: Ada. Volta's and Turing's
+/// kernels are not built for the size, and a Hopper and a GB10 were never tested with it.
 fn narrow_on(all: &[Option<i32>]) -> bool {
-    !all.is_empty() && all.iter().all(|cc| matches!(cc, Some(89 | 90)))
+    !all.is_empty() && all.iter().all(|cc| matches!(cc, Some(89)))
 }
 
 /// The compute capability of every CUDA device the process sees.

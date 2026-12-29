@@ -254,11 +254,11 @@ pub fn supported(e: &ExpertRefs<'_>) -> bool {
 
 /// [`supported`] for a model that lets the op take BF16 experts
 /// ([`crate::model::core::arch::Arch::bf16_experts_grouped`], #1446), in the memory of a GPU where
-/// they were measured or whose tensor cores are the same: compute capability 8.9 and 9.0. The op
-/// reads each weight as F16, where ggml multiplies in F32: other output bits.
+/// they were measured: compute capability 8.9 (a Hopper was never tried). The op reads each
+/// weight as F16, where ggml multiplies in F32: other output bits.
 pub fn supported_bf16(e: &ExpertRefs<'_>) -> bool {
     let cc = e.up.cuda_device().and_then(crate::hw::per_device::cc);
-    matches!(cc, Some((8, 9) | (9, 0))) && supported_as(e, low_bit(), true)
+    matches!(cc, Some((8, 9))) && supported_as(e, low_bit(), true)
 }
 
 /// [`supported`] for GLM-5.3-Flash and DeepSeek-V4.1-Flash, which also take Project Maya's quants
