@@ -56,7 +56,7 @@ fn trained(targets: SloTargets, steps: usize) -> Slo {
 fn itl(ms: f64) -> SloTargets {
     SloTargets {
         itl_ms: Some(ms),
-        ttft_ms: None,
+        ..SloTargets::default()
     }
 }
 
@@ -64,6 +64,7 @@ fn both(itl_ms: f64, ttft_ms: f64) -> SloTargets {
     SloTargets {
         itl_ms: Some(itl_ms),
         ttft_ms: Some(ttft_ms),
+        ..SloTargets::default()
     }
 }
 
@@ -315,8 +316,8 @@ fn priority_classes_come_before_risk() {
 fn ttft_alone_orders_but_keeps_the_budget() {
     let mut slo = trained(
         SloTargets {
-            itl_ms: None,
             ttft_ms: Some(1000.0),
+            ..SloTargets::default()
         },
         400,
     );
@@ -364,4 +365,147 @@ fn the_targets_need_whole_steps() {
         "two machines default to groups"
     );
     assert!(check(itl(0.0), 0, false).is_err());
+    let floor = |r| SloTargets {
+        decode_floor: Some(r),
+        ..SloTargets::default()
+    };
+    assert!(floor(10.0).is_on() && check(floor(10.0), 0, false).is_ok());
+    assert!(check(floor(10.0), 2, false).is_err() && check(floor(0.0), 0, false).is_err());
+}
+
+/// #1409: after a prompt step of 2 s the writing chats have steps of their own until each is
+/// back at the floor.
+#[test]
+fn writing_chats_get_back_to_the_floor_after_a_prompt_step() {
+    let ms = Duration::from_millis;
+    let (t, mut f) = (Instant::now(), Floor::default());
+    // Before any prompt step nothing is owed.
+    assert!(!f.owes(10.0, t, [(1, 5)].into_iter()));
+    f.begins([(1, 100), (2, 7)].into_iter());
+    assert!(!f.owes(10.0, t, [(1, 100), (2, 7)].into_iter()));
+    // The clock starts with the whole step, its planning included.
+    f.ended(t + ms(2000), ms(2000));
+    // The step gave each 3 tokens: 20 are due.
+    assert!(f.owes(10.0, t + ms(2000), [(1, 103), (2, 10)].into_iter()));
+    // One is there, the other is not.
+    assert!(f.owes(10.0, t + ms(2300), [(1, 130), (2, 20)].into_iter()));
+    assert!(!f.owes(10.0, t + ms(2300), [(1, 130), (2, 30)].into_iter()));
+    // A chat that began to write after the step is owed nothing.
+    assert!(!f.owes(10.0, t + ms(2300), [(3, 0)].into_iter()));
+}
+
+/// Chats that cannot reach the floor start no step of their own once those took as long as the
+/// prompt's step.
+#[test]
+fn a_prompt_keeps_half_the_time() {
+    let ms = Duration::from_millis;
+    let (t, mut f) = (Instant::now(), Floor::default());
+    f.begins([(1, 0)].into_iter());
+    f.ended(t + ms(500), ms(500));
+    assert!(f.owes(50.0, t + ms(990), [(1, 9)].into_iter()));
+    assert!(!f.owes(50.0, t + ms(1000), [(1, 9)].into_iter()));
+}
+
+/// #1409: a step that copies the chat's span costs by where it is, not only by its tokens; the
+/// budget follows.
+#[test]
+fn the_model_learns_what_a_step_costs_by_its_place_in_the_chat() {
+    let mut slo = Slo::new(itl(500.0));
+    let mut r = Lcg(3);
+    let cost = |s: &Shape, at: f64| {
+        25.0 + if s.prefill > 0 {
+            at / 1000.0 + s.prefill as f64
+        } else {
+            0.0
+        }
+    };
+    for i in 0..300 {
+        let (past, n) = (90_000 + 300 * i, [0, 128, 256, 512][r.below(4)]);
+        let s = Shape {
+            rows: 4,
+            rows_ctx: 4.0 * 8000.0,
+            prefill: n,
+            prefill_ctx: Shape::prompt_ctx(past, n),
+        };
+        run(&mut slo, s, cost(&s, past as f64));
+    }
+    // 25 + 180 ms for the place leave 295: 256 tokens.
+    let plan = slo.plan(4, 32_000.0, &[prompt(180_000, 50_000, 1e9, 0)], 512);
+    assert_eq!(plan.budget, 256);
+}
+
+/// `--decode-floor` with `--ttft-target`: a prompt that can still make its target, but not on
+/// half the time, goes before the writing chats' own steps.
+#[test]
+fn a_prompt_that_can_make_its_target_goes_before_the_floor() {
+    let targets = |ttft: bool, floor: bool| SloTargets {
+        ttft_ms: ttft.then_some(30_000.0),
+        decode_floor: floor.then_some(10.0),
+        ..SloTargets::default()
+    };
+    let hurry = |t: SloTargets, prompts: &[Prompt]| {
+        let mut slo = trained(t, 400);
+        let plan = slo.plan(4, 4000.0, prompts, 4096);
+        assert_eq!(plan.hurry, slo.hurry);
+        plan.hurry
+    };
+    // 3,000 tokens take about 1.5 s in steps of up to 4,096.
+    let due = |ms: f64| [prompt(0, 3000, ms, 0)];
+    assert!(hurry(targets(true, true), &due(2000.0)));
+    // Time for both, too late whatever runs, and past it: the floor holds.
+    for ms in [6000.0, 500.0, -10.0] {
+        assert!(!hurry(targets(true, true), &due(ms)), "{ms}");
+    }
+    // What reads before it counts.
+    let two = [prompt(0, 3000, 60_000.0, 0), prompt(0, 3000, 5000.0, 1)];
+    assert!(hurry(targets(true, true), &two));
+    // Without either flag there is nothing to weigh.
+    assert!(!hurry(targets(false, true), &due(f64::INFINITY)));
+    assert!(!hurry(targets(true, false), &due(2000.0)));
+}
+
+/// With an ITL target too, what a prompt needs is judged at the step it gets, not at the largest.
+#[test]
+fn a_prompts_hurry_is_judged_at_the_step_it_gets() {
+    let plan = |due_ms: f64| {
+        let t = SloTargets {
+            decode_floor: Some(10.0),
+            ..both(200.0, 30_000.0)
+        };
+        trained(t, 400).plan(4, 4000.0, &[prompt(0, 3000, due_ms, 0)], 4096)
+    };
+    // 3,000 tokens take 2.04 s in the ITL target's steps of 256, 1.55 s in one step.
+    // In time at 256, not on half the time (at the largest step half would do).
+    let p = plan(3500.0);
+    assert_eq!((p.budget, p.hurry), (256, true));
+    // Time for both.
+    assert!(!plan(5000.0).hurry);
+    // In time only in larger steps, and it gets them.
+    let p = plan(2000.0);
+    assert!(p.budget > 256 && p.hurry, "{p:?}");
+    // Too close for the budget to be raised: at 256 it is late anyway, so the floor holds.
+    let p = plan(1650.0);
+    assert_eq!((p.budget, p.hurry), (256, false));
+}
+
+/// In the smaller steps `--auto-recover-memory` allows after one ran out of memory a prompt is
+/// slower, so it needs the time sooner (`plan_step` caps the budget and the chunk first).
+#[test]
+fn a_prompts_hurry_is_judged_within_the_memory_cap() {
+    use crate::engine::lm::auto_recover::capped;
+    let hurry = |oom_cap: usize| {
+        let t = SloTargets {
+            ttft_ms: Some(30_000.0),
+            decode_floor: Some(10.0),
+            ..SloTargets::default()
+        };
+        let mut p = prompt(0, 3000, 3500.0, 0);
+        p.take = capped(p.take, oom_cap);
+        let plan = trained(t, 400).plan(4, 4000.0, &[p], capped(4096, oom_cap));
+        assert!(oom_cap == 0 || plan.budget <= oom_cap);
+        plan.hurry
+    };
+    // 1.55 s in one step, 2.04 s in steps of 256: 3.5 s are twice the first, not the second.
+    assert!(!hurry(0));
+    assert!(hurry(256));
 }

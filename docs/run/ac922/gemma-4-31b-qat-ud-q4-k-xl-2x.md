@@ -68,8 +68,9 @@ The README row is the MTP command.
   A finished (warm) sequence's chunks move to the host tier when a running one needs them.
 - llama.cpp's `-np 16 -kvu -c 262144` (see [other engines](../other-engines.md)) is 262,144 tokens in all, shared by its 16 slots.
 - Prompt steps copy each sequence's host-tier keys and values into GPU memory once per layer before attention.
-  This happens for contexts up to the length whose copy fits in the compute buffers: 150,720 tokens here
-  (`prompt_copy_tokens` in the startup log). Longer contexts read the host tier in place.
+  The compute buffers hold the copy of contexts up to `prompt_copy_tokens` in the startup log. A longer prompt
+  borrows the rest from the VRAM the chats' history shares, as its context grows, and gives it back after its
+  last step (`the chats' history lent GPU memory` in the log). What is not given is read in place.
   `--kv-slot-stage-rows 0` turns the copy off.
 - `--spec-gate-cost-model off --spec-max-rows 63` keep MTP drafting at 8 or more users with verify steps of at most 63 rows:
   16 users draft up to 2 tokens each, 12 or fewer up to 3. At 64 rows a V100 runs the quantized matmuls and the LM head

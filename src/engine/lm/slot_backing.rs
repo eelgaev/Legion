@@ -163,6 +163,27 @@ impl SlotBacking {
             .collect()
     }
 
+    /// Has the slots give up `less` blocks ([`Self::shrink`]): `place(slot, to, keep)` leaves
+    /// slot `slot`, backed to `to` blocks, `keep` of shared VRAM. It stops at the first move that
+    /// fails, that slot to be placed again ([`Self::half`]); what the slots before it gave up is
+    /// spare ([`Self::spare`]), so a caller that takes it gives it back later as always.
+    pub fn give_up(
+        &mut self,
+        less: usize,
+        warm: &[u32],
+        mut place: impl FnMut(u32, usize, usize) -> Result<(), String>,
+    ) -> Result<(), String> {
+        for (slot, keep) in self.shrink(less, warm) {
+            let (to, _) = self.held(slot);
+            if let Err(e) = place(slot, to, keep) {
+                self.half_moved(slot, keep);
+                return Err(e);
+            }
+            self.backed(slot, to, keep);
+        }
+        Ok(())
+    }
+
     /// Shared VRAM blocks no slot holds.
     pub fn spare(&self) -> usize {
         self.lend - self.lent.iter().sum::<usize>()
