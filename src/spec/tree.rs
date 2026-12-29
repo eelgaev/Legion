@@ -231,6 +231,8 @@ pub struct Plan {
 #[derive(Debug)]
 pub struct TreePolicy {
     max_rows: usize,
+    /// `--spec-max-rows`: of all sequences of a round together; 0: no limit.
+    round_rows: usize,
     /// How often a draft was right by its stated chance, once its parent was: the best child of
     /// its parent (a line's drafts too), and the others.
     first: Chances,
@@ -257,16 +259,26 @@ impl TreePolicy {
     pub fn new(max_rows: usize) -> Self {
         Self {
             max_rows: max_rows.clamp(2, MAX_ROWS),
+            round_rows: 0,
             first: Chances::default(),
             other: Chances::default(),
             times: HashMap::new(),
         }
     }
 
-    /// The widths to choose from.
-    fn widths(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-        let last = WIDTHS.partition_point(|&w| w < self.max_rows);
-        (0..=last.min(WIDTHS.len() - 1)).map(|i| (i, WIDTHS[i].min(self.max_rows)))
+    /// With `--spec-max-rows` for a round's sequences together (0: no limit).
+    pub fn within(self, round_rows: usize) -> Self {
+        Self { round_rows, ..self }
+    }
+
+    /// The widths a round of `seqs` sequences chooses from.
+    fn widths(&self, seqs: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let most = match self.round_rows {
+            0 => self.max_rows,
+            all => self.max_rows.min(all / seqs.max(1)).max(1),
+        };
+        let last = WIDTHS.partition_point(|&w| w < most);
+        (0..=last.min(WIDTHS.len() - 1)).map(move |i| (i, WIDTHS[i].min(most)))
     }
 
     /// Per node of `tree`, the chance that it is accepted.
@@ -330,7 +342,7 @@ impl TreePolicy {
         };
         // Not wider than the drafts go.
         let widths: Vec<(usize, usize)> = {
-            let all: Vec<_> = self.widths().collect();
+            let all: Vec<_> = self.widths(offers.len()).collect();
             let last = all.partition_point(|&(_, w)| w < most + 1);
             all[..=last.min(all.len() - 1)].to_vec()
         };
@@ -416,7 +428,7 @@ impl TreePolicy {
     /// may end between two widths ([`Self::plan`]): their time is the wider one's, for which
     /// they were picked.
     pub fn record_step(&mut self, span: usize, seqs: usize, rows: usize, ms: f64) {
-        let w = self.widths().find(|&(_, w)| w >= rows).map(|(i, _)| i);
+        let w = self.widths(seqs).find(|&(_, w)| w >= rows).map(|(i, _)| i);
         if let (Some(w), true) = (w, rows > 1 && ms.is_finite()) {
             let key = (context_bucket(span), seqs);
             self.times.entry(key).or_default().ms[w].add(ms);
@@ -448,7 +460,7 @@ impl TreePolicy {
     /// The timed widths and their steps (`LEGION_DEBUG_DRAFT_LOG`).
     pub fn debug(&self, span: usize, seqs: usize) -> String {
         let key = (context_bucket(span), seqs);
-        (self.widths())
+        (self.widths(seqs))
             .map(|(i, w)| format!("{w}:{:.2}", self.step_ms(key, i)))
             .collect::<Vec<_>>()
             .join(" ")

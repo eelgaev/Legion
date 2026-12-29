@@ -300,6 +300,25 @@ fn rows_that_cost_a_lot_are_not_taken_and_untimed_widths_are_tried() {
 }
 
 #[test]
+fn a_rounds_rows_are_shared_by_its_sequences() {
+    let (t, line) = unsure(0.5);
+    let o = Offer {
+        tree: Some(&t),
+        line: &line,
+    };
+    let rows = |all: usize, seqs: usize| {
+        let mut p = TreePolicy::new(24).within(all);
+        p.plan(&vec![o; seqs], 100, 5.0).unwrap().rows
+    };
+    assert_eq!((rows(0, 1), rows(0, 4)), (24, 24));
+    // Untimed, a round takes all it may.
+    assert_eq!((rows(2, 1), rows(10, 1), rows(100, 1)), (2, 10, 24));
+    assert_eq!((rows(40, 4), rows(8, 4)), (10, 2));
+    // One row each: no drafts.
+    assert_eq!(rows(6, 4), 1);
+}
+
+#[test]
 fn a_line_between_two_widths_is_timed() {
     let mut p = TreePolicy::new(32);
     let o = Offer {

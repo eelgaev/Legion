@@ -10078,8 +10078,9 @@ impl LmEngine {
             // `--spec-draft-shared-prior`).
             seq_prior: (block && depth.is_some() && cfg.spec.draft_shared_prior == Some(true))
                 .then(Default::default),
-            trees: (cfg.spec.draft_tree > 1)
-                .then(|| crate::spec::tree::TreePolicy::new(cfg.spec.draft_tree)),
+            trees: (cfg.spec.draft_tree > 1).then(|| {
+                crate::spec::tree::TreePolicy::new(cfg.spec.draft_tree).within(cfg.spec.max_rows)
+            }),
             depth,
             mtp_k: spec_k.min(cfg.spec.k),
             drafting,
