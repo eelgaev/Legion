@@ -246,6 +246,8 @@ pub struct Model {
     /// `--spec-draft-vocab-conv`: per sequence, this many rows of the whole head
     /// ([`super::head::FULL`]) scored after the list's ([`BlockSeq::conv`]; 0: none).
     conv: usize,
+    /// The epsilon of [`Self::embd_norm`]'s norm.
+    embd_norm_eps: f32,
 }
 
 /// `n` values of `ty` in `bytes` as floats (F32 has no conversion function in ggml's table).
@@ -482,14 +484,16 @@ pub(super) fn row_pieces(rows: i64) -> Vec<(i64, i64)> {
 impl Model {
     /// Checks that every tensor the network needs is there with the right shape. `codebooks`
     /// are DFlash 2's selector codebooks (predecessor, successor), read on the host.
-    /// `shortlist`: the store's `target.output.weight` is the first rows of the target's head
-    /// only (`--spec-draft-vocab`).
+    /// `n_target_rows`: the rows of the target's head as stored, more than `n_target_vocab` where
+    /// it is padded. `shortlist`: the store's `target.output.weight` is the first rows of the
+    /// target's head only (`--spec-draft-vocab`).
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         cfg: Config,
         store: Store,
         n_target_embd: usize,
         n_target_vocab: usize,
+        n_target_rows: usize,
         window: usize,
         flavor: Flavor,
         codebooks: Option<(HostTensor, HostTensor)>,
@@ -654,8 +658,19 @@ impl Model {
         let selector = match (&cfg.v2, codebooks) {
             (None, _) => None,
             (Some(_), None) => return Err("DFlash 2 drafter without selector codebooks".into()),
-            (Some(v2), Some((pred, succ))) => {
+            (Some(v2), Some((mut pred, mut succ))) => {
                 let rank = v2.selector_rank;
+                // Codebooks as wide as the target's padded vocabulary: the padding's rows are
+                // never read (no candidate and no token is one).
+                if n_target_rows > n_target_vocab {
+                    for t in [&mut pred, &mut succ] {
+                        if t.shape == [rank, n_target_rows] {
+                            t.shape[1] = n_target_vocab;
+                            let row = crate::ggml::row_size(t.ty, rank);
+                            t.bytes.truncate(row * n_target_vocab);
+                        }
+                    }
+                }
                 if d2t.is_some() {
                     return Err("a DFlash 2 drafter with a reduced vocabulary (`d2t`)".into());
                 }
@@ -680,17 +695,23 @@ impl Model {
                 if pred.ty != succ.ty {
                     return Err("the selector codebooks differ in type".into());
                 }
-                Some(Selector::new(
-                    rank,
-                    v2.selector_top_k,
-                    pred.ty,
-                    pred.bytes,
-                    succ.bytes,
-                ))
+                let cap = if cfg.softcap_after {
+                    cfg.logit_softcap
+                } else {
+                    0.0
+                };
+                let (ty, k) = (pred.ty, v2.selector_top_k);
+                Some(Selector::new(rank, k, ty, pred.bytes, succ.bytes).capped(cap))
             }
         };
+        for name in ["token_embd_norm.weight", "target.token_embd_norm.weight"] {
+            if store.get(name).is_some() {
+                store.require(name, &[e])?;
+            }
+        }
         let first_row = first_row(flavor, &cfg);
         Ok(Self {
+            embd_norm_eps: cfg.rms_eps,
             cfg,
             store,
             n_vocab,
@@ -814,6 +835,19 @@ impl Model {
             .get("token_embd.weight")
             .or_else(|| self.store.get("target.token_embd.weight"))
             .expect("checked at load")
+    }
+
+    /// The weight the RMS-normed token embeddings are multiplied with, for a target that norms
+    /// them ([`crate::model::core::DrafterReads::embd_norm`]).
+    fn embd_norm(&self) -> Option<Tensor<'_>> {
+        self.store
+            .get("token_embd_norm.weight")
+            .or_else(|| self.store.get("target.token_embd_norm.weight"))
+    }
+
+    /// Sets that norm's epsilon (the drafter's own `rms_eps` otherwise).
+    pub fn set_embd_norm_eps(&mut self, eps: f32) {
+        self.embd_norm_eps = eps;
     }
 
     /// The per-tensor scale of the token embeddings (an NVFP4 table's), if any.
@@ -1308,6 +1342,14 @@ impl Model {
         } else {
             ctx.get_rows(embd, tokens)
         };
+        if let Some(w) = self.embd_norm() {
+            let w = if w.ty() == types::F32 {
+                w
+            } else {
+                ctx.cast(w, types::F32)
+            };
+            h = ctx.mul(ctx.rms_norm(h, self.embd_norm_eps), w);
+        }
         if c.embedding_scale != 1.0 {
             h = ctx.scale(h, c.embedding_scale);
         }

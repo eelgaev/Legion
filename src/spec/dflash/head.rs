@@ -50,6 +50,15 @@ pub fn is_wide(path: &Path) -> Result<bool, String> {
     Ok([types::BF16, types::F16, types::F32].contains(&info.ggml_type))
 }
 
+/// The rows of the output head of the target GGUF at `path` (its `output.weight`, or the token
+/// embeddings of a model with tied embeddings): more than its vocabulary where it is padded.
+/// `None` if it has neither.
+pub fn rows(path: &Path) -> Result<Option<usize>, String> {
+    let gguf = GgufFile::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let head = (gguf.tensor("output.weight")).or_else(|| gguf.tensor("token_embd.weight"));
+    Ok(head.and_then(|t| t.shape.get(1).map(|&m| m as usize)))
+}
+
 /// Loads the rows `pick` names of the output head of the target GGUF at `path` (its
 /// `output.weight`, or the token embeddings of a model with tied embeddings) as [`HEAD`], with
 /// its scale's matching values as [`SCALE`]; with [`DraftLmHead::Q4`] as a 4-bit copy that has

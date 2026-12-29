@@ -393,7 +393,15 @@ pub(super) unsafe fn conv(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result
         let n_tok = external_params(dst)[0] as i64;
         let n_seqs = dst.ne[1] / n_tok;
         let blocks = cdiv(dst.ne[0], 128);
-        if n_tok < CONV_PROMPT_MIN || n_tok > GRID_YZ || n_seqs > GRID_YZ {
+        // A verify step leaves the history alone: the prompt kernel at any length, which only
+        // reads it, and no history kernel after it.
+        let keep = external_params(dst)[5] != 0;
+        if keep && (n_tok > GRID_YZ || n_seqs > GRID_YZ) {
+            return Err(format!(
+                "ink_conv: a verify step of {n_seqs} x {n_tok} tokens"
+            ));
+        }
+        if !keep && (n_tok < CONV_PROMPT_MIN || n_tok > GRID_YZ || n_seqs > GRID_YZ) {
             return launch(
                 Kernel::Conv,
                 "ink_conv",
@@ -412,6 +420,9 @@ pub(super) unsafe fn conv(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result
             z: n_seqs as u32,
         };
         launch(Kernel::ConvPrompt, "ink_conv", dst, grid, 128, 0, stream)?;
+        if keep {
+            return Ok(());
+        }
         launch(
             Kernel::ConvHist,
             "ink_conv",

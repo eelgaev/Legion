@@ -1841,7 +1841,8 @@ fn q8_deep_layouts() {
 
 /// #1221 r6: `ink_conv` with the residual gives `glm_add(res, ink_conv(..))`'s bits and leaves
 /// the same history, at decode steps (one token, 1-4 sequences) and prompt steps, with and
-/// without dynamic taps.
+/// without dynamic taps. With `keep` (a verify step's, #1521) the same output, and the history
+/// as it was.
 fn conv_add_keeps_the_bits(b: &mut Backend) {
     use crate::ggml::ComputeAllocator;
     let mut s = 0x9e37_79b9_7f4a_7c15u64;
@@ -1867,17 +1868,19 @@ fn conv_add_keeps_the_bits(b: &mut Backend) {
                 let w = ctx.new_tensor(types::F32, &[k, c]).as_input();
                 let r = ctx.new_tensor(types::F32, &[c, ng]).as_input();
                 let d = dynamic.then(|| ctx.new_tensor(types::F32, &[k * heads, ng]).as_input());
-                let st = [0, 1].map(|_| {
+                let st = [0, 1, 2].map(|_| {
                     ctx.new_tensor(types::F32, &[k - 1, width, n_seqs])
                         .as_input()
                         .as_output()
                 });
                 let conv = ops::conv(&ctx, x, w, st[0], d, n_tok, off, scale);
                 let old = glm_ops::add(&ctx, r, conv).as_output();
-                let new = ops::conv_add(&ctx, x, w, st[1], d, n_tok, off, scale, Some(r));
+                let new = ops::conv_add(&ctx, x, w, st[1], d, n_tok, off, scale, Some(r), false);
                 let new = new.as_output();
+                let kept = ops::conv_add(&ctx, x, w, st[2], d, n_tok, off, scale, Some(r), true);
+                let kept = kept.as_output();
                 let mut graph = ctx.new_graph(16);
-                for t in [old, new] {
+                for t in [old, new, kept] {
                     graph.expand(t);
                 }
                 ctx.alloc_graph(&graph, ComputeAllocator::new(b.buffer_type()))
@@ -1905,6 +1908,9 @@ fn conv_add_keeps_the_bits(b: &mut Backend) {
                     eprintln!("first mismatch: {line}");
                     bad.push(line);
                 }
+                let (out, h2) = (kept.to_f32(), st[2].to_f32());
+                bad.extend(first_diff(&format!("{what}, keep"), &p, &out, c as usize));
+                bad.extend(first_diff(&format!("{what}, kept history"), &hist, &h2, 3));
             }
         }
     }

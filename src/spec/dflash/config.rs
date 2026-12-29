@@ -54,6 +54,10 @@ pub struct Config {
     /// (0: none).
     pub logit_scale: f32,
     pub logit_softcap: f32,
+    /// DFlash 2: the soft cap applies to the selector's scores (the logit plus the pairwise
+    /// correction) instead of to the logits before the correction is added
+    /// (`selector_softcap_mode: after_correction`).
+    pub softcap_after: bool,
     /// DSpark: whether the first block position (the last token itself) already predicts the
     /// next token, so a block drafts `n` tokens from `n` positions. Otherwise (a "bonus
     /// anchor" export) position 0 is not read and the masks give the drafts. Always false
@@ -134,6 +138,12 @@ impl Config {
         }
         if c.nope.len() != c.n_layer {
             return invalid("the per-layer NoPE pattern does not fit the layers");
+        }
+        if c.softcap_after && (c.v2.is_none() || c.logit_softcap <= 0.0) {
+            return invalid(
+                "a soft cap after the selector's correction needs DFlash 2 and a \
+                 `final_logit_softcapping`",
+            );
         }
         if let Some(v2) = &c.v2 {
             if v2.conv_kernel == 0 || v2.conv_group == 0 || !c.n_embd.is_multiple_of(v2.conv_group)
@@ -258,6 +268,10 @@ impl Config {
                 .unwrap_or(false),
             logit_scale: f("logit_scale").map_or(0.0, |v| v as f32),
             logit_softcap: f("final_logit_softcapping").map_or(0.0, |v| v as f32),
+            softcap_after: g
+                .get("dflash.selector_softcap_after_correction")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
             sample_from_anchor: flavor == Flavor::Dspark
                 && g.get("dflash.sample_from_anchor")
                     .and_then(|v| v.as_bool())
@@ -437,6 +451,17 @@ impl Config {
         let softcap = float(dflash.get("final_logit_softcapping"))
             .or_else(|| float(c.get("final_logit_softcapping")))
             .unwrap_or(0.0);
+        let softcap_after = match dflash
+            .get("selector_softcap_mode")
+            .or_else(|| c.get("selector_softcap_mode"))
+        {
+            None | Some(Json::Null) => false,
+            Some(m) => match m.as_str() {
+                Some("before_correction") => false,
+                Some("after_correction") => true,
+                _ => return unsupported(format!("`selector_softcap_mode` {m}")),
+            },
+        };
         // No checkpoint says which read it was trained on. SpecForge's exports (RadixArk's, whose
         // config carries `specforge_artifact`) take SGLang's own capture, the block input; Inco
         // AI's DFlash 2 drafters the completed layers' stream mean (the capture patch that the
@@ -474,6 +499,7 @@ impl Config {
             causal,
             logit_scale: output_scale as f32,
             logit_softcap: softcap.max(0.0) as f32,
+            softcap_after,
             sample_from_anchor: flavor == Flavor::Dspark
                 && c.get("sample_from_anchor")
                     .and_then(Json::as_bool)
@@ -481,6 +507,33 @@ impl Config {
             v2,
         }
         .check()
+    }
+}
+
+impl Config {
+    /// The target layers of a target whose drafters name layer inputs
+    /// ([`DrafterReads::ids_are_inputs`](crate::model::core::DrafterReads)) as this module
+    /// counts them, by outputs: the input of layer `i` is the output of layer `i - 1`, and the
+    /// id `n_layer` is the last one's, after the final norm. `shifted`: they are already (a
+    /// GGUF, [`Self::from_gguf`]). The ids must ascend and end with the final norm's output.
+    pub fn read_inputs(&mut self, n_layer: usize, shifted: bool) -> Result<(), ConfigError> {
+        let ids = self.target_layers.clone();
+        if !shifted {
+            for l in &mut self.target_layers {
+                *l = match l.checked_sub(1) {
+                    Some(l) => l,
+                    None => return invalid("target layer 0's input is the embeddings"),
+                };
+            }
+        }
+        let t = &self.target_layers;
+        if t.last().map(|l| l + 1) != Some(n_layer) || !t.is_sorted_by(|a, b| a < b) {
+            return invalid(format!(
+                "target layers {ids:?}: this target's drafters read ascending layer visits, the \
+                 last the final norm's output ({n_layer})"
+            ));
+        }
+        Ok(())
     }
 }
 

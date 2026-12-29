@@ -44,6 +44,7 @@ impl Fixture {
             ctx_size: 4096,
             max_seqs: 2,
             use_ref: false,
+            reads: Default::default(),
         }
     }
 
@@ -478,7 +479,7 @@ pub(super) fn max_diff(a: &[f32], b: &[f32]) -> f32 {
     a.iter()
         .zip(b)
         .map(|(x, y)| (x - y).abs())
-        .fold(0.0, f32::max)
+        .fold(0.0, |m, d| if d.is_nan() || d > m { d } else { m })
 }
 
 fn check_against_reference(

@@ -77,6 +77,19 @@ pub struct TokenConv {
     pub n_hist: usize,
 }
 
+/// What a DFlash drafter of an architecture takes from its target beyond the usual (layer ids
+/// that count outputs, the plain token embeddings): [`Arch::drafter_reads`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DrafterReads {
+    /// A Hugging Face drafter's `target_layer_ids` name the layers whose *input* it reads, the
+    /// number of layers being the output after the final norm, which is always the last one
+    /// read. Otherwise id `i` is layer `i`'s output.
+    pub ids_are_inputs: bool,
+    /// The target RMS-norms its token embeddings times this tensor (with this epsilon), and so
+    /// does the drafter with the embeddings it borrows.
+    pub embd_norm: Option<(&'static str, f32)>,
+}
+
 /// The graph hooks of one architecture. `m` is the model the hook builds for; `self` is its
 /// [`Hparams::arch`].
 pub trait Arch: Debug + Send + Sync + Any {
@@ -663,6 +676,12 @@ pub trait Arch: Debug + Send + Sync + Any {
             "the MTP head of {}",
             self.name()
         )))
+    }
+
+    /// How a DFlash drafter trained on this architecture reads it, where that is not the usual
+    /// way ([`DrafterReads`]).
+    fn drafter_reads(&self, _hp: &Hparams) -> DrafterReads {
+        DrafterReads::default()
     }
 
     /// Whether external model drafters (a draft model, EAGLE-3, DFlash) can draft for it.

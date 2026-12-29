@@ -2084,6 +2084,11 @@ impl StatePool {
         before
     }
 
+    /// Whether slots keep a token history ([`Self::push_tokens`]).
+    pub fn keeps_tokens(&self) -> bool {
+        self.n_hist > 0
+    }
+
     /// Sets the token history of `slot` to the end of `history` (oldest first; [`NO_TOKEN`]
     /// before it when it is shorter), as after `before` and then `history`'s tokens.
     pub fn set_tokens(&self, slot: usize, before: &[u32], history: &[u32]) {

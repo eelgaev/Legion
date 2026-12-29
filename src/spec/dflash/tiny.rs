@@ -60,6 +60,8 @@ pub struct TinyDraft {
     pub quant: Option<ffi::ggml_type>,
     /// DFlash 2: convolutions and a candidate selector.
     pub v2: Option<Dflash2>,
+    /// The soft cap, and whether it applies after the selector's correction.
+    pub softcap: Option<(f32, bool)>,
     /// The target's vocabulary (the selector's and the Markov head's rows): [`TARGET_VOCAB`], or
     /// more for a tiny target with tokens of its own (`TinyConfig::user_tokens`).
     pub target_vocab: usize,
@@ -89,6 +91,7 @@ impl Default for TinyDraft {
             sample_from_anchor: true,
             quant: None,
             v2: None,
+            softcap: None,
             target_vocab: TARGET_VOCAB,
             seed: 7,
         }
@@ -316,6 +319,13 @@ pub fn write_gguf_with(
         w.set("dflash.selector_rank", &u32v(v2.selector_rank))?;
         w.set("dflash.selector_top_k", &u32v(v2.selector_top_k))?;
     }
+    if let Some((cap, after)) = c.softcap {
+        w.set("dflash.final_logit_softcapping", &Value::F32(cap))?;
+        w.set(
+            "dflash.selector_softcap_after_correction",
+            &Value::Bool(after),
+        )?;
+    }
     for (name, shape, v) in tensors(c).iter().chain(extra) {
         let name = match (c.sinks, name.strip_suffix(".weight")) {
             (Sinks::Bare, Some(bare)) if bare.ends_with("attn_sinks") => bare.to_string(),
@@ -499,6 +509,15 @@ fn write_hf_with(
         d["conv_group_size"] = v2.conv_group.into();
         d["selector_rank"] = v2.selector_rank.into();
         d["selector_top_k"] = v2.selector_top_k.into();
+    }
+    if let Some((cap, after)) = c.softcap {
+        let d = &mut config["dflash_config"];
+        d["final_logit_softcapping"] = cap.into();
+        d["selector_softcap_mode"] = if after {
+            "after_correction".into()
+        } else {
+            "before_correction".into()
+        };
     }
     if let Some(block) = fp8 {
         config["quantization_config"] = serde_json::json!({

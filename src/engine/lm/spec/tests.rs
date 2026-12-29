@@ -25,6 +25,7 @@ fn kinds_pick_their_drafters() {
         ctx_size: 512,
         max_seqs: 4,
         use_ref: true,
+        reads: Default::default(),
     };
     let cfg = |kind| SpecConfig {
         kind,

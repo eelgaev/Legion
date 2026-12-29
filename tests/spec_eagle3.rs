@@ -42,6 +42,7 @@ fn fixture(c: &TinyEagle3) -> Fixture {
 
 fn info(f: &Fixture) -> TargetInfo {
     TargetInfo {
+        reads: Default::default(),
         n_layer: 4,
         n_embd: N_EMBD,
         n_vocab: N_VOCAB,

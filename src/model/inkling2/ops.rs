@@ -224,11 +224,12 @@ pub fn conv<'a>(
     off: i64,
     scale: f32,
 ) -> Tensor<'a> {
-    conv_add(ctx, x, w, state, dynamic, n_tok, off, scale, None)
+    conv_add(ctx, x, w, state, dynamic, n_tok, off, scale, None, false)
 }
 
 /// [`conv`], plus the residual `res` (F32 `[c, ng]`, contiguous) when given: `res + conv(..)`,
-/// the bits of `glm_add(res, conv(..))` in one node (#1221 r6).
+/// the bits of `glm_add(res, conv(..))` in one node (#1221 r6). `keep`: the history stays as it
+/// was, for a verify step, whose commit advances it by the kept tokens (#1521); the same output.
 #[allow(clippy::too_many_arguments)]
 pub fn conv_add<'a>(
     ctx: &'a Context,
@@ -240,6 +241,7 @@ pub fn conv_add<'a>(
     off: i64,
     scale: f32,
     res: Option<Tensor<'a>>,
+    keep: bool,
 ) -> Tensor<'a> {
     let x = contiguous(x);
     let [c, ng, _, _] = x.ne();
@@ -282,6 +284,7 @@ pub fn conv_add<'a>(
             dynamic.is_some() as i32,
             scale.to_bits() as i32,
             res.is_some() as i32,
+            keep as i32,
         ],
     )
 }
@@ -872,8 +875,10 @@ unsafe fn cpu_conv(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                     None => y,
                 };
             }
-            for j in 0..k - 1 {
-                *hist.add(j) = xs[n_tok + j];
+            if p[5] == 0 {
+                for j in 0..k - 1 {
+                    *hist.add(j) = xs[n_tok + j];
+                }
             }
         }
     }

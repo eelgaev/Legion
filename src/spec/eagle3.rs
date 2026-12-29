@@ -115,6 +115,9 @@ impl Eagle3Drafter {
             .ok_or("--spec eagle3 needs --spec-draft <checkpoint directory>")?;
         let w = Weights::load(dir, info, &backend)
             .map_err(|e| format!("EAGLE-3 head {}: {e}", dir.display()))?;
+        if info.reads.ids_are_inputs {
+            return Err("EAGLE-3 heads are not supported for this target's looped layers".into());
+        }
         let layers = w.cfg.target_layers(info.n_layer)?;
         let seed = match opts.mode {
             DraftMode::Sample { seed } => seed,

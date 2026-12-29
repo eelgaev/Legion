@@ -19,6 +19,7 @@ fn tiny(dir: &tempfile::TempDir, slots: usize) -> Ds41Dspark {
         ctx_size: 512,
         max_seqs: slots,
         use_ref: false,
+        reads: Default::default(),
     };
     assert!(is_ds41(info.draft.as_deref()));
     Ds41Dspark::load(&info, 0.0).unwrap()

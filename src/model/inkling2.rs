@@ -33,9 +33,18 @@
 //!
 //! Every computation is a Legion op: [`ops`], GLM-5.3-Flash's [`glm_ops`] and the NVFP4 expert
 //! matmul ([`nvfp4_mm`]). Not yet: the vision tower, the MTP / DSpark drafter, pipeline
-//! stages, speculative verify steps.
+//! stages.
+//!
+//! **Speculative decoding** (#1521): a verify step leaves the conv history as it was and stores
+//! every conv's inputs beside it ([`SpecPool`]); the commit moves the history on by the kept
+//! tokens. The KV rows and rings of rejected drafts are overwritten, and the loop's controllers
+//! and depth blocks live within a step, so nothing else keeps a rejected token. A DFlash
+//! drafter reads the residual as the *visits* of the loop start (a layer visit is a slot in
+//! running order: prelude, the passes, coda), and the final norm's output.
 
 pub mod ops;
+#[cfg(test)]
+mod spec_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -48,7 +57,8 @@ use crate::gguf::GgufFile;
 use crate::model::core::arch::same_as;
 use crate::model::core::state::KvPool;
 use crate::model::core::{
-    Arch, ArchRef, AttnInputs, Group, Hparams, Model, ModelError, Pass, TokenConv, cols,
+    Arch, ArchRef, AttnInputs, DrafterReads, Group, Hparams, Model, ModelError, Pass, SpecPool,
+    TokenConv, cols,
 };
 use crate::model::deepseek41::ops as ds41_ops;
 use crate::model::glm5next::ops as glm_ops;
@@ -556,12 +566,7 @@ impl Arch for Ink2Params {
         capture: &[usize],
         layers: Range<usize>,
     ) -> Result<(Tensor<'a>, Vec<(usize, Tensor<'a>)>), ModelError> {
-        if !capture.is_empty() {
-            return Err(ModelError::Unsupported(format!(
-                "hidden-state captures {capture:?} of Inkling-2"
-            )));
-        }
-        Ok((m.ink_layers(pass, x, layers)?, Vec::new()))
+        m.ink_layers(pass, x, capture, layers)
     }
 
     /// The last layer ends in the head's depth mix, normed, at the output rows.
@@ -622,8 +627,14 @@ impl Arch for Ink2Params {
         Ok(Some((logits, glm_ops::argmax_wide(ctx, logits))))
     }
 
-    fn external_drafters(&self) -> bool {
-        false
+    /// The Inkling-2 drafters' ids are visit numbers: the residual the visit starts from
+    /// (llama.cpp's `t_layer_inp`, SGLang's capture before the layer), one past the last visit
+    /// the final norm's output. And the drafter norms the embeddings as the model does.
+    fn drafter_reads(&self, hp: &Hparams) -> DrafterReads {
+        DrafterReads {
+            ids_are_inputs: true,
+            embd_norm: Some(("token_embd_norm.weight", hp.rms_eps)),
+        }
     }
 
     /// The head's [`glm_ops::argmax`] takes the first of the largest.
@@ -670,6 +681,13 @@ impl Arch for Ink2Params {
             sink.i32(t, &ids);
         }
     }
+}
+
+/// The replay pool a step with a verify group has.
+fn ink_spec<'p>(pass: &Pass<'p>) -> Result<&'p SpecPool, ModelError> {
+    pass.spec.ok_or_else(|| {
+        ModelError::Unsupported("a verify step of Inkling-2 without the replay pool".into())
+    })
 }
 
 /// The states a depth mix reads: the blocks, then the residual `cur`.
@@ -818,12 +836,18 @@ impl Model {
     }
 
     /// The layers over the normed embeddings `x` (`[n_embd, n]`); ends in the head's input.
+    /// Capture `i` is what visit `i` hands on (visits: the slots in running order), the residual
+    /// visit `i + 1` starts from: a pass's last one hands the prelude's output on, as the next
+    /// pass starts from that, the last pass's its own to the coda. The last visit's is the
+    /// final norm's output, of every row.
+    #[allow(clippy::type_complexity)]
     fn ink_layers<'a>(
         &'a self,
         pass: &Pass<'a>,
         x: Tensor<'a>,
+        capture: &[usize],
         layers: Range<usize>,
-    ) -> Result<Tensor<'a>, ModelError> {
+    ) -> Result<(Tensor<'a>, Vec<(usize, Tensor<'a>)>), ModelError> {
         let (ctx, tap) = (pass.ctx, &pass.tap);
         let p = self.ink();
         let hp = &self.hp;
@@ -838,15 +862,21 @@ impl Model {
                 "Inkling-2 with a KV cache type other than F16".into(),
             ));
         }
-        if pass.shape.iter().any(|g| g.verify) {
-            return Err(ModelError::Unsupported(
-                "speculative verify steps of Inkling-2".into(),
-            ));
-        }
+        self.ink_keep_history(pass)?;
+        let mut captured = Vec::new();
+        let mut visit = 0;
+        // Called with the residual every visit starts from.
+        let mut starts = |x: Tensor<'a>| {
+            if visit > 0 && capture.contains(&(visit - 1)) {
+                captured.push((visit - 1, x));
+            }
+            visit += 1;
+        };
         let mut cur = ctx.reshape_2d(x, hp.n_embd, pass.n);
         tap.tap("inp_norm", 0, cur);
         let mut blocks: Vec<Tensor<'a>> = Vec::new();
         for ip in 0..p.core.start {
+            starts(cur);
             cur = self.ink_layer(pass, ip, ip, cur, &mut blocks, None)?;
         }
         // Every pass starts from the prelude's output.
@@ -871,23 +901,51 @@ impl Model {
                     tap.tap("loop_msgs", il, m);
                     Some(m)
                 };
+                starts(cur);
                 cur = self.ink_layer(pass, il, ip, cur, &mut blocks, msgs)?;
             }
         }
         for ip in p.core.end..p.n_phys {
+            starts(cur);
             cur = self.ink_layer(pass, ip, ip, cur, &mut blocks, None)?;
         }
         blocks.push(cur);
         let x = ops::mix(ctx, &blocks, self.w("output_res_query.weight")?, MIX_EPS);
         let x = ctx.reshape_2d(x, hp.n_embd, pass.n);
         tap.tap("result_mix", 0, x);
-        let x = match pass.out_rows {
+        let crop = |x| match pass.out_rows {
             Some(rows) => glm_ops::get_cols(ctx, x, rows),
             None => x,
         };
-        let x = ops::rms(ctx, x, Some(self.w("output_norm.weight")?), hp.rms_eps);
+        let norm = self.w("output_norm.weight")?;
+        let last = hp.n_layer - 1;
+        let x = if capture.contains(&last) {
+            // A drafter reads every row's.
+            let x = ops::rms(ctx, x, Some(norm), hp.rms_eps);
+            captured.push((last, x));
+            crop(x)
+        } else {
+            ops::rms(ctx, crop(x), Some(norm), hp.rms_eps)
+        };
         tap.tap("result_norm", 0, x);
-        Ok(x)
+        Ok((x, captured))
+    }
+
+    /// The conv histories of a step's verify groups as the step starts from them, into the
+    /// replay pool: the start of the windows [`Self::ink_conv_add`] adds the inputs to.
+    fn ink_keep_history(&self, pass: &Pass<'_>) -> Result<(), ModelError> {
+        for sh in pass.shape.iter().filter(|g| g.verify) {
+            let state = pass.rec.ple_slots(pass.ctx, 0, sh.slot, sh.n_seqs);
+            let mut graph = pass.graph.borrow_mut();
+            ink_spec(pass)?.store_conv_history(
+                pass.ctx,
+                &mut graph,
+                sh.slot,
+                sh.n_tok as i64,
+                state,
+            );
+        }
+        Ok(())
     }
 
     /// Core block `ip`'s message queries, F32 `[n_embd, 4]` (Q, K, V, FFN).
@@ -985,9 +1043,21 @@ impl Model {
         for (at, sh) in pass.groups() {
             let ng = sh.tokens() as i64;
             let state = pass.rec.ple_slots(ctx, 0, sh.slot, sh.n_seqs);
+            let x = cols(ctx, x, at, ng);
+            if sh.verify {
+                let mut graph = pass.graph.borrow_mut();
+                ink_spec(pass)?.store_conv_inputs(
+                    ctx,
+                    &mut graph,
+                    sh.slot,
+                    sh.n_tok as i64,
+                    base,
+                    x,
+                );
+            }
             outs.push(ops::conv_add(
                 ctx,
-                cols(ctx, x, at, ng),
+                x,
                 w,
                 state,
                 dynamic.map(|d| cols(ctx, d, at, ng)),
@@ -995,6 +1065,7 @@ impl Model {
                 base,
                 scale,
                 res.map(|r| cols(ctx, r, at, ng)),
+                sh.verify,
             ));
         }
         Ok(glm_ops::join_cols(ctx, &outs))
@@ -1180,7 +1251,7 @@ impl Model {
         }
         // A decode step (one group, a token a sequence) makes K and V and writes them to the
         // caches in one node, ops::kv, of the bits of the nodes below (#1221 r6). Traced
-        // runs keep those for their taps.
+        // runs keep those for their taps, and a verify step of one token its conv history.
         let (kcw, vcw) = (
             self.lw(ip, "attn_k_conv.weight")?,
             self.lw(ip, "attn_v_conv.weight")?,
@@ -1189,6 +1260,7 @@ impl Model {
         let decode = match (gs.next(), gs.next()) {
             (Some((_, sh)), None)
                 if !tap.on
+                    && !sh.verify
                     && sh.n_tok == 1
                     && d <= 128
                     && kvw % d == 0

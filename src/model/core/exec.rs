@@ -2697,7 +2697,8 @@ impl Executor {
 
     /// Makes every step return the outputs of `layers` for all its tokens
     /// ([`StepOutput::hidden`]), for drafters that read the target's hidden states. The last
-    /// layer's output is the hidden state before the final norm.
+    /// layer's output is the hidden state before the final norm (Inkling-2: after it, and its
+    /// layers count in running order).
     pub fn capture_hidden(&mut self, layers: Vec<usize>) {
         assert!(
             layers.iter().all(|&il| il < self.model.hp.n_layer),

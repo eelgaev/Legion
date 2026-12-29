@@ -287,6 +287,7 @@ struct Sim {
 fn drafts_follow_the_true_history_after_partial_acceptance() {
     let m = models();
     let info = TargetInfo {
+        reads: Default::default(),
         n_layer: 4,
         n_embd: 64,
         n_vocab: 259,

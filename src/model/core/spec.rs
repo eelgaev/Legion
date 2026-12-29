@@ -638,6 +638,51 @@ impl SpecPool {
         graph.expand(ctx.cpy(padded, dst));
     }
 
+    /// Adds to `graph` the store of the short convs' histories of slots `slot..slot + n` as a
+    /// verify step of `n_tok` tokens starts from them (`state`: `[history, width, n]`), the
+    /// start of the windows whose inputs [`Self::store_conv_inputs`] adds
+    /// ([`super::TokenConv`] of a model whose convs run in its layers, Inkling-2).
+    pub fn store_conv_history<'a>(
+        &'a self,
+        ctx: &'a Context,
+        graph: &mut Graph<'a>,
+        slot: usize,
+        n_tok: i64,
+        state: Tensor<'a>,
+    ) {
+        let t = self.ctx.tensor("spec_ple").expect("a token conv");
+        let [hist, width, n, _] = state.ne();
+        self.check(slot, n_tok, n);
+        let nb = self.window_strides(t, hist, n_tok);
+        let dst = ctx.view_3d(t, [hist, width, n], nb, slot * nb[1]);
+        graph.expand(ctx.cpy(state, dst));
+    }
+
+    /// Adds to `graph` the store of one short conv's inputs `x` (`[c, n_tok · n]`, sequence
+    /// after sequence) of a verify group at slots `slot..slot + n`, its history at channels
+    /// `off..off + c`: a commit then takes the last inputs of the kept tokens.
+    pub fn store_conv_inputs<'a>(
+        &'a self,
+        ctx: &'a Context,
+        graph: &mut Graph<'a>,
+        slot: usize,
+        n_tok: i64,
+        off: i64,
+        x: Tensor<'a>,
+    ) {
+        let t = self.ctx.tensor("spec_ple").expect("a token conv");
+        let (_, hist, width) = self.ple.expect("a token conv");
+        let [c, ng, _, _] = x.ne();
+        let n = ng / n_tok;
+        self.check(slot, n_tok, n);
+        assert!(off + c <= width, "conv channels {off}..{}", off + c);
+        let nb = self.window_strides(t, hist, n_tok);
+        let at = slot * nb[1] + off as usize * nb[0] + hist as usize * t.element_size();
+        let dst = ctx.view_3d(t, [n_tok, c, n], nb, at);
+        let x = ctx.permute(ctx.reshape_3d(x, c, n_tok, n), [1, 0, 2, 3]);
+        graph.expand(ctx.cpy(x, dst));
+    }
+
     /// Records the tokens a verify step fed `slot` (for the n-gram history the commit keeps).
     pub fn record_fed(&self, slot: usize, tokens: &[u32]) {
         let mut fed = self.fed.lock().unwrap();
@@ -1368,7 +1413,8 @@ impl SpecPool {
 
     /// The per-layer embedding's token history: the kept tokens of each commit.
     fn push_fed(&self, rec: &StatePool, commits: &[(usize, usize)]) {
-        if self.ple.is_some() {
+        // A conv without a token history (Inkling-2's) has no tokens to keep.
+        if self.ple.is_some() && rec.keeps_tokens() {
             let fed = self.fed.lock().unwrap();
             for &(slot, keep) in commits {
                 assert!(

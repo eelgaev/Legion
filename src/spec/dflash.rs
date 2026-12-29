@@ -85,6 +85,8 @@ mod tests_dspark;
 #[cfg(test)]
 mod tests_head;
 #[cfg(test)]
+mod tests_inkling;
+#[cfg(test)]
 mod tests_v2;
 
 use std::collections::HashMap;
@@ -433,6 +435,10 @@ impl DflashDrafter {
         let mut cfg = source
             .config(flavor)
             .map_err(|e| format!("{}: {e}", path.display()))?;
+        if target.reads.ids_are_inputs {
+            cfg.read_inputs(target.n_layer, matches!(source, Source::Gguf(_)))
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+        }
         // `--tp-draft-split`: this rank's intermediate rows of every layer's FFN.
         let ffn = match &opts.tp {
             Some(_) if flavor != Flavor::Dflash => {
@@ -537,6 +543,18 @@ impl DflashDrafter {
             h => h,
         };
         let list = usable_list(opts.draft_list.as_ref(), borrowed_head)?;
+        // A target's head padded past its vocabulary: the padding is never drafted.
+        let stored_rows = if borrowed_head {
+            head::rows(&target.model)?.unwrap_or(target.n_vocab)
+        } else {
+            target.n_vocab
+        };
+        let padded = stored_rows > target.n_vocab;
+        let first_rows = match opts.draft_vocab {
+            0 if padded => target.n_vocab,
+            n if padded => n.min(target.n_vocab),
+            n => n,
+        };
         let cut_head =
             opts.draft_vocab > 0 || list.is_some() || lm_head == crate::spec::DraftLmHead::Q4;
         if (cut_head || opts.draft_list.is_some()) && !borrowed_head {
@@ -555,6 +573,7 @@ impl DflashDrafter {
             );
         }
         let mut conv = 0;
+        let cut_head = cut_head || padded;
         if cut_head && borrowed_head {
             if !own("token_embd.weight") {
                 store.extend(load_from_gguf(
@@ -569,7 +588,7 @@ impl DflashDrafter {
             }
             let pick = match list {
                 Some(ids) => head::Pick::List(ids),
-                None => head::Pick::First(opts.draft_vocab),
+                None => head::Pick::First(first_rows),
             };
             let (h, full) = head::load(&target.model, pick, lm_head, want_conv, buft)?;
             store.extend(h);
@@ -599,6 +618,19 @@ impl DflashDrafter {
                 let both = [embeddings, head].concat();
                 store.extend(load_from_gguf(&target.model, &both, buft)?);
             }
+        }
+        // A target that norms its token embeddings: so does a drafter that borrows them (a GGUF
+        // has the norm's weight itself).
+        if let Some((name, _)) = target.reads.embd_norm
+            && !own("token_embd.weight")
+            && !own("token_embd_norm.weight")
+        {
+            let norm = [(name, "target.token_embd_norm.weight")];
+            let norm = load_from_gguf(&target.model, &norm, buft)?;
+            if norm.get("target.token_embd_norm.weight").is_none() {
+                return Err(format!("the target model has no `{name}`"));
+            }
+            store.extend(norm);
         }
         // DFlash 2's selector codebooks stay on the host.
         let codebooks = match &cfg.v2 {
@@ -633,12 +665,16 @@ impl DflashDrafter {
             store,
             target.n_embd,
             target.n_vocab,
+            stored_rows,
             window,
             flavor,
             codebooks,
             cut_head && borrowed_head,
         )
         .map_err(|e| format!("{}: {e}", path.display()))?;
+        if let Some((_, eps)) = target.reads.embd_norm {
+            model.set_embd_norm_eps(eps);
+        }
         // A list's rows are its token ids, not the first rows.
         if let Some(ids) = list {
             model.set_head_ids(ids.to_vec());
@@ -1446,8 +1482,14 @@ impl DflashDrafter {
                 .for_each(|t| *t = self.model.token_of(*t, conv));
         }
         // The device's logits are the head's output; the checkpoint's logit scale and soft cap
-        // apply here.
-        let (scale, softcap) = (self.model.cfg.logit_scale, self.model.cfg.logit_softcap);
+        // apply here (a soft cap after the correction in the selector: `Selector::capped`).
+        let cfg = &self.model.cfg;
+        let softcap = if cfg.softcap_after {
+            0.0
+        } else {
+            cfg.logit_softcap
+        };
+        let scale = cfg.logit_scale;
         unary
             .iter_mut()
             .for_each(|x| *x = logit_transform(*x, scale, softcap));

@@ -96,6 +96,8 @@ pub mod tree;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::model::core::DrafterReads;
+
 /// Whether a draft head's pick is kept as a draft: a token (`u32::MAX`: none) the head gives at
 /// least `p_min`. A NaN is not.
 pub(crate) fn keeps_draft(token: u32, confidence: f32, p_min: f32) -> bool {
@@ -120,7 +122,7 @@ pub type ModelDrafterFactory =
     Arc<dyn Fn(&TargetInfo) -> Result<Box<dyn ModelDrafter>, String> + Send + Sync>;
 
 /// What a [`ModelDrafter`]'s factory gets to build the drafter from.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TargetInfo {
     /// Decoder layers of the target's main pass.
     pub n_layer: usize,
@@ -145,6 +147,8 @@ pub struct TargetInfo {
     /// Whether the target's CPU backend runs the reference kernels (tests): a drafter that
     /// must agree with the target bit for bit does too.
     pub use_ref: bool,
+    /// What a DFlash drafter of this architecture reads ([`crate::model::core::Arch`]).
+    pub reads: DrafterReads,
 }
 
 /// Identifies a sequence across a [`ModelDrafter`]'s calls (unique for the engine's lifetime).
@@ -180,7 +184,8 @@ pub struct DraftRequest<'a> {
     /// The target's hidden states at those positions, per requested layer
     /// ([`ModelDrafter::hidden_layers`], in that order): `hidden[l]` is `ran` rows of
     /// `n_embd` floats, row `j` being the output of that layer at position `start + j` (for
-    /// the last layer: before the final norm). Rows of rejected drafts are not included.
+    /// the last layer: before the final norm, but Inkling-2's after it, whose layers are visits
+    /// of its loop). Rows of rejected drafts are not included.
     pub hidden: Vec<&'a [f32]>,
     /// Drafts wanted now, at most (0: only take in the step, e.g. a prefill chunk).
     pub max: usize,

@@ -146,7 +146,7 @@ pub mod turboquant;
 pub(crate) mod verify_inv;
 mod window_attn;
 
-pub use arch::{Arch, ArchRef, Recurrent, TokenConv};
+pub use arch::{Arch, ArchRef, DrafterReads, Recurrent, TokenConv};
 #[cfg(test)]
 pub(crate) use exec::FAIL_TAIL_ROWS;
 pub use exec::{

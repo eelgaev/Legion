@@ -13,9 +13,10 @@
 //!   candidates, their logits the unary scores. A pairwise score between the previous draft
 //!   (the last token for the first) and each candidate is added:
 //!   `sum_r predecessor[prev][r] * hidden_projection(h)[r] * successor[candidate][r]`, with two
-//!   `vocab × rank` codebooks. The drafts are chosen in order: the best candidate (or one
-//!   sampled at the draft temperature from the softmax over the candidates' scores), which is
-//!   the next position's predecessor.
+//!   `vocab × rank` codebooks. A checkpoint's soft cap applies to the logits before that sum, or
+//!   to the sum (`selector_softcap_mode: after_correction`, Inkling-2-Mini's). The drafts are
+//!   chosen in order: the best candidate (or one sampled at the draft temperature from the
+//!   softmax over the candidates' scores), which is the next position's predecessor.
 //!
 //! The candidates, their logits and the hidden projection come out of the block pass; the walk
 //! over positions runs on the host with the codebooks there (`top_k` rows of `rank` per
@@ -145,6 +146,8 @@ pub struct Selector {
     ty: ffi::ggml_type,
     predecessor: Vec<u8>,
     successor: Vec<u8>,
+    /// The soft cap of the scores (0: none), [`super::Config::softcap_after`].
+    cap: f32,
 }
 
 /// What [`Selector::walk`] picked: the draft of every position, and with a temperature the
@@ -187,6 +190,22 @@ impl Selector {
             ty,
             predecessor,
             successor,
+            cap: 0.0,
+        }
+    }
+
+    /// The selector with its scores, logit plus correction, soft-capped at `cap` (0: not).
+    pub fn capped(self, cap: f32) -> Self {
+        Self { cap, ..self }
+    }
+
+    /// A candidate's score of its pairwise correction and its logit.
+    fn score(&self, pair: f32, unary: f32) -> f32 {
+        let s = pair + unary;
+        if self.cap > 0.0 {
+            self.cap * (s / self.cap).tanh()
+        } else {
+            s
         }
     }
 
@@ -276,7 +295,7 @@ impl Selector {
             });
             let proj = &block.proj[p * self.rank..(p + 1) * self.rank];
             let mut s = self.pair_scores(prev, proj, cand, &mut succ);
-            s.iter_mut().zip(unary.iter()).for_each(|(s, u)| *s += u);
+            (s.iter_mut().zip(unary.iter())).for_each(|(s, &u)| *s = self.score(*s, u));
             let max = s.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let sum: f32 = s.iter().map(|s| (s - max).exp()).sum();
             if sum.is_nan() || sum <= 0.0 {
@@ -326,7 +345,7 @@ impl Selector {
             let scores: Vec<f32> = pair
                 .iter()
                 .zip(order.iter().map(|&i| unary[i]))
-                .map(|(a, b)| a + b)
+                .map(|(&a, b)| self.score(a, b))
                 .collect();
             let pick = match probs.as_mut() {
                 None => {

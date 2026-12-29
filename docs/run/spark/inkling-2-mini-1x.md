@@ -2,7 +2,7 @@
 
 [Back to the run docs](../README.md), which say how these runs were measured.
 
-Text only for now: no images and no DSpark / MTP drafter yet.
+Text only for now: no images, and of the drafters only [DFlash 2](#with-dflash-2) (no DSpark / MTP yet).
 
 Inkling-2-Mini is a looped MoE (`inkling2_loop`): 24 physical layers, the middle 12 run three times (48 layer
 slots), with sliding-window (1024) and global attention, 128 experts (8 picked per token), depth-mixed residuals
@@ -42,6 +42,37 @@ legion serve \
   --prefix-cache-states 0
 ```
 
+## With DFlash 2
+
+`--spec-draft` is the downloaded `incoai/Inkling-2-Mini-DFlash2` directory (5 layers, blocks of 8: up to 7 drafts a
+round), loaded as shipped. It borrows the target's token embeddings and output head, so it works with either target:
+
+```sh
+legion serve \
+  --model Inkling-2-Mini \
+  --port 8090 \
+  --device cuda \
+  --max-seqs 16 \
+  --ctx-size 65536 \
+  --prefix-cache-states 0 \
+  --spec dflash \
+  --spec-draft Inkling-2-Mini-DFlash2 \
+  --spec-draft-lm-head q4 \
+  --spec-draft-hold-take-ins on \
+  --spec-draft-shared-prior on
+```
+
+For the GGUF, `--model Inkling-2-Mini-UD-Q4_K_XL.gguf` with `--spec` and `--spec-draft`; the other three
+were only measured with the NVFP4 files.
+
+It pays for one user, most for code, JSON and edits. At temperature 1, prose and German decode about as fast as
+without it, and 4 users a little slower; from 8 users on nothing is drafted (`--spec-max-batch`).
+
+The drafter reads the residual at four points of the loop, the last after the final norm. Rejected drafts leave the
+token-convolution history as if they had never been read. With one user, greedy text under `--deterministic` is the
+same as without drafting. With several, steps are wider and sums round differently, so greedy text can take another
+turn where two tokens are close, as it does with more users and no drafter.
+
 ## Chat
 
 The chat template is the model's own (`tokenizer_config.json` / the GGUF's `tokenizer.chat_template`). Thinking
@@ -54,3 +85,8 @@ comes back as `reasoning_content`, tool calls as `tool_calls`. `reasoning_effort
 - `--max-seqs` (`16`): How many requests are decoded at once (continuous batching). Set to the highest concurrency the benchmark uses.
 - `--ctx-size` (`65536`): Maximum tokens per sequence (prompt plus output). The KV cache is shared, so short requests do not reserve it.
 - `--prefix-cache-states` (`0`): Saved token-convolution states for prefix caching; `0` turns prefix caching off. Measurement only, so repeated benchmark prompts are not answered from the cache. Drop it for normal use.
+- `--spec` (`dflash`, DFlash command): Speculative decoding drafter. `dflash` drafts a block of tokens in one pass of a small block-diffusion model that reads the target's hidden states; one verify step then checks them.
+- `--spec-draft` (`Inkling-2-Mini-DFlash2`, DFlash command): The drafter's directory.
+- `--spec-draft-lm-head` (`q4`, DFlash command): The drafter picks its candidates with a 4-bit copy of the target's output head, a quarter of what it would read. Drafts only.
+- `--spec-draft-hold-take-ins` (`on`, DFlash command): While nothing is drafted, the drafter's inputs wait on the host instead of costing time every step.
+- `--spec-draft-shared-prior` (`on`, DFlash command): A new request starts at the draft depth recent ones settled on.

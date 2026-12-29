@@ -7390,6 +7390,7 @@ impl LmEngine {
             ctx_size: cfg.ctx_size,
             max_seqs: max_seqs + prefill_slots,
             use_ref: cfg.use_ref,
+            reads: hp.arch.drafter_reads(&hp),
         };
         // One GPU of one machine: no tensor parallelism, no second stage or node.
         let one_gpu = cfg.tp <= 1
