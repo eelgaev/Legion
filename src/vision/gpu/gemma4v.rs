@@ -76,6 +76,8 @@ struct Block {
     down: Mat,
     /// The clipped linears' bounds (#1220), when the block has any.
     clips: Option<Clips>,
+    /// What the gated GELU's output is divided by to fit F16 ([`Encoder::ff_scale`]).
+    ff_scale: f32,
 }
 
 /// A block's clipped linears: the four GEMMs' input bounds (`q`, `k` and `v` share one, as do
@@ -113,7 +115,8 @@ impl Clips {
             out_out: o.out,
             gate_up_in: g.inp,
             gate_up_out: [g.out, u.out],
-            down_in: dn.inp,
+            // The product the down GEMM reads is stored divided by the block's scale.
+            down_in: (dn.inp.0 / enc.ff_scale[il], dn.inp.1 / enc.ff_scale[il]),
             down_out: dn.out,
         }))
     }
@@ -214,6 +217,7 @@ impl GemmaGpu {
                 gate_up: Mat::stacked(&mut b, enc, &[t("ffn_gate"), t("ffn_up")])?,
                 down: Mat::one(&mut b, enc, &t("ffn_down"))?,
                 clips: Clips::of(enc, il)?,
+                ff_scale: enc.ff_scale[il],
             });
         }
         // Without the standardization (the smaller towers): `(x - 0) * 1`, the same bits.
@@ -305,6 +309,19 @@ impl GemmaGpu {
         y: *mut c_void,
         flags: i32,
     ) -> Result<(), VisionError> {
+        self.linear_scaled(w, 1.0, x, m, y, flags)
+    }
+
+    /// [`Self::linear`], the products times `alpha`.
+    fn linear_scaled(
+        &self,
+        w: &Mat,
+        alpha: f32,
+        x: *const c_void,
+        m: usize,
+        y: *mut c_void,
+        flags: i32,
+    ) -> Result<(), VisionError> {
         self.gemm(
             Gemm {
                 a: x,
@@ -322,7 +339,7 @@ impl GemmaGpu {
                 m: m as i32,
                 n: w.n as i32,
                 k: w.k as i32,
-                alpha: 1.0,
+                alpha,
                 flags,
                 batch: 1,
             },
@@ -687,13 +704,14 @@ impl GemmaGpu {
                     h1: bigp.cast(),
                     h0: ffp.cast(),
                     e: self.n_ff as i32,
+                    sfx: 1.0 / blk.ff_scale,
                     ..geo
                 };
                 self.rows(Kernel::Geglu, n, &mut o)?;
                 if let Some(cl) = cl {
                     self.clamp(ffp, n, self.n_ff, true, &[cl.down_in])?;
                 }
-                self.linear(&blk.down, ffp, n, bigp, 0)?;
+                self.linear_scaled(&blk.down, blk.ff_scale, ffp, n, bigp, 0)?;
                 if let Some(cl) = cl {
                     self.clamp(bigp, n, e, false, &[cl.down_out])?;
                 }

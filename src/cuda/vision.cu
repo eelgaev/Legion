@@ -536,14 +536,15 @@ __global__ void g4_qkv_kernel(const Op o) {
     }
 }
 
-// A warp per row r of x [n][2 ff] F16 (the gate's ff columns, then the up's): gelu(gate) * up to
-// F16 row r of h0 [n][ff] (ff = e).
+// A warp per row r of x [n][2 ff] F16 (the gate's ff columns, then the up's): gelu(gate) * up,
+// times sfx (1, or a power of two that keeps the product within F16), to F16 row r of h0 [n][ff]
+// (ff = e).
 __device__ __forceinline__ void geglu_row(const Op & o, int r) {
     const int      lane = threadIdx.x & 31;
     const __half * x    = o.h1 + (long long) r * 2 * o.e;
     __half *       y    = o.h0 + (long long) r * o.e;
     for (int c = lane; c < o.e; c += 32) {
-        y[c] = __float2half_rn(gelu(__half2float(x[c])) * __half2float(x[o.e + c]));
+        y[c] = __float2half_rn(gelu(__half2float(x[c])) * __half2float(x[o.e + c]) * o.sfx);
     }
 }
 

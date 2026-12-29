@@ -319,7 +319,17 @@ pub(super) fn encode(enc: &mut Encoder, p: &Preprocessed) -> Result<ImageEmbeddi
         let cur = norm(x, &blk("ln2"))?;
         let gate = mm("ffn_gate", cur)?;
         let up = mm("ffn_up", cur)?;
-        let cur = mm("ffn_down", ctx.geglu_split(gate, up))?;
+        let (cur, s) = (ctx.geglu_split(gate, up), enc.ff_scale[il]);
+        let cur = if s == 1.0 {
+            mm("ffn_down", cur)?
+        } else {
+            // The gated product within F16 ([`super::pixtral::ff_scales`]), as `mm` otherwise.
+            let cl = clip(weights, il, "ffn_down")?;
+            let cur = cl.map_or(cur, |c| ctx.clamp(cur, c.inp.0, c.inp.1));
+            let wt = w(&blk("ffn_down"))?;
+            let cur = ctx.scale(ctx.mul_mat(wt, ctx.scale(cur, 1.0 / s)), s);
+            cl.map_or(cur, |c| ctx.clamp(cur, c.out.0, c.out.1))
+        };
         x = ctx.add(x, norm(cur, &blk("ffn_post_norm"))?);
     }
 

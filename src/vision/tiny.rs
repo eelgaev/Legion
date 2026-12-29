@@ -179,6 +179,20 @@ pub fn write_gemma4v_with(
     clip: &dyn Fn(u32, &str) -> [Option<f32>; 4],
     extra: &[(&str, f32)],
 ) -> Result<(), GgufError> {
+    write_gemma4v_loud(path, n_out, seed, standardize, clip, extra, None)
+}
+
+/// [`write_gemma4v_with`], with `loud` the last block's gate and up matrices that many times as
+/// large and the blocks' matrices F16, as in the real files.
+pub fn write_gemma4v_loud(
+    path: impl AsRef<Path>,
+    n_out: u32,
+    seed: u64,
+    standardize: bool,
+    clip: &dyn Fn(u32, &str) -> [Option<f32>; 4],
+    extra: &[(&str, f32)],
+    loud: Option<f32>,
+) -> Result<(), GgufError> {
     let mut w = GgufWriter::new();
     let u32v = Value::U32;
     let f3 = |v: f32| Value::Array(vec![Value::F32(v); 3]);
@@ -207,9 +221,12 @@ pub fn write_gemma4v_with(
     let mut rng = Rng::new(seed);
     let mut add = |name: &str, shape: &[i64], base: f32, a: f32| -> Result<(), GgufError> {
         let n: i64 = shape.iter().product();
-        let data: Vec<u8> = (0..n)
-            .flat_map(|_| (base + (rng.next_f64() as f32 * 2.0 - 1.0) * a).to_ne_bytes())
-            .collect();
+        let data = (0..n).map(|_| base + (rng.next_f64() as f32 * 2.0 - 1.0) * a);
+        if loud.is_some() && name.starts_with("v.blk.") && shape.len() > 1 {
+            let data: Vec<u8> = data.flat_map(|v| f32_to_f16(v).to_ne_bytes()).collect();
+            return w.add_tensor(name, types::F16, shape, &data).map(|_| ());
+        }
+        let data: Vec<u8> = data.flat_map(f32::to_ne_bytes).collect();
         w.add_tensor(name, types::F32, shape, &data).map(|_| ())
     };
     let (e, p, ff, o) = (N_EMBD as i64, PATCH as i64, N_FF as i64, n_out as i64);
@@ -233,8 +250,9 @@ pub fn write_gemma4v_with(
         for m in ["attn_q", "attn_k", "attn_v", "attn_out"] {
             add(&t(m), &[e, e], 0.0, scale(e))?;
         }
-        add(&t("ffn_gate"), &[e, ff], 0.0, scale(e))?;
-        add(&t("ffn_up"), &[e, ff], 0.0, scale(e))?;
+        let gain = loud.filter(|_| il + 1 == N_LAYER).unwrap_or(1.0);
+        add(&t("ffn_gate"), &[e, ff], 0.0, gain * scale(e))?;
+        add(&t("ffn_up"), &[e, ff], 0.0, gain * scale(e))?;
         add(&t("ffn_down"), &[ff, e], 0.0, scale(ff))?;
     }
     if standardize {

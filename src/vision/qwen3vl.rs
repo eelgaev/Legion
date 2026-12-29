@@ -149,8 +149,8 @@ pub struct Encoder {
     pub(super) weights: Weights,
     pub(super) backend: Backend,
     pub(super) alloc: Option<ComputeAllocator>,
-    /// Pixtral's: what each block's SwiGLU output is divided by before the down product, which
-    /// reads it as F16 ([`super::pixtral::ff_scales`]).
+    /// Pixtral's and Gemma's: what each block's gated product is divided by before the down
+    /// product, which reads it as F16 ([`super::pixtral::ff_scales`]).
     pub(super) ff_scale: Vec<f32>,
 }
 
@@ -186,7 +186,10 @@ impl Encoder {
         if enc.hp.projector == super::Projector::Gemma4v {
             super::gemma4v::check(&enc.weights, enc.cfg.n_layer)?;
         }
-        if enc.hp.projector == super::Projector::Pixtral {
+        if matches!(
+            enc.hp.projector,
+            super::Projector::Gemma4v | super::Projector::Pixtral
+        ) {
             enc.ff_scale = super::pixtral::ff_scales(&enc)?;
         }
         Ok(enc)

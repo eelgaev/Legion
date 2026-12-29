@@ -111,9 +111,9 @@ fn reference(enc: &Encoder, p: &Preprocessed) -> Vec<f32> {
             x[i * e + o] = acc + tbl[px * e + o] + tbl[(c.pos_side + py) * e + o];
         }
     }
-    let ff = values(enc, "v.blk.0.ffn_gate.weight").len() / e;
+    let ff = widened(enc, "v.blk.0.ffn_gate.weight").len() / e;
     for il in 0..c.n_layer {
-        let wv = |s: &str| values(enc, &format!("v.blk.{il}.{s}.weight"));
+        let wv = |s: &str| widened(enc, &format!("v.blk.{il}.{s}.weight"));
         let (ln1, ln2, apn, fpn) = (
             wv("ln1"),
             wv("ln2"),
@@ -251,6 +251,38 @@ fn matches_the_reference_loops() {
     for (i, (a, b)) in got.data.iter().zip(&want).enumerate() {
         assert!((a - b).abs() <= 2e-3 * scale, "{i}: {a} vs {b}");
     }
+}
+
+/// A last block whose gated product passes F16's range gives the loops' rows, with F16 matrices as
+/// the files have them, also where the down product is clipped beyond that range.
+#[test]
+fn a_gated_gelu_past_f16_gives_the_loops_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mmproj.gguf");
+    let none = |_: u32, _: &str| [None; 4];
+    let down = |_: u32, m: &str| match m {
+        "ffn_down" => [Some(-9e4), Some(1e5), Some(-8e4), Some(7e4)],
+        _ => [None; 4],
+    };
+    let clips: [&dyn Fn(u32, &str) -> [Option<f32>; 4]; 2] = [&none, &down];
+    let mut rows = Vec::new();
+    for clip in clips {
+        tiny::write_gemma4v_loud(&path, 24, 11, true, clip, &[], Some(400.0)).unwrap();
+        let mut cpu = Backend::cpu().unwrap();
+        cpu.set_threads(1);
+        let mut enc = Encoder::load(&path, cpu).unwrap();
+        assert_eq!(enc.ff_scale[0], 1.0);
+        assert!(enc.ff_scale[1] > 1.0, "{:?}", enc.ff_scale);
+        let p = crate::vision::preprocess(enc.hparams(), &gradient(150, 90)).unwrap();
+        let got = enc.encode(&p).unwrap().data;
+        let want = reference(&enc, &p);
+        let scale = want.iter().map(|v| v.abs()).fold(0f32, f32::max);
+        for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+            assert!((a - b).abs() <= 1e-2 * scale, "{i}: {a} vs {b}");
+        }
+        rows.push(got);
+    }
+    assert_ne!(rows[0], rows[1], "the clips changed nothing");
 }
 
 /// Raster order: columns, then rows.

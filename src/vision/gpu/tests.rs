@@ -469,11 +469,49 @@ fn gpu_pixtral_swiglu_past_f16() {
             });
             let p = super::super::preprocess(enc.hparams(), &img).unwrap();
             let want = enc.encode(&p).unwrap().data;
+            assert!(want.iter().all(|v| v.is_finite()), "CPU, {w} x {h}");
             let got = gpu.encode(&p).unwrap().data;
             assert!(got.iter().all(|v| v.is_finite()), "{mode:?} {w} x {h}");
             let scale = want.iter().fold(0f32, |m, v| m.max(v.abs()));
             let err = (got.iter().zip(&want)).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
             assert!(err <= 0.02 * scale, "{mode:?} {w} x {h}: {err} at {scale}");
+        }
+    }
+}
+
+/// The same of Gemma 4's gated GELU, also with a down product clipped beyond F16's range.
+#[test]
+#[ignore = "needs a GPU"]
+fn gpu_gemma_geglu_past_f16() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mmproj.gguf");
+    let none = |_: u32, _: &str| [None; 4];
+    let down = |_: u32, m: &str| match m {
+        "ffn_down" => [Some(-9e4), Some(1e5), Some(-8e4), Some(7e4)],
+        _ => [None; 4],
+    };
+    let clips: [&dyn Fn(u32, &str) -> [Option<f32>; 4]; 2] = [&none, &down];
+    for (c, clip) in clips.into_iter().enumerate() {
+        tiny::write_gemma4v_loud(&path, 64, 5, true, clip, &[], Some(400.0)).unwrap();
+        let mut cpu = Backend::cpu().unwrap();
+        cpu.set_threads(1);
+        let mut enc = Encoder::load(&path, cpu).unwrap();
+        let mut gpu = GpuEncoder::new(&enc, 0).unwrap().expect("a GPU tower");
+        for (w, h) in [(16, 16), (400, 400)] {
+            let img = tiny::bmp(w, h, |x, y| {
+                [(x * 13) as u8, (y * 29) as u8, ((x + y) * 7) as u8]
+            });
+            let p = super::super::preprocess(enc.hparams(), &img).unwrap();
+            let want = enc.encode(&p).unwrap().data;
+            assert!(want.iter().all(|v| v.is_finite()), "CPU, {w} x {h}");
+            let got = gpu.encode(&p).unwrap().data;
+            assert!(got.iter().all(|v| v.is_finite()), "clips {c}, {w} x {h}");
+            let scale = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let err = (got.iter().zip(&want)).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+            assert!(
+                err <= 0.02 * scale,
+                "clips {c}, {w} x {h}: {err} at {scale}"
+            );
         }
     }
 }

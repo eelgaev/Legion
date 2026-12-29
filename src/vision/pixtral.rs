@@ -145,7 +145,8 @@ const F16_MAX: f32 = 65504.0;
 ///
 /// The bound: the input is an RMS-normed row, no longer than `sqrt(n_embd)`, times the norm's
 /// weights, so each gate and up value is at most that times the length of its (weighted) matrix
-/// row, and `|silu(g) u| <= |g| |u|`.
+/// row, and `|silu(g) u| <= |g| |u|`. Gemma's gated GELU has the same bound: a norm of the same
+/// kind before it, and `|gelu(g)| <= |g|`.
 pub(super) fn ff_scales(enc: &Encoder) -> Result<Vec<f32>, VisionError> {
     let part = |il: usize, s: &str| -> Result<_, VisionError> {
         let t = weight(&enc.weights, &format!("v.blk.{il}.{s}.weight"))?;
