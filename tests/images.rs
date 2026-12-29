@@ -13,7 +13,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use common::*;
 use legion::engine::mock::{MockConfig, MockEngine};
-use legion::server::{AppState, router};
+use legion::server::{AppState, ServerConfig, router};
 use serde_json::{Value, json};
 
 /// PNG magic bytes; the server carries images without decoding them, so this is a valid
@@ -369,5 +369,74 @@ async fn models_advertise_vision_capability() {
     assert_eq!(
         v["data"][0]["capabilities"]["image_input"],
         json!({"supported": false})
+    );
+}
+
+// --- unpacked size (#1503) ---
+
+/// A PNG of a few bytes whose header claims `width × height`.
+fn png_of(width: u32, height: u32) -> Vec<u8> {
+    let mut file = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+    file.extend(width.to_be_bytes());
+    file.extend(height.to_be_bytes());
+    file.extend([8, 2, 0, 0, 0, 0, 0, 0, 0]);
+    file
+}
+
+#[tokio::test]
+async fn an_image_that_unpacks_too_large_is_rejected_on_every_front_end() {
+    let img = png_of(60_000, 50_000);
+    let msg = "image 1 of 1 is 60000 x 50000 pixels (3000 megapixels), more than the 256 \
+               megapixels an image may have (--max-image-megapixels)";
+    chat_rejected(chat_image_part(&data_url("image/png", &img)), msg, None).await;
+
+    let anthropic = messages(json!({"messages": [{"role": "user", "content": [
+        {"type": "image", "source": {
+            "type": "base64", "media_type": "image/png", "data": b64(&img),
+        }},
+    ]}]}));
+    for path in ["/v1/messages", "/v1/messages/count_tokens"] {
+        let (status, v) = json_of(post(path, anthropic.clone())).await;
+        assert_anthropic_error(status, &v);
+        assert_eq!(v["error"]["message"], msg, "{path}: {v}");
+    }
+
+    let (status, v) = json_of(post(
+        "/v1/responses",
+        json!({"model": "mock", "input": [{"role": "user", "content": [
+            {"type": "input_image", "image_url": data_url("image/png", &img)},
+        ]}]}),
+    ))
+    .await;
+    assert_openai_error(status, &v, StatusCode::BAD_REQUEST);
+    assert_eq!(v["error"]["message"], msg, "{v}");
+}
+
+#[tokio::test]
+async fn image_sizes_add_up_over_the_messages_of_a_request() {
+    let app = app_with(|state| {
+        let config = ServerConfig {
+            max_image_megapixels: 10,
+            ..ServerConfig::default()
+        };
+        AppState::with_config(state.engine, config)
+    });
+    let part = chat_image_part(&data_url("image/png", &png_of(4_000, 2_500)));
+    let request = |n: usize| {
+        let message = json!({"role": "user", "content": [part, {"type": "text", "text": "x"}]});
+        post(
+            "/v1/chat/completions",
+            chat(json!({"messages": vec![message; n]})),
+        )
+    };
+    let (status, v) = json_of_send(&app, request(2)).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let (status, v) = json_of_send(&app, request(3)).await;
+    assert_openai_error(status, &v, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        v["error"]["message"],
+        "the request's 3 images are 30 megapixels together, more than the 20 megapixels a \
+         request may have (twice --max-image-megapixels)",
+        "{v}"
     );
 }

@@ -240,7 +240,8 @@ fn openai_image_url(param: &str, value: &serde_json::Value) -> Result<ImageInput
 }
 
 /// Per-request image checks, run once the messages are assembled: the total image count and,
-/// when the request carries images, that the resolved model supports vision.
+/// when the request carries images, that the resolved model supports vision and that they do not
+/// unpack too large (`--max-image-megapixels`).
 fn check_images(state: &AppState, requested: &str, messages: &[Message]) -> Result<(), ApiError> {
     let total: usize = messages.iter().map(|m| m.images.len()).sum();
     if total > MAX_IMAGES {
@@ -260,7 +261,12 @@ fn check_images(state: &AppState, requested: &str, messages: &[Message]) -> Resu
             "model {requested} does not accept images"
         )));
     }
-    Ok(())
+    let images = messages.iter().flat_map(|m| &m.images);
+    crate::vision::size::check(
+        images.map(|i| i.bytes.as_slice()),
+        state.config.max_image_megapixels,
+    )
+    .map_err(ApiError::invalid)
 }
 
 pub fn chat_request(
