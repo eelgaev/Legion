@@ -293,3 +293,19 @@ fn a_mode_asked_for_needs_a_gpu() {
         }
     }
 }
+
+/// Rows with a NaN or an infinity end the request; they never reach the row cache or the KV.
+#[test]
+fn rows_that_are_not_finite_are_an_error() {
+    let rows = |bad: f32| ImageEmbedding {
+        nx: 3,
+        ny: 1,
+        n_embd: 2,
+        data: vec![0.0, 1.0, 2.0, bad, 4.0, 5.0],
+    };
+    assert_eq!(finite(rows(3.0)).unwrap(), rows(3.0));
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let e = finite(rows(bad)).unwrap_err().to_string();
+        assert!(e.contains("row 1 of 3"), "{e}");
+    }
+}

@@ -247,6 +247,21 @@ impl Run<'_> {
         res: *const f32,
         flags: i32,
     ) -> Result<(), VisionError> {
+        self.linear_scaled(lin, 1.0, x, m, y, res, flags)
+    }
+
+    /// [`Self::linear`], the products times `alpha`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn linear_scaled(
+        &self,
+        lin: &Lin,
+        alpha: f32,
+        x: *const c_void,
+        m: usize,
+        y: *mut c_void,
+        res: *const f32,
+        flags: i32,
+    ) -> Result<(), VisionError> {
         self.gemm(
             Gemm {
                 a: x,
@@ -264,7 +279,7 @@ impl Run<'_> {
                 m: m as i32,
                 n: lin.n as i32,
                 k: lin.k as i32,
-                alpha: 1.0,
+                alpha,
                 flags,
                 batch: 1,
             },

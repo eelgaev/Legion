@@ -10,6 +10,9 @@
 //! side are its input. The columns rotate by a table of their own, after the rows' (`Op::cs2`).
 //!
 //! The residual stays F32 from the first norm to the last: the last block's passes F16's range.
+//! So does its SwiGLU's output on some pictures, a product's F16 input: it is stored divided by a
+//! power of two the weights give ([`crate::vision::pixtral::ff_scales`]), which the product undoes.
+//! Everything else in F16 is a product of a normed row with one matrix: a few thousand at most.
 //! The CPU tower is the oracle: the rows are close to its rows, not the same bits.
 
 use std::os::raw::{c_int, c_void};
@@ -32,6 +35,8 @@ struct Block {
     out: Lin,
     gate_up: Lin,
     down: Lin,
+    /// What the SwiGLU's output is divided by to fit F16 ([`Encoder::ff_scale`]).
+    ff_scale: f32,
 }
 
 /// Pixtral's tower on one GPU.
@@ -213,6 +218,7 @@ impl PixtralGpu {
                     k: e,
                 },
                 out: Lin::one(&mut to, enc, &t("attn_out"))?,
+                ff_scale: enc.ff_scale[il],
                 gate_up: Lin::stacked(&mut to, enc, &[&t("ffn_gate"), &t("ffn_up")])?,
                 down: Lin::one(&mut to, enc, &t("ffn_down"))?,
             });
@@ -482,10 +488,11 @@ impl PixtralGpu {
                     h1: bigp.cast(),
                     h0: ffp.cast(),
                     e: self.n_ff as i32,
+                    sfx: 1.0 / blk.ff_scale,
                     ..geo
                 };
                 run.rows(Kernel::SwigluClamp, n, &mut o)?;
-                run.linear(&blk.down, ffp, n, x.cast(), x, 0)?;
+                run.linear_scaled(&blk.down, blk.ff_scale, ffp, n, x.cast(), x, 0)?;
                 tap(format!("blk.{il}"), x.cast::<c_void>(), n * e, false)?;
             }
             // The merger: each block's four normed rows (merge order) are one row of 4 e.

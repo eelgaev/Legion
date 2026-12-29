@@ -20,6 +20,7 @@
 //! Ported from llama.cpp's `tools/mtmd/models/pixtral.cpp` and `clip.cpp` (`build_vit` with
 //! `NORM_TYPE_RMS`, `build_rope_2d`, `build_patch_merge_permute`) (MIT).
 
+use crate::cpu::gpu_exact::f16_to_f32;
 use crate::ggml::{ComputeAllocator, Context, Tensor, types};
 use crate::gguf::GgufFile;
 
@@ -134,6 +135,83 @@ pub(super) fn encode(enc: &mut Encoder, p: &Preprocessed) -> Result<ImageEmbeddi
     encode_tapped(enc, p, None)
 }
 
+/// The largest finite F16.
+const F16_MAX: f32 = 65504.0;
+
+/// What each block's SwiGLU output is divided by before the down product, whose input is F16
+/// (the GPU's product reads F16, and ggml's with an F16 matrix converts to it on most CPUs, but
+/// not on ARM without FP16 arithmetic): the smallest power of two that keeps it finite for every
+/// picture. NemoChonk's last block passes 65,504 on some pictures, and its rows were NaN.
+///
+/// The bound: the input is an RMS-normed row, no longer than `sqrt(n_embd)`, times the norm's
+/// weights, so each gate and up value is at most that times the length of its (weighted) matrix
+/// row, and `|silu(g) u| <= |g| |u|`.
+pub(super) fn ff_scales(enc: &Encoder) -> Result<Vec<f32>, VisionError> {
+    let part = |il: usize, s: &str| -> Result<_, VisionError> {
+        let t = weight(&enc.weights, &format!("v.blk.{il}.{s}.weight"))?;
+        Ok((t.ty(), t.bytes()))
+    };
+    let mut out = Vec::with_capacity(enc.cfg.n_layer);
+    // A few blocks at a time, a thread each: a block's two matrices are 100 MB in F32.
+    while out.len() < enc.cfg.n_layer {
+        let blocks = out.len()..enc.cfg.n_layer.min(out.len() + 8);
+        let parts = blocks
+            .map(|il| Ok([part(il, "ln2")?, part(il, "ffn_gate")?, part(il, "ffn_up")?]))
+            .collect::<Result<Vec<_>, VisionError>>()?;
+        std::thread::scope(|s| {
+            let at_work: Vec<_> = parts
+                .iter()
+                .map(|p| {
+                    s.spawn(move || {
+                        let [ln, gate, up] = p.each_ref().map(|(ty, b)| widen(*ty, b));
+                        // A matrix of another type is not multiplied in F16, and the GPU tower
+                        // refuses it.
+                        match (ln, gate, up) {
+                            (Some(ln), Some(gate), Some(up)) => ff_scale(&ln, &gate, &up),
+                            _ => 1.0,
+                        }
+                    })
+                })
+                .collect();
+            out.extend(at_work.into_iter().map(|t| t.join().expect("no panic")));
+        });
+    }
+    Ok(out)
+}
+
+/// [`ff_scales`] of one block: its norm's weights, the gate's and the up's rows.
+fn ff_scale(ln: &[f32], gate: &[f32], up: &[f32]) -> f32 {
+    let e = ln.len().max(1);
+    let square = |row: &[f32]| -> f32 { row.iter().zip(ln).map(|(w, l)| (w * l) * (w * l)).sum() };
+    let most = gate
+        .chunks(e)
+        .zip(up.chunks(e))
+        .map(|(g, u)| square(g).sqrt() * square(u).sqrt())
+        .fold(0f32, f32::max);
+    // 1% for the roundings on the way.
+    let most = most * e as f32 * 1.01;
+    let mut s = 1.0;
+    while most.is_finite() && most / s > F16_MAX {
+        s *= 2.0;
+    }
+    s
+}
+
+/// A tensor's values as F32; `None` for a type other than F32, F16 and BF16.
+fn widen(ty: crate::ggml::ffi::ggml_type, b: &[u8]) -> Option<Vec<f32>> {
+    let half = |c: &[u8]| u16::from_le_bytes([c[0], c[1]]);
+    Some(match ty {
+        types::F32 => (b.chunks_exact(4))
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect(),
+        types::F16 => (b.chunks_exact(2)).map(|c| f16_to_f32(half(c))).collect(),
+        types::BF16 => (b.chunks_exact(2))
+            .map(|c| f32::from_bits(u32::from(half(c)) << 16))
+            .collect(),
+        _ => return None,
+    })
+}
+
 /// [`encode`], and with `taps` each stage's rows as well (tests: where the GPU tower parts from
 /// this one): `patches`, `blk.N.attn` (the residual after block N's attention), `blk.N` (after
 /// its MLP), all in merge order, then per block of patches `merger`, `gelu` and `out` (before the
@@ -222,7 +300,13 @@ pub(super) fn encode_tapped(
         let cur = rms(x, &t("ln2"))?;
         let up = ctx.mul_mat(w(&t("ffn_up"))?, cur);
         let gate = ctx.mul_mat(w(&t("ffn_gate"))?, cur);
-        let cur = ctx.mul_mat(w(&t("ffn_down"))?, ctx.swiglu_split(gate, up));
+        let cur = ctx.swiglu_split(gate, up);
+        let (down, s) = (w(&t("ffn_down"))?, enc.ff_scale[il]);
+        let cur = if s == 1.0 {
+            ctx.mul_mat(down, cur)
+        } else {
+            ctx.scale(ctx.mul_mat(down, ctx.scale(cur, 1.0 / s)), s)
+        };
         x = ctx.add(x, cur);
         mark(format!("blk.{il}"), x);
     }

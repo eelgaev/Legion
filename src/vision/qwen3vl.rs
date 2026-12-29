@@ -149,6 +149,9 @@ pub struct Encoder {
     pub(super) weights: Weights,
     pub(super) backend: Backend,
     pub(super) alloc: Option<ComputeAllocator>,
+    /// Pixtral's: what each block's SwiGLU output is divided by before the down product, which
+    /// reads it as F16 ([`super::pixtral::ff_scales`]).
+    pub(super) ff_scale: Vec<f32>,
 }
 
 impl Encoder {
@@ -168,12 +171,13 @@ impl Encoder {
         let buft = backend.buffer_type();
         let weights = Weights::load(g, |_| buft)
             .map_err(|e| VisionError::Metadata(format!("{}: {e}", path.display())))?;
-        let enc = Self {
+        let mut enc = Self {
             cfg,
             hp,
             weights,
             backend,
             alloc: None,
+            ff_scale: Vec::new(),
         };
         // Every tensor the graph reads, checked once.
         for name in enc.names() {
@@ -181,6 +185,9 @@ impl Encoder {
         }
         if enc.hp.projector == super::Projector::Gemma4v {
             super::gemma4v::check(&enc.weights, enc.cfg.n_layer)?;
+        }
+        if enc.hp.projector == super::Projector::Pixtral {
+            enc.ff_scale = super::pixtral::ff_scales(&enc)?;
         }
         Ok(enc)
     }

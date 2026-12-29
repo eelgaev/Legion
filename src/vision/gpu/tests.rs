@@ -449,6 +449,32 @@ fn gpu_pixtral_tower_matches_the_cpu_tower() {
     }
 }
 
+/// A SwiGLU past F16's range in the last block (some pictures' in the real file: NaN rows, and
+/// NaN logits) gives finite rows, close to the CPU tower's in F32.
+#[test]
+#[ignore = "needs a GPU"]
+fn gpu_pixtral_swiglu_past_f16() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mmproj.gguf");
+    tiny::write_pixtral_with(&path, 64, 11, 400.0, false).unwrap();
+    let mut enc = Encoder::load(&path, Backend::cpu().unwrap()).unwrap();
+    for mode in [MmprojMode::Vram, MmprojMode::Ram] {
+        let mut gpu = (GpuEncoder::new_in(&enc, 0, mode).unwrap()).expect("a GPU tower");
+        for (w, h) in [(48, 48), (300, 300)] {
+            let img = tiny::bmp(w, h, |x, y| {
+                [(x * 13) as u8, (y * 29) as u8, ((x + y) * 7) as u8]
+            });
+            let p = super::super::preprocess(enc.hparams(), &img).unwrap();
+            let want = enc.encode(&p).unwrap().data;
+            let got = gpu.encode(&p).unwrap().data;
+            assert!(got.iter().all(|v| v.is_finite()), "{mode:?} {w} x {h}");
+            let scale = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let err = (got.iter().zip(&want)).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+            assert!(err <= 0.02 * scale, "{mode:?} {w} x {h}: {err} at {scale}");
+        }
+    }
+}
+
 /// A real `pixtral` file (`LEGION_TEST_MMPROJ=<file>`) on the GPU against the CPU tower, on the
 /// pictures of `LEGION_TEST_VISION_IMAGES=<dir>`: every stage's largest error and smallest row
 /// cosine printed; the rows out must be finite and agree as

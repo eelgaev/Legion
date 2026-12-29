@@ -9,6 +9,7 @@
 
 use std::path::Path;
 
+use crate::cpu::gpu_exact::f32_to_f16;
 use crate::engine::sampling::Rng;
 use crate::ggml::types;
 use crate::gguf::{GgufError, GgufWriter, Value};
@@ -402,6 +403,18 @@ pub const PIXTRAL_LONGEST: u32 = 100;
 /// `n_out`: two blocks of width 16 (two heads of 8), patches of 6 pixels ([`GLM_PATCH`]) merged
 /// 2 × 2, F32 weights, no biases.
 pub fn write_pixtral(path: impl AsRef<Path>, n_out: u32, seed: u64) -> Result<(), GgufError> {
+    write_pixtral_with(path, n_out, seed, 1.0, false)
+}
+
+/// [`write_pixtral`] with the last block's gate and up matrices `loud` times as large, and with
+/// `half` every matrix F16, as in the real file.
+pub fn write_pixtral_with(
+    path: impl AsRef<Path>,
+    n_out: u32,
+    seed: u64,
+    loud: f32,
+    half: bool,
+) -> Result<(), GgufError> {
     let mut w = GgufWriter::new();
     let u32v = Value::U32;
     let f3 = |v: f32| Value::Array(vec![Value::F32(v); 3]);
@@ -431,9 +444,12 @@ pub fn write_pixtral(path: impl AsRef<Path>, n_out: u32, seed: u64) -> Result<()
     let mut rng = Rng::new(seed);
     let mut add = |name: &str, shape: &[i64], base: f32, a: f32| -> Result<(), GgufError> {
         let n: i64 = shape.iter().product();
-        let data: Vec<u8> = (0..n)
-            .flat_map(|_| (base + (rng.next_f64() as f32 * 2.0 - 1.0) * a).to_ne_bytes())
-            .collect();
+        let data = (0..n).map(|_| base + (rng.next_f64() as f32 * 2.0 - 1.0) * a);
+        if half && shape.len() > 1 {
+            let data: Vec<u8> = data.flat_map(|v| f32_to_f16(v).to_ne_bytes()).collect();
+            return w.add_tensor(name, types::F16, shape, &data).map(|_| ());
+        }
+        let data: Vec<u8> = data.flat_map(f32::to_ne_bytes).collect();
         w.add_tensor(name, types::F32, shape, &data).map(|_| ())
     };
     let (e, p, ff, o) = (N_EMBD as i64, GLM_PATCH as i64, N_FF as i64, n_out as i64);
@@ -450,7 +466,14 @@ pub fn write_pixtral(path: impl AsRef<Path>, n_out: u32, seed: u64) -> Result<()
             ("ffn_up", e, ff),
             ("ffn_down", ff, e),
         ] {
-            add(&format!("v.blk.{il}.{m}.weight"), &[k, n], 0.0, scale(k))?;
+            let last = il + 1 == N_LAYER && matches!(m, "ffn_gate" | "ffn_up");
+            let gain = if last { loud } else { 1.0 };
+            add(
+                &format!("v.blk.{il}.{m}.weight"),
+                &[k, n],
+                0.0,
+                gain * scale(k),
+            )?;
         }
         for ln in ["ln1", "ln2"] {
             add(&format!("v.blk.{il}.{ln}.weight"), &[e], 1.0, 0.2)?;

@@ -252,6 +252,19 @@ fn first_that_loads<T, E: std::fmt::Display>(
     }
 }
 
+/// An image's rows, or an error where one is not a number or infinite: the request ends there,
+/// before the rows reach the row cache or the KV.
+fn finite(e: ImageEmbedding) -> Result<ImageEmbedding, VisionError> {
+    match e.data.iter().position(|v| !v.is_finite()) {
+        None => Ok(e),
+        Some(i) => Err(VisionError::Compute(format!(
+            "the image's row {} of {} is not finite",
+            i / e.n_embd.max(1),
+            e.n_tokens()
+        ))),
+    }
+}
+
 impl Tower {
     /// The mode it runs in, which may not be the one asked for ([`Self::place`]).
     fn mode(&self) -> MmprojMode {
@@ -576,7 +589,7 @@ impl Vision {
         // as it is when its own encode starts.
         let was_alone = alone();
         let t = Instant::now();
-        let e = tower.encode(p, was_alone)?;
+        let e = finite(tower.encode(p, was_alone)?)?;
         let (copy, reach) = tower.last_reach();
         Ok((e, was_alone, t.elapsed(), copy, reach))
     }

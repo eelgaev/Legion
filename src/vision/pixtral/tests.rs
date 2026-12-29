@@ -330,3 +330,42 @@ fn cpu_tower_matches_the_reference_on_a_real_file() {
         assert!(d.bad == 0 && d.min_cos > 0.99, "{w} x {h}: {d}");
     }
 }
+
+/// A last block whose SwiGLU passes F16's range (the real file's does on some pictures: NaN rows)
+/// gives the loops' rows, with F16 matrices as the file has them.
+#[test]
+fn a_swiglu_past_f16_gives_the_loops_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mmproj.gguf");
+    tiny::write_pixtral_with(&path, 24, 13, 400.0, true).unwrap();
+    let mut cpu = Backend::cpu().unwrap();
+    cpu.set_threads(2);
+    let mut enc = Encoder::load(&path, cpu).unwrap();
+    assert_eq!(enc.ff_scale[0], 1.0);
+    assert!(enc.ff_scale[1] > 1.0, "{:?}", enc.ff_scale);
+    let p = crate::vision::preprocess(enc.hparams(), &gradient(78, 45)).unwrap();
+    let got = enc.encode(&p).unwrap();
+    assert!(got.data.iter().all(|v| v.is_finite()));
+    let nx = (p.grid_w / 2) as usize;
+    let rows: Vec<f32> = (0..got.n_tokens())
+        .filter(|i| i % (nx + 1) != nx)
+        .flat_map(|i| got.row(i).to_vec())
+        .collect();
+    assert_close(&rows, &reference(&enc, &p), 1e-2);
+}
+
+/// The scale is the smallest power of two that keeps the largest possible product within F16.
+#[test]
+fn the_swiglu_scale_follows_the_weights() {
+    // One output, inputs of 4 values: gate and up at most `2 g` and `2 u`.
+    let s = |g: f32, u: f32| ff_scale(&[1.0; 4], &[g, 0.0, 0.0, 0.0], &[0.0, u, 0.0, 0.0]);
+    assert_eq!(s(1.0, 1.0), 1.0);
+    assert_eq!(s(100.0, 160.0), 1.0);
+    assert_eq!(s(100.0, 170.0), 2.0);
+    assert_eq!(s(1000.0, 1000.0), 64.0);
+    // The norm's weights count.
+    assert_eq!(ff_scale(&[0.5; 4], &[1000.0; 4], &[1.0; 4]), 1.0);
+    // An output's own gate and up: a large gate beside another's large up is no large product.
+    let (gate, up) = ([1000.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1000.0, 0.0]);
+    assert_eq!(ff_scale(&[1.0; 2], &gate, &up), 1.0);
+}

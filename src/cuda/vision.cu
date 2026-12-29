@@ -646,7 +646,8 @@ __global__ void glm_qkv_kernel(const Op o) {
 }
 
 // A warp per row r of x [n][2 ff] F16 (the gate's ff columns, then the up's): ggml's
-// swiglu_clamp, silu(min(gate, lim)) * clamp(up, -lim, lim), to F16 row r of h0 [n][ff] (ff = e).
+// swiglu_clamp, silu(min(gate, lim)) * clamp(up, -lim, lim), times sfx (1, or a power of two that
+// keeps the product within F16), to F16 row r of h0 [n][ff] (ff = e).
 __device__ __forceinline__ void swiglu_clamp_row(const Op & o, int r) {
     const int      lane = threadIdx.x & 31;
     const __half * x    = o.h1 + (long long) r * 2 * o.e;
@@ -654,7 +655,7 @@ __device__ __forceinline__ void swiglu_clamp_row(const Op & o, int r) {
     for (int c = lane; c < o.e; c += 32) {
         const float g = fminf(__half2float(x[c]), o.lim);
         const float u = fminf(fmaxf(__half2float(x[o.e + c]), -o.lim), o.lim);
-        y[c]          = __float2half_rn(g / (1.0f + expf(-g)) * u);
+        y[c]          = __float2half_rn(g / (1.0f + expf(-g)) * u * o.sfx);
     }
 }
 
