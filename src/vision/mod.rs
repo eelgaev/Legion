@@ -6,6 +6,7 @@ mod gemma4v;
 mod glm5v;
 #[cfg(feature = "cuda")]
 mod gpu;
+mod heic;
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub mod hold;
 mod pixtral;
@@ -14,6 +15,7 @@ mod place;
 mod preprocess;
 mod qwen3vl;
 pub mod share;
+pub mod size;
 pub mod tiny;
 
 #[cfg(feature = "cuda")]
@@ -31,8 +33,14 @@ pub enum VisionError {
     Metadata(String),
     #[error("image dimensions are out of range")]
     Dimensions,
+    #[error("the image is {0}, more than the {max} megapixels Legion decodes", max = size::MAX_MEGAPIXELS)]
+    TooLarge(size::Size),
+    #[error("the image's data unpacks to far more than its header says")]
+    MoreThanHeader,
     #[error("invalid or unsupported image for stb_image decoding")]
     StbDecode,
+    #[error("the HEIC/HEIF picture does not decode: {0}")]
+    Heic(#[from] heic_rs::Error),
     #[error(transparent)]
     Decode(#[from] image::ImageError),
     #[error("{0}")]

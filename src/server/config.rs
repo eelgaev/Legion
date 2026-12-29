@@ -33,6 +33,9 @@ pub struct ServerConfig {
     /// Maximum request body size in megabytes (`--max-request-mb`). Bodies over the limit are
     /// refused with 413 before being buffered in full.
     pub max_request_mb: usize,
+    /// The largest image a request may carry, in megapixels once unpacked, read from its header
+    /// (`--max-image-megapixels`, #1503); all images of a request may have twice that.
+    pub max_image_megapixels: u32,
     /// Seconds to let in-flight requests finish after SIGINT/SIGTERM before exiting anyway
     /// (`--shutdown-timeout-secs`).
     pub shutdown_timeout_secs: u64,
@@ -62,6 +65,7 @@ impl Default for ServerConfig {
             cors_origins: Vec::new(),
             webui: true,
             max_request_mb: 64,
+            max_image_megapixels: crate::vision::size::DEFAULT_MEGAPIXELS,
             shutdown_timeout_secs: 30,
             served_model_names: Vec::new(),
             sampling_mode: Default::default(),

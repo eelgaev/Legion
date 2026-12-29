@@ -2413,6 +2413,18 @@ struct ServerArgs {
     /// more than axum's built-in 2 MB default.
     #[arg(long, default_value_t = 64)]
     max_request_mb: usize,
+    /// Refuse an image of more than this many megapixels with 400, by the size in its file's
+    /// header, before it is unpacked; all images of a request together may have twice that. 1 to
+    /// 500. The default takes any camera's photo; an image takes 3 to 30 bytes of host memory per
+    /// pixel while it is decoded.
+    #[arg(
+        long,
+        value_name = "MP",
+        default_value_t = legion::vision::size::DEFAULT_MEGAPIXELS,
+        value_parser = clap::value_parser!(u32)
+            .range(1..=i64::from(legion::vision::size::MAX_MEGAPIXELS))
+    )]
+    max_image_megapixels: u32,
     /// On SIGINT/SIGTERM, wait this many seconds for in-flight requests, then end the responses
     /// still streaming (cleanly, so clients see the stream end) and exit. `--conv-disk` writes
     /// what it has queued until the same limit. A second signal, a second or more later, ends the
@@ -2571,6 +2583,7 @@ impl ServerArgs {
             cors_origins: self.cors.clone(),
             webui: !self.no_webui,
             max_request_mb: self.max_request_mb,
+            max_image_megapixels: self.max_image_megapixels,
             shutdown_timeout_secs: self.shutdown_timeout_secs,
             served_model_names: self.served_model_name.clone(),
             sampling_mode: self.sampling_defaults,

@@ -14,7 +14,7 @@ pub struct Preprocessed {
     pub pixels: Vec<f32>,
 }
 
-/// Decode PNG, JPEG, BMP, WebP or GIF (first frame), resize and normalize an image.
+/// Decode PNG, JPEG, BMP, WebP, HEIC (the main picture) or GIF (first frame), resize and normalize an image.
 /// Alpha is discarded, as in mtmd's three-channel stb_image decode.
 /// WebP uses the image crate and has no llama.cpp parity requirement.
 pub fn preprocess(hp: &VisionHparams, bytes: &[u8]) -> Result<Preprocessed, VisionError> {
