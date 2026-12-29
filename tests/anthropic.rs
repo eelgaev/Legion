@@ -17,6 +17,8 @@ async fn messages_non_stream() {
     assert!(v["stop_sequence"].is_null());
     assert!(v["usage"]["input_tokens"].as_u64().unwrap() > 0);
     assert_eq!(v["usage"]["output_tokens"], 3);
+    assert_eq!(v["timings"]["predicted_n"], 3);
+    assert!(v["timings"]["predicted_ms"].as_f64().unwrap() >= 0.0);
 }
 
 #[tokio::test]
@@ -93,6 +95,7 @@ async fn messages_stream_event_order() {
     assert!(start["message"]["stop_reason"].is_null());
     assert!(start["message"]["usage"]["input_tokens"].as_u64().unwrap() > 0);
     assert_eq!(start["message"]["usage"]["output_tokens"], 0);
+    assert!(start["message"].get("timings").is_none());
 
     let text: String = events
         .iter()
@@ -106,6 +109,7 @@ async fn messages_stream_event_order() {
     let delta: Value = serde_json::from_str(&events[events.len() - 2].1).unwrap();
     assert_eq!(delta["delta"]["stop_reason"], "end_turn");
     assert_eq!(delta["usage"]["output_tokens"], 3);
+    assert_eq!(delta["timings"]["predicted_n"], 3);
 }
 
 #[tokio::test]

@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::api::openai::Timings;
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct MessagesRequest {
     pub model: String,
@@ -133,6 +135,9 @@ pub struct MessageResponse {
     pub stop_reason: Option<String>,
     pub stop_sequence: Option<String>,
     pub usage: Usage,
+    /// Not in Anthropic's API; `None` in `message_start`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timings: Option<Timings>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

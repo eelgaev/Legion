@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::Timings;
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ResponsesRequest {
     pub model: String,
@@ -179,6 +181,9 @@ pub struct ResponsesObject {
     pub top_p: Option<f32>,
     pub truncation: &'static str,
     pub usage: Option<ResponsesUsage>,
+    /// Not in OpenAI's API; only on a finished response.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timings: Option<Timings>,
     pub user: Option<String>,
     pub metadata: serde_json::Value,
 }

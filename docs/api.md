@@ -312,9 +312,21 @@ curl -s localhost:8090/v1/messages -H 'content-type: application/json' \
     "output_tokens": 3,
     "cache_creation_input_tokens": 0,
     "cache_read_input_tokens": 0
+  },
+  "timings": {
+    "prompt_n": 1,
+    "prompt_ms": 6.178573,
+    "prompt_per_second": 161.8496698185811,
+    "predicted_n": 3,
+    "predicted_ms": 17.75115,
+    "predicted_per_second": 169.00313500815443,
+    "queue_ms": 0.031
   }
 }
 ```
+
+`timings` is not part of Anthropic's API; it is the object `/v1/chat/completions` sends. When
+streaming it comes with `message_delta`.
 
 ### Errors
 
@@ -488,10 +500,22 @@ curl -s localhost:8090/v1/responses -H 'content-type: application/json' \
     },
     "total_tokens": 4
   },
+  "timings": {
+    "prompt_n": 1,
+    "prompt_ms": 6.178573,
+    "prompt_per_second": 161.8496698185811,
+    "predicted_n": 3,
+    "predicted_ms": 17.75115,
+    "predicted_per_second": 169.00313500815443,
+    "queue_ms": 0.031
+  },
   "user": null,
   "metadata": {}
 }
 ```
+
+`timings` is not part of OpenAI's API; it is the object `/v1/chat/completions` sends. When streaming
+it is in the response of the last event (`response.completed` or `response.incomplete`).
 
 ### Errors
 

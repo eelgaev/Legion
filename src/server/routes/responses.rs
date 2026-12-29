@@ -13,10 +13,10 @@ use tokio_util::sync::DropGuard;
 
 use crate::api::openai::{
     IncompleteDetails, OutputContent, OutputItem, OutputText, ReasoningOut, ResponsesObject,
-    ResponsesRequest, ResponsesUsage,
+    ResponsesRequest, Timings,
 };
 use crate::api::{new_id, unix_now};
-use crate::engine::{FinishReason, TokenEvent, ToolCall};
+use crate::engine::{FinishReason, TokenEvent, ToolCall, Usage};
 use crate::server::AppState;
 use crate::server::collect::collect;
 use crate::server::convert;
@@ -57,7 +57,7 @@ pub async fn responses(
         }
         output.extend(c.tool_calls.into_iter().map(call_item));
         let finish = c.finish.unwrap_or(FinishReason::Stop);
-        let resp = base.object(finish_status(finish), output, Some(c.usage.into()));
+        let resp = base.object(finish_status(finish), output, Some(c.usage));
         return Ok(Json(resp).into_response());
     }
 
@@ -149,7 +149,7 @@ impl Base {
         &self,
         status: &'static str,
         output: Vec<OutputItem>,
-        usage: Option<ResponsesUsage>,
+        usage: Option<Usage>,
     ) -> ResponsesObject {
         ResponsesObject {
             id: self.id.clone(),
@@ -177,7 +177,8 @@ impl Base {
             tools: self.tools.clone(),
             top_p: self.top_p,
             truncation: "disabled",
-            usage,
+            timings: usage.as_ref().and_then(Timings::from_usage),
+            usage: usage.map(Into::into),
             user: None,
             metadata: json!({}),
         }
@@ -384,9 +385,9 @@ impl ResponsesStream {
                     self.close(&mut out);
                 }
                 let status = finish_status(reason);
-                let resp =
-                    self.base
-                        .object(status, std::mem::take(&mut self.output), Some(usage.into()));
+                let resp = self
+                    .base
+                    .object(status, std::mem::take(&mut self.output), Some(usage));
                 let kind = if status == "completed" {
                     "response.completed"
                 } else {

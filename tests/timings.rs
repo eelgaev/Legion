@@ -156,10 +156,14 @@ async fn completions_stream_final_chunk_has_timings() {
 }
 
 #[tokio::test]
-async fn anthropic_messages_have_no_timings() {
+async fn anthropic_messages_have_timings() {
     let (status, body) = send_to(app(), post("/v1/messages", messages(json!({})))).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let v: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(v["type"], "message");
-    assert!(v.get("timings").is_none(), "{v}");
+    assert_full_timings(
+        &v["timings"],
+        v["usage"]["input_tokens"].as_u64().unwrap(),
+        v["usage"]["output_tokens"].as_u64().unwrap(),
+    );
 }

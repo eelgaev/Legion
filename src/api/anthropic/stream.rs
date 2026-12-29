@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::{ErrorBody, MessageResponse, OutputBlock};
+use crate::api::openai::Timings;
 
 /// One server-sent event. The SSE `event:` name equals the `type` field.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,6 +25,9 @@ pub enum StreamEvent {
     MessageDelta {
         delta: MessageDeltaBody,
         usage: DeltaUsage,
+        /// Not in Anthropic's API.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        timings: Option<Timings>,
     },
     MessageStop,
     Error {

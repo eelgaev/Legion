@@ -15,6 +15,7 @@ use crate::api::anthropic::{
     OutputBlock, StreamEvent, Usage, stop_reason,
 };
 use crate::api::new_id;
+use crate::api::openai::Timings;
 use crate::engine::{TokenEvent, ToolCall};
 use crate::server::AppState;
 use crate::server::collect::collect;
@@ -75,6 +76,7 @@ pub async fn messages(
                 output_tokens: c.usage.completion_tokens,
                 ..Default::default()
             },
+            timings: Timings::from_usage(&c.usage),
         };
         return Ok(Json(resp).into_response());
     }
@@ -139,6 +141,7 @@ impl MessageStream {
                     input_tokens: prompt_tokens,
                     ..Default::default()
                 },
+                timings: None,
             },
         }));
         out.push(sse(&StreamEvent::Ping));
@@ -238,6 +241,7 @@ impl MessageStream {
                     usage: DeltaUsage {
                         output_tokens: usage.completion_tokens,
                     },
+                    timings: Timings::from_usage(&usage),
                 }));
                 out.push(sse(&StreamEvent::MessageStop));
             }

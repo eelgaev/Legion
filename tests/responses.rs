@@ -57,6 +57,8 @@ async fn non_stream_text() {
     let part = &output[0]["content"][0];
     assert_eq!(part["type"], "output_text");
     assert!(!part["text"].as_str().unwrap().is_empty());
+    assert_eq!(v["timings"]["predicted_n"], v["usage"]["output_tokens"]);
+    assert!(v["timings"]["predicted_ms"].as_f64().unwrap() >= 0.0);
     let u = &v["usage"];
     assert!(u["input_tokens"].as_u64().unwrap() > 0, "{v}");
     assert!(u["output_tokens"].as_u64().unwrap() > 0, "{v}");
@@ -172,6 +174,11 @@ async fn stream_text_event_order() {
         deltas.as_str()
     );
     assert!(completed["usage"]["total_tokens"].as_u64().unwrap() > 0);
+    assert_eq!(
+        completed["timings"]["predicted_n"],
+        completed["usage"]["output_tokens"]
+    );
+    assert!(events[0].1["response"].get("timings").is_none());
     assert_eq!(events[0].1["response"]["status"], "in_progress");
     assert_eq!(events[0].1["response"]["output"], json!([]));
 }

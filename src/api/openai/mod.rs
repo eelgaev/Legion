@@ -53,9 +53,9 @@ pub struct StreamOptions {
 }
 
 /// llama.cpp-style `timings` object: server-measured prompt-processing (prefill) and
-/// generation (decode) speed. Attached to OpenAI chat/completion responses when the
+/// generation (decode) speed. Attached to every API's replies when the
 /// engine reports them (see `crate::engine::Usage`).
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Timings {
     pub prompt_n: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
