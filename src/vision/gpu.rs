@@ -102,6 +102,8 @@ struct Op {
     lim: f32,
     /// The rotation table's rows before the columns' own (0: rows and columns share one).
     cs2: i32,
+    /// The rotation kernel's first patch, `cm` of them (0: all `n`).
+    i0: i32,
 }
 
 /// `Clamp` of `src/cuda/vision.cu` (#1220): `rows` rows of `width` F32 or F16 (`f16`) values
@@ -150,6 +152,7 @@ impl Default for Op {
             ld: 0,
             lim: 0.0,
             cs2: 0,
+            i0: 0,
         }
     }
 }
