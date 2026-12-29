@@ -218,7 +218,7 @@ runs; unless a row says so, output does not change.
 | `LEGION_TEST_TOKENIZERS=<tokenizers>:<cases>` | The ignored `stated_steps_give_the_librarys_ids` test: a directory of folders with a published `tokenizer.json` each, and one with `<folder>.json` files, lists of `{"text", "ids"}` from the `tokenizers` library. |
 | `LEGION_TEST_FORM=<dir>[:<dir>...]` | The ignored test in `tests/form.rs`: tiny checkpoints with the importer's `form.json`, `where.json` and the original's logits in `want.json`. |
 | `LEGION_TEST_DS41_HF=<dir>` | The ignored `released_token_map` test: the DeepSeek-V4.1-Flash directory holding the checkpoint's `tokenizer.json`, whose Engram token map is compared with the released GGUF's. |
-| `LEGION_TEST_VISION_HF`, `LEGION_TEST_VISION_IMAGES`, `LEGION_TEST_GEMMA_MMPROJ`, `LEGION_TEST_INKLING_GGUF`, `LEGION_TEST_INKLING_OLD_GGUF`, `LEGION_TEST_INKLING_HF` | Model files and images of the ignored vision and Inkling-2 tests. `real_ggufs_parse_to_inkling2_mini` needs both GGUFs. |
+| `LEGION_TEST_VISION_HF`, `LEGION_TEST_VISION_IMAGES`, `LEGION_TEST_MMPROJ`, `LEGION_TEST_VISION_ROWS`, `LEGION_TEST_GEMMA_MMPROJ`, `LEGION_TEST_INKLING_GGUF`, `LEGION_TEST_INKLING_OLD_GGUF`, `LEGION_TEST_INKLING_HF` | Model files and images of the ignored vision and Inkling-2 tests. `real_ggufs_parse_to_inkling2_mini` needs both GGUFs. |
 | `LEGION_TEST_PAIR_*`, `LEGION_TEST_HC_*`, `LEGION_TEST_KV_*` | Model, text and sizes of the ignored KL measurements in `src/engine/lm/tests/` (see their file headers). |
 
 ## Build time

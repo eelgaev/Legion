@@ -11,6 +11,7 @@ use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use crate::ggml::pool_room::{GROWTH_ROOM_MIN, growth_room};
+use crate::vision::Projector;
 use crate::vision::hold::MmprojMode;
 
 /// Whether images take as little VRAM as they can: tensor parallelism on this machine's GPUs
@@ -117,6 +118,13 @@ pub(crate) fn tries_again(owed: usize, idle: bool, since: Option<Duration>) -> b
     owed > 0 && idle && since.is_none_or(|s| s >= RETRY)
 }
 
+/// How long an idle worker waits before it tries again what did not work: a step buffer that
+/// stays (`drop_failed`), chunks `owed` to the history, a slot whose move failed part-way
+/// (`half`). `None`: nothing is left to do.
+pub(crate) fn idle_retry(drop_failed: bool, owed: usize, half: bool) -> Option<Duration> {
+    (drop_failed || owed > 0 || half).then_some(RETRY)
+}
+
 /// Of the `extra` bytes an image's step takes past the `compute` bytes of the others', those a
 /// cache without shared slots leaves free: all where the context's `kv` bytes still fit beside
 /// them in `free`, else what is left. The step takes host memory for the rest, so an image
@@ -150,6 +158,46 @@ pub(crate) fn scratch_held(lean: bool, scratch: usize) -> usize {
     if lean { 0 } else { scratch }
 }
 
+/// What the expert cache of a GPU pair's rank keeps free for the tower's scratch at the largest
+/// image (#1489). For a Pixtral tower (NemoChonk's) with `--mmproj-mode ram` nothing, so the
+/// experts have the VRAM they have without a tower: an image takes what the steps leave free when
+/// it comes ([`CacheSteps`]) and host memory for the rest. Other towers keep their room.
+pub(crate) fn cache_scratch(
+    pair: bool,
+    tower: Option<Projector>,
+    mode: MmprojMode,
+    scratch: usize,
+) -> usize {
+    if pair && tower == Some(Projector::Pixtral) && mode == MmprojMode::Ram {
+        0
+    } else {
+        scratch
+    }
+}
+
+/// What the step buffers of a GPU whose expert cache kept nothing for images may take
+/// ([`cache_scratch`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct CacheSteps {
+    /// Beside the cache.
+    pub planned: usize,
+    /// While the cache is lent to a long prompt: its step's buffer, and the reserve the lend
+    /// keeps free for what that was measured short of.
+    pub lent: usize,
+}
+
+impl CacheSteps {
+    /// What they may still take, `held` bytes of them allocated.
+    pub fn left(&self, lent: bool, held: usize) -> usize {
+        let most = if lent {
+            self.lent.max(self.planned)
+        } else {
+            self.planned
+        };
+        most.saturating_sub(held)
+    }
+}
+
 /// A step buffer's bytes over the context, about a line: measured at two contexts.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct ImageLine {
@@ -173,7 +221,44 @@ impl ImageLine {
     }
 }
 
-/// The step buffers' room per GPU as the fit planned it, and what images added since.
+/// The step buffers with prompt steps' copies of their chats' spans (#1153) over the span, and
+/// what the fit planned for each: past the span that fits there, a prompt borrows the rest from
+/// the slots' shared chunks while it is read (#1409).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct CopyRoom {
+    /// Each buffer (mixed, decode, MTP decode, MTP mixed) with the copies; `None`: a buffer
+    /// whose steps copy nothing.
+    pub with: [Option<ImageLine>; 4],
+    /// Each buffer's planned bytes.
+    pub planned: [usize; 4],
+    /// The longest span copied without borrowing.
+    pub upto: usize,
+}
+
+impl CopyRoom {
+    /// Bytes past the plan that a copy of a span of `span` tokens takes.
+    pub fn extra(&self, span: usize) -> usize {
+        if span <= self.upto {
+            return 0;
+        }
+        (self.with.iter().zip(&self.planned))
+            .filter_map(|(w, &p)| w.map(|w| w.bytes(span).saturating_sub(p)))
+            .sum()
+    }
+
+    /// The longest span up to `want` tokens whose copy fits with `given` bytes borrowed (whole
+    /// steps of `step` tokens), never below [`Self::upto`].
+    pub fn reach(&self, want: usize, given: usize, step: usize) -> usize {
+        let mut span = want;
+        while span > self.upto && self.extra(span) > given {
+            span = span.saturating_sub(step.max(1));
+        }
+        span.max(self.upto)
+    }
+}
+
+/// The step buffers' room per GPU as the fit planned it, and what images and long prompts
+/// added since.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct StepRoom {
     /// Every step buffer at the asked context.
@@ -182,6 +267,8 @@ pub(crate) struct StepRoom {
     pub mixed: usize,
     /// The largest image's step (`None`: no image runs whole, or its room is in `compute`).
     pub image: Option<ImageLine>,
+    /// The prompt steps' copies (`None`: the slots share no VRAM, or nothing is copied).
+    pub copies: Option<CopyRoom>,
     /// Bytes the shared chunks gave up so far.
     pub given: usize,
 }

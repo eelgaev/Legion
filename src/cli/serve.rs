@@ -147,8 +147,8 @@ pub(super) struct ModelArgs {
     #[arg(long, value_name = "DIR")]
     pub form: Option<PathBuf>,
     /// A vision projector (mmproj GGUF, e.g. unsloth's `mmproj-F16.gguf` or `mmproj-BF16.gguf`)
-    /// for a Qwen3.5 / Qwen3.6 / Qwen3.8-27B / Qwen3.8-Flash-Next (`qwen3vl_merger`) or Gemma 4
-    /// / Nemotron 3.5 Bolt (`gemma4v`) model, or the directory of the model's HF checkpoint,
+    /// for a Qwen3.5 / Qwen3.6 / Qwen3.8-27B / Qwen3.8-Flash-Next (`qwen3vl_merger`), Gemma 4
+    /// / Nemotron 3.5 Bolt (`gemma4v`) or NemoChonk Nano (`pixtral`) model, or the directory of the model's HF checkpoint,
     /// whose own vision tower is taken (a GGUF model with its safetensors snapshot's tower):
     /// requests may then carry images (all three APIs and the web UI), and the model advertises
     /// vision. Its tower runs on the model's first GPU (sm_70 or newer), else on the CPU (up to
@@ -1545,6 +1545,16 @@ struct EngineArgs {
     /// --itl-target.
     #[arg(long, value_name = "MS", value_parser = clap::value_parser!(u32).range(1..))]
     ttft_target: Option<u32>,
+    /// Model engine: tokens per second every writing chat keeps while a long prompt is read
+    /// (off by default). A step with a prompt chunk gives each chat only one step's tokens,
+    /// however long it takes; with this, steps without the prompt follow until every chat is
+    /// back at N tokens per second, for as long as the prompt's step took and up to one step
+    /// over (the prompt keeps about half the time or more). With --ttft-target a prompt that
+    /// can still make its target, but not on half the time, goes first. --itl-target bounds
+    /// the pause; a short one makes a long prompt crawl. Chats alone and prompts alone run as
+    /// before. Same restrictions as --itl-target.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    decode_floor: Option<u32>,
     /// Model engine: sequences generated at once (continuous batching).
     #[arg(long, default_value_t = 16)]
     max_seqs: usize,
@@ -2017,8 +2027,8 @@ struct EngineArgs {
     /// changes the sums (#49), so it also admits requests in waves (see
     /// --deterministic-gather-ms): requests sent together give the same bytes every run, and
     /// a request sent while others run waits for them to finish. Refuses a positive
-    /// --spec-draft-temperature, --qsa-topk-ggml, --itl-target and --ttft-target. Keeps
-    /// --conv-disk's revives exact (see there).
+    /// --spec-draft-temperature, --qsa-topk-ggml, --itl-target, --ttft-target and
+    /// --decode-floor. Keeps --conv-disk's revives exact (see there).
     #[arg(long)]
     deterministic: bool,
     /// With --deterministic: an idle server gathers requests until none has arrived for this
@@ -2216,8 +2226,11 @@ impl EngineArgs {
              are not repeatable"
         );
         anyhow::ensure!(
-            !self.deterministic || (self.itl_target.is_none() && self.ttft_target.is_none()),
-            "--deterministic cannot use --itl-target or --ttft-target: SLO scheduling \
+            !self.deterministic
+                || (self.itl_target.is_none()
+                    && self.ttft_target.is_none()
+                    && self.decode_floor.is_none()),
+            "--deterministic cannot use --itl-target, --ttft-target or --decode-floor: SLO scheduling \
              changes steps using measured times"
         );
         Ok(())
@@ -2874,6 +2887,7 @@ pub async fn run(
                 kv_admission: e.kv_admission,
                 slo: SloTargets {
                     itl_ms: e.itl_target.map(f64::from),
+                    decode_floor: e.decode_floor.map(f64::from),
                     ttft_ms: e.ttft_target.map(f64::from),
                 },
                 spec,

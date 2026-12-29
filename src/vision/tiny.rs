@@ -3,11 +3,13 @@
 //! of 4 pixels, an 8 × 8 learned position grid (resampled for any other grid), F32 weights.
 //! Its outputs are meaningless; what it computes is the same as for a real projector.
 //! [`write_gemma4v`] and [`write_glm5v`] write tiny `gemma4v` and `glm5v` ones the same way
-//! ([`write_gemma4v_as`] also the smaller towers' kind, with clipped linears). Also [`bmp`], a
+//! ([`write_gemma4v_as`] also the smaller towers' kind, with clipped linears), [`write_pixtral`] a
+//! `pixtral` one. Also [`bmp`], a
 //! 24-bit BMP of any size for test images (decoded by stb_image like a PNG).
 
 use std::path::Path;
 
+use crate::cpu::gpu_exact::f32_to_f16;
 use crate::engine::sampling::Rng;
 use crate::ggml::types;
 use crate::gguf::{GgufError, GgufWriter, Value};
@@ -390,5 +392,97 @@ pub fn write_glm5v(
             add(&format!("{m}.bias"), &[n], 0.0, 0.1)?;
         }
     }
+    w.write(path)
+}
+
+/// The tiny `pixtral` tower's longest side: not a multiple of its 12-pixel merged patches, as
+/// 100 rounds up to 108 (81 tokens and 8 row breaks at most).
+pub const PIXTRAL_LONGEST: u32 = 100;
+
+/// Writes a tiny `pixtral` projector (NemoChonk Nano's tower, #1489) for a language model of width
+/// `n_out`: two blocks of width 16 (two heads of 8), patches of 6 pixels ([`GLM_PATCH`]) merged
+/// 2 × 2, F32 weights, no biases.
+pub fn write_pixtral(path: impl AsRef<Path>, n_out: u32, seed: u64) -> Result<(), GgufError> {
+    write_pixtral_with(path, n_out, seed, 1.0, false)
+}
+
+/// [`write_pixtral`] with the last block's gate and up matrices `loud` times as large, and with
+/// `half` every matrix F16, as in the real file.
+pub fn write_pixtral_with(
+    path: impl AsRef<Path>,
+    n_out: u32,
+    seed: u64,
+    loud: f32,
+    half: bool,
+) -> Result<(), GgufError> {
+    let mut w = GgufWriter::new();
+    let u32v = Value::U32;
+    let f3 = |v: f32| Value::Array(vec![Value::F32(v); 3]);
+    w.set("general.architecture", &Value::String("clip".into()))?;
+    w.set("general.type", &Value::String("mmproj".into()))?;
+    w.set("clip.projector_type", &Value::String("pixtral".into()))?;
+    w.set("clip.has_vision_encoder", &Value::Bool(true))?;
+    w.set("clip.use_silu", &Value::Bool(true))?;
+    w.set("clip.rope.freq_base", &Value::F32(10000.0))?;
+    for (k, v) in [
+        ("projection_dim", u32v(n_out)),
+        ("image_size", u32v(PIXTRAL_LONGEST)),
+        ("preproc_image_size", u32v(PIXTRAL_LONGEST)),
+        ("patch_size", u32v(GLM_PATCH)),
+        ("embedding_length", u32v(N_EMBD)),
+        ("feed_forward_length", u32v(N_FF)),
+        ("block_count", u32v(N_LAYER)),
+        ("attention.head_count", u32v(N_HEAD)),
+        ("attention.layer_norm_epsilon", Value::F32(1e-5)),
+        ("spatial_merge_size", u32v(2)),
+        ("image_resize_algo", Value::String("bicubic_opencv".into())),
+        ("image_mean", f3(0.5)),
+        ("image_std", f3(0.25)),
+    ] {
+        w.set(&format!("clip.vision.{k}"), &v)?;
+    }
+    let mut rng = Rng::new(seed);
+    let mut add = |name: &str, shape: &[i64], base: f32, a: f32| -> Result<(), GgufError> {
+        let n: i64 = shape.iter().product();
+        let data = (0..n).map(|_| base + (rng.next_f64() as f32 * 2.0 - 1.0) * a);
+        if half && shape.len() > 1 {
+            let data: Vec<u8> = data.flat_map(|v| f32_to_f16(v).to_ne_bytes()).collect();
+            return w.add_tensor(name, types::F16, shape, &data).map(|_| ());
+        }
+        let data: Vec<u8> = data.flat_map(f32::to_ne_bytes).collect();
+        w.add_tensor(name, types::F32, shape, &data).map(|_| ())
+    };
+    let (e, p, ff, o) = (N_EMBD as i64, GLM_PATCH as i64, N_FF as i64, n_out as i64);
+    let scale = |fan_in: i64| 2.0 / (fan_in as f32).sqrt();
+    add("v.patch_embd.weight", &[p, p, 3, e], 0.0, scale(3 * p * p))?;
+    add("v.pre_ln.weight", &[e], 1.0, 0.2)?;
+    for il in 0..N_LAYER {
+        for (m, k, n) in [
+            ("attn_q", e, e),
+            ("attn_k", e, e),
+            ("attn_v", e, e),
+            ("attn_out", e, e),
+            ("ffn_gate", e, ff),
+            ("ffn_up", e, ff),
+            ("ffn_down", ff, e),
+        ] {
+            let last = il + 1 == N_LAYER && matches!(m, "ffn_gate" | "ffn_up");
+            let gain = if last { loud } else { 1.0 };
+            add(
+                &format!("v.blk.{il}.{m}.weight"),
+                &[k, n],
+                0.0,
+                gain * scale(k),
+            )?;
+        }
+        for ln in ["ln1", "ln2"] {
+            add(&format!("v.blk.{il}.{ln}.weight"), &[e], 1.0, 0.2)?;
+        }
+    }
+    add("mm.input_norm.weight", &[e], 1.0, 0.2)?;
+    add("mm.patch_merger.weight", &[4 * e, e], 0.0, scale(4 * e))?;
+    add("mm.1.weight", &[e, o], 0.0, scale(e))?;
+    add("mm.2.weight", &[o, o], 0.0, scale(o))?;
+    add("v.token_embd.img_break", &[o], 0.0, 0.5)?;
     w.write(path)
 }
