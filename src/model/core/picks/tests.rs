@@ -293,13 +293,7 @@ fn a_greedy_row_without_a_device_argmax_takes_the_hosts_pick() {
         assert_eq!(host(row, false, &STOP), want);
         for exact in [false, true] {
             for kind in [Logits::Greedy, Logits::FirstGreedy(3)] {
-                assert_eq!(
-                    Need::of(kind, 0, t, N, picks(exact)),
-                    Need::Pick {
-                        len: N,
-                        masked: false
-                    }
-                );
+                assert_eq!(Need::of(kind, 0, t, N, picks(exact)), Need::Check);
                 let (pick, out, read) = step(kind, 0, row, t, picks(exact));
                 assert_eq!((pick, read), (want, N));
                 assert!(out.is_empty());
