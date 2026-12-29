@@ -697,7 +697,7 @@ pub(super) fn cuda_prefill_edges() {
 /// against the f64 oracle.
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
-fn cuda_check(
+pub(super) fn cuda_check(
     d: usize,
     n_head: usize,
     n_head_kv: usize,

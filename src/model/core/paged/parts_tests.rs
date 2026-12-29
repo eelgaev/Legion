@@ -143,7 +143,7 @@ fn cpu_parts_match_the_one_node() {
 }
 
 #[cfg(feature = "cuda")]
-fn gpu() -> Backend {
+pub(super) fn gpu() -> Backend {
     use crate::ggml::{DeviceKind, device_by_kind};
     device_by_kind(DeviceKind::Gpu)
         .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
@@ -154,7 +154,7 @@ fn gpu() -> Backend {
 
 /// [`check`] on the GPU, which must run both parts as parts on sm_80+ (two launches more).
 #[cfg(feature = "cuda")]
-fn check_gpu(
+pub(super) fn check_gpu(
     backend: &mut Backend,
     shape: (usize, usize, usize),
     n_tok: usize,

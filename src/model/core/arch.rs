@@ -362,6 +362,12 @@ pub trait Arch: Debug + Send + Sync + Any {
         m.paged_default(kv)
     }
 
+    /// Whether heads of 64 numbers page where [`super::paged::narrow`] has kernels for them. Off
+    /// for the architectures written by hand: paging is other bits than gathering.
+    fn narrow_heads(&self) -> bool {
+        false
+    }
+
     /// Whether the attention always reads the cache in place through the block tables (its own
     /// ops, whatever `--attention` says): its sliding-window layers can be rings then.
     fn always_paged(&self) -> bool {

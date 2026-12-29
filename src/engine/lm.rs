@@ -7674,7 +7674,10 @@ impl LmEngine {
             crate::model::core::Attention::Gather => false,
             crate::model::core::Attention::Paged => true,
             crate::model::core::Attention::Auto => {
-                cfg!(feature = "cuda") && device.is_some() && gpu_reads && model.paged_kernels_fit()
+                cfg!(feature = "cuda")
+                    && device.is_some()
+                    && gpu_reads
+                    && model.paged_kernels_fit(types)
             }
         };
         // Tensor parallelism gathers cells, through the rings too.

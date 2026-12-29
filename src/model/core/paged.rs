@@ -1952,16 +1952,52 @@ fn quant_ok() -> bool {
 /// the GQA ratios (query heads per kv head) the kernels are instantiated for, `launch_d` in
 /// `src/cuda/paged_attn/` (6: Qwen3.5 / 3.6 / 3.8-27B, 24 query heads over 4 kv heads).
 pub fn supported(head_dim: i64, n_head: i64, n_head_kv: i64) -> bool {
-    matches!(head_dim, 128 | 256 | 512)
-        && n_head_kv > 0
+    matches!(head_dim, 128 | 256 | 512) && shared_by(n_head, n_head_kv)
+}
+
+/// Whether the kernels are instantiated for so many query heads per kv head.
+fn shared_by(n_head: i64, n_head_kv: i64) -> bool {
+    n_head_kv > 0
         && n_head % n_head_kv == 0
         && matches!(n_head / n_head_kv, 1 | 2 | 4 | 6 | 8 | 12 | 16)
+}
+
+/// Heads of 64 ([`super::Arch::narrow_heads`], #1446) over a cache of `types`: whether every
+/// GPU the process sees has the kernels proven for them. Those are the one-token kernel and
+/// `paged_prefill_mma` alone (`launch_narrow` in `src/cuda/paged_attn/common.cuh`).
+pub fn narrow(head_dim: i64, n_head: i64, n_head_kv: i64, types: super::KvTypes) -> bool {
+    head_dim == 64
+        && shared_by(n_head, n_head_kv)
+        && !tq::reads(types)
+        && narrow_on(&visible_capabilities())
+}
+
+/// Whether GPUs of these compute capabilities take heads of 64: Ada and Hopper. Volta's and
+/// Turing's kernels are not built for the size, and a GB10's rounding is not tested with it.
+fn narrow_on(all: &[Option<i32>]) -> bool {
+    !all.is_empty() && all.iter().all(|cc| matches!(cc, Some(89 | 90)))
+}
+
+/// The compute capability of every CUDA device the process sees.
+fn visible_capabilities() -> Vec<Option<i32>> {
+    #[cfg(feature = "cuda")]
+    let n = {
+        static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *N.get_or_init(crate::residency::cuda::device_count)
+    };
+    #[cfg(not(feature = "cuda"))]
+    let n = 0;
+    (0..n)
+        .map(crate::hw::per_device::compute_capability)
+        .collect()
 }
 
 pub mod cold_bench;
 pub mod d512_bench;
 #[cfg(test)]
 mod d512_tests;
+#[cfg(test)]
+mod d64_tests;
 #[cfg(all(test, feature = "cuda"))]
 mod decode_bits_tests;
 #[cfg(all(test, feature = "cuda"))]

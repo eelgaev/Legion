@@ -2538,17 +2538,18 @@ impl Model {
     /// Whether steps over `kv` use paged attention for an architecture without its own rule:
     /// as [`Self::set_attention`] says, and in [`Attention::Auto`] on CUDA where the kernels
     /// support every attention layer's head shape ([`Hparams::kv_dims`]).
-    /// Whether the CUDA paged kernels take every attention layer's head shape.
-    pub fn paged_kernels_fit(&self) -> bool {
+    /// Whether the CUDA paged kernels take every attention layer's head shape, over a cache of
+    /// `types`.
+    pub fn paged_kernels_fit(&self, types: KvTypes) -> bool {
         let hp = &self.hp;
         (0..hp.n_layer).filter(|&il| hp.is_attention(il)).all(|il| {
             let (d, n_kv) = hp.kv_dims(il);
             paged::supported(d, hp.n_head, n_kv)
+                || hp.arch.narrow_heads() && paged::narrow(d, hp.n_head, n_kv, types)
         })
     }
 
     pub(crate) fn paged_default(&self, kv: &KvPool) -> bool {
-        let hp = &self.hp;
         match self.attention {
             Attention::Gather => false,
             Attention::Paged => true,
@@ -2557,10 +2558,7 @@ impl Model {
                 cfg!(feature = "cuda")
                     && !kv.is_host()
                     && paged::reads_types(kv.types(), self.quant_prefill)
-                    && (0..hp.n_layer).filter(|&il| hp.is_attention(il)).all(|il| {
-                        let (d, n_kv) = hp.kv_dims(il);
-                        paged::supported(d, hp.n_head, n_kv)
-                    })
+                    && self.paged_kernels_fit(kv.types())
             }
         }
     }
@@ -2579,7 +2577,7 @@ impl Model {
             && self.attention == Attention::Auto
             && !kv.is_host()
             && paged::decode_reads_types(kv.types(), self.quant_decode)
-            && self.paged_kernels_fit()
+            && self.paged_kernels_fit(kv.types())
     }
 
     /// How attention reads the KV cache ([`Self::set_attention`]).

@@ -309,6 +309,7 @@ fn build_cuda_kernels(ggml: &Path) {
         "src/cuda/paged_attn/d256.cu",
         "src/cuda/paged_attn/d512_compact.cu",
         "src/cuda/paged_attn/d128.cu",
+        "src/cuda/paged_attn/d64.cu",
         "src/cuda/expert_mv/k_low.cu",
         "src/cuda/expert_mv/dispatch.cu",
         "src/cuda/paged_attn/dispatch.cu",
