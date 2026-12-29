@@ -6,9 +6,9 @@ description: Legion used to read long prompts slower than llama.cpp with Muse Gl
 prs: 705
 tags: dgx-spark, muse
 ---
-Muse Glimmer 1.5 30B is a dense model, so every token goes through all of its weights. On a DGX Spark that makes long prompts slow, and Legion was slower at them than llama.cpp. [#705](https://github.com/eelgaev/Legion/pull/705) fixes that: same GGUF, same output, 50% more speed. The PR is still open, so this isn't on main yet.
+Muse Glimmer 1.5 30B is a dense model, so every token goes through all of its weights. On a DGX Spark that makes long prompts slow, and Legion was slower at them than llama.cpp. [#705](https://github.com/eelgaev/Legion/pull/705) fixes that: same GGUF, same output, 50% more speed. It's on main now.
 
-**About these numbers:** the GPU clock of our Spark is capped at 2,200 MHz to keep it cool. Both engines ran with the cap, so they compare fairly with each other, but not with numbers from an uncapped Spark. They are single runs from the same day, and llama.cpp ran in its own sessions.
+**About these numbers:** the GPU clock of our Spark is capped at 2,200 MHz to keep it cool. Both engines ran with the cap, so they compare fairly with each other, but not with numbers from an uncapped Spark. The reading numbers are single runs from 25 December, and llama.cpp ran in its own sessions. On 28 December we ran both engines again side by side, two starts each: the reading numbers came out the same within 0.3%, and the writing table below is from that day.
 
 ## The numbers
 
@@ -67,15 +67,15 @@ That's why it's on by default. `--q4k-mm-ggml` switches back.
 
 ## What it doesn't do
 
-This only speeds up reading. Writing, in tok/s with the same servers:
+The new kernel only speeds up reading. Writing got faster since then through other PRs, mainly [#699](https://github.com/eelgaev/Legion/pull/699), [#708](https://github.com/eelgaev/Legion/pull/708) and [#717](https://github.com/eelgaev/Legion/pull/717). In tok/s:
 
-| | Legion before | Legion with #705 | llama.cpp |
+| | Legion, 25 December | Legion, 28 December | llama.cpp, 28 December |
 |---|--:|--:|--:|
-| 1 user, code | 35.0 | 39.0 | 44.8 |
-| 1 user, prose | 32.0 | 29.9 | 35.9 |
-| 4 users, total | 92.1 | 93.6 | 94.0 |
-| 16 users, total | 147.5 | 149.0 | 191.8 |
+| 1 user, code | 39.0 | 48.0 | 45.5 |
+| 1 user, prose | 29.9 | 32.6 | 35.6 |
+| 4 users, total | 93.6 | 98.4 | 94.3 |
+| 16 users, total | 149.0 | 234.2 | 184.5 |
 
-The new kernel doesn't run while writing. The one-user numbers move between starts because Legion adapts how many tokens it drafts. llama.cpp is still ahead with one user and with 16, and that's what we're working on next.
+llama.cpp is still ahead at prose with one user: its rounds take 80 ms, ours 92. Our lead at code comes mostly from one of the four prompts, so don't read too much into it.
 
-For now the new kernel is used for Muse on a single DGX Spark. Other models and GPUs work as before.
+The kernel started with Muse. On a DGX Spark it now reads prompts for other models with Q4_K or Q5_K weights too. Other GPUs work as before.
