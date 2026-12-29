@@ -170,9 +170,11 @@ fn tree_rows_are_their_branches() {
         s[0].n_past += kept.len();
         let after = step(&mut e, &s[..1], &[(&line, None)], Logits::All);
         let (mut e, mut s) = new();
-        let b = branch(&tree, &tokens, 7);
+        // As long a line as the tree has rows here too; the next step writes over the filling.
+        let mut b = branch(&tree, &tokens, 7);
+        b.resize(tokens.len(), 1);
         step(&mut e, &s[..1], &[(&b, None)], Logits::All);
-        s[0].n_past += b.len();
+        s[0].n_past += kept.len();
         let want = step(&mut e, &s[..1], &[(&line, None)], Logits::All);
         for i in 0..line.len() {
             near(
