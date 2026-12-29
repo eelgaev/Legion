@@ -32,7 +32,7 @@ use crate::vision::{Preprocessed, VisionError, VisionHparams};
 /// product over all of them. The largest picture's q, k and v alone took 284 MiB at once, more
 /// than a loaded server has free. Where the scratch is in host memory all the same, an image takes
 /// its patches at once: parts would only read more over the link.
-const STEP: usize = 8 * TILE;
+pub(super) const STEP: usize = 8 * TILE;
 
 struct Block {
     ln1: Vector,

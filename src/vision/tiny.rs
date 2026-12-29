@@ -415,6 +415,18 @@ pub fn write_pixtral_with(
     loud: f32,
     half: bool,
 ) -> Result<(), GgufError> {
+    write_pixtral_sized(path, n_out, seed, loud, half, PIXTRAL_LONGEST)
+}
+
+/// [`write_pixtral_with`] for pictures of up to `longest` pixels a side.
+pub fn write_pixtral_sized(
+    path: impl AsRef<Path>,
+    n_out: u32,
+    seed: u64,
+    loud: f32,
+    half: bool,
+    longest: u32,
+) -> Result<(), GgufError> {
     let mut w = GgufWriter::new();
     let u32v = Value::U32;
     let f3 = |v: f32| Value::Array(vec![Value::F32(v); 3]);
@@ -426,8 +438,8 @@ pub fn write_pixtral_with(
     w.set("clip.rope.freq_base", &Value::F32(10000.0))?;
     for (k, v) in [
         ("projection_dim", u32v(n_out)),
-        ("image_size", u32v(PIXTRAL_LONGEST)),
-        ("preproc_image_size", u32v(PIXTRAL_LONGEST)),
+        ("image_size", u32v(longest)),
+        ("preproc_image_size", u32v(longest)),
         ("patch_size", u32v(GLM_PATCH)),
         ("embedding_length", u32v(N_EMBD)),
         ("feed_forward_length", u32v(N_FF)),

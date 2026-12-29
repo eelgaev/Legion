@@ -766,7 +766,7 @@ fn gpu_tower_rows_do_not_depend_on_where_the_scratch_is() {
     tiny::write(&path("qwen"), 64, 7, false).unwrap();
     tiny::write_gemma4v(&path("gemma"), 64, 5).unwrap();
     tiny::write_glm5v(&path("glm"), 64, 11, true).unwrap();
-    tiny::write_pixtral(&path("pixtral"), 64, 11).unwrap();
+    tiny::write_pixtral_sized(&path("pixtral"), 64, 11, 1.0, false, 310).unwrap();
     for (name, sizes) in [
         ("qwen", [(16, 16), (200, 120)]),
         ("gemma", [(16, 16), (400, 400)]),
@@ -786,6 +786,10 @@ fn gpu_tower_rows_do_not_depend_on_where_the_scratch_is() {
                 [(x * 13) as u8, (y * 29) as u8, ((x + y) * 7) as u8]
             });
             let p = super::super::preprocess(enc.hparams(), &img).unwrap();
+            if (name, w) == ("pixtral", 900) {
+                let n = (p.grid_w * p.grid_h) as usize;
+                assert!(n > pixtral::STEP, "one part takes all {n} patches");
+            }
             gpu.set_place(Place::Vram);
             let want = gpu.encode(&p).unwrap();
             for place in [Place::Scores, Place::Host, Place::Vram] {
