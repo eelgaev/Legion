@@ -176,13 +176,13 @@ fn repetition_penalty_counts_the_prompt_once_per_token() {
     let mut s = Sampler::for_prompt(&p, &[9, 1, 0, 0]);
     let row = [8.0f32, -1.0, 3.0, 5.0];
     let mut logits = row;
-    assert_eq!(s.sample(&mut logits), 3);
+    assert_eq!(s.sample(&mut logits), Some(3));
     assert_eq!(logits, [4.0, -2.0, 3.0, 5.0]);
     for t in [0, 3, 3] {
         s.accept(t);
     }
     let mut logits = row;
-    assert_eq!(s.dist(&mut logits), Dist::Greedy(0));
+    assert_eq!(s.dist(&mut logits), Some(Dist::Greedy(0)));
     assert_eq!(logits, [4.0, -2.0, 3.0, 2.5]);
 }
 
