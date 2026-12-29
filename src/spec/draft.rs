@@ -400,7 +400,10 @@ impl ModelDrafter for DraftModel {
             .max()
             .unwrap_or(0);
         for j in 1..rounds {
-            let last: Vec<u32> = drafts.iter().map(|d| d[j - 1]).collect();
+            // A pick of NaNs is no token (its draft ends there, below): any other keeps the step
+            // valid.
+            let fed = |t: u32| if (t as usize) < self.n_vocab { t } else { 0 };
+            let last: Vec<u32> = drafts.iter().map(|d| fed(d[j - 1])).collect();
             let groups = [Group {
                 slot: work(0),
                 seqs: plans[..n_drafting]

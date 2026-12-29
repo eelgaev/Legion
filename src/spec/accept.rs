@@ -14,8 +14,9 @@ pub use crate::engine::sampling::Dist;
 /// The target side of one sequence's verify step.
 pub trait Target {
     /// The distribution at verify row `i` (0: after the sequence's last token; `i`: after
-    /// draft `i` too), given every token [`Self::push`]ed so far.
-    fn dist(&mut self, i: usize) -> Dist;
+    /// draft `i` too), given every token [`Self::push`]ed so far. `None`: the row is poisoned
+    /// (NaNs), nothing can be picked from it.
+    fn dist(&mut self, i: usize) -> Option<Dist>;
     /// A uniform draw in `[0, 1)`.
     fn uniform(&mut self) -> f64;
     /// A token was appended to the sequence (an accepted draft, or the final pick).
@@ -30,6 +31,9 @@ pub struct Outcome {
     pub appended: Vec<u32>,
     /// Drafts accepted (a prefix of the drafts).
     pub accepted: usize,
+    /// The row after the appended tokens is poisoned ([`Target::dist`]): the sequence cannot go
+    /// on (#1496).
+    pub poisoned: bool,
 }
 
 /// Verifies `drafts` against `target`'s rows `0..=drafts.len()`. `probs` is the drafter's
@@ -47,7 +51,10 @@ pub fn verify(
     );
     let mut out = Outcome::default();
     for i in 0..=drafts.len() {
-        let p = target.dist(i);
+        let Some(p) = target.dist(i) else {
+            out.poisoned = true;
+            break;
+        };
         let draft = drafts.get(i).copied();
         let (token, accepted) = match (&p, draft) {
             (Dist::Greedy(t), d) => (*t, d == Some(*t)),
@@ -131,8 +138,8 @@ mod tests {
     }
 
     impl Target for Fixed {
-        fn dist(&mut self, i: usize) -> Dist {
-            self.rows[i].clone()
+        fn dist(&mut self, i: usize) -> Option<Dist> {
+            Some(self.rows[i].clone())
         }
         fn uniform(&mut self) -> f64 {
             self.rng.next_f64()
@@ -174,6 +181,33 @@ mod tests {
         // An accepted stop token ends the step.
         let o = verify(&mut fixed(rows, 0), &[5, 6, 7], &[], |t| t == 6);
         assert_eq!((o.appended, o.accepted), (vec![5, 6], 2));
+    }
+
+    /// What was accepted before a poisoned row stands; nothing is picked from it (#1496).
+    #[test]
+    fn a_poisoned_row_ends_the_walk() {
+        struct Poisoned(Fixed, usize);
+        impl Target for Poisoned {
+            fn dist(&mut self, i: usize) -> Option<Dist> {
+                (i != self.1).then(|| self.0.dist(i))?
+            }
+            fn uniform(&mut self) -> f64 {
+                self.0.uniform()
+            }
+            fn push(&mut self, token: u32) {
+                self.0.push(token);
+            }
+        }
+        for (bad, want) in [(0, vec![]), (1, vec![5]), (2, vec![5, 6])] {
+            let rows = vec![Dist::Greedy(5), Dist::Greedy(6), Dist::Greedy(7)];
+            let mut t = Poisoned(fixed(rows, 0), bad);
+            let o = verify(&mut t, &[5, 6], &[], |_| false);
+            assert_eq!((o.appended, o.accepted, o.poisoned), (want, bad, true));
+        }
+        // A row past the walk's end is never looked at.
+        let rows = vec![Dist::Greedy(5), Dist::Greedy(6)];
+        let o = verify(&mut Poisoned(fixed(rows, 0), 1), &[9], &[], |_| false);
+        assert_eq!((o.appended, o.poisoned), (vec![5], false));
     }
 
     fn probs(p: &[f64]) -> Dist {

@@ -169,6 +169,8 @@ fn engine_over(arch: Option<&str>, tokenizer: Arc<Tokenizer>) -> LmEngine {
         arrived: Default::default(),
         coming: Default::default(),
         worker: None,
+        died: Default::default(),
+        faults: Default::default(),
         pair: None,
         load_report: Default::default(),
         split_probe: None,

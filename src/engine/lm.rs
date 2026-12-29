@@ -32,6 +32,7 @@ mod bandwidth;
 mod captures;
 mod chat_format;
 pub mod conv_tier;
+mod dead_thread;
 mod draft_defer;
 mod early_commit;
 mod even;
@@ -46,6 +47,7 @@ mod kv_vmm;
 mod layout;
 mod load_cache;
 mod mtp_ngram;
+mod nan_row;
 mod node;
 mod pair_tp;
 mod pipe;
@@ -83,13 +85,12 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 use tokio::sync::mpsc;
-use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_util::sync::CancellationToken;
 
 use super::model_meta::ModelMeta;
 use super::queue::{Scheduling, SchedulingPolicy, Ticket, WaitQueue};
 use super::ring_checkpoints::{self, RingCheckpoints};
-use super::sampling::Sampler;
+use super::sampling::{NO_TOKEN, Sampler};
 use super::saved_states::{
     Kind as SaveKind, SavedStates, message_save_due, save_points, step_save_due,
 };
@@ -3009,6 +3010,10 @@ pub struct LmEngine {
     /// Requests being checked and tokenized ([`waves::gather_burst`]).
     coming: Arc<waves::Coming>,
     worker: Option<std::thread::JoinHandle<()>>,
+    /// Why the worker thread ended, if it panicked ([`dead_thread`]).
+    died: dead_thread::Died,
+    #[cfg(test)]
+    faults: Arc<nan_row::Faults>,
     /// `--tp 2` with one rank per GPU: what the ranks sum through, the worker's.
     pair: Option<std::sync::Weak<crate::model::core::pair::sum::PairSum>>,
     load_report: report::LoadReport,
@@ -10063,9 +10068,15 @@ impl LmEngine {
             clock: Default::default(),
             outbox: stream::Outbox::new(tokenizer.clone(), cfg.stream_thread_seqs),
             step_scores: None,
+            #[cfg(test)]
+            faults: Default::default(),
         };
+        #[cfg(test)]
+        let faults = worker.faults.clone();
+        let died = dead_thread::Died::default();
         let live = worker.outbox.live();
         let (kv_blocks, spec_k) = (worker.pool_blocks(), worker.spec_k);
+        let thread_died = died.clone();
         let worker = std::thread::Builder::new()
             .name("legion-qwen35".into())
             // The main thread's size (`crate::cli`): a step of 16 new prompts over a meta
@@ -10077,7 +10088,7 @@ impl LmEngine {
                     // Placed: the threads it starts leave its core (#250).
                     crate::hw::host_core::mark_host_thread();
                 }
-                worker.run(rx)
+                worker.run(rx, &thread_died)
             })
             .map_err(|e| LoadError::Device(format!("cannot start the worker thread: {e}")))?;
 
@@ -10118,6 +10129,9 @@ impl LmEngine {
             arrived,
             coming,
             worker: Some(worker),
+            died,
+            #[cfg(test)]
+            faults,
             pair: cfg.tp_pair.as_ref().map(|p| Arc::downgrade(&p.sum)),
             load_report,
             split_probe,
@@ -10130,6 +10144,12 @@ impl LmEngine {
             refits_cache,
             refit_go,
         })
+    }
+
+    /// What the tests break in the worker.
+    #[cfg(test)]
+    pub(crate) fn faults(&self) -> &nan_row::Faults {
+        &self.faults
     }
 
     /// A pair's next step fails on rank 0.
@@ -10489,7 +10509,7 @@ impl LmEngine {
             })?;
         drop(arriving);
         self.arrived.sent();
-        Ok(Box::pin(UnboundedReceiverStream::new(rx)))
+        Ok(Box::pin(dead_thread::Reply::new(rx, self.died.clone())))
     }
 }
 
@@ -10554,6 +10574,9 @@ impl Engine for LmEngine {
     }
 
     fn stopped(&self) -> Option<String> {
+        if let Some(why) = self.died.get() {
+            return Some(why.clone());
+        }
         match self.pair.as_ref()?.upgrade() {
             Some(sum) => sum.error(),
             None => Some("rank 0's thread ended".into()),
@@ -10879,6 +10902,8 @@ struct Worker {
     outbox: stream::Outbox,
     /// The prompt scores the running step's long tails give ([`prompt_lp::StepScores`]).
     step_scores: Option<Arc<prompt_lp::StepScores>>,
+    #[cfg(test)]
+    faults: Arc<nan_row::Faults>,
 }
 
 /// A finished sequence's cache, kept for the next prompt that starts with its tokens (the next
@@ -11089,7 +11114,19 @@ impl Drop for Worker {
 }
 
 impl Worker {
-    fn run(mut self, rx: std::sync::mpsc::Receiver<Job>) {
+    /// The worker thread: [`Self::serve`], and what is left of it after a panic.
+    fn run(mut self, rx: std::sync::mpsc::Receiver<Job>, died: &dead_thread::Died) {
+        // Unwind safe: after a panic the worker is only dropped.
+        let served = std::panic::AssertUnwindSafe(|| self.serve(rx));
+        if let Err(panic) = std::panic::catch_unwind(served) {
+            // Before the device memory goes, which may take long or never end.
+            dead_thread::record(died, &*panic);
+            // The stream thread's requests end too (the others did with their sequences).
+            self.outbox = stream::Outbox::new(self.tokenizer.clone(), 0);
+        }
+    }
+
+    fn serve(&mut self, rx: std::sync::mpsc::Receiver<Job>) {
         use arrivals::Take as _;
         let rx = arrivals::Counted {
             rx,
@@ -14117,6 +14154,7 @@ impl Worker {
         // `--spec-block-window`: one sequence decoding in the whole batch (with groups in
         // flight, of every group), under a block drafter's depth policy.
         let block_window = self.block_window_solo(batch);
+        let n_vocab = self.exec.model().hp.n_vocab as usize;
         if self.spec_k > 0 {
             for seq in decoding.iter_mut() {
                 let cap = if seq.drafter.is_some() {
@@ -14156,6 +14194,10 @@ impl Worker {
                     d.propose(&seq.history, cap, &mut seq.draft.tokens);
                 }
                 seq.draft.tokens.truncate(cap);
+                // A drafter's pick from NaNs is no token (#1496): never fed to the model.
+                if let Some(at) = (seq.draft.tokens.iter()).position(|&t| t as usize >= n_vocab) {
+                    seq.draft.tokens.truncate(at);
+                }
                 // `--verify-warmup`: a head's early stop, as its graph differs.
                 if let Some((_, drafts)) = self.warm_depths.as_ref().and_then(|w| w.now) {
                     seq.draft.tokens.truncate(drafts);
@@ -14666,6 +14708,8 @@ impl Worker {
             chunks,
             ..
         } = plan;
+        #[cfg(test)]
+        let out = (self.faults).apply(out, decoding, prefilling, &chunks, n_tok);
         let mut at = Instant::now();
         let sampling = at;
         // A decode or verify step alone (no prompt chunk) times the target for the depth policy.
@@ -14685,8 +14729,7 @@ impl Worker {
         // Or the same rows still on the device ([`ModelDrafter::step_device`]).
         let hidden_dev = out.hidden_dev;
         let tail_error = out.tail_error;
-        // A device argmax that is no token never comes back as one (#1266): steps read such rows
-        // back for the host argmax; a split head's join has no row to read.
+        // A row without a pick has `NO_TOKEN` in its place (#1266, #1496).
         let n_vocab = self.exec.model().hp.n_vocab as usize;
         let mut rows = (out.argmax.into_iter())
             .map(|t| super::sampling::device_token(t, n_vocab))
@@ -14721,7 +14764,7 @@ impl Worker {
                 .collect();
             let stop = &self.stop_tokens[..];
             let ends = (decoding.iter().zip(&verified_early))
-                .any(|(s, v)| early_commit::may_end(&s.active, s.n_past, &v.o.appended, stop));
+                .any(|(s, v)| early_commit::may_end(&s.active, s.n_past, &v.o, stop));
             if !ends {
                 let pairs = early_commit::pairs(base, &verified_early);
                 if self.exec.mirror_commit(&pairs) {
@@ -14826,6 +14869,13 @@ impl Worker {
                         }
                     }
                 }
+                // Not where the budget's close replaced a token: the rows after it are void.
+                if o.poisoned && !finished && appended == o.appended {
+                    seq.n_past += 1;
+                    let row = StepRow::Poisoned;
+                    (seq.active).advance(row, seq.n_past, &self.stop_tokens, &mut self.outbox);
+                    finished = true;
+                }
                 if !finished {
                     commits.push((base + i, appended.len()));
                     let n_past = seq.n_past;
@@ -14854,7 +14904,7 @@ impl Worker {
                     verify, committed, start, seq.n_past,
                 ));
             }
-            sampled += appended.len() as u64 + u64::from(finished);
+            sampled += appended.len() as u64 + u64::from(finished && !seq.active.poisoned);
             ran.push((start, appended.len()));
         }
         let mut joined = Vec::new();
@@ -14865,8 +14915,9 @@ impl Worker {
             .map(|_| if verify { n_tok } else { 1 })
             .sum();
         let scores = self.step_scores.take();
-        // Of `ended`: requests whose prompt scores found no memory.
-        let mut tail_failed = 0;
+        // Of `ended`: requests that sampled nothing, for want of memory for their prompt scores or
+        // on a poisoned row.
+        let mut failed = 0;
         // Preempted sequences that joined again (they sampled nothing).
         let mut rejoined = 0;
         for &(i, len) in &chunks {
@@ -14903,7 +14954,15 @@ impl Worker {
                         e.unwrap_or_else(|| "the prompt's log probabilities are missing".into());
                     seq.active.fail(&mut self.outbox, e);
                     ended.push(i);
-                    tail_failed += 1;
+                    failed += 1;
+                    continue;
+                }
+                // Scored by a row of NaNs (then the prompt's K/V holds them too).
+                if scored.iter().any(|s| s.logprob.is_nan()) {
+                    seq.n_past += len;
+                    seq.active.poison(&mut self.outbox, seq.n_past);
+                    ended.push(i);
+                    failed += 1;
                     continue;
                 }
                 seq.active.send_prompt_logprobs(scored);
@@ -15035,6 +15094,37 @@ impl Worker {
             if seq.n_past < seq.prompt.len() {
                 continue;
             }
+            let row = last.or_else(|| rows.next());
+            let (t, mut row) = row.expect("a logits row per finished prompt");
+            if seq.resuming {
+                // Read again after a preemption: `next` was sampled before it.
+                seq.resuming = false;
+                joined.push(i);
+                rejoined += 1;
+            } else {
+                let row = seq.active.row(t, &mut row, exact, &self.stop_tokens);
+                match seq
+                    .active
+                    .advance(row, seq.n_past, &self.stop_tokens, &mut self.outbox)
+                {
+                    Some(t) => {
+                        seq.next = t;
+                        joined.push(i);
+                        if keep_history {
+                            seq.history.push(t);
+                            if let Some(d) = &mut seq.drafter {
+                                d.accepted(&[t]);
+                            }
+                        }
+                    }
+                    None => ended.push(i),
+                }
+                // Before the prompt goes into the caches: the next one would resume from it.
+                if seq.active.poisoned {
+                    failed += 1;
+                    continue;
+                }
+            }
             if let Some(radix) = &mut self.radix {
                 radix.insert(&mut self.pool, seq.cache_key(), seq.table.blocks());
             }
@@ -15052,32 +15142,6 @@ impl Worker {
             if !self.ring_ckpts.is_empty() {
                 self.save_checkpoint(seq.ring, seq.n_past);
             }
-            let row = last.or_else(|| rows.next());
-            let (t, mut row) = row.expect("a logits row per finished prompt");
-            if seq.resuming {
-                // Read again after a preemption: `next` was sampled before it.
-                seq.resuming = false;
-                joined.push(i);
-                rejoined += 1;
-                continue;
-            }
-            let row = seq.active.row(t, &mut row, exact, &self.stop_tokens);
-            match seq
-                .active
-                .advance(row, seq.n_past, &self.stop_tokens, &mut self.outbox)
-            {
-                Some(t) => {
-                    seq.next = t;
-                    joined.push(i);
-                    if keep_history {
-                        seq.history.push(t);
-                        if let Some(d) = &mut seq.drafter {
-                            d.accepted(&[t]);
-                        }
-                    }
-                }
-                None => ended.push(i),
-            }
         }
         // The step's text, to the stream thread before the device calls below.
         self.outbox.flush();
@@ -15094,7 +15158,7 @@ impl Worker {
         if let Ok(mut s) = self.stats.lock() {
             s.prompt_tokens += chunks.iter().map(|(_, len)| *len as u64).sum::<u64>();
             s.generated_tokens +=
-                sampled + (joined.len() - rejoined) as u64 + (ended.len() - tail_failed) as u64;
+                sampled + (joined.len() - rejoined) as u64 + (ended.len() - failed) as u64;
             if verify {
                 s.spec.add(&step_spec);
             }
@@ -15627,10 +15691,14 @@ impl Worker {
         for (&i, &state_at) in done.iter().zip(&done_at).rev() {
             let mut seq = decoding.swap_remove(i);
             self.log_done(&seq);
-            if let Some(state_at) = state_at {
-                self.save_end(&seq, state_at, &mut copies);
+            if seq.active.poisoned {
+                self.drop_poisoned(&mut seq);
+            } else {
+                if let Some(state_at) = state_at {
+                    self.save_end(&seq, state_at, &mut copies);
+                }
+                self.release(&mut seq);
             }
-            self.release(&mut seq);
             if i < decoding.len() {
                 copies.push((Pool::Seq, base + decoding.len(), Pool::Seq, base + i));
                 decoding[i].slot = base + i;
@@ -15649,6 +15717,10 @@ impl Worker {
                 joining.push(seq);
             } else {
                 self.log_done(&seq);
+                if seq.active.poisoned {
+                    self.drop_poisoned(&mut seq);
+                    continue;
+                }
                 let state_at = seq.n_past;
                 self.save_end(&seq, state_at, &mut copies);
                 self.release(&mut seq);
@@ -15918,12 +15990,15 @@ fn done_timings(
 
 /// A sequence's share of a step's output.
 enum StepRow<'a> {
-    Logits(&'a mut [f32]),
+    /// The row and its device argmax ([`super::sampling::device_token`]).
+    Logits(&'a mut [f32], u32),
     /// The argmax, for sequences that sample greedily ([`Active::logits_kind`]).
     Argmax(u32),
     /// A token speculative acceptance picked (and recorded in the sampler), with its row's raw
     /// logits when log probabilities are asked for.
     Picked(u32, Option<Vec<f32>>),
+    /// A verify row nothing can be picked from ([`accept::Outcome::poisoned`]).
+    Poisoned,
 }
 
 /// What a step returns for a sequence that has `generated` of its `min_tokens` tokens:
@@ -16033,6 +16108,8 @@ struct Active<'t> {
     /// `--stop-on-reasoning-close` for a chat reply in a format with reasoning
     /// ([`reasoning_stop`]).
     reasoning_stop: Option<reasoning_stop::ReasoningStop>,
+    /// It ended on a row no token can be picked from ([`nan_row`]): nothing of it stays cached.
+    poisoned: bool,
 }
 
 impl<'t> Active<'t> {
@@ -16135,6 +16212,7 @@ impl<'t> Active<'t> {
             first: None,
             budget,
             reasoning_stop,
+            poisoned: false,
         }
     }
 
@@ -16164,7 +16242,7 @@ impl<'t> Active<'t> {
         if logits.is_empty() || (exact && self.device_pick(t, stop_tokens)) {
             StepRow::Argmax(t)
         } else {
-            StepRow::Logits(logits)
+            StepRow::Logits(logits, t)
         }
     }
 
@@ -16228,7 +16306,8 @@ impl<'t> Active<'t> {
 
     /// Picks the next token from `logits` and streams its text (through `outbox` when the text
     /// is away). Returns the token to feed back, or `None` once the sequence has finished (and
-    /// sent `Finished`). `n_past` is the sequence length so far, for the context limit.
+    /// sent `Finished`, or an `Error` for a poisoned row: [`nan_row`]). `n_past` is the sequence
+    /// length so far, for the context limit.
     fn advance(
         &mut self,
         out: StepRow<'_>,
@@ -16250,8 +16329,14 @@ impl<'t> Active<'t> {
         }
         let forced = self.budget.as_ref().and_then(|b| b.forced());
         let (token, raw) = match (out, forced) {
-            (StepRow::Logits(logits), Some(t)) => (t, self.logprobs.map(|_| logits.to_vec())),
-            (StepRow::Logits(logits), None) => {
+            (StepRow::Poisoned, _)
+            | (StepRow::Argmax(NO_TOKEN), _)
+            | (StepRow::Logits(_, NO_TOKEN), Some(_)) => {
+                self.poison(outbox, n_past);
+                return None;
+            }
+            (StepRow::Logits(logits, _), Some(t)) => (t, self.logprobs.map(|_| logits.to_vec())),
+            (StepRow::Logits(logits, argmax), None) => {
                 let raw = self.logprobs.map(|_| logits.to_vec());
                 // Below `min_tokens` stop tokens cannot be produced: mask them before sampling.
                 // `logits_kind` guarantees the full row whenever masking is needed.
@@ -16266,11 +16351,20 @@ impl<'t> Active<'t> {
                     && constraint.active()
                     && !constraint.mask(logits)
                 {
+                    // The model's NaNs, not the grammar? What the mask left of the row tells.
+                    if argmax == NO_TOKEN || logits.iter().any(|l| l.is_nan()) {
+                        self.poison(outbox, n_past);
+                        return None;
+                    }
                     tracing::warn!("no token allowed by the grammar");
                     self.end(outbox, FinishReason::Stop, false);
                     return None;
                 }
-                (self.sampler.sample(logits), raw)
+                let Some(token) = self.sampler.sample(logits) else {
+                    self.poison(outbox, n_past);
+                    return None;
+                };
+                (token, raw)
             }
             (StepRow::Argmax(token), forced) => (forced.unwrap_or(token), None),
             (StepRow::Picked(token, raw), forced) => (forced.unwrap_or(token), raw),

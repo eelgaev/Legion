@@ -1,5 +1,5 @@
-//! `--tp 2` of the tiny NemoChonk behind the server, in a process of its own: the end of a pair
-//! ends the process.
+//! The tiny NemoChonk behind the server, in a process of its own: the end of a `--tp 2` pair or of
+//! the model thread ends the process.
 
 use std::net::SocketAddr;
 use std::process::Command;
@@ -103,15 +103,74 @@ async fn child() {
     std::future::pending::<()>().await;
 }
 
+/// Run by [`a_dead_model_thread_ends_the_process`] only: it ends its process.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "run by another test (it ends the process)"]
+async fn dead_thread_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("m.gguf");
+    crate::model::nemochonk::tiny::write(&model, 13, 4096).unwrap();
+    let cfg = LmConfig {
+        model_name: Some("tiny".into()),
+        ctx_size: 512,
+        threads: 1,
+        max_seqs: 2,
+        ..LmConfig::new(&model, DeviceChoice::Cpu)
+    };
+    let engine = Arc::new(LmEngine::load(cfg).unwrap());
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = free.local_addr().unwrap();
+    drop(free);
+    let server = tokio::spawn(serve(addr, AppState::new(engine.clone())));
+    while tokio::net::TcpStream::connect(addr).await.is_err() {
+        tokio::time::sleep(EVERY).await;
+    }
+    // A poisoned row is one request's end (#1496), a 500 without a stream.
+    *engine.faults().nan_after.lock().unwrap() = Some((3, 5));
+    let r = reqwest::Client::new()
+        .post(format!("http://{addr}/v1/completions"))
+        .header("content-type", "application/json")
+        .body(r#"{"model": "tiny", "prompt": "bad", "max_tokens": 9, "temperature": 0, "ignore_eos": true}"#)
+        .send()
+        .await
+        .unwrap();
+    let status = r.status().as_u16();
+    let body = String::from_utf8_lossy(&r.bytes().await.unwrap()).into_owned();
+    assert!(status == 500 && body.contains("NaN"), "{status} {body}");
+    end(ask(&*engine, "still fine", 8).unwrap()).await.unwrap();
+    tokio::time::sleep(2 * EVERY).await;
+    assert_eq!(health(addr).await.0, 200);
+    assert!(!server.is_finished());
+
+    let running = ask(&*engine, "running", 400).unwrap();
+    (engine.faults().panic).store(true, std::sync::atomic::Ordering::Release);
+    end(running).await.unwrap_err();
+    while engine.stopped().is_none() {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    let (status, body) = health(addr).await;
+    assert_eq!((status, &body["status"]), (503, &"stopped".into()));
+    let why = body["error"].as_str().unwrap();
+    assert!(why.contains("broken by the test"), "{why}");
+    let served = server.await.unwrap().unwrap_err().to_string();
+    assert!(served.contains(why), "{served}");
+    println!("all checked");
+    std::future::pending::<()>().await;
+}
+
 #[test]
 fn a_stopped_pair_ends_the_process() {
+    ends_with_status_1("server::stop::tests::child");
+}
+
+#[test]
+fn a_dead_model_thread_ends_the_process() {
+    ends_with_status_1("server::stop::tests::dead_thread_child");
+}
+
+fn ends_with_status_1(child: &str) {
     let out = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "server::stop::tests::child",
-            "--ignored",
-            "--nocapture",
-        ])
+        .args(["--exact", child, "--ignored", "--nocapture"])
         .output()
         .unwrap();
     let said = String::from_utf8_lossy(&out.stdout);

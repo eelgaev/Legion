@@ -3,7 +3,7 @@ use crate::engine::sampling;
 use crate::model::cluster_select::argmax_row;
 
 /// The host's greedy pick of a whole row: the stop tokens set to -inf when `masked`, then
-/// [`sampling::argmax`] (what the engine did with a row read in full below `min_tokens`).
+/// [`sampling::best_token`] ([`NO_TOKEN`] for none).
 fn host(row: &[f32], masked: bool, stop: &[u32]) -> u32 {
     let mut row = row.to_vec();
     if masked {
@@ -11,7 +11,7 @@ fn host(row: &[f32], masked: bool, stop: &[u32]) -> u32 {
             row[s as usize] = f32::NEG_INFINITY;
         }
     }
-    sampling::argmax(&row) as u32
+    sampling::best_token(&row).unwrap_or(NO_TOKEN)
 }
 
 /// What a step hands the engine for row `i` of kind `logits` with device argmax `t`: the
@@ -46,6 +46,7 @@ fn picks(exact: bool) -> Picks<'static> {
         stop: &STOP,
         exact,
         split: false,
+        cpu: false,
     }
 }
 
@@ -169,7 +170,7 @@ fn rows_the_prefix_cannot_decide_are_read_whole() {
             masked: true
         }
     );
-    // A NaN first value: the host keeps it.
+    // A NaN before the argmax: the row has no pick.
     let mut nan0 = row.clone();
     nan0[0] = f32::NAN;
     assert_eq!(pick(&nan0[..11], 10, true, N, &STOP), None);
@@ -177,6 +178,7 @@ fn rows_the_prefix_cannot_decide_are_read_whole() {
         step(Logits::Pick, 0, &nan0, 10, p).0,
         host(&nan0, true, &STOP)
     );
+    assert_eq!(step(Logits::Pick, 0, &nan0, 10, p).0, NO_TOKEN);
     // A NaN or -inf at the argmax.
     let mut bad = row.clone();
     bad[10] = f32::NAN;
@@ -220,20 +222,29 @@ fn picks_match_the_host_on_rows_full_of_ties() {
                 stop: &stop,
                 exact,
                 split: false,
+                cpu: false,
             };
             for (kind, i, masked) in [
                 (Logits::Pick, 0, true),
                 (Logits::FirstPick(4, 2), 1, true),
                 (Logits::FirstPick(4, 2), 2, false),
             ] {
-                if exact && host(&row, masked, &stop) != t && !(masked && stop.contains(&t)) {
+                let whole = masked && stop.contains(&t);
+                if exact && host(&row, masked, &stop) != t && !whole {
                     // An exact device argmax is the host's by definition; ggml-cuda's is not.
                     continue;
                 }
                 let (pick, out, read) = step(kind, i, &row, t, p);
+                // A NaN past the device argmax is not read: the pick is the best of the rest.
+                let mut seen = row.clone();
+                if read < N {
+                    (seen[read..].iter_mut())
+                        .filter(|x| x.is_nan())
+                        .for_each(|x| *x = f32::NEG_INFINITY);
+                }
                 assert_eq!(
                     pick,
-                    host(&row, masked, &stop),
+                    host(&seen, masked, &stop),
                     "case {case} {kind:?} row {i}"
                 );
                 assert!(out.is_empty());
@@ -268,15 +279,15 @@ fn whole_rows_side_by_side_are_one_read_and_picks_are_not() {
 }
 
 /// A greedy row whose device argmax is no token (-1: nothing above -f32::MAX) comes back whole
-/// and takes the host's argmax (#1266): 0 for an all-NaN row, 1 for `[-inf, -f32::MAX, ..]`.
+/// and takes the host's pick (#1266): none for an all-NaN row, 1 for `[-inf, -f32::MAX, ..]`.
 /// A token reads nothing, and a split head's candidates never read a row.
 #[test]
-fn a_greedy_row_without_a_device_argmax_takes_the_hosts() {
+fn a_greedy_row_without_a_device_argmax_takes_the_hosts_pick() {
     let nan = vec![f32::NAN; N];
     let mut low = vec![f32::NEG_INFINITY; N];
     low[1] = -f32::MAX;
     low[5] = -f32::MAX;
-    for (row, want) in [(&nan, 0), (&low, 1)] {
+    for (row, want) in [(&nan, NO_TOKEN), (&low, 1)] {
         let t = device(row);
         assert_eq!(t, u32::MAX, "no device argmax");
         assert_eq!(host(row, false, &STOP), want);
@@ -307,5 +318,33 @@ fn a_greedy_row_without_a_device_argmax_takes_the_hosts() {
         let (pick, out, read) = step(kind, 0, &row, 42, picks(false));
         assert_eq!((pick, read), (42, 0));
         assert!(out.is_empty());
+    }
+}
+
+/// ggml's CPU argmax names a column for a row without a pick too: the first of an all-NaN row, the
+/// last of an all -inf one. Such rows are read back (#1496); any other column reads nothing.
+#[test]
+fn a_cpu_argmax_at_the_rows_ends_is_checked() {
+    let nan = vec![f32::NAN; N];
+    let low = vec![f32::NEG_INFINITY; N];
+    let mut row = vec![0.0f32; N];
+    row[0] = 1.0;
+    let last = N as u32 - 1;
+    let cpu = |exact| Picks {
+        cpu: true,
+        ..picks(exact)
+    };
+    for exact in [false, true] {
+        for kind in [Logits::Greedy, Logits::Pick, Logits::FirstPick(3, 1)] {
+            for (row, t, want) in [(&nan, 0, NO_TOKEN), (&low, last, NO_TOKEN), (&row, 0, 0)] {
+                let (pick, out, read) = step(kind, 0, row, t, cpu(exact));
+                assert_eq!((pick, read), (want, N), "{kind:?}");
+                assert!(out.is_empty());
+            }
+        }
+        assert_eq!(
+            Need::of(Logits::Greedy, 0, 42, N, cpu(exact)),
+            Need::Nothing
+        );
     }
 }

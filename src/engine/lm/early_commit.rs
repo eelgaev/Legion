@@ -14,6 +14,7 @@
 //! Steps where a sequence may end send the commit as before.
 
 use super::{Active, Verified};
+use crate::spec::accept::Outcome;
 
 /// Whether `a`'s text cannot end it before its tokens do: no grammar (which can end it on any
 /// token) and no stop strings (which only the detokenized text shows). Nor a thinking budget,
@@ -27,12 +28,13 @@ pub(super) fn plain(a: &Active<'_>) -> bool {
 }
 
 /// Whether `a` (a [`plain`] sequence of `start` tokens) may end on one of the tokens a verify
-/// step appends to it, `appended`, in `Active::advance`: cancelled, a stop token, or its
-/// length or context cap.
-pub(super) fn may_end(a: &Active<'_>, start: usize, appended: &[u32], stop_tokens: &[u32]) -> bool {
+/// step appends to it (`o`) in `Active::advance`: cancelled, a stop token, or its length or
+/// context cap; or on the poisoned row after them ([`super::nan_row`]).
+pub(super) fn may_end(a: &Active<'_>, start: usize, o: &Outcome, stop_tokens: &[u32]) -> bool {
     a.cancelled()
+        || o.poisoned
         || ends_on(
-            appended,
+            &o.appended,
             |t| !a.ignore_eos && stop_tokens.contains(&t),
             a.generated,
             a.max_tokens,
