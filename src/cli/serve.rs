@@ -9,6 +9,7 @@ use legion::engine::lm::{DeviceChoice, KvAdmission, LmConfig, LmEngine, LongProm
 use legion::engine::mock::{MockConfig, MockEngine};
 use legion::engine::queue::SchedulingPolicy;
 use legion::engine::sampling_defaults::{DefaultsMode, SamplingLayer};
+use legion::engine::saved_states::DropRule;
 use legion::engine::switches::Switches;
 use legion::hf::Fp8Mode;
 use legion::hw::numa_bind::{NumaMode, Placement};
@@ -1944,6 +1945,13 @@ struct EngineArgs {
     /// its end edited resumes there.
     #[arg(long, value_name = "N")]
     prefix_cache_states: Option<usize>,
+    /// Model engine, prefix caching on a model with recurrent layers: which saved state goes when
+    /// all --prefix-cache-states are taken. `age`: the least recently used, a reply's
+    /// first where the end of its prompt is saved too. `cost` (default): the one that costs the fewest
+    /// tokens to read again, counted from the nearest earlier state of the same chat; unused
+    /// states lose ground with every drop, so an abandoned long chat goes in the end.
+    #[arg(long, value_name = "RULE", value_enum, default_value_t)]
+    prefix_cache_drop: DropRule,
     /// Model engine, prefix caching on a model with recurrent layers (Qwen3.5+, Flash-Next,
     /// Nemotron-H, GLM): also save the recurrent state every N prompt tokens (rounded up to
     /// whole 64-token KV blocks), so the second request on a new shared prefix (a system
@@ -2906,6 +2914,7 @@ pub async fn run(
                 conv_hydrate_fan: e.conv_disk_hydrate_fan,
                 kv_lend_dry: None,
                 prefix_cache_states,
+                prefix_cache_drop: e.prefix_cache_drop,
                 prefix_cache_interval: e.prefix_cache_interval,
                 ring_checkpoints: e.ring_checkpoints,
                 ring_checkpoint_every: e.ring_checkpoint_every,

@@ -31,12 +31,32 @@
 //! a request saves two (its prompt's end and its reply's), and a reply's goes before any
 //! chat's last one: its prompt's end still resumes that chat (#1451).
 //!
+//! With [`DropRule::Cost`] (the server's default, #1515) the one that goes is the one whose loss
+//! costs the fewest tokens to read again ([`SavedStates::cost`]), so a handful of short chats do
+//! not push out the last state of a long one. Age still counts: a state's cost is added to the bar as it stood
+//! when the state was last used, and each drop raises the bar to what the dropped one came to.
+//! A long chat nobody returns to is passed by the states in use and goes too. The idea is
+//! from SGLang's `--radix-eviction-policy state_cost` (PR 50122, Apache-2.0). Tokens are
+//! counted, never time, and only the engine's thread chooses: the other ranks and machines copy
+//! states between the slots it names, so all of them drop the same one.
+//!
 //! [`SavedStates::store`] only books a slot; the engine copies the state in after the step, with
 //! the step's other copies. Until [`SavedStates::settle`] the entry is pending: a step that
 //! fails drops it ([`SavedStates::drop_pending`]), and who means to read the slot later (the
 //! cold tier) checks with [`SavedStates::holds`] that it is still that entry's.
 
 use crate::kv::BlockId;
+
+/// `--prefix-cache-drop`: which saved state goes when their slots are full.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum DropRule {
+    /// The oldest reply's whose prompt's end is saved too, else the least recently used.
+    Age,
+    /// The one whose loss costs the fewest tokens to read again; unused ones count for less with
+    /// every drop.
+    #[default]
+    Cost,
+}
 
 /// Which saved-state slot holds the state after which token prefix.
 #[derive(Debug)]
@@ -47,6 +67,9 @@ pub struct SavedStates {
     /// The first slot of those for [`Kind::Message`] (the last ones).
     messages_from: usize,
     tick: u64,
+    rule: DropRule,
+    /// [`DropRule::Cost`]: what the dearest state dropped so far came to.
+    bar: u64,
 }
 
 #[derive(Debug)]
@@ -66,6 +89,19 @@ struct Saved {
     /// With a prefix that ends inside a KV block: that block, holding one pool reference
     /// (its full blocks are in the radix tree).
     tail: Option<BlockId>,
+    /// [`SavedStates::bar`] when it was last used.
+    bar: u64,
+    /// Its prompt is still being read: its K/V goes into the radix tree when all of it is.
+    reading: bool,
+    /// Its full blocks were in the radix tree when last looked for ([`SavedStates::look`]).
+    cached: bool,
+}
+
+impl Saved {
+    /// Whether a prompt can resume from it, or will once the prompt that saved it is read.
+    fn resumable(&self) -> bool {
+        self.reading || self.cached
+    }
 }
 
 /// A saved state [`SavedStates::find`] found.
@@ -214,6 +250,36 @@ impl SavedStates {
             steps_from: slots,
             messages_from: slots + steps,
             tick: 0,
+            rule: DropRule::Age,
+            bar: 0,
+        }
+    }
+
+    /// Drops states by `rule` when the slots are full.
+    pub fn dropping(mut self, rule: DropRule) -> Self {
+        self.rule = rule;
+        self
+    }
+
+    /// Whether the next [`Self::store`] of a chat's state weighs the others by their cost: then
+    /// [`Self::look`] first.
+    pub fn weighs(&self) -> bool {
+        self.rule == DropRule::Cost && self.slots[..self.steps_from].iter().all(|s| s.is_some())
+    }
+
+    /// Notes which states still have their K/V: `cached` tells whether the radix tree holds a
+    /// prefix's full blocks. Without them no prompt resumes there.
+    pub fn look(&mut self, cached: impl Fn(&[u32]) -> bool) {
+        for s in self.slots.iter_mut().flatten().filter(|s| !s.reading) {
+            s.cached = cached(&s.prefix);
+        }
+    }
+
+    /// The prompt `tokens` is read and in the radix tree, or ended before that: from now on its
+    /// states are worth what the tree holds of them.
+    pub fn read(&mut self, tokens: &[u32]) {
+        for s in self.slots.iter_mut().flatten().filter(|s| s.reading) {
+            s.reading = !tokens.starts_with(&s.prefix);
         }
     }
 
@@ -249,6 +315,7 @@ impl SavedStates {
             .max_by_key(|&(_, len)| len)?;
         let s = self.slots[slot].as_mut().unwrap();
         s.last_used = self.tick;
+        s.bar = self.bar;
         s.spaced = false;
         Some(Found {
             slot,
@@ -383,9 +450,66 @@ impl SavedStates {
             .map(|(_, i)| i)
     }
 
+    /// How many tokens the loss of `slot`'s state costs to read again: those after the longest
+    /// shorter state of the same chat a prompt can resume from, or all of them.
+    ///
+    /// Where the chat was saved further on too, its next turn resumes there, and only a prompt
+    /// that leaves the chat between the two needs this one: then it costs no more than the
+    /// tokens between them. Without this a growing chat kept its first, long-passed state and
+    /// lost its latest. Not so for a state several chats go on from (a system prompt), nor for a
+    /// prompt's end with its own reply after it: the next turn may leave the reply out (its
+    /// reasoning), and then resumes at the prompt's end.
+    fn cost(&self, slot: usize) -> usize {
+        let Some(s) = &self.slots[slot] else {
+            return 0;
+        };
+        let n = s.prefix.len();
+        let others = |to: usize| {
+            (self.slots[..to].iter().enumerate())
+                .filter(move |&(i, _)| i != slot)
+                .filter_map(|(_, o)| o.as_ref().filter(|o| o.resumable()))
+        };
+        let before = others(self.slots.len())
+            .filter(|o| o.prefix.len() < n && s.prefix.starts_with(&o.prefix))
+            .map(|o| o.prefix.len())
+            .max()
+            .unwrap_or(0);
+        // The step ends' and messages' slots change hands too soon to count on here.
+        let after = || {
+            others(self.steps_from).filter(|o| {
+                o.prefix.len() > n && o.prompt_end != Some(n) && o.prefix.starts_with(&s.prefix)
+            })
+        };
+        let cost = n - before;
+        match after().min_by_key(|o| o.prefix.len()) {
+            Some(next) if after().all(|o| o.prefix.starts_with(&next.prefix)) => {
+                cost.min(next.prefix.len() - n)
+            }
+            _ => cost,
+        }
+    }
+
+    /// [`DropRule::Cost`]'s choice among the chats' states, and the bar after it: one without its
+    /// K/V, else the lowest cost on top of the bar at its last use, the least recently used of
+    /// equals. Not one of this step's, as in [`Self::spare_reply`].
+    fn cheapest(&self) -> Option<(usize, u64)> {
+        (0..self.steps_from)
+            .filter_map(|i| {
+                let s = self.slots[i].as_ref().filter(|s| !s.pending)?;
+                let sum = match s.resumable() {
+                    true => s.bar + self.cost(i) as u64,
+                    false => 0,
+                };
+                Some((s.resumable(), sum, s.last_used, i))
+            })
+            .min()
+            .map(|(_, sum, _, i)| (i, self.bar.max(sum)))
+    }
+
     /// A slot to save the state after `prefix` in, now recorded as holding it (with `tail`,
     /// [`Saved::tail`]): a free one, else the least recently used reply's whose prompt's end is
-    /// saved too, else the least recently used. A spaced save replaces the
+    /// saved too, else the least recently used ([`DropRule::Cost`]: the cheapest to read again).
+    /// A spaced save replaces the
     /// least recently used spaced save once those fill half the slots. `None` if that prefix
     /// is already saved or there are no slots (the caller keeps `tail`). A step's end and a
     /// message's start take one of their own slots, the least recently used; nothing else does.
@@ -421,7 +545,14 @@ impl SavedStates {
             None if kind == Kind::Spaced && spaced >= (self.steps_from / 2).max(1) => {
                 lru(true).unwrap()
             }
-            None => self.spare_reply().unwrap_or_else(|| lru(false).unwrap()),
+            None => match self.rule {
+                DropRule::Age => self.spare_reply(),
+                DropRule::Cost => self.cheapest().map(|(i, bar)| {
+                    self.bar = bar;
+                    i
+                }),
+            }
+            .unwrap_or_else(|| lru(false).unwrap()),
         };
         let dropped = self.slots[slot].take().and_then(|s| s.tail);
         self.slots[slot] = Some(Saved {
@@ -436,6 +567,10 @@ impl SavedStates {
             id: self.tick,
             pending: true,
             tail,
+            bar: self.bar,
+            // A reply's K/V goes into the radix tree before its state is saved.
+            reading: !matches!(kind, Kind::Reply { .. }),
+            cached: true,
         });
         Some(Stored {
             slot,

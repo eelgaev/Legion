@@ -603,3 +603,21 @@ fn forget_drops_an_entry_up_to_what_others_share() {
     assert_eq!(cache.forget(&mut pool, &[1, 2, 9, 9]), 0);
     assert_eq!((cache.cached_blocks(), pool.free_blocks()), (0, 16));
 }
+
+#[test]
+fn cached_len_counts_whole_blocks_and_is_no_use() {
+    let mut pool = BlockPool::new(12, 2);
+    let mut cache = RadixCache::new(2);
+    insert(&mut cache, &mut pool, &[1, 2, 3, 4, 5, 6]);
+    insert(&mut cache, &mut pool, &[1, 2, 3, 9]);
+    assert_eq!(cache.cached_len(&[1, 2, 3, 4, 5, 6, 7, 8]), 6);
+    assert_eq!(cache.cached_len(&[1, 2, 3, 4, 5]), 4);
+    assert_eq!(cache.cached_len(&[1, 2, 3, 9]), 4);
+    assert_eq!(cache.cached_len(&[1, 2, 7, 7]), 2);
+    assert_eq!(cache.cached_len(&[2, 2]), 0);
+    assert_eq!(cache.cached_len(&[]), 0);
+    // The older entry is still the first to go.
+    cache.cached_len(&[1, 2, 3, 4, 5, 6]);
+    assert_eq!(cache.evict(&mut pool, 1), 2);
+    assert_eq!(cache.cached_len(&[1, 2, 3, 4, 5, 6]), 2);
+}

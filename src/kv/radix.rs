@@ -83,6 +83,31 @@ impl RadixCache {
         }
     }
 
+    /// How many of `tokens` are cached, in whole blocks. Unlike [`Self::match_prefix`] it is no
+    /// use of them: no lock, and their age stays.
+    pub fn cached_len(&self, tokens: &[u32]) -> usize {
+        let tokens = self.full_tokens(tokens);
+        let size = self.block_size as usize;
+        let (mut at, mut n) = (0, 0);
+        while n < tokens.len() {
+            let Some(&child) = self.nodes[&at].children.get(&tokens[n..n + size]) else {
+                break;
+            };
+            let edge = &self.nodes[&child].tokens;
+            let common = (edge.chunks_exact(size))
+                .zip(tokens[n..].chunks_exact(size))
+                .take_while(|(a, b)| a == b)
+                .count()
+                * size;
+            n += common;
+            if common < edge.len() {
+                break;
+            }
+            at = child;
+        }
+        n
+    }
+
     /// Release a match's path lock. `m` must be a still-locked match from this cache.
     pub fn unlock(&mut self, m: &PrefixMatch) {
         let mut current = m.handle.0;

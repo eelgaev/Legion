@@ -163,7 +163,7 @@ impl Worker {
                     between.push(at);
                     continue;
                 }
-                if let Some(s) = self.saved.store(&seq.cache_key()[..at], kind, None) {
+                if let Some(s) = self.save_state(&seq.cache_key()[..at], kind, None) {
                     if let Some(b) = s.dropped {
                         self.pool.decref(b);
                     }
@@ -200,7 +200,7 @@ impl Worker {
         let starts = self.exec.copy_points(groups);
         for at in saved_states::spaced_saves(points, &starts, KV_BLOCK) {
             let kept = &seq.cache_key()[..at];
-            if let Some(s) = self.saved.store(kept, SaveKind::Spaced, None) {
+            if let Some(s) = self.save_state(kept, SaveKind::Spaced, None) {
                 if let Some(b) = s.dropped {
                     self.pool.decref(b);
                 }

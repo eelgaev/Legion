@@ -371,6 +371,7 @@ pub const PLAIN: &[&str] = &[
     "conv-disk-pending-gib",
     "conv-state-cache-mib",
     "prefix-cache-states",
+    "prefix-cache-drop",
     "prefix-cache-interval",
     "ring-checkpoints",
     "ring-checkpoint-every",

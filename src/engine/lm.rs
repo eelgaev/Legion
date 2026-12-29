@@ -93,7 +93,7 @@ use super::queue::{Scheduling, SchedulingPolicy, Ticket, WaitQueue};
 use super::ring_checkpoints::{self, RingCheckpoints};
 use super::sampling::{NO_TOKEN, Sampler, best_token};
 use super::saved_states::{
-    Kind as SaveKind, SavedStates, message_save_due, save_points, step_save_due,
+    DropRule, Kind as SaveKind, SavedStates, Stored, message_save_due, save_points, step_save_due,
 };
 use super::stop::StopMatcher;
 use super::{
@@ -2211,6 +2211,8 @@ pub struct LmConfig {
     pub kv_lend_dry: Option<usize>,
     /// Saved recurrent states for prefix caching; 0 turns prefix caching off.
     pub prefix_cache_states: usize,
+    /// Which saved state goes when they are all taken (`--prefix-cache-drop`).
+    pub prefix_cache_drop: DropRule,
     /// With prefix caching on a model with recurrent state: also save the state every this
     /// many prompt tokens (`--prefix-cache-interval`, [`super::saved_states::save_points`]);
     /// 0: only at branch points and ends.
@@ -2842,6 +2844,7 @@ impl LmConfig {
             conv_hydrate_fan: false,
             kv_lend_dry: None,
             prefix_cache_states: 8,
+            prefix_cache_drop: DropRule::default(),
             prefix_cache_interval: 0,
             ring_checkpoints: None,
             ring_checkpoint_every: RING_CHECKPOINT_EVERY,
@@ -10036,7 +10039,8 @@ impl LmEngine {
             ring_ckpt_span: cfg.ring_checkpoint_span,
             ring_ckpts_log: cfg.ring_checkpoint_log,
             call_undeclared: cfg.undeclared_tool_calls,
-            saved: SavedStates::with_steps(cfg.prefix_cache_states, step_slots, message_slots),
+            saved: SavedStates::with_steps(cfg.prefix_cache_states, step_slots, message_slots)
+                .dropping(cfg.prefix_cache_drop),
             conv,
             conv_tmpl,
             conv_saves: Vec::new(),
@@ -13182,6 +13186,8 @@ impl Worker {
 
     /// [`Self::release`]; `keep`: as a warm sequence (when it has a cache).
     fn release_as(&mut self, seq: &mut Seq<'_>, keep: bool) {
+        // Ended inside its prompt: the states it saved there have no K/V in the prefix cache.
+        self.saved.read(seq.cache_key());
         let table = std::mem::take(&mut seq.table);
         let n = seq.n_past.min(seq.history.len());
         // A warm sequence is matched by its tokens, which do not tell images apart.
@@ -13320,6 +13326,22 @@ impl Worker {
         )
     }
 
+    /// [`SavedStates::store`] of a chat's state; what has to go is weighed by what the prefix
+    /// cache still holds.
+    fn save_state(
+        &mut self,
+        prefix: &[u32],
+        kind: SaveKind,
+        tail: Option<BlockId>,
+    ) -> Option<Stored> {
+        if self.saved.weighs()
+            && let Some(radix) = &self.radix
+        {
+            (self.saved).look(|p| radix.cached_len(p) == p.len() / KV_BLOCK * KV_BLOCK);
+        }
+        self.saved.store(prefix, kind, tail)
+    }
+
     /// Saves finished `seq`'s state, which holds its first `state_at` tokens (prompt and reply),
     /// for the next turn of its chat, which resends them ([`super::saved_states`]): their full
     /// blocks go into the radix tree, and the saved entry keeps the partly filled block after
@@ -13366,10 +13388,7 @@ impl Worker {
             b
         });
         let prompt_end = seq.prompt.len() / KV_BLOCK * KV_BLOCK;
-        match self
-            .saved
-            .store(tokens, SaveKind::Reply { prompt_end }, tail)
-        {
+        match self.save_state(tokens, SaveKind::Reply { prompt_end }, tail) {
             Some(s) => {
                 if let Some(b) = s.dropped {
                     self.pool.decref(b);
@@ -15257,7 +15276,7 @@ impl Worker {
                 && at == seq.n_past
             {
                 seq.saves.remove(0);
-                if let Some(s) = self.saved.store(&seq.cache_key()[..seq.n_past], kind, None) {
+                if let Some(s) = self.save_state(&seq.cache_key()[..seq.n_past], kind, None) {
                     if let Some(b) = s.dropped {
                         self.pool.decref(b);
                     }
@@ -15410,6 +15429,7 @@ impl Worker {
             }
             if let Some(radix) = &mut self.radix {
                 radix.insert(&mut self.pool, seq.cache_key(), seq.table.blocks());
+                self.saved.read(seq.cache_key());
             }
             // The prompt's last chains are the ones a deferred take-in can still be writing
             // (`conv_dump_blocks`' `reserve`), and the walk simply stops a chain short, the

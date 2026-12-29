@@ -1018,6 +1018,14 @@ fn stage_graphs_flag() {
 }
 
 #[test]
+fn prefix_cache_drop_flag() {
+    use legion::engine::saved_states::DropRule;
+    assert_eq!(serve_args(&[]).engine.prefix_cache_drop, DropRule::Cost);
+    let a = serve_args(&["--prefix-cache-drop", "age"]);
+    assert_eq!(a.engine.prefix_cache_drop, DropRule::Age);
+}
+
+#[test]
 fn prefix_cache_interval_flag() {
     assert_eq!(serve_args(&[]).engine.prefix_cache_interval, 0);
     let a = serve_args(&["--prefix-cache-interval", "2048"]);
