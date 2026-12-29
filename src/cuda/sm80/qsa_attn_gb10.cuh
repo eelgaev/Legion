@@ -493,6 +493,48 @@ __device__ __forceinline__ void qn_column(float (&x)[ROWS_], int g, const float 
     }
 }
 
+// A quantized cache (KT / VT: 1 q8_0, 2 q4_0; head size 256, #1506): every lane's part of a chunk
+// is two neighbouring blocks (K: a quarter of one row, V: its warp's 64 dims of one row), which
+// it loads into registers where the F16 kernel issues its copies and unpacks into the same F16
+// values in shared memory where that one waits for them. The rest of the kernel is unchanged.
+template <int TY>
+struct QPair {
+    static constexpr int WORDS = (2 * (TY == 1 ? 34 : 18)) / 4;  // two blocks: whole words
+    uint32_t w[WORDS];
+};
+
+// Issues the loads of blocks b, b + 1 (b even) of the head's row at `row`; zeros if !valid.
+template <int TY>
+__device__ __forceinline__ void qpair_load(QPair<TY> & q, const char * row, int b, bool valid) {
+    const int32_t * src = reinterpret_cast<const int32_t *>(row + b * qblock_bytes(TY));
+#pragma unroll
+    for (int j = 0; j < QPair<TY>::WORDS; ++j) {
+        q.w[j] = valid ? (uint32_t) ld_issue(src + j) : 0u;
+    }
+}
+
+// The two blocks as 64 F16 values at `dst` (16-byte aligned).
+template <int TY>
+__device__ __forceinline__ void qpair_unpack(const QPair<TY> & q, __half * dst) {
+    constexpr int NW = QPair<TY>::WORDS;
+    uint32_t w[NW + 1];
+#pragma unroll
+    for (int j = 0; j < NW; ++j) {
+        w[j] = q.w[j];
+    }
+    w[NW] = 0;
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        uint32_t h[16];
+        qunpack_t<TY>(w + k * qbytes<TY>() / 4, k != 0, h);
+        uint4 * d = reinterpret_cast<uint4 *>(dst + k * QB);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            d[j] = make_uint4(h[4 * j], h[4 * j + 1], h[4 * j + 2], h[4 * j + 3]);
+        }
+    }
+}
+
 // PASS (#1237, without CODES): one position pass of legion_qsa_attn's pass_r / pass_k. The
 // CTA runs its token's chunks [cb, ce) (cb: the first chunk whose first position is at least
 // pass_k * pass_r, ce: the same for the next pass), with the same boundaries and order as one
@@ -501,7 +543,7 @@ __device__ __forceinline__ void qn_column(float (&x)[ROWS_], int g, const float 
 // the zero padding rows past G are not kept, and no real row reads them), and a pass that does
 // not end the selection stores them back instead of the output. So the output has the
 // one-pass bits.
-template <int HD, int VAR, bool CODES = false, bool QN = false, bool PASS = false>
+template <int HD, int VAR, bool CODES = false, bool QN = false, bool PASS = false, int KT = 0, int VT = 0>
 __global__ void __launch_bounds__(THREADS, 2) attn_gw_kernel(legion_qsa_attn p) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     GbSmem<HD> & S = *reinterpret_cast<GbSmem<HD> *>(smem_raw);
@@ -530,6 +572,9 @@ __global__ void __launch_bounds__(THREADS, 2) attn_gw_kernel(legion_qsa_attn p) 
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int gid = lane >> 2, tig = lane & 3;
     static_assert(!(PASS && CODES), "position passes write the output, not codes");
+    static_assert((KT == 0) == (VT == 0) && (KT == 0 || HD == 256), "F16 both, or quantized both");
+    [[maybe_unused]] QPair<KT == 0 ? 2 : KT> kq;
+    [[maybe_unused]] QPair<VT == 0 ? 2 : VT> vq;
 
     // The selection's entries this launch runs: [c_begin, c_end), whole chunks of one pass.
     int c_begin = 0, c_end = n;
@@ -570,6 +615,13 @@ __global__ void __launch_bounds__(THREADS, 2) attn_gw_kernel(legion_qsa_attn p) 
     // the selection are zeros.
     auto issue_k = [&](int cell) {
         __syncwarp();
+        if constexpr (KT != 0) {
+            const int cl = __shfl_sync(0xffffffffu, cell, warp * KR + (lane >> 2));
+            const char * row = (const char *) p.k + (long long) max(cl, 0) * p.k_nb1 +
+                               (long long) kvh * (HD / QB) * qblock_bytes(KT);
+            qpair_load<KT>(kq, row, 2 * (lane & 3), cl >= 0);
+            return;
+        }
 #pragma unroll
         for (int i = 0; i < KPL; ++i) {
             const int q = lane + 32 * i, c = warp * KR + q / PIECES, pc = q % PIECES;
@@ -586,6 +638,12 @@ __global__ void __launch_bounds__(THREADS, 2) attn_gw_kernel(legion_qsa_attn p) 
     };
     auto issue_v = [&](int cell) {
         __syncwarp();
+        if constexpr (VT != 0) {
+            const char * row = (const char *) p.v + (long long) max(cell, 0) * p.v_nb1 +
+                               (long long) kvh * (HD / QB) * qblock_bytes(VT);
+            qpair_load<VT>(vq, row, 2 * warp, cell >= 0);
+            return;
+        }
 #pragma unroll
         for (int i = 0; i < VPL; ++i) {
             const int q = lane + 32 * i, c = q / VP, pc = warp * VP + q % VP;
@@ -800,7 +858,11 @@ __global__ void __launch_bounds__(THREADS, 2) attn_gw_kernel(legion_qsa_attn p) 
             }
         }
         // This warp's K rows (its V dims may still be on their way).
-        cp_async_wait<1>();
+        if constexpr (KT != 0) {
+            qpair_unpack<KT>(kq, reinterpret_cast<__half *>(&S.k[warp * KR + (lane >> 2)][64 * (lane & 3)]));
+        } else {
+            cp_async_wait<1>();
+        }
         __syncwarp();
         // scores: warp w = cells 8w..8w+7, every dim
         {
@@ -879,7 +941,9 @@ __global__ void __launch_bounds__(THREADS, 2) attn_gw_kernel(legion_qsa_attn p) 
         }
         // This warp's V dims of this chunk (the next chunk's K rows may stay in flight); every
         // warp's p and alpha.
-        if (more) {
+        if constexpr (VT != 0) {
+            qpair_unpack<VT>(vq, reinterpret_cast<__half *>(&S.v[lane][64 * warp]));
+        } else if (more) {
             cp_async_wait<1>();
         } else {
             cp_async_wait<0>();

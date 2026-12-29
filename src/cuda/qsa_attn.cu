@@ -1666,9 +1666,9 @@ inline long long gw_span(const legion_qsa_attn & p) {
     const long long w = (long long) p.table_width * BLK;
     return p.pass_end > 0 && p.pass_end < w ? (long long) p.pass_end : w;
 }
-template <int HD, int VAR, bool CODES = false, bool QN = false, bool PASS = false>
+template <int HD, int VAR, bool CODES = false, bool QN = false, bool PASS = false, int KT = 0, int VT = 0>
 int launch_gw_variant(const legion_qsa_attn & p, cudaStream_t st) {
-    void (*kern)(legion_qsa_attn) = attn_gw_kernel<HD, VAR, CODES, QN, PASS>;
+    void (*kern)(legion_qsa_attn) = attn_gw_kernel<HD, VAR, CODES, QN, PASS, KT, VT>;
     int bytes = (int) sizeof(GbSmem<HD>);
     if constexpr ((VAR & GW_ONE) != 0) {
         bytes = 64 * 1024;  // over half of the SM's shared memory
@@ -1753,6 +1753,34 @@ int launch_union(const legion_qsa_attn & p, cudaStream_t st) {
     }
 }
 
+// A quantized cache where the launcher picks attn_gw_kernel (compute capability 12.x) at head
+// size 256: that kernel reading the blocks (#1506), in position passes or with codes as over an
+// F16 cache. -1: not taken (the m8n8k4 kernel runs).
+template <int HD, int KT, int VT>
+int launch_gw_quant(const legion_qsa_attn & p, cudaStream_t st) {
+    if constexpr (HD == 256) {
+        if ((p.mma_kernel != 0 && p.mma_kernel != 3) || p.gw_cg != 0 || use_gb<HD>(p.mma_kernel) != 3) {
+            return -1;
+        }
+        if (gw_passes(p)) {
+            return launch_gw_variant<HD, GW_CA, false, false, true, KT, VT>(p, st);
+        }
+        if (p.codes != nullptr && p.mma_kernel == 0) {
+            const int r = launch_gw_variant<HD, GW_CA, true, false, false, KT, VT>(p, st);
+            return r == 0 ? CODES_WRITTEN : r;
+        }
+        return launch_gw_variant<HD, GW_CA, false, false, false, KT, VT>(p, st);
+    } else {
+        return -1;
+    }
+}
+
+template <int HD, int KT, int VT>
+int launch_quant(const legion_qsa_attn & p, cudaStream_t st) {
+    const int r = launch_gw_quant<HD, KT, VT>(p, st);
+    return r >= 0 ? r : launch_attn_types<HD, KT, VT>(p, st);
+}
+
 template <int HD>
 int launch_attn(const legion_qsa_attn & p, cudaStream_t st) {
     // q before its norm and RoPE (qn_w): attn_gw_kernel only, with codes or without (#1183),
@@ -1783,13 +1811,14 @@ int launch_attn(const legion_qsa_attn & p, cudaStream_t st) {
         }
         return 1;
     }
-    // A quantized cache: the m8n8k4 kernel on every device (attn_mma_kernel reads F16).
+    // A quantized cache: attn_gw_kernel where the launcher picks it, else the m8n8k4 kernel
+    // (attn_mma_kernel and attn_gb_kernel read F16).
     if (p.k_type != 0) {
         switch (p.k_type * 4 + p.v_type) {
-            case 5: return launch_attn_types<HD, 1, 1>(p, st);
-            case 6: return launch_attn_types<HD, 1, 2>(p, st);
-            case 9: return launch_attn_types<HD, 2, 1>(p, st);
-            case 10: return launch_attn_types<HD, 2, 2>(p, st);
+            case 5: return launch_quant<HD, 1, 1>(p, st);
+            case 6: return launch_quant<HD, 1, 2>(p, st);
+            case 9: return launch_quant<HD, 2, 1>(p, st);
+            case 10: return launch_quant<HD, 2, 2>(p, st);
             default: return 1;
         }
     }

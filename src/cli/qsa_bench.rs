@@ -44,6 +44,11 @@ pub struct QsaBenchArgs {
     /// local pools: all reads hit the same rows).
     #[arg(long, value_delimiter = ',', default_values_t = ["local".to_string(), "spread".to_string()])]
     pools: Vec<String>,
+    /// The cache type K and V are read from: f16, q8_0 or q4_0 (#1506). Over a quantized cache
+    /// `mma` runs the m8n8k4 kernel (the one every device but a compute capability 12.x GPU
+    /// takes), whose bits differ from gw's: only the gw kernels' bits are compared then.
+    #[arg(long, value_enum, default_value_t = legion::model::core::KvType::F16)]
+    cache_type: legion::model::core::KvType,
     /// Selection rows recorded by `LEGION_DEBUG_QSA_SEL` (comma separated files): each file is
     /// one more step, its tokens and positions as recorded (block table in order), after the
     /// --ctx steps.
@@ -424,6 +429,14 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
             .map_or("sel".into(), |s| s.to_string_lossy().into_owned());
         cases.push((name, 0, Some((row, rows))));
     }
+    let types = KvTypes {
+        k: args.cache_type,
+        v: args.cache_type,
+    };
+    anyhow::ensure!(
+        legion::model::qwen4::qsa_reads_types(types),
+        "--cache-type: f16, q8_0 or q4_0"
+    );
     println!(
         "pair/key: K / V rows per selected key a pair of neighbouring tokens sharing a 64-slot \
          window would load (every kernel here loads every key)"
@@ -437,7 +450,7 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
         };
         let t = qsa_bench::prompt_ms(
             &mut gpu,
-            KvTypes::default(),
+            types,
             (args.heads, args.kv_heads),
             *n_ctx,
             args.tokens,
@@ -456,7 +469,8 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
                 QsaAttnHalf::Qp | QsaAttnHalf::Union => 4.0,
             };
             let issued = r.chunks as f64 * args.kv_heads as f64 * 32.0 * 16.0 * hd * halves;
-            let bytes = r.keys as f64 * args.kv_heads as f64 * hd * 4.0;
+            let bytes =
+                r.keys as f64 * (types.k.bytes(256, 256 * args.kv_heads as usize) * 2) as f64;
             let s = r.ms * 1e-3;
             let floor_ms = issued / (args.peak_tflops * 1e12) * 1e3;
             println!(
@@ -479,8 +493,11 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
             );
             // Exact kernels against the first exact one (the first kernel stays the time and
             // error reference).
-            if let Some(e) = t.iter().find(|r| r.half == QsaAttnHalf::Off) {
-                differ += (r.half == QsaAttnHalf::Off && r.bits != e.bits) as usize;
+            let exact = |r: &qsa_bench::Timing| {
+                r.half == QsaAttnHalf::Off && (types.is_f16() || r.kernel != PromptKernel::Mma)
+            };
+            if let Some(e) = t.iter().find(|r| exact(r)) {
+                differ += (exact(r) && r.bits != e.bits) as usize;
             }
         }
     }

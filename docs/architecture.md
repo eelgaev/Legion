@@ -371,7 +371,7 @@ and what Volta (sm_70), Turing (sm_75; the GTX 16xx have no tensor cores) and Am
 | FP8 matmuls on E4M3 tensor cores | no | no (FP8 weights take the BF16 tensor-core path) | sm_89+ | no FP8 tensor cores before Ada |
 | FP8 KV cache | — | — | — | no FP8 KV type in Legion on any GPU (`--cache-type-k/v` take F16, BF16, ggml types, tq3/tq4); were one added, Ampere and older would dequantize tiles to F16 in shared memory as the staged q8_0 / q4_0 kernel does |
 | TurboQuant caches (tq3 / tq4) | yes | yes | yes | — |
-| qwen4exp sparse attention over q8_0 / q4_0 (K and V both) | yes (Volta prompt kernel) | yes (mma prompt kernel) | yes; folded `Gw` kernel on 12.x | the 12.x pick is a measured choice of sm_80 code |
+| qwen4exp sparse attention over q8_0 / q4_0 (K and V both) | yes (m8n8k4 prompt kernel) | same kernel | 12.x: `attn_gw_kernel` at head size 256 (#1506; without the norm + RoPE fold and `--qsa-attn-half`, which read F16), else as before | the mma and `Gb` prompt kernels read F16 only; the 12.x pick is a measured choice of sm_80 code |
 | qwen4exp tensor-core indexer scores, candidate keep | no (exact FP32 kernel) | yes | yes | sm_80 instructions |
 | GLM-5.3-Flash sparse MLA prompt kernel (`mla_gb`) | no (`mla_tiled`) | yes (#1212) | 12.x | needs sm_80's 99 KB shared memory a block |
 | Fused Q4_0 output quantization of the attention (Gemma 4 QAT o-proj) | quantized after the kernel (same bytes) | in the kernel | in the kernel | written by the sm_80 kernels |

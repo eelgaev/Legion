@@ -78,7 +78,8 @@ fn cpu_op_reads_quantized_caches() {
 /// The CUDA kernels over q8_0 / q4_0 caches with the tolerances of the F16 test
 /// (`cuda_matches_oracle_and_dense_path`): qwen4exp's shape (head size 256, 24 heads over 2 kv
 /// heads) in decode, verify and prompt steps, and head size 128; the prompt kernel with its
-/// chain off and on (on every device: a quantized cache takes the m8n8k4 kernel).
+/// chain off and on (the m8n8k4 kernel's switch: on a compute capability 12.x GPU prompt steps
+/// at head size 256 run `attn_gw_kernel` instead, #1506, so both rounds give the same bits).
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs a GPU"]
