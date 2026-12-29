@@ -12,6 +12,7 @@ reviews:
     - "!Cargo.lock"
     - "!tests/data/**"
     - "!third_party/**"
+    - "!tests/*.rs"
   path_instructions:
     - path: "src/**"
       instructions: >-
