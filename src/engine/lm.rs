@@ -8757,8 +8757,12 @@ impl LmEngine {
                 *last += mtp_head + head_pool;
             }
             // The vision tower's scratch (#1195): its images run beside the steps.
-            let kept =
-                image_room::cache_scratch(cfg.tp_pair.is_some(), vision_mode, vision_scratch);
+            let kept = image_room::cache_scratch(
+                cfg.tp_pair.is_some(),
+                vision.as_ref().map(|v| v.projector()),
+                vision_mode,
+                vision_scratch,
+            );
             if let Some(first) = cache_compute.first_mut() {
                 if kept < vision_scratch {
                     cache_steps = Some(image_room::CacheSteps {

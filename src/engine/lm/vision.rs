@@ -554,6 +554,11 @@ impl Vision {
         self.tower.lock().unwrap_or_else(|e| e.into_inner()).mode()
     }
 
+    /// The kind of its tower.
+    pub(super) fn projector(&self) -> Projector {
+        self.hp.projector
+    }
+
     /// Images ask for VRAM of the chats' history from now on, at the desk returned: the
     /// engine's worker serves it ([`Desk`]).
     pub(super) fn open_desk(&self) -> Arc<Desk> {

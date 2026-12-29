@@ -399,9 +399,10 @@ fn gpu_pixtral_tower_matches_the_cpu_tower() {
     let path = dir.path().join("mmproj.gguf");
     tiny::write_pixtral(&path, 64, 11).unwrap();
     let mut cpu = Backend::cpu().unwrap();
-    cpu.set_threads(2);
+    cpu.set_threads(1);
     let mut enc = Encoder::load(&path, cpu).unwrap();
     let Some(mut gpu) = GpuEncoder::new(&enc, 0).unwrap() else {
+        println!("skipped: no GPU tower on this device (needs compute capability 7.0)");
         return;
     };
     assert!(matches!(gpu, GpuEncoder::Pixtral(_)));
@@ -457,7 +458,9 @@ fn gpu_pixtral_swiglu_past_f16() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mmproj.gguf");
     tiny::write_pixtral_with(&path, 64, 11, 400.0, false).unwrap();
-    let mut enc = Encoder::load(&path, Backend::cpu().unwrap()).unwrap();
+    let mut cpu = Backend::cpu().unwrap();
+    cpu.set_threads(1);
+    let mut enc = Encoder::load(&path, cpu).unwrap();
     for mode in [MmprojMode::Vram, MmprojMode::Ram] {
         let mut gpu = (GpuEncoder::new_in(&enc, 0, mode).unwrap()).expect("a GPU tower");
         for (w, h) in [(48, 48), (300, 300)] {

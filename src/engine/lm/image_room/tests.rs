@@ -70,11 +70,22 @@ fn only_local_tensor_parallel_images_that_run_whole_are_lean() {
     assert!(!ram(false, true, 1120) && !ram(true, false, 1120) && !ram(true, true, 0));
     assert!(!lean(true, true, 1120, MmprojMode::Vram));
     assert_eq!((scratch_held(true, 7), scratch_held(false, 7)), (0, 7));
+}
+
+/// Only a pair's Pixtral tower (NemoChonk's) in `ram` leaves its room to the expert cache;
+/// Flash-Next's (Qwen3-VL's tower, the same flags) and every other keeps it.
+#[test]
+fn only_a_pairs_pixtral_tower_leaves_its_scratch_to_the_experts() {
+    let pixtral = Some(Projector::Pixtral);
+    assert_eq!(cache_scratch(true, pixtral, MmprojMode::Ram, 7), 0);
+    assert_eq!(cache_scratch(false, pixtral, MmprojMode::Ram, 7), 7);
     for mode in [MmprojMode::Swap, MmprojMode::Vram] {
-        assert_eq!(cache_scratch(true, mode, 7), 7);
+        assert_eq!(cache_scratch(true, pixtral, mode, 7), 7);
     }
-    assert_eq!(cache_scratch(true, MmprojMode::Ram, 7), 0);
-    assert_eq!(cache_scratch(false, MmprojMode::Ram, 7), 7);
+    for tower in [Projector::Qwen3vl, Projector::Gemma4v, Projector::Glm5v] {
+        assert_eq!(cache_scratch(true, Some(tower), MmprojMode::Ram, 7), 7);
+    }
+    assert_eq!(cache_scratch(true, None, MmprojMode::Ram, 0), 0);
 }
 
 /// An image waits for the worker's answer, not longer than its patience, and only an order that

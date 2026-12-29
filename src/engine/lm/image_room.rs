@@ -11,6 +11,7 @@ use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use crate::ggml::pool_room::{GROWTH_ROOM_MIN, growth_room};
+use crate::vision::Projector;
 use crate::vision::hold::MmprojMode;
 
 /// Whether images take as little VRAM as they can: tensor parallelism on this machine's GPUs
@@ -151,11 +152,16 @@ pub(crate) fn scratch_held(lean: bool, scratch: usize) -> usize {
 }
 
 /// What the expert cache of a GPU pair's rank keeps free for the tower's scratch at the largest
-/// image (#1489). With `--mmproj-mode ram` nothing, so the experts have the VRAM they have without
-/// a tower: an image takes what the steps leave free when it comes ([`CacheSteps`]) and host
-/// memory for the rest.
-pub(crate) fn cache_scratch(pair: bool, mode: MmprojMode, scratch: usize) -> usize {
-    if pair && mode == MmprojMode::Ram {
+/// image (#1489). For a Pixtral tower (NemoChonk's) with `--mmproj-mode ram` nothing, so the
+/// experts have the VRAM they have without a tower: an image takes what the steps leave free when
+/// it comes ([`CacheSteps`]) and host memory for the rest. Other towers keep their room.
+pub(crate) fn cache_scratch(
+    pair: bool,
+    tower: Option<Projector>,
+    mode: MmprojMode,
+    scratch: usize,
+) -> usize {
+    if pair && tower == Some(Projector::Pixtral) && mode == MmprojMode::Ram {
         0
     } else {
         scratch
