@@ -126,3 +126,28 @@ fn single_keeps_one_copy_per_ring_in_its_own_slot() {
     assert_eq!(c.best(0, 400, holds), Some((400, 500, 0)));
     assert_eq!(RingCheckpoints::single(0).store(0, 1), None);
 }
+
+#[test]
+fn fewer_slots_than_rings_never_mix_up_the_rings() {
+    // #1490: 16 chats share 2 copies. A slot names the ring it was last saved from, so a chat
+    // whose copy was taken finds none, never another chat's.
+    let holds = |m: usize, at: usize| m + 500 >= at;
+    let mut c = RingCheckpoints::new(2);
+    for ring in 0..16 {
+        let slot = c.store(ring, 1000 + ring).unwrap();
+        assert!(slot < 2);
+        assert_eq!(c.of(ring), vec![(1000 + ring, slot)]);
+    }
+    for ring in 0..14 {
+        assert_eq!(c.best(ring, 5000, holds), None);
+    }
+    for ring in 14..16 {
+        assert_eq!(c.best(ring, 5000, holds).map(|b| b.0), Some(1000 + ring));
+    }
+    // Off (`--ring-checkpoints 0`): the rings past the slots have none.
+    let mut c = RingCheckpoints::single(2);
+    assert_eq!(c.store(1, 700), Some(1));
+    assert_eq!(c.store(5, 900), None);
+    assert_eq!(c.best(5, 5000, holds), None);
+    assert_eq!(c.best(1, 5000, holds), Some((700, 700, 1)));
+}

@@ -84,6 +84,26 @@ unsafe extern "C" fn compute(
     backend: ffi::ggml_backend_t,
     g: *mut ffi::ggml_cgraph,
 ) -> ffi::ggml_status {
+    // SAFETY: ggml passes a live backend and graph.
+    let status = unsafe { compute_units(backend, g) };
+    if status != ffi::ggml_status_GGML_STATUS_SUCCESS {
+        // What the piece put on the device's side stream may still run, its join not reached.
+        // SAFETY: a CUDA backend.
+        unsafe { super::external::cuda::legion_cuda_set_device(backend) };
+        crate::model::core::l2_prefetch::drain();
+    }
+    status
+}
+
+/// [`compute`], a failed piece's side stream left running.
+///
+/// # Safety
+/// `backend` is a live CUDA backend and `g` a graph allocated for it.
+#[cfg(feature = "cuda")]
+unsafe fn compute_units(
+    backend: ffi::ggml_backend_t,
+    g: *mut ffi::ggml_cgraph,
+) -> ffi::ggml_status {
     use super::external::{cuda, op_of};
     // SAFETY: set in `attach` from the backend's own interface before routing it here.
     let orig: GraphCompute = unsafe {

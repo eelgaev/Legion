@@ -31,8 +31,9 @@ use std::time::{Duration, Instant};
 /// sequences carry their control-vector factors ([`WireSeq::steer`], #1435). 19: a lend for whole
 /// experts is agreed on ([`ExpertsOp::Whole`], #1465). 20: KV blocks copied on every rank
 /// ([`Request::TpKvCopy`], #1472). 21: the ranks' kernel flags are compared
-/// ([`Request::TpSettings`], #1484).
-const VERSION: u32 = 21;
+/// ([`Request::TpSettings`], #1484). 22: the ranks agree how many ring copies they
+/// make ([`Request::RingRoom`], #1490).
+const VERSION: u32 = 22;
 
 /// The node settings of a `legion serve` (`--node-rank`, `--node-peer`, `--node-split`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,6 +164,11 @@ pub enum Request {
         slot: u32,
         n: u32,
         restore: bool,
+    },
+    /// How many of `slots` copies of rings this rank has room for ([`Reply::RingRoom`]): it makes
+    /// none yet, so a rank with more room than another holds no copies nobody uses (#1490).
+    RingRoom {
+        slots: u32,
     },
     /// Make room to save `slots` copies of rings.
     EnableRingSaves {
@@ -431,6 +437,11 @@ pub enum Reply {
         passes: u32,
         ms: f32,
     },
+    /// The answer to a [`Request::RingRoom`]: at most those asked for (fewer where its GPU shares
+    /// the host's memory and they do not fit).
+    RingRoom {
+        slots: u32,
+    },
     Error(String),
 }
 
@@ -459,11 +470,13 @@ const K_TP_KV_GROW: u32 = 22;
 const K_TP_KV_SHRINK: u32 = 23;
 const K_TP_KV_COPY: u32 = 24;
 const K_TP_SETTINGS: u32 = 25;
+const K_RING_ROOM: u32 = 26;
 const R_HELLO: u32 = 101;
 const R_DONE: u32 = 102;
 const R_STEP: u32 = 103;
 const R_ERROR: u32 = 104;
 const R_DRAFTS: u32 = 105;
+const R_RING_ROOM: u32 = 106;
 
 /// A frame being built: its kind, a header and an optional bulk of floats sent as is.
 pub struct Frame {
@@ -715,6 +728,10 @@ impl Request {
                 head.push(u8::from(restore));
                 K_SAVE_RING
             }
+            Request::RingRoom { slots } => {
+                put_u32(&mut head, slots);
+                K_RING_ROOM
+            }
             Request::EnableRingSaves { slots } => {
                 put_u32(&mut head, slots);
                 K_RING_SAVES
@@ -901,6 +918,7 @@ impl Request {
                 n: r.u32()?,
                 restore: r.u8()? != 0,
             },
+            K_RING_ROOM => Request::RingRoom { slots: r.u32()? },
             K_RING_SAVES => Request::EnableRingSaves { slots: r.u32()? },
             K_TP_MTP => Request::TpMtp {
                 groups: get_groups(&mut r)?,
@@ -1027,6 +1045,10 @@ impl Reply {
                 R_HELLO
             }
             Reply::Done => R_DONE,
+            Reply::RingRoom { slots } => {
+                put_u32(&mut head, slots);
+                R_RING_ROOM
+            }
             Reply::Step { argmax, rows, ms } => {
                 put_u32s(&mut head, &argmax);
                 head.extend_from_slice(&ms.to_le_bytes());
@@ -1076,6 +1098,7 @@ impl Reply {
                 }
             }
             R_DONE => Reply::Done,
+            R_RING_ROOM => Reply::RingRoom { slots: r.u32()? },
             R_STEP => {
                 let argmax = r.u32s()?;
                 let ms = f32::from_le_bytes(r.take(4)?.try_into().expect("4 bytes"));

@@ -1793,3 +1793,103 @@ fn score_top_k_shapes() {
     assert!(!cand_shape(8192, 1025));
     assert!(!cand_shape(8192, 0));
 }
+
+/// Each row's own range of a listing of `rows` sequences' pools, one after another: what a
+/// writing step of `rows` users sees.
+fn own_ranges(n_pool: i64, rows: i64) -> Vec<i32> {
+    let each = n_pool / rows;
+    (0..rows)
+        .flat_map(|r| [(r * each) as i32, ((r + 1) * each - r % 3) as i32])
+        .collect()
+}
+
+/// The scores of a writing step on a GPU (`qsa_scores_own_kernel` on an Ada one) have the CPU
+/// op's bits, for one user and up to 16 with a range each (#1375).
+#[test]
+#[ignore = "needs a GPU"]
+fn own_pool_scores_are_the_cpu_op() {
+    let (d, nh, rows) = (128i64, 4i64, 900i64);
+    let run = |be: &mut Backend, n_pool: i64, ng: i64| -> Vec<f32> {
+        let ctx = Context::new(16, 16);
+        let idx = ctx.new_tensor(types::F16, &[2 * d, rows]).as_input();
+        let pooled = ctx.view_2d(idx, [d, rows], idx.nb()[1], d as usize * 2);
+        let q = ctx.new_tensor(types::F32, &[d, nh, ng]).as_input();
+        let cells = ctx.new_tensor(types::I32, &[n_pool]).as_input();
+        let w = ctx.new_tensor(types::F32, &[nh, ng]).as_input();
+        let vis = ctx.new_tensor(types::I32, &[2, ng]).as_input();
+        let bias = ctx.new_tensor(types::F32, &[n_pool]).as_input();
+        let out = scores_exact(&ctx, q, pooled, Some(cells), w, vis, bias, false).as_output();
+        let mut g = ctx.new_graph(16);
+        g.expand(out);
+        ctx.alloc_graph(&g, ComputeAllocator::new(be.buffer_type()))
+            .unwrap();
+        idx.set_bytes(&f16_bytes(&noise((2 * d * rows) as usize, 7)));
+        q.set_f32(&noise((d * nh * ng) as usize, 8));
+        let c: Vec<i32> = (0..n_pool).map(|j| ((j * 37 + 11) % rows) as i32).collect();
+        cells.set_bytes(&bytes(&c));
+        w.set_f32(&vec![1.0 / (d as f32).sqrt(); (nh * ng) as usize]);
+        vis.set_bytes(&bytes(&own_ranges(n_pool, ng)));
+        bias.set_f32(&(0..n_pool).map(|j| j as f32 * 1e-30).collect::<Vec<_>>());
+        be.compute(&g).unwrap();
+        out.to_f32()
+    };
+    let mut gpu = crate::ggml::gpu_device().unwrap().init().unwrap();
+    for (n_pool, ng) in [(70, 1), (512, 4), (2049, 7), (4000, 16), (4000, 17)] {
+        let (g, c) = (run(&mut gpu, n_pool, ng), run(&mut cpu(), n_pool, ng));
+        assert!(g.iter().any(|x| x.is_finite()));
+        assert_bits_eq(&g, &c);
+    }
+}
+
+/// [`top_k_vis`] picks what [`top_k`] does: with ranges longer and shorter than `k`, and with ties
+/// at the threshold.
+fn visible_top_k_is_top_k(be: &mut Backend) {
+    for (n, rows, k, levels) in [
+        (300i64, 1i64, 40i64, 0u32),
+        (4096, 4, 512, 0),
+        (16000, 16, 512, 50),
+        (3200, 16, 512, 0),
+        (40000, 7, 512, 1000),
+    ] {
+        let own = own_ranges(n, rows);
+        let mut scores = topk_scores(n as usize, rows as usize, levels, 21);
+        for (r, row) in scores.chunks_mut(n as usize).enumerate() {
+            for (j, s) in row.iter_mut().enumerate() {
+                if !(own[2 * r]..own[2 * r + 1]).contains(&(j as i32)) {
+                    *s = f32::NEG_INFINITY;
+                }
+            }
+        }
+        let ctx = Context::new(8, 8);
+        let s = ctx.new_tensor(types::F32, &[n, rows]).as_input();
+        let vis = ctx.new_tensor(types::I32, &[2, rows]).as_input();
+        let (a, b) = (
+            top_k(&ctx, s, k).as_output(),
+            top_k_vis(&ctx, s, vis, k).as_output(),
+        );
+        let mut g = ctx.new_graph(8);
+        g.expand(a);
+        g.expand(b);
+        ctx.alloc_graph(&g, ComputeAllocator::new(be.buffer_type()))
+            .unwrap();
+        s.set_f32(&scores);
+        vis.set_bytes(&bytes(&own));
+        be.compute(&g).unwrap();
+        assert_eq!(
+            a.to_i32(),
+            b.to_i32(),
+            "{n} x {rows}, k {k}, levels {levels}"
+        );
+    }
+}
+
+#[test]
+fn top_k_in_the_visible_ranges_is_top_k() {
+    visible_top_k_is_top_k(&mut cpu());
+}
+
+#[test]
+#[ignore = "needs a GPU"]
+fn top_k_in_the_visible_ranges_is_top_k_cuda() {
+    visible_top_k_is_top_k(&mut crate::ggml::gpu_device().unwrap().init().unwrap());
+}

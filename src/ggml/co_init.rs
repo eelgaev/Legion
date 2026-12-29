@@ -27,7 +27,10 @@
 //! graphs (one per draft depth) are pinned ([`State::pin`]) and go along even when they have
 //! not run lately, so a change of draft depth at one user runs the next verify graph as it is
 //! filed (only the meta backend's rebuild of its subgraphs) instead of initializing every
-//! graph of the step again (25-60 ms for a step of ~22 ms, Gemma 4 31B on two V100s).
+//! graph of the step again (25-60 ms for a step of ~22 ms, Gemma 4 31B on two V100s). Only
+//! those of the family pinned last go along (its sequence's slot and padded context length):
+//! a server keeps more and more verify graphs of earlier chats and lengths, and initializing
+//! them all at each change of depth took 70-130 ms on a server a few rounds old (#1491).
 //!
 //! A prompt step's graph ([`State::solo`]) is never initialized together with the others, nor
 //! they with it: it is initialized alone, launched, and the step's graphs that its
@@ -177,8 +180,12 @@ pub(crate) struct State {
     known: std::collections::HashSet<u64>,
     /// One sequence's verify graphs ([`super::Backend::pin_kept`]): initialized together with
     /// the step's graphs whenever one of them is, so a change of draft depth finds the next
-    /// verify shape still filed instead of initializing every graph of the step again.
-    pinned: std::collections::HashSet<u64>,
+    /// verify shape still filed instead of initializing every graph of the step again. Each
+    /// with its family: what its shape has besides the draft depth (slot, context length).
+    pinned: HashMap<u64, u64>,
+    /// The family pinned last, the one that runs: the others' graphs (earlier chats, shorter
+    /// contexts) are not dragged along (#1491).
+    family: u64,
     /// Prompt steps' graphs ([`Self::solo`]): initialized alone, never as companions.
     solo: std::collections::HashSet<u64>,
     /// A solo graph initialized alone whose companions wait for its launch
@@ -281,6 +288,25 @@ impl State {
         self.recent.retain(|&s| s != serial);
     }
 
+    /// Forgets every kept graph that is not `live` any more. Nothing else does for one that no
+    /// longer comes up as a companion ([`Self::companions`]): an earlier chat's verify graph,
+    /// say, evicted after its last run (#1491).
+    fn prune(&mut self, live: impl Fn(u64) -> bool) {
+        let mut gone: Vec<u64> = (self.last.keys())
+            .chain(self.recs.keys())
+            .chain(self.pinned.keys())
+            .chain(&self.known)
+            .chain(&self.solo)
+            .copied()
+            .filter(|&s| !live(s))
+            .collect();
+        gone.sort_unstable();
+        gone.dedup();
+        for serial in gone {
+            self.forget(serial);
+        }
+    }
+
     /// Kept graph `serial` is a prompt step's: initialized alone, its companions behind its
     /// launch ([`co_init_behind`]), and never initialized as a companion itself.
     pub(crate) fn solo(&mut self, serial: u64) {
@@ -292,25 +318,31 @@ impl State {
         self.behind == Some(serial)
     }
 
-    /// Kept graph `serial` is one of the verify shapes of one sequence: the next draft depth's.
-    pub(crate) fn pin(&mut self, serial: u64) {
-        self.pinned.insert(serial);
+    /// Kept graph `serial` is one of the verify shapes of one sequence, the next draft depth's,
+    /// and about to run: its `family` is the running one from now on.
+    pub(crate) fn pin(&mut self, serial: u64, family: u64) {
+        self.pinned.insert(serial, family);
+        self.family = family;
     }
 
     /// The kept graphs [`co_init`] initializes with `serial` (not valid any more): the recent
-    /// ones active since compute `since`, and while a pinned graph is among them (or is
-    /// `serial`), every pinned one, active or not, oldest first.
+    /// ones active since compute `since`, and while a pinned graph of the running family is
+    /// among them (or is `serial`), every one of that family, active or not, oldest first. A
+    /// pinned graph of another family goes along only while it still takes turns with the
+    /// others ([`Self::lately`]).
     fn companions(&self, serial: u64, since: u64) -> Vec<u64> {
-        let pinned = |s: &u64| self.pinned.contains(s);
+        let running = |s: &u64| self.pinned.get(s) == Some(&self.family);
         let family =
-            pinned(&serial) || (self.recent.iter()).any(|s| pinned(s) && self.active(*s, since));
-        let mut out: Vec<u64> = (self.recent.iter())
-            .filter(|&&s| self.active(s, since) || (family && pinned(&s)))
-            .copied()
-            .collect();
+            running(&serial) || (self.recent.iter()).any(|s| running(s) && self.active(*s, since));
+        let goes = |s: &u64| match self.pinned.get(s) {
+            Some(f) if *f != self.family => self.lately(*s),
+            Some(_) => family || self.active(*s, since),
+            None => self.active(*s, since),
+        };
+        let mut out: Vec<u64> = self.recent.iter().filter(|&s| goes(s)).copied().collect();
         if family {
-            let mut rest: Vec<u64> = (self.pinned.iter())
-                .filter(|s| !self.recent.contains(s))
+            let mut rest: Vec<u64> = (self.pinned.keys())
+                .filter(|&s| running(s) && !self.recent.contains(s))
                 .copied()
                 .collect();
             rest.sort_unstable();
@@ -323,20 +355,29 @@ impl State {
     /// Whether kept graph `serial` is initialized with the next one made ready: computed since
     /// compute `since` (the last [`co_init`]) or within the last [`ACTIVE`] computes.
     fn active(&self, serial: u64, since: u64) -> bool {
-        self.last
-            .get(&serial)
-            .is_some_and(|&at| at > since || at + ACTIVE > self.computes)
+        self.last.get(&serial).is_some_and(|&at| at > since) || self.lately(serial)
+    }
+
+    /// Whether kept graph `serial` ran within the last [`ACTIVE`] computes.
+    fn lately(&self, serial: u64) -> bool {
+        (self.last.get(&serial)).is_some_and(|&at| at + ACTIVE > self.computes)
     }
 }
 
 /// Initializes `kept` again where its tensors are gone ([`State::stale`], and where its nodes
 /// read those), and with it every active recent kept graph of the backend ([`State::active`])
 /// whose tensors that dropped, each with a new graph id (the meta backend rebuilds its
-/// subgraphs). Returns how many tensors were initialized.
+/// subgraphs). The records of graphs dropped since go first ([`State::prune`]). Returns how
+/// many tensors were initialized.
 ///
 /// # Safety
 /// `kept` and the backend's other kept graphs are not running (the backend is idle: `&mut`).
 pub(crate) unsafe fn co_init(state: &mut State, kept: &KeptGraph) -> Result<usize, GgmlError> {
+    {
+        let live = reg();
+        let filed = |s: u64| live.as_ref().is_some_and(|m| m.contains_key(&s));
+        state.prune(|s| s == kept.serial() || filed(s));
+    }
     let stale = state.stale(kept.serial(), kept.resident_buffers());
     let (mut n, redone) = kept.reinit_where_buffers(|b| stale.contains(&b))?;
     // SAFETY: a live kept graph, not running (the caller's).

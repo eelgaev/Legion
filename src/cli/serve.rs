@@ -140,8 +140,8 @@ pub(super) struct ModelArgs {
     )]
     pub hfmodel: Option<String>,
     /// A vision projector (mmproj GGUF, e.g. unsloth's `mmproj-F16.gguf` or `mmproj-BF16.gguf`)
-    /// for a Qwen3.5 / Qwen3.6 / Qwen3.8-27B / Qwen3.8-Flash-Next (`qwen3vl_merger`) or Gemma 4
-    /// / Nemotron 3.5 Bolt (`gemma4v`) model, or the directory of the model's HF checkpoint,
+    /// for a Qwen3.5 / Qwen3.6 / Qwen3.8-27B / Qwen3.8-Flash-Next (`qwen3vl_merger`), Gemma 4
+    /// / Nemotron 3.5 Bolt (`gemma4v`) or NemoChonk Nano (`pixtral`) model, or the directory of the model's HF checkpoint,
     /// whose own vision tower is taken (a GGUF model with its safetensors snapshot's tower):
     /// requests may then carry images (all three APIs and the web UI), and the model advertises
     /// vision. Its tower runs on the model's first GPU (sm_70 or newer), else on the CPU (up to
@@ -316,6 +316,16 @@ pub(super) struct ModelArgs {
     /// faster decode, and moves the output further than FP8. Other models ignore it.
     #[arg(long, requires = "dense_fp8", conflicts_with = "dense_fp8_prompt")]
     pub dense_nvfp4: bool,
+    /// Qwen3.8-Flash-Next and Qwen4-35B-A3B safetensors checkpoints, CUDA sm_80+ (the load refuses
+    /// an older GPU): as --dense-fp8, with int8 copies of the attention and DeltaNet projections
+    /// instead (one F32 scale per 64 values of a row, made at load), which decode and verify steps
+    /// of up to 16 tokens read with 16-bit activations. As fast as FP8 copies there and closer to
+    /// the shipped weights: about an eighth of FP8's squared rounding error. The shared experts
+    /// keep BF16 (see --shexp-side). Faster decode for a few users; moves the decoded text. The
+    /// copies take about half the projections' memory again. Not with --tp-rank or a model split
+    /// over machines. Other models ignore it.
+    #[arg(long, conflicts_with_all = ["dense_fp8", "dense_nvfp4", "dense_fp8_prompt", "fp8_all"])]
+    pub dense_int8: bool,
     /// With --dense-fp8: prompt steps read the FP8 copies too, as W8A8 GEMMs with one FP8
     /// scale per token on FP8 tensor cores (sm_89+; elsewhere ignored), the copies of
     /// query/key/value and of the shared expert's gate/up each one GEMM as their BF16 weights
@@ -1578,7 +1588,8 @@ struct EngineArgs {
     /// Model engine, on a GPU that shares memory with the host (a DGX Spark's GB10): GiB the
     /// automatic KV pool leaves free for the OS and other programs, on top of what it keeps
     /// for the step buffers (default 16). The pool takes the rest, up to max(--ctx-size,
-    /// 262144) tokens, and a --ctx-size that does not fit is refused at load. Lower it on a
+    /// 262144) tokens, and a --ctx-size that does not fit is refused at load. Prefix caching's
+    /// ring copies (--ring-checkpoints) then get what is left beside it. Lower it on a
     /// machine that runs nothing else when the weights leave no room for the context (e.g. 8
     /// for GLM-5.3-Flash Maya-S with MTP and 16 sequences at 131072 on one Spark); below
     /// ~4 GiB the box may swap. No effect on other GPUs or on the output.
@@ -1941,7 +1952,9 @@ struct EngineArgs {
     /// sequences' rings (context checkpoints) kept in pinned host memory, so a new prompt
     /// resumes a cached conversation where it leaves it, not only near the end of its last
     /// prompt. Each copy holds one ring (~1.2 GiB on Gemma 4 31B with --tp 2). Default: 3 per
-    /// --max-seqs where a third of the free host memory holds them, at least 1 per sequence.
+    /// --max-seqs where a third of the free host memory holds them, at least 1 per sequence. On
+    /// a GPU that shares memory with the host 1 per --max-seqs, and never more (given or not)
+    /// than fit beside --uma-free-gib and the step buffers: the log says how many there are.
     /// 0: off, prefix caching as before checkpoints (one copy per sequence at its last prompt's
     /// end, no --ring-checkpoint-every copies, a side request may take over a chat's cache, no
     /// host KV tier memory taken).
@@ -2313,6 +2326,7 @@ impl EngineArgs {
             gate_cost_model_given: self.adaptive_settings.spec_gate_cost_model.is_some(),
             gate_queued: self.adaptive_settings.spec_gate_queued,
             gated_depth: self.adaptive_settings.spec_gated_depth,
+            fixed_from: (self.adaptive_settings.spec_fixed_from).map_or(0, usize::from),
             row_cost: self.adaptive_settings.spec_row_cost,
             pad_longest: self.adaptive_settings.spec_pad_longest,
             chain_stop: self.adaptive_settings.spec_chain_stop,
@@ -2888,7 +2902,8 @@ pub async fn run(
                     hc_inject_f32: e.model.hc_inject_f32,
                 },
                 nvfp4_a4: e.model.nvfp4_a4,
-                dense_fp8: e.model.fp8_copies()[0],
+                dense_fp8: e.model.fp8_copies()[0] || e.model.dense_int8,
+                dense_int8: e.model.dense_int8,
                 dense_fp8_prompt: e.model.fp8_copies()[1],
                 head_fp8: e.model.fp8_copies()[2],
                 hc_fp8: e.model.fp8_copies()[3],
@@ -3323,7 +3338,7 @@ fn startup_report_for_model(cfg: &LmConfig, server: &ServerConfig) -> StartupRep
     if cfg.nvfp4_a4 != Default::default() {
         moving.push(format!("--nvfp4-a4 {}", value_name(&cfg.nvfp4_a4)));
     }
-    if cfg.dense_fp8 {
+    if cfg.dense_fp8 && !cfg.dense_int8 {
         moving.push("--dense-fp8".into());
     }
     if cfg.dense_fp8_prompt {
@@ -3334,6 +3349,9 @@ fn startup_report_for_model(cfg: &LmConfig, server: &ServerConfig) -> StartupRep
     }
     if cfg.hc_fp8 {
         moving.push("--hc-fp8".into());
+    }
+    if cfg.dense_int8 {
+        moving.push("--dense-int8".into());
     }
     if cfg.dense_nvfp4 {
         moving.push("--dense-nvfp4".into());

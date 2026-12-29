@@ -14,7 +14,7 @@ fn encoder(dir: &std::path::Path) -> Encoder {
     encoder_with(dir, false)
 }
 
-fn gradient(w: u32, h: u32) -> Vec<u8> {
+pub(crate) fn gradient(w: u32, h: u32) -> Vec<u8> {
     tiny::bmp(w, h, |x, y| {
         [(x * 13) as u8, (y * 29) as u8, ((x + y) * 7) as u8]
     })
@@ -22,7 +22,7 @@ fn gradient(w: u32, h: u32) -> Vec<u8> {
 
 /// A tensor of the tower as F32 values: the tiny tower's are F32, a checkpoint's matrices F16
 /// (BF16 also read).
-fn values(enc: &Encoder, name: &str) -> Vec<f32> {
+pub(crate) fn values(enc: &Encoder, name: &str) -> Vec<f32> {
     widen(enc.weight(name).unwrap())
 }
 
@@ -46,7 +46,7 @@ fn widen(t: crate::ggml::Tensor<'_>) -> Vec<f32> {
     }
 }
 
-fn rms(x: &mut [f32], w: &[f32], eps: f32) {
+pub(crate) fn rms(x: &mut [f32], w: &[f32], eps: f32) {
     let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
     let s = 1.0 / (ms + eps).sqrt();
     for (v, w) in x.iter_mut().zip(w) {
@@ -66,7 +66,7 @@ fn layer_norm(x: &mut [f32], w: &[f32], b: &[f32], eps: f32) {
 
 /// `y = W x (+ b)` for a ggml matrix `[k, n]` (row `o` is `w[o * k..]`), summed in F64; a big
 /// one (a checkpoint's) on all cores.
-fn matvec(w: &[f32], b: Option<&[f32]>, x: &[f32], n: usize) -> Vec<f32> {
+pub(crate) fn matvec(w: &[f32], b: Option<&[f32]>, x: &[f32], n: usize) -> Vec<f32> {
     let k = x.len();
     let row = move |o: usize| {
         let y: f64 = w[o * k..][..k]
@@ -314,7 +314,7 @@ pub(crate) fn reference_stages(enc: &Encoder, p: &Preprocessed) -> Vec<(String, 
     stages
 }
 
-fn assert_close(got: &[f32], want: &[f32], rel: f32) {
+pub(crate) fn assert_close(got: &[f32], want: &[f32], rel: f32) {
     assert_eq!(got.len(), want.len());
     let scale = want.iter().map(|v| v.abs()).fold(0f32, f32::max);
     for (i, (a, b)) in got.iter().zip(want).enumerate() {
@@ -516,6 +516,7 @@ fn refuses_a_pixel_budget_under_one_merged_patch() {
             spatial_merge_size: merge,
             image_min_pixels: 1,
             image_max_pixels: max,
+            image_longest_edge: 0,
             image_mean: [0.5; 3],
             image_std: [0.5; 3],
         };

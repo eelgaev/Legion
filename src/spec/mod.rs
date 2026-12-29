@@ -214,6 +214,13 @@ pub trait ModelDrafter: Send {
     /// The sequence is gone (finished, cancelled or failed); free its state.
     fn release(&mut self, _seq: SeqId) {}
 
+    /// Bytes of its sequences' caches that it has yet to allocate (it makes them
+    /// as sequences first draft), so that a load does not give that memory away. 0 (the
+    /// default): none, or not known.
+    fn later_bytes(&self) -> usize {
+        0
+    }
+
     /// `Some(n)`: one pass drafts a whole block of up to `n` tokens whatever the depth asked
     /// for (DFlash 2). The engine then picks the depth from measured step costs
     /// ([`depth::DepthModel::block`]) instead of from acceptance alone, up to `n` when
@@ -455,6 +462,9 @@ pub struct SpecConfig {
     /// at `max_batch` sequences or more, instead of none (`--spec-gated-depth`, #1377; `None`:
     /// the engine's default, `lm::default_gated_depth`, else 0).
     pub gated_depth: Option<usize>,
+    /// Drafters whose depth follows measured costs ([`depth`]): from this many sequences on
+    /// they draft the whole `k`, as with `fixed` (`--spec-fixed-from`; 0: never).
+    pub fixed_from: usize,
     /// MTP heads under the depth policy: charge each further draft what its verify row costs
     /// more than padding, measured per verify shape ([`depth::DepthModel::record_fill`];
     /// `--spec-row-cost`, default true).
@@ -546,6 +556,7 @@ impl std::fmt::Debug for SpecConfig {
             .field("gate_until", &self.gate_until)
             .field("gate_queued", &self.gate_queued)
             .field("gated_depth", &self.gated_depth)
+            .field("fixed_from", &self.fixed_from)
             .field("row_cost", &self.row_cost)
             .field("pad_longest", &self.pad_longest)
             .field("chain_stop", &self.chain_stop)

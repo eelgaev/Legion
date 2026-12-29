@@ -115,6 +115,11 @@ impl Model {
             Ok(ctx.mul(ctx.rms_norm(x, hp.rms_eps), w(name)?))
         };
         let tok = ctx.get_rows(self.w("token_embd.weight")?, inputs.tokens);
+        // Image tokens take their vision rows, as in the target's step (#1489).
+        let tok = match inputs.img {
+            Some((rows, idx)) => ctx.set_rows(tok, rows, idx),
+            None => tok,
+        };
         let en = normed(tok, "nextn.enorm.weight")?;
         let hn = normed(h, "nextn.hnorm.weight")?;
         let x = self.lmm(ctx, il, "nextn.eh_proj.weight", ctx.concat(en, hn, 0))?;

@@ -72,6 +72,22 @@ fn only_local_tensor_parallel_images_that_run_whole_are_lean() {
     assert_eq!((scratch_held(true, 7), scratch_held(false, 7)), (0, 7));
 }
 
+/// Only a pair's Pixtral tower (NemoChonk's) in `ram` leaves its room to the expert cache;
+/// Flash-Next's (Qwen3-VL's tower, the same flags) and every other keeps it.
+#[test]
+fn only_a_pairs_pixtral_tower_leaves_its_scratch_to_the_experts() {
+    let pixtral = Some(Projector::Pixtral);
+    assert_eq!(cache_scratch(true, pixtral, MmprojMode::Ram, 7), 0);
+    assert_eq!(cache_scratch(false, pixtral, MmprojMode::Ram, 7), 7);
+    for mode in [MmprojMode::Swap, MmprojMode::Vram] {
+        assert_eq!(cache_scratch(true, pixtral, mode, 7), 7);
+    }
+    for tower in [Projector::Qwen3vl, Projector::Gemma4v, Projector::Glm5v] {
+        assert_eq!(cache_scratch(true, Some(tower), MmprojMode::Ram, 7), 7);
+    }
+    assert_eq!(cache_scratch(true, None, MmprojMode::Ram, 0), 0);
+}
+
 /// An image waits for the worker's answer, not longer than its patience, and only an order that
 /// asked for memory is taken back.
 #[test]
@@ -263,4 +279,19 @@ fn a_long_prompt_borrows_for_its_copies_and_no_more() {
     let chunk = LAZY_CHUNK_BLOCKS * KV_BLOCK * TOKEN;
     assert_eq!(steps.chunks(extra, chunk), 2);
     assert_eq!(steps.chunks(room.extra(262_144), chunk), 6);
+}
+
+/// #1489: beside an expert cache that kept nothing for images, an image leaves the steps what
+/// they have not taken yet; while the cache is lent, the long step's buffer and its reserve.
+#[test]
+fn an_image_leaves_the_steps_beside_the_expert_cache_their_room() {
+    let steps = CacheSteps {
+        planned: 10,
+        lent: 40,
+    };
+    assert_eq!((steps.left(false, 0), steps.left(false, 4)), (10, 6));
+    assert_eq!((steps.left(false, 10), steps.left(false, 30)), (0, 0));
+    assert_eq!((steps.left(true, 4), steps.left(true, 30)), (36, 10));
+    let small = CacheSteps { lent: 0, ..steps };
+    assert_eq!(small.left(true, 4), 6);
 }

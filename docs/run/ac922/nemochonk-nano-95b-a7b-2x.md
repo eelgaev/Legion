@@ -67,6 +67,12 @@ The MTP rows add `--spec mtp --spec-draft mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_
 [control vector](../../serving.md#control-vectors) works with `--tp 2`, with or without drafting. DFlash 2 (below) works with
 `--tp 2` too, but it's slower than no drafting there: 58.2 / 95.0 / 119.1 tok/s at 1 / 4 / 16 users.
 
+## Images
+
+Add `--mmproj mmproj-F16.gguf --mmproj-mode ram` (the file in the same Hugging Face repo) and requests may carry
+images, also with `--tp 2`, drafting and a control vector. With `ram` the vision tower's weights stay in host
+memory, read over NVLink, and with `--tp 2` the expert cache keeps the size it has without a tower.
+
 ## DFlash 2
 
 TensorFold's drafter ([DGX Spark page](../spark/nemochonk-nano-95b-a7b-1x.md#dflash-2)), with Q8_0 copies of its
@@ -107,6 +113,7 @@ count them yet, and without it the first 16-user round runs out of VRAM. A verif
 - `--max-seqs` (`16`): How many requests are decoded at once (continuous batching). Set to the highest concurrency the benchmark uses.
 - `--ctx-size` (`65536`): Maximum tokens per sequence (prompt plus output).
 - `--prefix-cache-states` (`0`): Saved recurrent states for prefix caching; `0` turns prefix caching off. Measurement only, so repeated benchmark prompts are not answered from the cache. Drop it for normal use.
+- `--mmproj`, `--mmproj-mode` (`ram`): The vision tower, and where its weights are kept.
 - `--spec dflash`, `--spec-draft`: Speculative decoding with the DFlash 2 drafter's directory.
 - `--spec-draft-weights` (`q8_0`): Q8_0 copies of the drafter's matrices.
 - `--spec-k` (`3`): The most tokens drafted per verify step.

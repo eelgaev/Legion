@@ -209,7 +209,10 @@ fn an_error_on_rank_1_stops_the_pair() {
                     settings: Vec::new(),
                 },
                 4,
-                vec![],
+                RingRoom {
+                    bufts: vec![],
+                    reserve: None,
+                },
                 None,
                 None,
                 1,

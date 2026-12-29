@@ -173,19 +173,20 @@ fn meta_executor_alternates_kept_graphs() {
         let n_layer = m.hp.n_layer;
         let window = m.hp.arch.swa_window();
         let ring = (ring && window > 0)
-            .then(|| crate::model::core::state::KvRing::for_window(window, 64, 2));
+            .then(|| crate::model::core::state::KvRing::for_window(window, 64, 3));
         let mut exec =
-            Executor::new_staged_ring(m, vec![(b, 0..n_layer)], 16, 3, 0, ring, Default::default())
+            Executor::new_staged_ring(m, vec![(b, 0..n_layer)], 24, 3, 0, ring, Default::default())
                 .unwrap();
         exec.set_attention(Attention::Gather);
-        let blocks: Vec<Vec<u32>> = vec![(0..8).collect(), (8..16).collect()];
+        let blocks: Vec<Vec<u32>> = vec![(0..8).collect(), (8..16).collect(), (16..24).collect()];
         let prompts: Vec<Vec<u32>> = vec![
             (0..37).map(|i| (i * 7 + 3) % 50).collect(),
             (0..21).map(|i| (i * 5 + 1) % 50).collect(),
+            (0..13).map(|i| (i * 3 + 2) % 50).collect(),
         ];
         let mut out = Vec::new();
-        let mut n_past = [0usize; 2];
-        let mut last = [0u32; 2];
+        let mut n_past = [0usize; 3];
+        let mut last = [0u32; 3];
         // One step of `seqs` (slot, tokens); returns each one's greedy next token.
         let mut step = |exec: &mut Executor, seqs: &[(usize, Vec<u32>)]| -> Vec<u32> {
             let groups: Vec<Group> = seqs
@@ -222,9 +223,20 @@ fn meta_executor_alternates_kept_graphs() {
         out.extend(r);
         for _ in 0..3 {
             let r = step(&mut exec, &[(0, vec![last[0]]), (1, vec![last[1]])]);
-            last = [r[0], r[1]];
+            last[..2].copy_from_slice(&r);
             out.extend(r);
         }
+        // Three groups: their attention rows, split by heads, are joined in one step.
+        let r = step(
+            &mut exec,
+            &[
+                (0, vec![last[0]]),
+                (1, vec![last[1]]),
+                (2, prompts[2].clone()),
+            ],
+        );
+        last.copy_from_slice(&r);
+        out.extend(r);
         out.extend(step(&mut exec, &[(0, vec![last[0]])]));
         out
     };

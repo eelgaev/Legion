@@ -150,6 +150,10 @@ fn main() {
             println!("cargo:rustc-link-arg={arg}");
         }
     }
+    // ggml's POWER9 dot product of IQ1_S is wrong (#1492): src/ggml/power_iq1s.rs takes its place.
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("powerpc64") {
+        println!("cargo:rustc-link-arg=-Wl,--wrap=ggml_vec_dot_iq1_s_q8_K");
+    }
     let mut libs = vec!["ggml", "ggml-base", "ggml-cpu"];
     if cuda {
         libs.push("ggml-cuda");
@@ -333,6 +337,7 @@ fn build_cuda_kernels(ggml: &Path) {
         "src/cuda/nvfp4_mm/sm70.cu",
         "src/cuda/fused.cu",
         "src/cuda/norm_add.cu",
+        "src/cuda/ple_codes.cu",
         "src/cuda/router_mv.cu",
         "src/cuda/legion_router.cu",
         "src/cuda/router_tf32.cu",
@@ -357,6 +362,9 @@ fn build_cuda_kernels(ggml: &Path) {
         "src/cuda/gate_q8.cu",
         "src/cuda/decode_fuse.cu",
         "src/cuda/node_fuse.cu",
+        "src/cuda/dense_i8.cu",
+        "src/cuda/dense_i8_gemm.cu",
+        "src/cuda/fp8_stream.cu",
         "src/cuda/shexp.cu",
         "src/cuda/ple.cu",
         "src/cuda/mtp_in.cu",

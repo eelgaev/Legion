@@ -611,11 +611,12 @@ impl Backend {
 
     /// With `--meta-co-init` on a meta backend: `kept` is one of one sequence's verify graphs,
     /// initialized together with the step's graphs from now on even when it has not run lately
-    /// ([`super::co_init::State::pin`]), so a change of draft depth finds it ready. Host
-    /// bookkeeping only: the same graphs run with the same tensors.
-    pub fn pin_kept(&self, kept: &super::KeptGraph) {
+    /// ([`super::co_init::State::pin`]), so a change of draft depth finds it ready. `family`:
+    /// the same for the graphs a change of depth moves between; only the family pinned last
+    /// goes along. Host bookkeeping only: the same graphs run with the same tensors.
+    pub fn pin_kept(&self, kept: &super::KeptGraph, family: u64) {
         if super::co_init::on() && self.is_meta() {
-            self.kept_state().co.pin(kept.serial());
+            self.kept_state().co.pin(kept.serial(), family);
         }
     }
 
@@ -1174,6 +1175,31 @@ pub struct LateInput<'f> {
 /// `raw` is a live backend, `g` a graph allocated in memory it computes in, and nothing else
 /// uses either until this returns. With `kept`, `g` is that kept graph's.
 unsafe fn run_graph(
+    raw: *mut ffi::ggml_backend,
+    g: *mut ffi::ggml_cgraph,
+    sync: bool,
+    late: Option<LateInput<'_>>,
+    kept: Option<super::stage_graph::kept_words::KeptRun<'_>>,
+) -> Result<(), GgmlError> {
+    // SAFETY: the caller's.
+    let done = unsafe { launch_graph(raw, g, sync, late, kept) };
+    #[cfg(feature = "cuda")]
+    // SAFETY: the caller's.
+    if done.is_err() && unsafe { ffi::ggml_backend_is_cuda(raw) } {
+        // What the graph put on the device's side stream may still run, its join not reached.
+        // (A meta backend's devices do this themselves, `meta_ext`.)
+        // SAFETY: a CUDA backend.
+        unsafe { super::external::cuda::legion_cuda_set_device(raw) };
+        crate::model::core::l2_prefetch::drain();
+    }
+    done
+}
+
+/// [`run_graph`], a failed graph's side stream left running.
+///
+/// # Safety
+/// As for [`run_graph`].
+unsafe fn launch_graph(
     raw: *mut ffi::ggml_backend,
     g: *mut ffi::ggml_cgraph,
     sync: bool,

@@ -99,6 +99,8 @@ const OFF_BY_DEFAULT: &[Compared] = switches!(off_by_default:
     "--hc-fuse" hc_fuse,
     "--hc-streams-bf16" hc_streams_bf16,
     "--hc-bf16" hc_bf16,
+    "--prompt-bf16-mixed" prompt_bf16_mixed,
+    "--dense-int8-prompt" dense_int8_prompt,
     "--hc-mix-f16" hc_mix16,
     "--hc-mix-rebuild-bf16" hc_mix_rebuild_bf16,
     "--hc-inject-mv" hc_inject_mv,
@@ -126,6 +128,7 @@ const VALUES: &[Compared] = &[
     ("--nvfp4-a4", |r| named(r.cfg.nvfp4_a4)),
     ("--hf-fp8", |r| named(r.cfg.hf_fp8)),
     ("--dense-nvfp4", |r| flag(r.cfg.dense_nvfp4)),
+    ("--dense-int8", |r| flag(r.cfg.dense_int8)),
     ("--weights-fp16", |r| named(r.cfg.fp16.mode)),
     ("--weights-fp16-gates", |r| flag(r.cfg.fp16.gates)),
     ("--hc-inject-f32", |r| flag(r.cfg.fp16.hc_inject_f32)),
@@ -161,6 +164,10 @@ const VALUES: &[Compared] = &[
     }),
     ("--hc-fp8-mma", |r| mixer_mma(r).0),
     ("--hc-fp8-mma-max", |r| mixer_mma(r).1),
+    ("--hc-bf16-steps", |r| {
+        let from = r.cfg.switches.hc_bf16_steps;
+        (from.map_or("off".into(), |n| n.to_string()), from.is_some())
+    }),
     ("--nvfp4-expert-mv-max", |r| {
         let given = r.cfg.switches.nvfp4_expert_mv_max.is_some();
         (crate::model::nvfp4_mm::expert_mv_max().to_string(), given)
@@ -297,6 +304,7 @@ pub const FREE: &[(&str, &str)] = &[
     ("--spec-draft-vocab-conv", DRAFTS),
     ("--spec-draft-vocab-list", DRAFTS),
     ("--spec-fast-climb", DRAFTS),
+    ("--spec-fixed-from", DRAFTS),
     ("--spec-max-batch", DRAFTS),
     ("--spec-max-rows", DRAFTS),
     ("--spec-mtp-ngram", DRAFTS),

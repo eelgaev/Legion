@@ -110,6 +110,7 @@ pub(crate) const PURE: &[&str] = &[
     // The shared expert on the side stream (#1456): its fork here, its `side_join` after the routed
     // experts of the same layer. Captured only together ([`super::l2_prefetch::fork_of`]).
     "shexp_side",
+    "shexp_start",
     "gate_q8",
     "shared_q8",
     // Q8_0 projections of 9-255 tokens sharing one quantization (#836): ggml's quantization (if
@@ -132,6 +133,11 @@ pub(crate) const PURE: &[&str] = &[
     // the shapes and by settings fixed at startup, an expert op's plan kept in its own node
     // (#836). Left out, each one cut a decode step's capture in two (~2 us a cut on a GB10).
     "dense_mv",
+    // The int8 projections of small steps (`--dense-int8`, #1375): one kernel, picked by the
+    // node's tokens and row length.
+    "dense_i8",
+    "dense_i8_gemm",
+    "dense_i8_quant",
     // The same matmuls, and one-token ones, on packed copies of the BF16 weights (`--bf16-pack`,
     // #1422): one kernel picked by the row length and the token count.
     "bf16_pack",

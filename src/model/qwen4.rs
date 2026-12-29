@@ -59,6 +59,7 @@ pub use hc_up_mix::{
 mod mtp;
 pub(crate) mod mtp_in;
 mod ple_ahead;
+mod ple_codes;
 pub(crate) use ple_ahead::PleAhead;
 mod ple_fused;
 pub(crate) use ple_fused::is_ple_conv;
@@ -93,8 +94,7 @@ use crate::model::core::shares::Shares;
 use crate::model::core::state::{KvPool, QSA_SCRATCH};
 use crate::model::core::{
     Arch, ArchRef, Attention, Group, GroupShape, Hparams, InputSink, Inputs, Model, ModelError,
-    Pass, SpecPool, StatePool, TokenConv, cols, concat_cols, mmq_preq, norm_rope, shared_q8,
-    step_marks,
+    Pass, SpecPool, StatePool, TokenConv, cols, mmq_preq, norm_rope, shared_q8, step_marks,
 };
 use crate::model::dense_mv;
 use crate::model::q8_mmq;
@@ -218,6 +218,14 @@ impl PleParams {
     /// Table rows gathered per token.
     pub fn n_heads(&self) -> usize {
         (self.ngram - 1) * self.heads_per_ngram
+    }
+
+    /// Whether a step of `n` tokens gets its table rows as FP8 codes ([`ple_codes`]).
+    fn rows_as_codes(&self, n: i64) -> bool {
+        n >= ple_codes::MIN_TOKENS
+            && self.fp8_scale.is_some()
+            && self.table_type == Some(types::I8)
+            && self.head_dim % 4 == 0
     }
 
     /// Conv history in tokens: `(kernel - 1)` taps dilated by the n-gram size.
@@ -1583,6 +1591,21 @@ impl Model {
                     hc_up_mix::up_mix_rebuilt(ctx, up, lo, p.res, p.scales, norm, hc_n, scale);
                 return Ok((p.res, mixed, p.inject));
             }
+            // The FP8 mixers' twins, where the norm writes the BF16 xn and the streams' scales for them
+            // (`--hc-fp8`, below); with `--hc-bf16-steps` they read BF16 streams.
+            let steps16 = bf16 && hc_fp8::streams16(n);
+            let fp8 = (down.ty() == types::BF16
+                && hc_up_mix::rebuild()
+                && hc_norm::rebuild_xnb_fits(res.ne()[0], hc_n, inj.ne()[1], n))
+            .then(|| {
+                self.mixer_twin(&format!("{prefix}_down.weight"))
+                    .zip(self.mixer_twin(&format!("{prefix}_up.weight")))
+            })
+            .flatten()
+            .filter(|&(d, u)| hc_fp8::rebuilt_fits(d, u, res.ne()[0] * hc_n, n, hc_n, steps16));
+            // They come before the BF16 mixers' own rebuilt norm, which takes steps from
+            // `XNB_MIN_TOKENS` tokens on: the two ranges share 128 tokens.
+            let f16 = f16.filter(|_| fp8.is_none());
             // The BF16 mixers' rebuilt norm below takes this step (sm_80+, the NVFP4
             // checkpoints): with `bf16` (`--hc-bf16`, #1183) it reads and writes BF16 streams.
             let xnb_rebuilt = f16.is_some_and(|d| d.ty() == types::BF16)
@@ -1593,7 +1616,12 @@ impl Model {
             // (The BF16-stream kernels, `hc_post_norm_b16_kernel`, take 2560- and, #1375,
             // 2048-wide streams.)
             let streams16 = bf16 && xnb_rebuilt && hc_norm::REG_WIDTHS.contains(&res.ne()[0]);
-            let res = if streams16 { res } else { f32_streams(res) };
+            let steps16 = steps16 && fp8.is_some();
+            let res = if streams16 || steps16 {
+                res
+            } else {
+                f32_streams(res)
+            };
             // On a V100, the gated mix as one op that also writes the block input as F16, the
             // operand ggml-cuda's cuBLAS GEMMs convert it to in each of its Q8_0 projections, so
             // they take it instead (#774); and, where the norm can write the streams' scales
@@ -1695,6 +1723,35 @@ impl Model {
                     hc_chain::lo_act(ctx, ctx.mul_mat(down, p.xnb), scale, hc_chain::on_gpu(up));
                 let mixed =
                     hc_up_mix::up_mix_rebuilt(ctx, up, lo, p.res, p.scales, norm, hc_n, scale);
+                return Ok((p.res, mixed, p.inject));
+            }
+            // `--hc-fp8` steps whose mixer runs on the wide FP8 kernels (#1456, `--hc-fp8-mma-max`
+            // past 32 tokens): they round xn to BF16 for the down matmul and read it once more in
+            // the mix, so the norm writes the BF16 xn and the streams' scales, not the F32 xn (40 KB
+            // a token), and the mix rebuilds it. The same bits. With `--hc-bf16-steps` every step of the
+            // tensor-core kernels, whose streams then stay BF16 between the mixers: other values.
+            if let Some((down8, up8)) = fp8 {
+                let p = hc_norm::hc_post_norm_rebuilt_xnb(
+                    ctx,
+                    res,
+                    out,
+                    inject,
+                    norm,
+                    inj,
+                    self.hp.rms_eps,
+                    down,
+                    steps16,
+                );
+                let mixed = hc_fp8::mix_rebuilt(
+                    ctx,
+                    down8,
+                    up8,
+                    p.xnb,
+                    p.res,
+                    p.scales,
+                    norm,
+                    1.0 / hc_n as f32,
+                );
                 return Ok((p.res, mixed, p.inject));
             }
             // sm_80+, BF16 mixers (the NVFP4 checkpoints): the norm writes the BF16 xn and the
@@ -1960,7 +2017,8 @@ impl Model {
         let sp = if tap.on { None } else { self.shares(first, n) };
         // `--hc-bf16` (#1183): BF16 streams between the mixers, in prompt-only passes; under
         // [`Self::shares`] in each rank's share (#1456; not in `--tp-overlap`'s micro-batches).
-        let bf16 = hc_norm::hc_bf16() && pass.prompt_only() && !tap.on;
+        // `--hc-bf16-steps` (#1456): any step the tensor-core FP8 mixers take.
+        let bf16 = !tap.on && (hc_norm::hc_bf16() && pass.prompt_bf16() || hc_fp8::streams16(n));
         let ple_layer = q4.ple.as_ref().map(|p| p.layer);
         let (mut split, n_all) = (false, n);
         // `--tp-overlap` (#758): the split layers in two micro-batches.
@@ -2141,7 +2199,7 @@ impl Model {
                 Some(ffn) => ffn,
                 None => {
                     let rows = self.qwen4().moe_rows(pass);
-                    self.moe_rows(ctx, tap, &pass.graph, il, h, n, rows, pass.prompt_only())?
+                    self.moe_rows(ctx, tap, &pass.graph, il, h, n, rows, pass.prompt_bf16())?
                 }
             };
             let ffn = self.tp_sum_shares(ctx, il, ffn, sp.filter(|_| split));
@@ -2322,6 +2380,10 @@ impl Model {
         let e = hp.n_embd;
         let hc_dim = hc * e;
         let emb = pass.ple.expect("per-layer embedding input");
+        let emb = match ple.fp8_scale {
+            Some(s) if emb.ty() == types::I8 => ple_codes::ple_codes(ctx, emb, s),
+            _ => emb,
+        };
 
         // BF16 key and value (a Basalt pack's) from one BF16 cast of the n-gram rows, not one
         // conversion inside each matmul: the same bits (`share_bf16`, #1392).
@@ -2386,7 +2448,7 @@ impl Model {
             }
             outs.push(ple_conv_time_major(ctx, w, padded, nt, ple));
         }
-        let conv = ctx.silu(concat_cols(ctx, outs));
+        let conv = ctx.silu(self.concat_cols(ctx, outs));
         let conv = ctx.reshape_3d(ctx.cont(conv), e, hc, n);
         tap.tap("ple_conv_out", il, conv);
         Ok(named(
@@ -2653,17 +2715,31 @@ impl Model {
             late.1 = Some(LateRows::new(rows, store, prompt));
             return;
         }
+        // A big step's codes from RAM too, on one GPU ([`LateRows::in_ram`]).
+        if late.0 && t.ty() == types::I8 && t.cuda_device().is_some() && ple.layer > 0 {
+            let mut held = self.ple_ahead.lock().unwrap_or_else(|e| e.into_inner());
+            held.lock_pages(true);
+            let values = held.take(&rows);
+            late.1 = Some(LateRows::in_ram(rows, values));
+            return;
+        }
         drop(late);
         step_marks::mark("n-gram hashes");
+        // Big gathers in page-locked memory where a GPU copies them out.
+        let gpu = t.cuda_device().is_some();
         // Gathered while the round before computed (`Self::gather_ple_ahead`).
-        let ahead = self
-            .ple_ahead
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take(&rows);
+        let ahead = {
+            let mut held = self.ple_ahead.lock().unwrap_or_else(|e| e.into_inner());
+            held.lock_pages(gpu);
+            held.take(&rows)
+        };
         let values = ahead.unwrap_or_else(|| self.gather_ple(&rows));
         step_marks::mark("n-gram dequantize");
-        sink.f32(t, &values);
+        if t.ty() == types::I8 {
+            sink.bytes(t, values.codes());
+        } else {
+            sink.f32(t, &values);
+        }
         step_marks::mark("n-gram rows to pinned");
         // The sinks copy the values before they return: the buffer is the next gather's.
         self.ple_ahead
@@ -2761,7 +2837,11 @@ impl Model {
     /// (see [`Self::fill_ple`]).
     pub(crate) fn write_ple(&self, t: Tensor<'_>, late: LateRows) {
         let values = self.gather_ple_from(late);
-        t.set_f32(&values);
+        if t.ty() == types::I8 {
+            t.set_bytes(values.codes());
+        } else {
+            t.set_f32(&values);
+        }
         self.ple_ahead
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -2770,19 +2850,22 @@ impl Model {
 
     /// The per-layer embedding input's values for the n-gram table's `rows` (see
     /// [`Self::fill_ple`]).
-    fn gather_ple(&self, rows: &[i32]) -> Vec<f32> {
+    fn gather_ple(&self, rows: &[i32]) -> ple_ahead::PleBuf {
         self.gather_ple_rows(rows, None)
     }
 
     /// [`Self::gather_ple`] of the rows a fill left, their bytes from the reads it issued.
-    fn gather_ple_from(&self, late: LateRows) -> Vec<f32> {
+    fn gather_ple_from(&self, mut late: LateRows) -> ple_ahead::PleBuf {
+        if let Some(values) = late.values.take() {
+            return values;
+        }
         let rows = late.rows.clone();
         self.gather_ple_rows(&rows, Some(late))
     }
 
     /// [`Self::gather_ple`], the store's bytes from `late`'s reads where given (`late` holds
     /// `rows`).
-    fn gather_ple_rows(&self, rows: &[i32], late: Option<LateRows>) -> Vec<f32> {
+    fn gather_ple_rows(&self, rows: &[i32], late: Option<LateRows>) -> ple_ahead::PleBuf {
         let ple = params(&self.hp)
             .and_then(|p| p.ple.as_ref())
             .expect("per-layer embedding");
@@ -2802,6 +2885,25 @@ impl Model {
             rows.iter().all(|&r| (r as usize) < n_rows),
             "n-gram row outside the {n_rows}-row table"
         );
+        // A step whose input takes the codes gets the rows' bytes ([`ple_codes`]).
+        let codes = ple.rows_as_codes((rows.len() / ple.n_heads()) as i64);
+        // Those straight from a store in memory where no reads were issued for them.
+        if codes
+            && let Some(store) = &self.ngram
+            && late.as_ref().is_none_or(|l| !l.issued())
+        {
+            let mut held = self.ple_ahead.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out = held.buffer(rows.len() * dim / 4);
+            drop(held);
+            if store.fetch_into(&ple_late::ids(rows), ple_ahead::as_codes_mut(&mut out)) {
+                step_marks::mark("n-gram table reads");
+                return out;
+            }
+            self.ple_ahead
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .give_back(out);
+        }
         // The rows' bytes: from the store (RAM, page cache or the SSD), or straight from the
         // weights' host memory.
         let fetched;
@@ -2829,14 +2931,20 @@ impl Model {
             .ple_ahead
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .buffer(rows.len() * dim);
+            .buffer(rows.len() * dim / if codes { 4 } else { 1 });
         let threads = ple_gather_threads(rows.len(), self.ngram.is_some());
         let per = rows.len().div_ceil(threads).max(1);
         let fp8 = ple.fp8_scale;
+        // Floats of the buffer a row fills.
+        let width = if codes { dim / 4 } else { dim };
         let gather = |at: &[usize], out: &mut [f32]| {
-            for (&r, dst) in at.iter().zip(out.chunks_mut(dim)) {
+            for (&r, dst) in at.iter().zip(out.chunks_mut(width)) {
                 let src = &bytes[r * row_bytes..][..row_bytes];
-                dst.copy_from_slice(&ple_row_f32(ty, fp8, src, dim));
+                if codes {
+                    ple_ahead::as_codes_mut(dst).copy_from_slice(src);
+                } else {
+                    dst.copy_from_slice(&ple_row_f32(ty, fp8, src, dim));
+                }
             }
         };
         if threads == 1 {
@@ -2846,7 +2954,7 @@ impl Model {
             // Off the engine thread's core (#250).
             let pin = &crate::hw::host_core::off_host_core(&[]);
             std::thread::scope(|scope| {
-                for (at, out) in at.chunks(per).zip(out.chunks_mut(per * dim)) {
+                for (at, out) in at.chunks(per).zip(out.chunks_mut(per * width)) {
                     scope.spawn(move || {
                         crate::hw::host_core::pin_helper(pin);
                         gather(at, out)
@@ -3344,7 +3452,13 @@ impl Model {
                 _ => {
                     let score =
                         qsa_attn::scores_exact(ctx, qg, keys, cells, w, vis, inp.pool_bias, prompt);
-                    (score, qsa_attn::top_k(ctx, score, n_top))
+                    // A writing step's sequences each see their own pools.
+                    let top = if prompt {
+                        qsa_attn::top_k(ctx, score, n_top)
+                    } else {
+                        qsa_attn::top_k_vis(ctx, score, vis, n_top)
+                    };
+                    (score, top)
                 }
             };
             let tail = crate::model::core::cols(ctx, inp.tail_idxs, a, m);
@@ -3546,6 +3660,10 @@ impl Arch for Qwen4Params {
             .as_ref()
             .filter(|p| layers.contains(&p.layer))
             .map_or(0, |p| p.head_dim * p.n_heads() as i64)
+    }
+
+    fn token_rows_as_codes(&self, n: i64) -> bool {
+        self.ple.as_ref().is_some_and(|p| p.rows_as_codes(n))
     }
 
     fn token_conv(&self, hp: &Hparams) -> Option<TokenConv> {

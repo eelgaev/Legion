@@ -194,6 +194,12 @@ pub trait Arch: Debug + Send + Sync + Any {
         0
     }
 
+    /// Whether a step of `n` tokens takes the rows of [`Self::token_rows`] as the table's FP8
+    /// codes (I8), which the graph decodes, instead of as F32.
+    fn token_rows_as_codes(&self, _n: i64) -> bool {
+        false
+    }
+
     /// The per-token conv state kept per slot, if any.
     fn token_conv(&self, _hp: &Hparams) -> Option<TokenConv> {
         None

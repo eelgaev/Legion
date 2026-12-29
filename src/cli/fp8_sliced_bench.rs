@@ -139,6 +139,7 @@ pub fn run(args: Fp8SlicedBenchArgs) -> anyhow::Result<()> {
                     gemv: false,
                     sliced_k: true,
                     sliced_k_tile: tile,
+                    stream: false,
                 };
                 let outs: Vec<_> = ws
                     .iter()

@@ -198,6 +198,21 @@ fn a_fixed_depth_follows_what_its_drafts_bring() {
     assert!(ks[290..].iter().all(|&k| k == 2), "{ks:?}");
 }
 
+/// `--spec-fixed-from`: the whole depth from the first round on, where [`DepthModel::fixed_or_none`]
+/// times a plain step first and stops at drafts that lose.
+#[test]
+fn a_depth_asked_for_is_kept_at_any_cost() {
+    let seq = AdaptiveState::default();
+    let gains: Vec<Vec<f32>> = vec![(0..=4).map(|k| seq.gain(k)).collect()];
+    let mut m = DepthModel::new(true);
+    m.set_context(231_000);
+    for _ in 0..200 {
+        assert_eq!(m.fixed_whole(&gains, 2), 2);
+        m.record_passes(1, 1, 15.0);
+        m.record_step(1, 20.0);
+    }
+}
+
 /// A head never sure of its first draft: its steps stay plain ones and no chain is judged. Dear
 /// passes stop after a few rounds and are probed rarely, cheap ones go on, and the first drafts
 /// it makes bring a dear head back.
@@ -1253,6 +1268,42 @@ fn a_co_initialized_head_prices_shapes_from_steady_steps() {
     assert!(tail(&steady) >= steps / 2 - PROBE_EVERY / 2, "{steady:?}");
     assert!(tail(&plain) < PROBE_EVERY / 2, "{plain:?}");
     assert!((m.step_ms(4).unwrap() - 22.5).abs() < 1e-9);
+}
+
+/// Two sequences' 2 x 2 rows run dearer than one sequence's 4 (#1491): under
+/// [`DepthModel::steady_prices`] the one's price stays its own, and each finds its costs again.
+#[test]
+fn several_sequences_steps_leave_one_sequences_prices_alone() {
+    let run = |m: &mut DepthModel| {
+        for (seqs, rows, ms) in [(1, 3, 21.0), (1, 4, 23.0), (2, 6, 36.0), (2, 4, 31.0)] {
+            m.set_batch(seqs);
+            m.set_context(9000);
+            for _ in 0..20 {
+                m.record_step(rows, ms);
+            }
+        }
+    };
+    let mut m = DepthModel::new(false).steady_prices(true);
+    run(&mut m);
+    assert_eq!(m.step_ms(4), Some(31.0));
+    m.set_batch(1);
+    assert_eq!(m.step_ms(3), Some(21.0));
+    assert_eq!(m.step_ms(4), Some(23.0));
+    // The first step after the other batch runs another graph: a switch, even at as many rows.
+    m.record_step(4, 60.0);
+    assert_eq!(m.step_ms(4), Some(23.0));
+    m.set_batch(3);
+    assert_eq!(m.step_ms(6), Some(36.0));
+    // A context neither has timed: the nearest one's price, of the same batch.
+    m.set_context(100);
+    assert_eq!(m.step_ms(4), Some(31.0));
+    m.set_batch(1);
+    assert_eq!(m.step_ms(4), Some(23.0));
+    // Without steady prices, one table as before.
+    let mut plain = DepthModel::new(false);
+    run(&mut plain);
+    plain.set_batch(1);
+    assert!(plain.step_ms(4).unwrap() > 30.0);
 }
 
 /// A MTP head's depth climbs only where its chains were accepted through every draft of the

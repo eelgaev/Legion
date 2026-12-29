@@ -160,3 +160,46 @@ fn a_failed_step_on_rank_0_stops_the_pair() {
     });
     assert!(ran.is_err());
 }
+
+/// Ranks with room for `room[i]` copies each asked for `slots`: the count agreed on and the
+/// copies each then holds.
+fn ring_copies(slots: usize, room: &[u32]) -> (usize, Vec<u32>) {
+    let mut held = vec![0; room.len()];
+    let agreed = agree_ring_copies(slots, |req| {
+        Ok((room.iter().zip(&mut held))
+            .map(|(&room, held)| match req {
+                Request::RingRoom { slots } => Reply::RingRoom {
+                    slots: room.min(*slots),
+                },
+                Request::EnableRingSaves { slots } => {
+                    assert!(*slots <= room, "more than it has room for");
+                    *held = *slots;
+                    Reply::Done
+                }
+                r => panic!("asked {r:?}"),
+            })
+            .collect())
+    });
+    (agreed.unwrap(), held)
+}
+
+#[test]
+fn ranks_with_unequal_room_hold_the_same_ring_copies() {
+    // #1490: the rank with room for 16 makes the 3 that are used, not 16.
+    assert_eq!(ring_copies(16, &[16, 3, 7]), (3, vec![3, 3, 3]));
+    // Rank 0 itself has the least.
+    assert_eq!(ring_copies(2, &[16, 3]), (2, vec![2, 2]));
+    assert_eq!(ring_copies(16, &[48]), (16, vec![16]));
+}
+
+#[test]
+fn no_rank_holds_ring_copies_where_one_has_no_room() {
+    assert_eq!(ring_copies(16, &[16, 0]), (0, vec![0, 0]));
+    assert_eq!(ring_copies(16, &[0]), (0, vec![0]));
+}
+
+#[test]
+fn a_rank_that_does_not_say_its_ring_room_is_an_error() {
+    let r = agree_ring_copies(4, |_| Ok(vec![Reply::RingRoom { slots: 4 }, Reply::Done]));
+    assert!(r.is_err());
+}

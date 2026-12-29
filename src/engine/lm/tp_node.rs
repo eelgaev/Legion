@@ -10,9 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::kv_vmm::KvLend;
+use super::ring_room::RingRoom;
 use super::tp_pair::{End, Halves};
 use super::{LmConfig, LoadError, rank_settings};
-use crate::ggml::BufferType;
 use crate::gguf::GgufFile;
 use crate::model::core::pair::sum::PairSum;
 use crate::model::core::{Executor, MediaTable, Model, Pool, TpLead, from_wire_with};
@@ -693,14 +693,14 @@ fn presize(comm: &tp_net::Comm) -> Result<Option<tp_net::Presized>, String> {
 }
 
 /// A rank above 0: answers rank 0's requests with `exec` until rank 0 disconnects (the
-/// connections are made once: the rank then stops). `ring_bufts`: where its rings are saved.
+/// connections are made once: the rank then stops). `rings`: where its rings are saved.
 /// `drafter`: its share of the DFlash drafter under `--tp-draft-split`. `gpus`: its GPUs, the
 /// ones a dashboard watching rank 0 shows.
 pub(super) fn follow(
     mut exec: Executor,
     start: Start,
     n_blocks: usize,
-    ring_bufts: Vec<BufferType>,
+    rings: RingRoom,
     mut drafter: Option<Box<dyn crate::spec::ModelDrafter>>,
     mut kv: Option<KvLend>,
     gpus: usize,
@@ -749,7 +749,7 @@ pub(super) fn follow(
                         | Request::EnableRingSaves { .. }
                         | Request::TpExperts(ExpertsOp::Whole)
                 );
-                let answer = handle(&mut exec, req, mine, state, &ring_bufts, &Sums::Pair(&sum));
+                let answer = handle(&mut exec, req, mine, state, &rings, &Sums::Pair(&sum));
                 if let Err(e) = &answer
                     && !handled
                 {
@@ -785,8 +785,7 @@ pub(super) fn follow(
             &mut drafter,
             &mut kv,
         );
-        handle(&mut exec, req, mine, state, &ring_bufts, &Sums::Net(&comm))
-            .unwrap_or_else(Reply::Error)
+        handle(&mut exec, req, mine, state, &rings, &Sums::Net(&comm)).unwrap_or_else(Reply::Error)
     });
     device(format!(
         "rank {rank}: rank 0 disconnected ({})",
@@ -1109,7 +1108,7 @@ fn handle(
     req: Request,
     mine: (usize, usize, usize),
     (blocks, profile, rows, media, drafter, kv): FollowState<'_>,
-    ring_bufts: &[BufferType],
+    rings: &RingRoom,
     comm: &Sums<'_>,
 ) -> Result<Reply, String> {
     Ok(match req {
@@ -1382,12 +1381,25 @@ fn handle(
             exec.save_ring(ring as usize, slot as usize, n as usize, restore);
             Reply::Done
         }
+        // This rank's memory may hold fewer than rank 0's (#1490).
+        Request::RingRoom { slots } => {
+            let room = rings.fit(slots as usize, exec.ring_copy_bytes());
+            if room < slots as usize {
+                tracing::info!(
+                    room,
+                    asked = slots,
+                    "tensor parallelism over machines: this rank has room for fewer ring copies"
+                );
+            }
+            Reply::RingRoom { slots: room as u32 }
+        }
         Request::EnableRingSaves { slots } => {
             let bytes = exec
-                .enable_ring_saves(ring_bufts, slots as usize)
+                .enable_ring_saves(&rings.bufts, slots as usize)
                 .map_err(|e| e.to_string())?;
             tracing::info!(
                 gib = bytes as f64 / (1u64 << 30) as f64,
+                checkpoints = slots,
                 "tensor parallelism over machines: rings saved for prefix caching"
             );
             Reply::Done

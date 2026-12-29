@@ -1134,7 +1134,7 @@ pub struct Executor {
     mtp_enabled: bool,
     /// The weights' addresses, to count the kept graphs' model bytes (built with the first
     /// graph).
-    weight_addrs: Option<std::collections::HashSet<usize>>,
+    weight_addrs: Option<std::collections::HashSet<usize, crate::ggml::addr_hash::AddrBuild>>,
     /// Model bytes and time of the steps run since start (#391).
     bytes: crate::ggml::model_bytes::Totals,
     /// Per stage: what its attention layers read per position (#391).
@@ -1494,7 +1494,9 @@ impl Executor {
 
     /// Counts `kept`'s model bytes ([`KeptGraph::set_model_bytes`]) against the model's weights.
     fn count_bytes(
-        weight_addrs: &mut Option<std::collections::HashSet<usize>>,
+        weight_addrs: &mut Option<
+            std::collections::HashSet<usize, crate::ggml::addr_hash::AddrBuild>,
+        >,
         model: &Model,
         kept: &mut KeptGraph,
     ) {
@@ -1565,14 +1567,15 @@ impl Executor {
     }
 
     /// Room to save `slots` copies of rings ([`Self::save_ring`]): per stage, that many
-    /// rings' worth of its ring layers in `bufts[stage]` (pinned host memory). Returns the
+    /// rings' worth of its ring layers in `bufts[stage]` (pinned host memory). Fewer where
+    /// another rank has room for fewer ([`Self::ring_save_slots`] says how many). Returns the
     /// bytes taken. After the last [`Self::resize_kv`].
     pub fn enable_ring_saves(
         &mut self,
         bufts: &[crate::ggml::BufferType],
         slots: usize,
     ) -> Result<usize, ModelError> {
-        self.tp_enable_ring_saves(slots)?;
+        let slots = self.tp_enable_ring_saves(slots)?;
         let (mut saves, mut bytes) = (Vec::new(), 0);
         for (s, &buft) in self.stages.iter().zip(bufts) {
             let c = s.kv.ring_copies(buft, slots)?;
@@ -2148,25 +2151,40 @@ impl Executor {
     /// `tokens` tokens after `n_past` needs ([`Self::measure_prompt_step`]), or `room` bytes if
     /// that is more and fits ([`ready_buffers::size`]), and writes each once
     /// ([`ready_buffers`]). Per stage: the buffers reserved and their bytes (`(0, 0)` where none
-    /// is wanted). A buffer that does not fit is skipped with a warning.
+    /// is wanted). A buffer that does not fit is skipped with a warning; on a discrete GPU it
+    /// also leaves `keep_vram_free` bytes for other programs (`--keep-vram-free`), and a graph
+    /// whose buffer did not fit is not kept ([`ready_buffers::kept_beside`]).
     pub fn reserve_prompt_buffers(
         &mut self,
         tokens: usize,
         n_past: usize,
         room: usize,
+        keep_vram_free: usize,
     ) -> Result<Vec<(usize, usize)>, ModelError> {
         let lent = self.cache_lent;
         let on = ready_buffers::enabled();
+        // Shared by the kept prompt graphs only where every graph is planned afresh (#836).
+        let sharing = ready_buffers::sharing(self.stages.len() == 1, crate::ggml::fresh_plans());
+        // `--prompt-buffer-reserve`: a discrete GPU too, two prompt graphs kept.
+        let own = ready_buffers::forced()
+            && !lent
+            && self.stages.len() == 1
+            && self.stages[0].backend.device().kind() == crate::ggml::DeviceKind::Gpu
+            && !self.stages[0].backend.is_meta();
+        if own {
+            self.set_prompt_graphs(ready_buffers::PROMPT_BUFFERS);
+        }
         // Not where a byte budget bounds the kept graphs (`set_compute_budget`): bigger
         // buffers would count against it.
         let budgeted = |s: usize| self.compute_budget.get(s).is_some_and(|&b| b > 0);
-        // Shared by the kept prompt graphs only where every graph is planned afresh (#836).
-        let sharing = ready_buffers::sharing(self.stages.len() == 1, crate::ggml::fresh_plans());
         let wanted: Vec<usize> = (self.stages.iter().enumerate())
             .map(|(s, st)| {
                 let kind = st.backend.device().kind();
                 let meta = st.backend.is_meta();
-                let n = ready_buffers::wanted(on, kind, meta, lent, self.mixed_kept, sharing);
+                let n = match own {
+                    true => self.mixed_kept,
+                    false => ready_buffers::wanted(on, kind, meta, lent, self.mixed_kept, sharing),
+                };
                 if budgeted(s) { 0 } else { n }
             })
             .collect();
@@ -2200,11 +2218,16 @@ impl Executor {
                         free >> 20
                     )));
                 }
-                if !ready_buffers::fits(free, bytes) {
+                let fits = match own {
+                    true => ready_buffers::fits_discrete(free, bytes, keep_vram_free),
+                    false => ready_buffers::fits(free, bytes),
+                };
+                if !fits {
                     tracing::warn!(
                         stage = s,
                         mib = bytes >> 20,
                         free_mib = free >> 20,
+                        keep_vram_free_mib = keep_vram_free >> 20,
                         reserved = st.ready.len(),
                         "prompt compute buffer not reserved: too little memory free"
                     );
@@ -2226,6 +2249,15 @@ impl Executor {
                     .map(|a| std::sync::Arc::new(std::sync::Mutex::new(a.with_fresh_plans(true))))
                     .collect();
             }
+        }
+        if own && let Some(n) = ready_buffers::kept_beside(out[0].0, keep_vram_free) {
+            tracing::warn!(
+                prompt_graphs = n,
+                reserved = out[0].0,
+                "as many prompt graphs kept as buffers fit beside --keep-vram-free; for two \
+                 lower --kv-cache-tokens or raise --compute-headroom"
+            );
+            self.set_prompt_graphs(n);
         }
         Ok(out)
     }
@@ -5171,7 +5203,7 @@ impl Executor {
             if shape.iter().map(|g| g.n_seqs).sum::<usize>() == 1
                 && shape.iter().all(|g| g.verify || g.n_tok == 1)
             {
-                backend.pin_kept(kept);
+                backend.pin_kept(kept, verify_kept::depth_family(shape));
             }
             // A prompt step's graph: initialized alone, the step's graphs behind its launch.
             if shape.iter().any(|g| !g.verify && g.n_tok > 1) {

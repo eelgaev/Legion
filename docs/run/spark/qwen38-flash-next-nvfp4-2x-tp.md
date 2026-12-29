@@ -130,6 +130,10 @@ output-moving; both ranks). Change two values of the command above and add the r
   read 282, eight rounds each.
 - `--hc-fp8-mma-max 32`, newer than these numbers: 4 users write 4-6% faster at a fixed depth of 6 drafts (two starts each way).
 - Against the weights as shipped, the 8-bit set has a KL divergence of 0.016 (32 texts, 12,744 positions, steps of 28 tokens).
+- For 4 to 16 users, newer still (#744): `--hc-fp8-mma-max 128 --hc-bf16-steps 9 --shexp-side-max 32` instead of
+  `--hc-fp8-mma-max 32` makes their verify steps shorter; prompts read as fast as before. `--shexp-side-max` keeps the
+  output, the other two move it: the whole set's KL divergence is then 0.022 in steps of 112 tokens, against 0.021 with
+  the 32-token limit.
 
 The tables below are from 2026-12-23, with the older fast command.
 

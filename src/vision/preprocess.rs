@@ -21,12 +21,15 @@ pub fn preprocess(hp: &VisionHparams, bytes: &[u8]) -> Result<Preprocessed, Visi
     hp.validate()?;
     let img = super::decode::decode(bytes)?;
     let (width, height) = resize_for(hp, img.width(), img.height())?;
+    if hp.projector == super::Projector::Pixtral {
+        return Ok(opencv_image(hp, &img, width, height));
+    }
 
     // Ported from llama.cpp's tools/mtmd/mtmd-image.cpp (MIT),
     // img_tool::resize with PAD_CEIL (Qwen3-VL) or PAD_NONE (Gemma 4: straight to the aligned
     // size, the aspect ratio as near as alignment allows) and mtmd_image_preprocessor_dyn_size.
     let (resized_w, resized_h) = match hp.projector {
-        super::Projector::Gemma4v => (width, height),
+        super::Projector::Gemma4v | super::Projector::Pixtral => (width, height),
         super::Projector::Glm5v => glm5_content(
             img.width(),
             img.height(),
@@ -122,6 +125,9 @@ pub(super) fn resize_for(
     if hp.projector == super::Projector::Glm5v {
         return glm5_canvas(width, height, factor, min, max);
     }
+    if hp.projector == super::Projector::Pixtral {
+        return longest_edge(width, height, factor, hp.image_longest_edge);
+    }
     let size = smart_resize(width, height, factor, min, max)?;
     Ok(match hp.projector {
         super::Projector::Gemma4v => within_budget(size, factor, max),
@@ -181,6 +187,121 @@ pub(super) fn glm5_canvas(
         return Err(VisionError::Dimensions);
     }
     Ok((cw as u32, ch as u32))
+}
+
+/// Pixtral's size for a `width × height` image: over `longest` pixels a side, both sides divided
+/// by the same ratio and rounded half to even (at least 1); then each rounded up to `factor`.
+/// Never up otherwise. Ported from llama.cpp's `mtmd_image_preprocessor_longest_edge` in
+/// `tools/mtmd/mtmd-image.cpp` (MIT).
+pub(super) fn longest_edge(
+    width: u32,
+    height: u32,
+    factor: u32,
+    longest: u32,
+) -> Result<(u32, u32), VisionError> {
+    if width == 0 || height == 0 || factor == 0 || longest == 0 {
+        return Err(VisionError::Dimensions);
+    }
+    let ratio = f64::from(width.max(height)) / f64::from(longest);
+    let side = |v: u32| {
+        let v = if ratio > 1.0 {
+            ((f64::from(v) / ratio).round_ties_even() as u32).max(1)
+        } else {
+            v
+        };
+        v.checked_next_multiple_of(factor)
+            .ok_or(VisionError::Dimensions)
+    };
+    Ok((side(width)?, side(height)?))
+}
+
+/// `img` resized to `width × height` ([`bicubic_opencv`]) and normalized, for Pixtral.
+fn opencv_image(
+    hp: &VisionHparams,
+    img: &image::RgbImage,
+    width: u32,
+    height: u32,
+) -> Preprocessed {
+    let n = width as usize * height as usize;
+    let rgb = bicubic_opencv(
+        img.as_raw(),
+        (img.width() as usize, img.height() as usize),
+        (width as usize, height as usize),
+    );
+    let mut pixels = vec![0.0; 3 * n];
+    for (i, px) in rgb.chunks_exact(3).enumerate() {
+        for (c, v) in px.iter().enumerate() {
+            pixels[c * n + i] = (v - hp.image_mean[c]) / hp.image_std[c];
+        }
+    }
+    Preprocessed {
+        width,
+        height,
+        grid_w: width / hp.patch_size,
+        grid_h: height / hp.patch_size,
+        pixels,
+    }
+}
+
+/// One output pixel's four source pixels along an axis, and their weights.
+struct Cubic {
+    at: [usize; 4],
+    w: [f32; 4],
+}
+
+/// OpenCV's `INTER_CUBIC` along an axis: a = -0.75, no antialiasing (four source pixels however
+/// much it shrinks), the border repeated.
+fn cubic_opencv(input: usize, output: usize) -> Vec<Cubic> {
+    let scale = input as f64 / output as f64;
+    const A: f32 = -0.75;
+    (0..output)
+        .map(|i| {
+            let pos = ((i as f64 + 0.5) * scale - 0.5) as f32;
+            let base = pos.floor();
+            let x = pos - base;
+            let y = 1.0 - x;
+            let at = std::array::from_fn(|j| {
+                (base as i64 + j as i64 - 1).clamp(0, input as i64 - 1) as usize
+            });
+            let w0 = A * x * y * y;
+            let w1 = ((A + 2.0) * x - (A + 3.0)) * x * x + 1.0;
+            let w2 = ((A + 2.0) * y - (A + 3.0)) * y * y + 1.0;
+            Cubic {
+                at,
+                w: [w0, w1, w2, 1.0 - w0 - w1 - w2],
+            }
+        })
+        .collect()
+}
+
+/// Interleaved RGB bytes resized as OpenCV resizes a float image, over 255: not rounded and not
+/// clipped, so an edge can pass 0 and 1. Ported from llama.cpp's
+/// `mtmd_image_f32::resize_bicubic_opencv` in `tools/mtmd/mtmd-image.cpp` (MIT).
+pub(super) fn bicubic_opencv(
+    src: &[u8],
+    (sw, sh): (usize, usize),
+    (w, h): (usize, usize),
+) -> Vec<f32> {
+    if (sw, sh) == (w, h) {
+        return src.iter().map(|&b| f32::from(b) / 255.0).collect();
+    }
+    let (cols, rows) = (cubic_opencv(sw, w), cubic_opencv(sh, h));
+    let mut out = Vec::with_capacity(3 * w * h);
+    for row in &rows {
+        for col in &cols {
+            let mut rgb = [0f32; 3];
+            for (&y, &wy) in row.at.iter().zip(&row.w) {
+                for (&x, &wx) in col.at.iter().zip(&col.w) {
+                    let px = &src[3 * (y * sw + x)..][..3];
+                    for (v, &b) in rgb.iter_mut().zip(px) {
+                        *v += f32::from(b) * (wx * wy);
+                    }
+                }
+            }
+            out.extend(rgb.map(|v| v / 255.0));
+        }
+    }
+    out
 }
 
 /// The size GLM-5.3-Flash's image is resized to on its canvas `(canvas_w, canvas_h)`

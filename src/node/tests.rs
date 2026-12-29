@@ -83,6 +83,7 @@ fn requests_round_trip() {
             n: 1000,
             restore: true,
         },
+        Request::RingRoom { slots: 16 },
         Request::EnableRingSaves { slots: 48 },
         Request::TpMtp {
             groups: match step() {
@@ -377,6 +378,7 @@ fn replies_round_trip() {
             router_cell: 4096,
         },
         Reply::Done,
+        Reply::RingRoom { slots: 5 },
         Reply::Step {
             argmax: vec![4, 5],
             rows: vec![vec![1.0, 2.0], vec![], vec![-3.5]],

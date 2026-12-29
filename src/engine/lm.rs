@@ -58,6 +58,7 @@ pub mod rank_settings;
 mod reasoning_stop;
 pub mod report;
 mod response_format;
+mod ring_room;
 mod slo;
 mod slot_backing;
 mod spec;
@@ -211,6 +212,15 @@ pub fn integrated_gpu() -> bool {
     device_by_kind(DeviceKind::Gpu).is_none() && device_by_kind(DeviceKind::IntegratedGpu).is_some()
 }
 
+/// Whether a drafter on the target's one GPU reads a prompt step's captured rows where the step
+/// left them ([`crate::spec::ModelDrafter::step_device`], #1375): on discrete GPUs but V100s, whose
+/// NVLink copies to the host were not measured against it. The executor still reads them back
+/// where a step runs in parts or stages.
+fn drafts_beside_prompts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !integrated_gpu() && !any_volta(&crate::ggml::devices()))
+}
+
 /// Whether the load drops the model files' pages from the page cache (#836): on an integrated
 /// GPU, unless `--keep-load-cache`. There the weights, the KV cache and the step buffers come
 /// out of the same memory as the page cache; allocated while tens of GiB of it sit in memory,
@@ -279,6 +289,21 @@ fn check_gpu_code(layout: &layout::Layout) -> Result<(), LoadError> {
     for dev in layout_gpus(layout) {
         if let Some(index) = cuda_index(dev)
             && let Some(e) = crate::hw::cuda_arch::check(index, || dev.description())
+        {
+            return Err(LoadError::Device(e));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses `--dense-int8`'s copies on a layout with a GPU their kernel does not run on
+/// ([`crate::model::dense_i8::refused`]); the code for it is [`check_gpu_code`]'s to check.
+#[cfg(feature = "cuda")]
+fn check_dense_int8(layout: &layout::Layout) -> Result<(), LoadError> {
+    for dev in layout_gpus(layout) {
+        if let Some(index) = cuda_index(dev)
+            && let Some(cc) = crate::hw::per_device::compute_capability(index)
+            && let Some(e) = crate::model::dense_i8::refused(index, &dev.description(), cc)
         {
             return Err(LoadError::Device(e));
         }
@@ -1218,6 +1243,7 @@ fn hf_options(cfg: &LmConfig) -> crate::hf::OpenOptions {
         head_fp8: cfg.head_fp8,
         hc_fp8: cfg.hc_fp8,
         dense_nvfp4: cfg.dense_nvfp4,
+        dense_int8: cfg.dense_int8,
         mtp_sparse_head: cfg.mtp_sparse_head,
         glm_hc_f32: cfg.glm_hc_f32,
     }
@@ -1248,6 +1274,10 @@ fn check_dense_fp8(cfg: &LmConfig) -> Result<(), String> {
             "{flag} does not run under tensor parallelism over one machine's GPUs yet \
              (--tp; over machines, --tp-rank, it does)"
         ));
+    }
+    // `--dense-int8`: the ranks' shares are cut with the FP8 copies' row scales.
+    if cfg.dense_int8 && (cfg.node.is_some() || cfg.tp_net.is_some()) {
+        return Err("--dense-int8 runs on one machine without tensor parallelism only".into());
     }
     // `--head-fp8`: a model split over machines checks only the dense copies' mode between
     // ranks. Under tensor parallelism over machines every rank holds the head, and so its copy,
@@ -2085,9 +2115,9 @@ pub enum DeviceChoice {
 pub struct LmConfig {
     pub model_path: std::path::PathBuf,
     /// `--mmproj`: a vision tower for the model (Qwen3.5 / Qwen3.6, #146; Qwen3.8-Flash-Next,
-    /// #1195; Gemma 4 and Nemotron 3.5 Bolt, #1217 / #1220), an mmproj GGUF or an HF
-    /// checkpoint directory whose tower is taken; requests may then carry images. Without it,
-    /// an HF checkpoint's own tower (`model.visual.*`) is loaded unless [`Self::no_mmproj`].
+    /// #1195; Gemma 4 and Nemotron 3.5 Bolt, #1217 / #1220; NemoChonk Nano, #1489), an mmproj
+    /// GGUF or an HF checkpoint directory whose tower is taken; requests may then carry images.
+    /// Without it, an HF checkpoint's own tower (`model.visual.*`) is loaded unless [`Self::no_mmproj`].
     pub mmproj: Option<std::path::PathBuf>,
     /// `--no-mmproj`: text only, an HF checkpoint's vision tower is not loaded.
     pub no_mmproj: bool,
@@ -2285,6 +2315,9 @@ pub struct LmConfig {
     /// `--dense-nvfp4`: with `dense_fp8`, a GLM-5.3-Flash checkpoint's copies are NVFP4
     /// ([`crate::hf::OpenOptions::dense_nvfp4`]).
     pub dense_nvfp4: bool,
+    /// `--dense-int8`: with `dense_fp8`, a qwen4exp checkpoint's copies are int8
+    /// ([`crate::hf::OpenOptions::dense_int8`]).
+    pub dense_int8: bool,
     /// `--glm-hc-f32`: a GLM-5.3-Flash checkpoint's hyper-connection mixer rows widened to F32
     /// at load ([`crate::hf::OpenOptions::glm_hc_f32`]).
     pub glm_hc_f32: bool,
@@ -2845,6 +2878,7 @@ impl LmConfig {
             head_fp8: false,
             hc_fp8: false,
             dense_nvfp4: false,
+            dense_int8: false,
             glm_hc_f32: false,
             residency: Default::default(),
             gpus: 1,
@@ -2972,6 +3006,8 @@ pub struct LmEngine {
     submit: Option<std::sync::mpsc::Sender<Job>>,
     /// Requests sent and taken in (`--pipeline-auto`'s steps end early when one waits).
     arrived: Arc<arrivals::Arrivals>,
+    /// Requests being checked and tokenized ([`waves::gather_burst`]).
+    coming: Arc<waves::Coming>,
     worker: Option<std::thread::JoinHandle<()>>,
     /// `--tp 2` with one rank per GPU: what the ranks sum through, the worker's.
     pair: Option<std::sync::Weak<crate::model::core::pair::sum::PairSum>>,
@@ -4363,7 +4399,7 @@ pub const RING_CHECKPOINTS_PER_RING: usize = 3;
 /// [`RING_CHECKPOINTS_PER_RING`] per ring where a third of the host memory left (`free`)
 /// holds them, never fewer than one per ring (a warm sequence's copy at its last prompt's end);
 /// one per ring where the free memory is unknown (an integrated GPU's memory is its KV
-/// cache's too).
+/// cache's too: [`ring_room::RingRoom::fit`] then takes those that do not fit away).
 pub fn ring_checkpoint_slots(
     given: Option<usize>,
     rings: usize,
@@ -4398,6 +4434,87 @@ pub fn ring_checkpoints_in_budget(
     let slots = slots.min(rings) + extra;
     let held = held - (extra * bytes).div_ceil(block_bytes.max(1));
     (slots, Some(held))
+}
+
+/// Prefix caching's copies of `rings` rings ([`RingCheckpoints`]), allocated and logged, no more
+/// than fit beside `reserve` ([`ring_room::RingRoom::reserve`]). Where they fill a lazily backed host tier's memory its budget shrinks.
+/// Returns the bytes taken; [`Executor::ring_save_slots`] says how many copies there are.
+fn save_rings(
+    exec: &mut Executor,
+    layout: &layout::Layout,
+    cfg: &LmConfig,
+    reserve: Option<u64>,
+    rings: usize,
+    max_seqs: usize,
+) -> u64 {
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    let bytes = exec.ring_copy_bytes();
+    // A host tier backed as it fills holds its budget's memory only later: the checkpoints get
+    // a third of what it leaves of the node, at most.
+    let budget = exec.kv_slot_host_budget();
+    let block_bytes = exec.kv_block_bytes();
+    let free = reserve.is_none().then(|| ring_save_free(layout)).flatten();
+    let free = free.map(|f| budget.map_or(f, |b| f.min((b * block_bytes) as u64)));
+    let slots = ring_checkpoint_slots(cfg.ring_checkpoints, rings, bytes, free);
+    let (slots, budget) = ring_checkpoints_in_budget(
+        slots,
+        rings,
+        bytes,
+        budget,
+        block_bytes,
+        exec.kv_slot_blocks() + max_seqs * LAZY_CHUNK_BLOCKS,
+    );
+    let room = ring_room::RingRoom {
+        bufts: ring_save_bufts(layout),
+        reserve,
+    };
+    let saved = match room.fit(slots, bytes) {
+        0 => Ok(0),
+        n => exec.enable_ring_saves(&room.bufts, n),
+    };
+    let saved = match saved {
+        Ok(saved) => saved as u64,
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "prefix caching: no room to save the rings; a warm sequence resumes only while \
+                 its ring still holds the window"
+            );
+            return 0;
+        }
+    };
+    // Another rank may have had room for fewer.
+    let made = exec.ring_save_slots();
+    if made > 0 {
+        if budget.is_some() && budget != exec.kv_slot_host_budget() {
+            exec.set_kv_slot_host_budget(budget);
+        }
+        tracing::info!(
+            gib = gib(saved),
+            checkpoints = made,
+            every = cfg.ring_checkpoint_every,
+            span = cfg.ring_checkpoint_span,
+            host_tier_backed_tokens = budget.map(|b| b * KV_BLOCK),
+            "prefix caching: finished sequences stay warm, their rings saved at the end of each \
+             prompt and every `every` tokens over its last `span` (context checkpoints, in pinned \
+             host memory)"
+        );
+    }
+    if made < slots {
+        tracing::warn!(
+            made,
+            wanted = slots,
+            sequences = rings,
+            gib_each = gib(bytes as u64),
+            kept_free_gib = reserve.map(gib),
+            missing_gib = gib(((slots - made) * bytes) as u64),
+            "prefix caching: this GPU shares the host's memory, which holds fewer ring copies \
+             than wanted. A cached chat without one resumes only while its ring still holds the \
+             window, else its prompt is read again. For more copies lower --uma-free-gib (memory \
+             kept for the OS and other programs) or --max-seqs"
+        );
+    }
+    saved
 }
 
 /// Under tensor parallelism each GPU gathers its share of a cache row (its KV heads) by cells
@@ -5573,7 +5690,8 @@ struct LoadFacts<'a> {
     vision_scratch: usize,
     ngram: Option<report::NgramPlacement>,
     engram: Option<report::NgramPlacement>,
-    /// Saved prefix-cache states in pinned host memory, all stages.
+    /// Saved prefix-cache states in pinned host memory, all stages (and the rings' copies on a
+    /// GPU sharing that memory).
     saved_host_bytes: u64,
     /// Tensor parallelism over machines: the pinned exchange buffers made at load (#1133).
     tp_buffer_bytes: u64,
@@ -6408,6 +6526,10 @@ impl LmEngine {
         // is read, not mid-serve (#1201).
         #[cfg(feature = "cuda")]
         check_gpu_code(&layout)?;
+        #[cfg(feature = "cuda")]
+        if gguf.get(crate::hf::dense_fp8::INT8_KEY).is_some() {
+            check_dense_int8(&layout)?;
+        }
         let mode = layout.mode;
         // `--meta-co-init` on a meta device unless told otherwise (#1361), before any kept
         // graph is made (a graph registers itself only while it is on). A load without a meta
@@ -8496,6 +8618,8 @@ impl LmEngine {
         // compute buffers, and the prompt steps' room the cache took (may spill to host).
         let mut planned_compute: Vec<usize> = Vec::new();
         let mut compute_spill: Vec<usize> = Vec::new();
+        // The first stage's steps where the cache kept nothing for images (#1489).
+        let mut cache_steps: Option<image_room::CacheSteps> = None;
         // The expert cache's refit (#1194): what the worker builds the cache again from.
         let mut refit: Option<Refit> = None;
         if mode == ExpertMode::Cache {
@@ -8777,8 +8901,20 @@ impl LmEngine {
                 *last += mtp_head + head_pool;
             }
             // The vision tower's scratch (#1195): its images run beside the steps.
+            let kept = image_room::cache_scratch(
+                cfg.tp_pair.is_some(),
+                vision.as_ref().map(|v| v.projector()),
+                vision_mode,
+                vision_scratch,
+            );
             if let Some(first) = cache_compute.first_mut() {
-                *first += vision_scratch;
+                if kept < vision_scratch {
+                    cache_steps = Some(image_room::CacheSteps {
+                        planned: *first + COMPUTE_MARGIN,
+                        lent: 0,
+                    });
+                }
+                *first += kept;
             }
             planned_compute = cache_compute.clone();
             let mut pinned = vec![0; cache_compute.len()];
@@ -8824,6 +8960,9 @@ impl LmEngine {
                          lending the cache (a layer split); ignored"
                     );
                 }
+            }
+            if let (Some(steps), Some(&long)) = (&mut cache_steps, long.first()) {
+                steps.lent = long + cfg.residency.cache_reserve as usize;
             }
             // The refit (#1194): a plain layer split over discrete GPUs, its cache sized by the
             // reserve now, is built again after the server's warmup at what that measured.
@@ -8951,6 +9090,9 @@ impl LmEngine {
         }
         // Before the buffers below: one per kept prompt graph (#1183).
         exec.set_prompt_graphs(prompt_graphs);
+        // What the kept prompt graphs' buffers still take on a GPU sharing the host's memory
+        // where they are not reserved below (#1490).
+        let mut prompt_later = 0;
         // An integrated GPU's kept prompt graphs' compute buffers, allocated now at the size
         // of a full chunk at the end of the context, so the first long prompt does not grow
         // them chunk by chunk (#836; `--no-prompt-buffer-reserve`).
@@ -8973,11 +9115,13 @@ impl LmEngine {
                 shared.then(|| uma_step_graph_bytes(cfg.max_batch_tokens, chunked) + ctx_step());
             let room = charged.unwrap_or(0);
             let reserved = exec
-                .reserve_prompt_buffers(tokens, n_past, room)
+                .reserve_prompt_buffers(tokens, n_past, room, cfg.keep_vram_free)
                 .map_err(|e| {
                     LoadError::Device(format!("cannot build a {tokens}-token prompt step: {e}"))
                 })?;
-            if reserved.iter().any(|&(n, _)| n > 0) {
+            if reserved.iter().all(|&(n, _)| n == 0) {
+                prompt_later = prompt_graphs * room;
+            } else {
                 tracing::info!(
                     tokens,
                     n_past,
@@ -9186,6 +9330,16 @@ impl LmEngine {
             (p.halves.tell(&exec, p.rank, peer))
                 .map_err(|e| LoadError::Device(format!("--tp-prefill experts: {e}")))?;
         }
+        // What the ring copies leave free where they share the GPU's memory (#1490): the OS's
+        // share, the headroom for the step buffers still to come, the prompt buffers the load
+        // did not reserve and the drafter's caches, made when a sequence first drafts.
+        let ring_reserve = integrated.then(|| {
+            let drafter = match &drafting {
+                Drafting::Model(d) => d.later_bytes(),
+                _ => 0,
+            };
+            (cfg.uma_free + cfg.compute_headroom + prompt_later + drafter) as u64
+        });
         if let Some(mut start) = tp_start.take() {
             if cfg.tp_net.is_some() {
                 start.compare(rank_settings::of(&rank_settings::Rank {
@@ -9215,7 +9369,10 @@ impl LmEngine {
                     exec,
                     start,
                     n_blocks,
-                    ring_save_bufts(&layout),
+                    ring_room::RingRoom {
+                        bufts: ring_save_bufts(&layout),
+                        reserve: ring_reserve,
+                    },
                     drafter,
                     kv_lend,
                     cfg.gpus,
@@ -9268,6 +9425,19 @@ impl LmEngine {
                 );
             }
         }
+        // Prefix caching where the radix tree cannot serve (rings, slots): warm sequences,
+        // each ring saved at the end of its prompt in pinned host memory.
+        let warm_on = saved_slots > 0
+            && (ring.is_some() || exec.kv_slot_blocks() > 0)
+            && !hp.has_slot_state();
+        // On a GPU sharing the host's memory before the plan below, which counts them (#1490).
+        let mut ring_saved_bytes = 0;
+        if warm_on
+            && integrated
+            && let Some(r) = ring
+        {
+            ring_saved_bytes = save_rings(&mut exec, &layout, &cfg, ring_reserve, r.sets, max_seqs);
+        }
         let load_report = load_report(
             &layout,
             &mut exec,
@@ -9294,7 +9464,7 @@ impl LmEngine {
                 vision_scratch,
                 ngram,
                 engram,
-                saved_host_bytes,
+                saved_host_bytes: saved_host_bytes + ring_saved_bytes,
                 tp_buffer_bytes,
             },
         );
@@ -9336,6 +9506,7 @@ impl LmEngine {
 
         let (submit, rx) = std::sync::mpsc::channel();
         let arrived = Arc::new(arrivals::Arrivals::default());
+        let coming = Arc::new(waves::Coming::default());
         let warming = Arc::new(AtomicBool::new(false));
         let refits_cache = refit.is_some();
         let refit_go = Arc::new(AtomicBool::new(false));
@@ -9420,53 +9591,17 @@ impl LmEngine {
         let verify_warming = Arc::new(AtomicBool::new(false));
         // Sequence slots (`--kv-slots`): one per admitted sequence, its blocks in order.
         let slot_blocks = exec.kv_slot_blocks();
-        // Prefix caching where the radix tree cannot serve (rings, slots): warm sequences,
-        // each ring saved at the end of its prompt in pinned host memory.
-        let warm_on =
-            saved_slots > 0 && (ring.is_some() || slot_blocks > 0) && !hp.has_slot_state();
-        if warm_on && let Some(r) = ring {
-            let bytes = exec.ring_copy_bytes();
-            // A host tier backed as it fills holds its budget's memory only later: the
-            // checkpoints get a third of what it leaves of the node, at most.
+        if warm_on
+            && !integrated
+            && let Some(r) = ring
+        {
             let budget = exec.kv_slot_host_budget();
-            let block_bytes = exec.kv_block_bytes();
-            let free = (!integrated).then(|| ring_save_free(&layout)).flatten();
-            let free = free.map(|f| budget.map_or(f, |b| f.min((b * block_bytes) as u64)));
-            let slots = ring_checkpoint_slots(cfg.ring_checkpoints, r.sets, bytes, free);
-            let (slots, budget) = ring_checkpoints_in_budget(
-                slots,
-                r.sets,
-                bytes,
-                budget,
-                block_bytes,
-                slot_blocks + max_seqs * LAZY_CHUNK_BLOCKS,
-            );
-            match exec.enable_ring_saves(&ring_save_bufts(&layout), slots) {
-                Ok(saved) => {
-                    if let Some(held) = budget
-                        && budget != exec.kv_slot_host_budget()
-                    {
-                        exec.set_kv_slot_host_budget(budget);
-                        if let Ok(mut s) = stats.lock() {
-                            s.kv_blocks_total = lazy_slot_cap(held, max_seqs).min(n_blocks) as u32;
-                        }
-                    }
-                    tracing::info!(
-                        gib = saved as f64 / (1u64 << 30) as f64,
-                        checkpoints = slots,
-                        every = cfg.ring_checkpoint_every,
-                        span = cfg.ring_checkpoint_span,
-                        host_tier_backed_tokens = budget.map(|b| b * KV_BLOCK),
-                        "prefix caching: finished sequences stay warm, their rings saved at \
-                         the end of each prompt and every `every` tokens over its last `span` \
-                         (context checkpoints, in pinned host memory)"
-                    )
-                }
-                Err(e) => tracing::warn!(
-                    error = %e,
-                    "prefix caching: no room to save the rings; a warm sequence resumes only \
-                     while its ring still holds the window"
-                ),
+            save_rings(&mut exec, &layout, &cfg, ring_reserve, r.sets, max_seqs);
+            if let Some(held) = exec.kv_slot_host_budget()
+                && budget != Some(held)
+                && let Ok(mut s) = stats.lock()
+            {
+                s.kv_blocks_total = lazy_slot_cap(held, max_seqs).min(n_blocks) as u32;
             }
         }
         let kv_admission = preempt::resolve(cfg.kv_admission, pipeline_groups, slot_blocks);
@@ -9490,11 +9625,14 @@ impl LmEngine {
         let slot_host_budget = exec.kv_slot_host_budget();
         let slot_lend = exec.kv_slot_lend();
         let tower_leaves = (vision.as_ref())
-            .filter(|_| vision_lean)
+            .filter(|_| vision_lean || cache_steps.is_some())
             .and_then(|v| v.steps_room());
         if let (Some(room), Some(told)) = (&step_room, &tower_leaves) {
             let kept = room.kept(exec.compute_bytes(0), cfg.max_batch_tokens.max(1));
             told.store(kept, Ordering::Relaxed);
+        }
+        if let (Some(steps), Some(told)) = (&cache_steps, &tower_leaves) {
+            told.store(steps.left(false, exec.compute_bytes(0)), Ordering::Relaxed);
         }
         // Anywhere else the load kept room for the step buffers still to come: a tower copied
         // whole (`--mmproj-mode swap`) does not take it, its scratch and one matrix have
@@ -9899,6 +10037,8 @@ impl LmEngine {
             ring_step,
             image_step,
             step_room,
+            cache_steps,
+            cache_tower: vision.clone().filter(|_| cache_steps.is_some()),
             before_image: None,
             drop_failed: None,
             step_gpus: layout.tp_devices.clone(),
@@ -9930,6 +10070,7 @@ impl LmEngine {
             pipeline_prompt,
             pipe_auto,
             arrived: arrived.clone(),
+            coming: coming.clone(),
             steady_steps: cfg.residency.deterministic,
             pipeline_groups,
             pipeline_min_group: cfg.pipeline_min_group.max(1),
@@ -10019,6 +10160,7 @@ impl LmEngine {
             board,
             submit: Some(submit),
             arrived,
+            coming,
             worker: Some(worker),
             pair: cfg.tp_pair.as_ref().map(|p| Arc::downgrade(&p.sum)),
             load_report,
@@ -10244,7 +10386,16 @@ impl LmEngine {
     /// `generate`'s first half: the request checked, its grammars compiled and its prompt
     /// tokenized, for [`Self::submit_prepared`] on this engine or on a replica of it
     /// (`--tp-replicas`: every replica loads the same model, so tokenizes alike).
-    pub fn prepare(&self, mut req: GenerateRequest) -> Result<Prepared, EngineError> {
+    pub fn prepare(&self, req: GenerateRequest) -> Result<Prepared, EngineError> {
+        let arriving = self.coming.enter();
+        let mut p = self.prepare_for_any(req)?;
+        p.arriving = Some(arriving);
+        Ok(p)
+    }
+
+    /// [`Self::prepare`] for whichever replica takes the request: it counts as arrived where it
+    /// is submitted, as it is, and not on the engine that only tokenizes it.
+    fn prepare_for_any(&self, mut req: GenerateRequest) -> Result<Prepared, EngineError> {
         let grammar = req
             .response_format
             .as_ref()
@@ -10305,6 +10456,7 @@ impl LmEngine {
             .then(|| self.compile_strict_tools(&tools, all_tools))
             .flatten();
         Ok(Prepared {
+            arriving: None,
             wave_key,
             grammar,
             tool_grammar,
@@ -10343,6 +10495,8 @@ impl LmEngine {
             return Err(Refused::Full(Box::new(p)));
         }
         let queued = QueueSlot(self.queued.clone());
+        // Counted until the job is in the queue: dropped earlier, a burst could close without it.
+        let arriving = p.arriving.unwrap_or_else(|| self.coming.enter());
         let (out, rx) = mpsc::unbounded_channel();
         self.submit
             .as_ref()
@@ -10377,6 +10531,7 @@ impl LmEngine {
             .map_err(|_| {
                 Refused::Failed(EngineError::Internal("the model worker stopped".into()))
             })?;
+        drop(arriving);
         self.arrived.sent();
         Ok(Box::pin(UnboundedReceiverStream::new(rx)))
     }
@@ -10384,6 +10539,9 @@ impl LmEngine {
 
 /// A request [`LmEngine::prepare`] checked and tokenized, not yet queued.
 pub struct Prepared {
+    /// Dropped once it is queued ([`waves::gather_burst`]); `None` until then for a request any
+    /// replica may take.
+    arriving: Option<waves::Arriving>,
     wave_key: Option<Box<waves::RequestKey>>,
     grammar: Option<crate::grammar::Grammar>,
     tool_grammar: Option<crate::grammar::Grammar>,
@@ -10418,7 +10576,7 @@ impl super::replicas::Replica for LmEngine {
     type Prepared = Prepared;
 
     fn prepare(&self, req: GenerateRequest) -> Result<Prepared, EngineError> {
-        LmEngine::prepare(self, req)
+        self.prepare_for_any(req)
     }
 
     fn prompt(p: &Prepared) -> &[u32] {
@@ -10594,6 +10752,10 @@ struct Worker {
     /// The step buffers' room under tensor parallelism on this machine's GPUs, how many of
     /// them, and where a tower that takes what is free reads what to leave (#1488).
     step_room: Option<image_room::StepRoom>,
+    /// The same for the steps beside an expert cache that kept nothing for images (#1489).
+    cache_steps: Option<image_room::CacheSteps>,
+    /// The tower then.
+    cache_tower: Option<Arc<vision::Vision>>,
     /// The step buffers' bytes before the first image's step whose prompt still runs.
     before_image: Option<usize>,
     /// When dropping them after it last failed, until it works.
@@ -10676,6 +10838,8 @@ struct Worker {
     pipe_auto: usize,
     /// [`LmEngine::arrived`].
     arrived: Arc<arrivals::Arrivals>,
+    /// [`LmEngine::coming`].
+    coming: Arc<waves::Coming>,
     /// `--deterministic`: no step's size depends on when requests arrive.
     steady_steps: bool,
     /// Decoding groups in flight over the stages ([`LmConfig::pipeline_groups`]; below 2:
@@ -11079,7 +11243,7 @@ impl Worker {
                             // `--admit-gather-ms`: the rest of a burst, admitted with it.
                             if let Some(quiet) = self.admit_gather {
                                 let mut more = Vec::new();
-                                open &= waves::gather(&rx, quiet, &mut more);
+                                open &= waves::gather_burst(&rx, quiet, &self.coming, &mut more);
                                 for job in more {
                                     self.prefetch_first(&job.prompt);
                                     queue(&mut waiting, job);
@@ -12723,8 +12887,12 @@ impl Worker {
         }
     }
 
-    /// What the tower leaves the language model's steps ([`image_room::StepRoom::kept`]).
+    /// What the tower leaves the language model's steps ([`image_room::StepRoom::kept`],
+    /// [`image_room::CacheSteps::left`]).
     fn steps_kept(&self) -> usize {
+        if let Some(steps) = self.cache_steps {
+            return steps.left(self.lent, self.exec.compute_bytes(0));
+        }
         self.step_room.map_or(0, |r| {
             r.kept(self.exec.compute_bytes(0), self.max_batch_tokens)
         })
@@ -13578,6 +13746,14 @@ impl Worker {
     /// ([`Executor::set_lean_lend`]) until [`Self::lend_rest`]; the micro-chunk cap counts them
     /// free, as a full lend leaves them.
     fn lend_cache(&mut self, tokens: usize, longest: usize, end: usize, lean: bool) {
+        // The lend counts the cache's reserve free: an image being read may have it (#1489).
+        if let (Some(steps), Some(told)) = (self.cache_steps, &self.tower_leaves) {
+            let left = steps.left(true, self.exec.compute_bytes(0));
+            told.store(left, Ordering::Relaxed);
+            if let Some(v) = &self.cache_tower {
+                v.wait();
+            }
+        }
         let t = Instant::now();
         self.exec.set_lean_lend(lean);
         let lent = self.exec.lend_experts(tokens, longest);
@@ -13967,9 +14143,14 @@ impl Worker {
         // (#1373): most likely the depth policy drafts nothing after it either.
         // On two GPUs that run as ranks without peer access a step with prompt chunks leaves its rows
         // there too: read back and uploaded again for the take-in they kept both GPUs idle for 11-18 ms
-        // a step (two L40S; pairs with NVLink were not measured and keep the host copy).
+        // a step (two L40S; pairs with NVLink were not measured and keep the host copy). So does one
+        // discrete GPU on PCIe: Qwen4-35B-A3B's five captured layers of an 8,192-token step are 336 MB,
+        // 46-94 ms of an L40S idle (#1375).
         let on_device = match &self.drafting {
-            Drafting::Model(d) if !plan.chunks.is_empty() && self.exec.is_far_pair() => {
+            Drafting::Model(d)
+                if !plan.chunks.is_empty()
+                    && (self.exec.is_far_pair() || drafts_beside_prompts()) =>
+            {
                 d.reads_device_rows()
             }
             Drafting::Model(d) if d.holds_take_ins() && !plan.verify => None,
@@ -15098,6 +15279,7 @@ impl Worker {
                 "verify step"
             );
             if let (Some(d), Some(rows)) = (&mut self.depth, timed_rows) {
+                d.set_batch(batch);
                 d.set_context(span);
                 let ms = step_ms + commit_ms + sample_ms;
                 let built = crate::ggml::stage_graph::stats::step_work() != self.work_before;
@@ -15112,6 +15294,7 @@ impl Worker {
                 }
             }
         } else if let (Some(d), Some(rows)) = (&mut self.depth, timed_rows) {
+            d.set_batch(batch);
             d.set_context(span);
             let ms = step_ms + sample_ms;
             let built = crate::ggml::stage_graph::stats::step_work() != self.work_before;
@@ -15188,10 +15371,10 @@ impl Worker {
                     .map(|s| (0..=k_max).map(|j| gain(&s.adaptive, j)).collect())
                     .collect();
                 // The next step reads about this step's span, and the prompts joining it.
+                d.set_batch(drafting.len());
                 d.set_context(draft_span);
                 // The two rules below replace the choice.
-                let fixed =
-                    self.spec_config.fixed_below_gate && draft_batch < self.spec_config.max_batch;
+                let fixed = crate::spec::adaptive::fixed_at(draft_batch, &self.spec_config);
                 let window = self.spec_config.block_window
                     && d.is_block()
                     && draft_batch == 1
@@ -15199,8 +15382,11 @@ impl Worker {
                 let runs = |s: &&Seq<'_>| s.runs_depth(crate::spec::depth::FIRST_TIMED, max_ctx);
                 d.set_runs_choice(!fixed && !window && drafting.iter().all(runs));
                 // A MTP head's fixed depth, or no drafts where they are measured to lose (a
-                // dense head in a long chat, #1479).
-                let c = if fixed && !d.is_block() {
+                // dense head in a long chat, #1479), unless `--spec-fixed-from` asks for them.
+                let whole = crate::spec::adaptive::whole_at(draft_batch, &self.spec_config);
+                let c = if whole && !d.is_block() {
+                    d.fixed_whole(&gains, k_max)
+                } else if fixed && !d.is_block() {
                     d.fixed_or_none(&gains, k_max)
                 } else {
                     d.choose(&gains, k_max)

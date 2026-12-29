@@ -11,6 +11,7 @@ use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use crate::ggml::pool_room::{GROWTH_ROOM_MIN, growth_room};
+use crate::vision::Projector;
 use crate::vision::hold::MmprojMode;
 
 /// Whether images take as little VRAM as they can: tensor parallelism on this machine's GPUs
@@ -155,6 +156,46 @@ pub(crate) fn slots_beside_image(
 /// What the tensor-parallel fit holds free for the tower's scratch at the largest image.
 pub(crate) fn scratch_held(lean: bool, scratch: usize) -> usize {
     if lean { 0 } else { scratch }
+}
+
+/// What the expert cache of a GPU pair's rank keeps free for the tower's scratch at the largest
+/// image (#1489). For a Pixtral tower (NemoChonk's) with `--mmproj-mode ram` nothing, so the
+/// experts have the VRAM they have without a tower: an image takes what the steps leave free when
+/// it comes ([`CacheSteps`]) and host memory for the rest. Other towers keep their room.
+pub(crate) fn cache_scratch(
+    pair: bool,
+    tower: Option<Projector>,
+    mode: MmprojMode,
+    scratch: usize,
+) -> usize {
+    if pair && tower == Some(Projector::Pixtral) && mode == MmprojMode::Ram {
+        0
+    } else {
+        scratch
+    }
+}
+
+/// What the step buffers of a GPU whose expert cache kept nothing for images may take
+/// ([`cache_scratch`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct CacheSteps {
+    /// Beside the cache.
+    pub planned: usize,
+    /// While the cache is lent to a long prompt: its step's buffer, and the reserve the lend
+    /// keeps free for what that was measured short of.
+    pub lent: usize,
+}
+
+impl CacheSteps {
+    /// What they may still take, `held` bytes of them allocated.
+    pub fn left(&self, lent: bool, held: usize) -> usize {
+        let most = if lent {
+            self.lent.max(self.planned)
+        } else {
+            self.planned
+        };
+        most.saturating_sub(held)
+    }
 }
 
 /// A step buffer's bytes over the context, about a line: measured at two contexts.

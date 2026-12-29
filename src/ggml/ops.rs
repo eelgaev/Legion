@@ -150,6 +150,24 @@ impl Context {
         c
     }
 
+    /// `make(a)`, once for each `a` in this context: the int8 codes of a matmul input
+    /// ([`crate::model::dense_i8::gemm::quantized`]), which its matmuls share.
+    pub fn shared_codes<'a>(
+        &'a self,
+        a: Tensor<'a>,
+        make: impl FnOnce(&'a Self, Tensor<'a>) -> Tensor<'a>,
+    ) -> Tensor<'a> {
+        let key = std::ptr::NonNull::new(a.raw()).expect("a tensor");
+        let have = (self.shared_codes.borrow().iter()).find_map(|&(k, c)| (k == key).then_some(c));
+        if let Some(c) = have {
+            return self.wrap(c.as_ptr());
+        }
+        let c = make(self, a);
+        let made = std::ptr::NonNull::new(c.raw()).expect("a tensor");
+        self.shared_codes.borrow_mut().push((key, made));
+        c
+    }
+
     /// Makes `c` what [`Self::cast_shared`] returns for `a` and `ty` from now on: an op that
     /// writes `ty` directly instead of `a` and a cast. `c` must hold exactly `cast(a, ty)`'s
     /// values (the caller's promise); `a` is still computed if anything else reads it.

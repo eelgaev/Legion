@@ -159,6 +159,9 @@ fn a_value_after_an_equals_sign_stays_there() {
     let p = of_line(&["--dense-fp8", "--hc-fp8", "--hc-fp8-mma"]);
     assert!(p.line.ends_with("--hc-fp8-mma=5"), "{}", p.line);
     assert_eq!(of_line(&["--fp8-all"]).changes_output, ["--fp8-all"]);
+    // The FP8 mixers' limit is 16 anyway; the BF16 streams are off without their option.
+    let p = of_line(&["--hc-fp8-mma-max", "16", "--hc-bf16-steps", "9"]);
+    assert_eq!(p.changes_output, ["--hc-bf16-steps 9"]);
 }
 
 #[test]

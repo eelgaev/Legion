@@ -1825,6 +1825,16 @@ impl ModelDrafter for DflashDrafter {
         self.model.cfg.target_layers.clone()
     }
 
+    fn later_bytes(&self) -> usize {
+        if self.pool.is_some() {
+            return 0;
+        }
+        let made = self.caches.len() + self.spare.len();
+        let cfg = &self.model.cfg;
+        cache::CachePool::slot_bytes(cfg, cfg.block_size, self.model.window)
+            * self.max_seqs.saturating_sub(made)
+    }
+
     fn step(&mut self, batch: &mut [DraftRequest<'_>]) -> Result<(), String> {
         let before = self.round_start();
         let r = self.step_from(batch, Src::Host);

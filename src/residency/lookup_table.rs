@@ -1100,9 +1100,84 @@ impl LookupTable {
         }
     }
 
+    /// `rows`' bytes straight into `out` (page-locked memory a GPU copies from next), from a table
+    /// in memory: false (nothing written) for the direct tier. Written past the caches
+    /// ([`stream_row`]): a GPU's copy of lines several cores had just written ran at 5.5 GB/s on an
+    /// L40S's host (their caches answered it), of streamed ones at 24 (#1375). [`Self::fetch`]'s
+    /// bytes.
+    pub fn fetch_into(&self, rows: &[u32], out: &mut [u8]) -> bool {
+        let Tier::Mapped(maps) = &self.tier else {
+            return false;
+        };
+        let rb = self.row_bytes;
+        assert_eq!(out.len(), rows.len() * rb, "the rows' bytes");
+        let parts = &self.parts;
+        let copy = |rows: &[u32], out: &mut [u8]| {
+            for (&r, dst) in rows.iter().zip(out.chunks_mut(rb)) {
+                let (f, at) = parts.at(r);
+                let (map, base) = &maps[f];
+                stream_row(dst, &map[(at - base) as usize..][..rb]);
+            }
+            stream_done();
+        };
+        let resident =
+            self.choice.locked || self.resident.load(std::sync::atomic::Ordering::Relaxed);
+        let threads = gather_threads(rows.len(), resident);
+        if threads == 1 {
+            copy(rows, out);
+            return true;
+        }
+        let per = rows.len().div_ceil(threads).max(1);
+        let pin = &crate::hw::host_core::off_host_core(self.cpus.as_slice());
+        std::thread::scope(|scope| {
+            for (rows, out) in rows.chunks(per).zip(out.chunks_mut(per * rb)) {
+                scope.spawn(move || {
+                    crate::hw::host_core::pin_helper(pin);
+                    copy(rows, out);
+                });
+            }
+        });
+        true
+    }
+
     /// [`Self::issue`] then [`Self::collect`].
     pub fn fetch(&self, rows: &[u32]) -> io::Result<Vec<u8>> {
         self.collect(self.issue(rows))
+    }
+}
+
+/// `dst = src` with non-temporal stores where `dst` is 16-byte aligned: the bytes go to memory and
+/// stay out of this core's caches. [`stream_done`] after the last one.
+fn stream_row(dst: &mut [u8], src: &[u8]) {
+    assert_eq!(dst.len(), src.len());
+    #[cfg(target_arch = "x86_64")]
+    if (dst.as_ptr() as usize).is_multiple_of(16) && dst.len().is_multiple_of(16) {
+        use std::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_stream_si128};
+        for (d, s) in dst
+            .as_chunks_mut::<16>()
+            .0
+            .iter_mut()
+            .zip(src.as_chunks::<16>().0)
+        {
+            // SAFETY: SSE2 is x86-64's baseline; 16 bytes each, `d` aligned as checked.
+            unsafe {
+                _mm_stream_si128(
+                    d.as_mut_ptr().cast::<__m128i>(),
+                    _mm_loadu_si128(s.as_ptr().cast::<__m128i>()),
+                );
+            }
+        }
+        return;
+    }
+    dst.copy_from_slice(src);
+}
+
+/// Orders this thread's [`stream_row`]s before anything it does next (a thread's end included).
+fn stream_done() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE, x86-64's baseline.
+    unsafe {
+        std::arch::x86_64::_mm_sfence();
     }
 }
 
