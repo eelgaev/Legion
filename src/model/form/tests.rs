@@ -2954,6 +2954,153 @@ fn streams_experts_and_chosen_groups_give_the_same_on_a_gpu() {
     }
 }
 
+/// How [`mixed`] makes the shares of the two experts it picks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Order {
+    /// The softmax of all values, the picked ones of it, over their sum.
+    ShareFirst,
+    /// The softmax of the picked values.
+    PickFirst,
+    /// As `ShareFirst`, not divided by their sum.
+    NotDivided,
+    /// As `PickFirst`, the picked values times a factor.
+    Factor,
+    /// As `PickFirst`, plus a number of each place.
+    PerPlace,
+    /// As `PickFirst`, plus a number of each expert that the pick does not see.
+    PerExpert,
+    /// As `PickFirst`, picked by values something was added to, as noise is.
+    PickedByOthers,
+}
+
+/// Two layers of attention and a mixture of six experts, two of them picked.
+fn mixed(order: Order) -> (Made, Json) {
+    let mut m = Made::default();
+    let t = m.add("tokens", vec![], json!({}));
+    let w = m.weight(&[V, E]);
+    let mut x = m.add("embedding", vec![w, t], json!({}));
+    for _ in 0..2 {
+        let a = m.attention(&x, 4, 2, "half", "all");
+        x = m.sum(&x, &a);
+        let l = m.linear(&x, E, 6);
+        let softmax = |m: &mut Made, x: &Json, n: usize| {
+            m.add("softmax", vec![x.clone()], json!({"width": n}))
+        };
+        let top = |m: &mut Made, x: &Json| m.add("top", vec![x.clone()], json!({"n": 2}));
+        let take = |m: &mut Made, x: &Json, ids: &Json| {
+            m.add("take", vec![x.clone(), ids.clone()], json!({}))
+        };
+        let (ids, share) = match order {
+            Order::ShareFirst | Order::NotDivided => {
+                let s = softmax(&mut m, &l, 6);
+                let ids = top(&mut m, &s);
+                let s = take(&mut m, &s, &ids);
+                if order == Order::NotDivided {
+                    (ids, s)
+                } else {
+                    let sum = m.add("sum", vec![s.clone()], json!({"width": 2}));
+                    (ids, m.add("div", vec![s, sum], json!({"stand": 2})))
+                }
+            }
+            _ => {
+                let more = |m: &mut Made, x: &Json, n: usize| {
+                    let w = m.weight(&[n]);
+                    m.add("add", vec![x.clone(), w], json!({"width": n}))
+                };
+                let ids = match order {
+                    Order::PickedByOthers => {
+                        let y = more(&mut m, &l, 6);
+                        top(&mut m, &y)
+                    }
+                    _ => top(&mut m, &l),
+                };
+                let from = match order {
+                    Order::PerExpert => more(&mut m, &l, 6),
+                    _ => l,
+                };
+                let s = take(&mut m, &from, &ids);
+                let s = match order {
+                    Order::Factor => m.add("mul", vec![s, json!(0.5)], json!({})),
+                    Order::PerPlace => more(&mut m, &s, 2),
+                    _ => s,
+                };
+                (ids, softmax(&mut m, &s, 2))
+            }
+        };
+        let stack = |m: &mut Made, x: &Json, from: usize, to: usize| {
+            let w = m.weight(&[6, to, from]);
+            let ins = vec![x.clone(), w, ids.clone()];
+            m.add("expert_linear", ins, json!({"n": 2}))
+        };
+        let gate = stack(&mut m, &x, E, 24);
+        let gate = m.add("silu", vec![gate], json!({}));
+        let up = stack(&mut m, &x, E, 24);
+        let y = m.add("mul", vec![gate, up], json!({}));
+        let y = stack(&mut m, &y, 24, E);
+        let y = m.add("mul", vec![y, share], json!({"stand": E}));
+        let y = m.add("fold", vec![y], json!({"n": 2}));
+        x = m.sum(&x, &y);
+    }
+    let l = m.linear(&x, E, V);
+    let form = m.form(&l);
+    (m, form)
+}
+
+/// Of the picked values `l`, softmax, pick and divide give `(e^l / S) / Σ(e^l / S)` with `S` the
+/// sum of all `e^l`; it cancels, and what is left, `e^l / Σ e^l`, is the softmax of the picked
+/// values. Both pick the same, since `e^l` grows with `l`. That ends where the two softmaxes see
+/// other values than the pick, or where nothing divides by the picked shares' sum: those forms
+/// stay as they are written. All seven are compared with the plain computation.
+#[test]
+fn a_mixture_is_the_same_whether_it_picks_or_takes_shares_first() {
+    use Order::*;
+    let numbers = |order| {
+        let (m, form) = mixed(order);
+        let (model, mut backend) = load(&m, &form, Backend::cpu().unwrap());
+        let mut state = model.new_state(backend.buffer_type(), 64).unwrap();
+        let ids: Vec<u32> = (0..9).map(|i| (i * i + 3) % V as u32).collect();
+        model
+            .forward(&mut backend, &mut None, &mut state, &ids, true)
+            .unwrap()
+    };
+    for order in [ShareFirst, PickFirst] {
+        let (m, form) = mixed(order);
+        assert_eq!(read(&m, &form).unwrap().fused.experts.len(), 2, "{order:?}");
+        let hp = check(&m, &form).hp;
+        assert_eq!((hp.n_expert, hp.n_expert_used), (6, 2));
+    }
+    // Found, both are one computation.
+    let same = numbers(ShareFirst);
+    assert!(same == numbers(PickFirst));
+    for order in [NotDivided, Factor, PerPlace, PerExpert, PickedByOthers] {
+        let (m, form) = mixed(order);
+        let f = read(&m, &form).unwrap();
+        assert!(
+            f.fused.experts.is_empty() && f.fused.kind.is_none(),
+            "{order:?}"
+        );
+        check(&m, &form);
+    }
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn a_mixture_that_picks_first_gives_the_same_on_a_gpu() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let gpu = || {
+        (device_by_kind(DeviceKind::Gpu))
+            .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+            .expect("no GPU device")
+            .init()
+            .unwrap()
+    };
+    for order in [Order::ShareFirst, Order::PickFirst, Order::Factor] {
+        let (m, form) = mixed(order);
+        check_on(&m, &form, gpu());
+    }
+}
+
 /// `m`'s model steered by a vector of its own per layer: the plain computation with the vector
 /// (`project`: less the part of the row along it) in every row of `writes`, the sum itself or, with
 /// streams, the row that is added.
