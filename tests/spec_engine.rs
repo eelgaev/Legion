@@ -401,7 +401,10 @@ async fn repetition_penalty_counts_the_prompt() {
                 for &t in &reply {
                     text += &detok.push(t);
                 }
-                ((p.bytes().map(u32::from).collect(), reply), text + &detok.finish())
+                (
+                    (p.bytes().map(u32::from).collect(), reply),
+                    text + &detok.finish(),
+                )
             })
             .unzip()
     };
