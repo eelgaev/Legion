@@ -216,6 +216,25 @@ impl RadixCache {
             .remove(&node.tokens[..self.block_size as usize]);
     }
 
+    /// Removes the entry of `tokens` and the shorter prefixes under it that no other entry goes
+    /// on from (nor a match holds): a sequence whose cached K/V may be bad (#1496). Returns how
+    /// many of its tokens stay cached. What another prompt shares stays: that prompt was read
+    /// over it to a good row.
+    pub fn forget(&mut self, pool: &mut BlockPool, tokens: &[u32]) -> usize {
+        let tokens = self.full_tokens(tokens);
+        let (mut at, mut left) = self.walk(tokens);
+        while at != 0 {
+            let node = &self.nodes[&at];
+            if node.locks > 0 || !node.children.is_empty() {
+                break;
+            }
+            let (parent, n) = (node.parent, node.tokens.len());
+            self.remove_leaf(pool, at);
+            (at, left) = (parent, left - n);
+        }
+        left
+    }
+
     /// The blocks below `first` that only this cache holds, in the entries of prompts that reach
     /// past it: such a block is in the entry or in a shorter prefix of it, or all the longer ones
     /// hold one. Resuming the whole of one needs its blocks past `first` anyway, so moving the

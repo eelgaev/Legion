@@ -579,3 +579,27 @@ fn a_start_shared_with_a_short_chat_does_not_move() {
     assert!(cache.movable_past(&pool, 4).is_empty(), "locked");
     cache.unlock(&m);
 }
+
+/// #1496: a sequence whose K/V may be bad leaves the cache, up to where another prompt goes on.
+#[test]
+fn forget_drops_an_entry_up_to_what_others_share() {
+    let mut pool = BlockPool::new(16, 2);
+    let mut cache = RadixCache::new(2);
+    // A chat in two turns, and another prompt with its first block.
+    let a = insert(&mut cache, &mut pool, &[1, 2, 3, 4]);
+    insert(&mut cache, &mut pool, &[1, 2, 3, 4, 5, 6, 7, 8]);
+    let b = insert(&mut cache, &mut pool, &[1, 2, 9, 9]);
+    // A longer sequence than what is cached of it, with a part of a block.
+    let long = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    assert_eq!(cache.forget(&mut pool, &long), 2);
+    check_match(&mut cache, &long, &a[..1]);
+    check_match(&mut cache, &[1, 2, 9, 9], &[a[0], b[1]]);
+    assert_eq!(cache.cached_blocks(), 2);
+    // Held by a match: it stays until that is over.
+    let held = cache.match_prefix(&[1, 2, 9, 9]);
+    assert_eq!(cache.forget(&mut pool, &[1, 2, 9, 9]), 4);
+    cache.unlock(&held);
+    assert_eq!(cache.forget(&mut pool, &[1, 2, 9, 9]), 0);
+    assert_eq!(cache.forget(&mut pool, &[1, 2, 9, 9]), 0);
+    assert_eq!((cache.cached_blocks(), pool.free_blocks()), (0, 16));
+}

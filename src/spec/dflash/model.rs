@@ -735,10 +735,11 @@ impl Model {
 
     /// The target token of a pass's pick `row`: a head row's token (its list's or `d2t`'s id,
     /// else the row), or past the head's rows the sequence's conversation row `conv[row - rows]`.
+    /// A pick that is no row (`u32::MAX`, of NaNs) stays none: the engine cuts the drafts there.
     pub fn token_of(&self, row: u32, conv: &[u32]) -> u32 {
         let r = row as usize;
         match (&self.head_ids, &self.d2t) {
-            _ if r >= self.n_vocab => conv[r - self.n_vocab],
+            _ if r >= self.n_vocab => conv.get(r - self.n_vocab).copied().unwrap_or(u32::MAX),
             (Some(m), _) | (None, Some(m)) => m[r],
             (None, None) => row,
         }

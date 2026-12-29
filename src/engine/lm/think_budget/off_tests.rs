@@ -369,6 +369,38 @@ async fn the_close_stays_out_of_the_answer() {
     );
 }
 
+/// A row of NaNs under a token the budget forces ends the request too (#1496): the model has
+/// nothing valid to go on from.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nan_row_under_the_forced_close_ends_the_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = load(dir.path(), &QWEN, NO_SWITCH, false);
+    let mut sampled = request(question(), json!({BUDGET_KWARG: 0}));
+    sampled.sampling.temperature = 0.8;
+    sampled.sampling.seed = Some(3);
+    let mut scored = request(question(), json!({BUDGET_KWARG: 0}));
+    scored.sampling.logprobs = Some(2);
+    for req in [sampled, scored] {
+        let n = e.prepare(req.clone()).unwrap().prompt.len();
+        // The first token of the close, and its second.
+        for at in [n, n + 1] {
+            *e.faults().nan_after.lock().unwrap() = Some((n, at));
+            let mut s = e.generate(req.clone()).unwrap();
+            let error = loop {
+                match s.next().await.expect("an end") {
+                    TokenEvent::Error(e) => break e.to_string(),
+                    TokenEvent::Finished { .. } => panic!("finished, NaN after {at} of {n}"),
+                    _ => {}
+                }
+            };
+            assert!(error.contains(&format!("after {at} tokens")), "{error}");
+        }
+        *e.faults().nan_after.lock().unwrap() = None;
+        // Without the NaNs it finishes.
+        run(&e, req).await;
+    }
+}
+
 /// A template with its own off runs without a budget: nothing of the engine's is in the way.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_templates_own_off_gets_no_budget() {
