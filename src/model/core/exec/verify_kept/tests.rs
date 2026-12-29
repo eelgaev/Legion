@@ -175,3 +175,21 @@ fn a_budget_bounds_a_growing_cycle_of_verify_shapes() {
     assert_eq!(run(0), 12 * 150);
     assert!(run(1000) <= 1000, "{}", run(1000));
 }
+
+#[test]
+fn a_depth_family_is_one_slot_and_context_whatever_the_draft_depth() {
+    let at = |n_tok: usize, n_kv: usize, slot: u32| {
+        let g = GroupShape {
+            n_seqs: 1,
+            n_kv,
+            table: 0,
+            kv_slots: vec![slot],
+            ..group(n_tok, n_tok > 1, 0)
+        };
+        depth_family(&[g])
+    };
+    assert_eq!(at(1, 512, 0), at(3, 512, 0));
+    assert_eq!(at(4, 512, 0), at(3, 512, 0));
+    assert_ne!(at(4, 768, 0), at(4, 512, 0));
+    assert_ne!(at(4, 512, 1), at(4, 512, 0));
+}

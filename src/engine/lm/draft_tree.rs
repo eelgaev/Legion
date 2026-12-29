@@ -31,6 +31,14 @@ pub(super) fn unsupported(
     Some(format!("--spec-draft-tree: {why}"))
 }
 
+/// Whether a tree keeps the node at the end of `path`: not `open`, the token that opens a strict
+/// tool call. A tree's nodes are picked from the drafter's scores, never drawn, so as with a
+/// line's point masses ([`cut_at_opener`]) the row above picks the opener as often as the model
+/// has it, and the step ends there ([`ends_step`]).
+pub(super) fn before_opener(path: &[u32], open: Option<u32>) -> bool {
+    open.is_none() || path.last().copied() != open
+}
+
 impl Seq<'_> {
     /// Cuts the sequence's draft tree, if it has one, to `cap` drafts in a row and to what a line
     /// may draft; drops it where a verify step's rows follow their index: below `min_tokens`.
@@ -47,7 +55,7 @@ impl Seq<'_> {
             // The ones above passed: only the last token is new.
             let mut line = path.to_vec();
             a.cut_at_budget(&mut line);
-            line.len() == path.len() && trigger.is_none_or(|open| path.last() != Some(&open))
+            line.len() == path.len() && before_opener(path, trigger)
         });
         self.draft.tree = (!tree.is_empty()).then_some(tree);
     }

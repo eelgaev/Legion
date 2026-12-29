@@ -153,10 +153,14 @@ pub struct Walk {
     pub tokens: Vec<u32>,
     /// Per position, `(candidate token, probability)` pairs.
     pub probs: Option<Vec<Vec<(u32, f32)>>>,
-    /// Per position, the picked candidate's share of `softmax(scores)` over the candidates (at
-    /// temperature 1, whatever the draft temperature): the drafter's stated chance for its
-    /// draft, as Basalt's DFlash 2 candidate path reports it (`dense_ops_candidates.cuh`,
-    /// github.com/jesdga95/basalt, MIT). The block window (`--spec-block-window`) reads it.
+    /// Per position, the best candidate's share of `softmax(scores)` over the candidates (at
+    /// temperature 1, whatever the draft temperature) along the greedy path: the drafter's
+    /// stated chance for its draft, as Basalt's DFlash 2 candidate path reports it
+    /// (`dense_ops_candidates.cuh`, github.com/jesdga95/basalt, MIT). The block window
+    /// (`--spec-block-window`) reads it. With a draft temperature the drafts leave that path,
+    /// and these stay the path's: known before any draft is drawn, so a window picked from
+    /// them never depends on the draws and rejection sampling stays exact (#1495). Not even the
+    /// shape of the distribution a draft was drawn from would do: it follows the draft before.
     pub confidence: Vec<f32>,
 }
 
@@ -356,6 +360,9 @@ impl Selector {
             });
             prev = cand[pick];
             tokens.push(prev);
+        }
+        if probs.is_some() {
+            confidence = (self.walk(anchor, candidates, unary, proj, 0.0, rng)).confidence;
         }
         Walk {
             tokens,

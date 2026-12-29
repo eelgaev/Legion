@@ -72,6 +72,22 @@ fn only_local_tensor_parallel_images_that_run_whole_are_lean() {
     assert_eq!((scratch_held(true, 7), scratch_held(false, 7)), (0, 7));
 }
 
+/// Only a pair's Pixtral tower (NemoChonk's) in `ram` leaves its room to the expert cache;
+/// Flash-Next's (Qwen3-VL's tower, the same flags) and every other keeps it.
+#[test]
+fn only_a_pairs_pixtral_tower_leaves_its_scratch_to_the_experts() {
+    let pixtral = Some(Projector::Pixtral);
+    assert_eq!(cache_scratch(true, pixtral, MmprojMode::Ram, 7), 0);
+    assert_eq!(cache_scratch(false, pixtral, MmprojMode::Ram, 7), 7);
+    for mode in [MmprojMode::Swap, MmprojMode::Vram] {
+        assert_eq!(cache_scratch(true, pixtral, mode, 7), 7);
+    }
+    for tower in [Projector::Qwen3vl, Projector::Gemma4v, Projector::Glm5v] {
+        assert_eq!(cache_scratch(true, Some(tower), MmprojMode::Ram, 7), 7);
+    }
+    assert_eq!(cache_scratch(true, None, MmprojMode::Ram, 0), 0);
+}
+
 /// An image waits for the worker's answer, not longer than its patience, and only an order that
 /// asked for memory is taken back.
 #[test]
@@ -162,6 +178,7 @@ fn an_image_deep_in_a_chat_takes_chunks_once() {
     let mut room = StepRoom {
         compute: 982 * MIB,
         mixed: 365 * MIB,
+        copies: None,
         image: Some(line),
         given: 0,
     };
@@ -230,4 +247,51 @@ fn an_image_never_keeps_a_text_server_from_starting() {
     assert_eq!(slots(90, 110, true, true), (110, false));
     assert_eq!(slots(90, 110, false, false), (110, false));
     assert_eq!(slots(90, 110, false, true), (90, true));
+}
+
+/// #1409: Gemma 4 31B over two 16 GB GPUs at 262,144 tokens: the planned step buffers hold a copy
+/// of 88,384 tokens; longer spans borrow, and what was not given shortens the copy.
+#[test]
+fn a_long_prompt_borrows_for_its_copies_and_no_more() {
+    let line = |at: usize, per: usize| ImageLine::through((0, at), (262_144, at + per * 262_144));
+    // 4.4 KiB of keys and values and 1 KiB of masks per token, 300 MiB beside them.
+    let (upto, per) = (88_384, 4506 + 1024);
+    let room = CopyRoom {
+        with: [Some(line(300 * MIB, per)), None, None, None],
+        planned: [300 * MIB + per * upto, 90 * MIB, 40 * MIB, 0],
+        upto,
+    };
+    assert_eq!((room.extra(33_000), room.extra(upto)), (0, 0));
+    let extra = room.extra(130_048);
+    assert!(extra.abs_diff(per * (130_048 - upto)) < 1024);
+    assert_eq!(room.reach(130_048, extra, 256), 130_048);
+    assert_eq!(room.reach(130_048, 0, 256), upto);
+    let half = room.reach(130_048, extra / 2, 256);
+    assert!(room.extra(half) <= extra / 2 && room.extra(half + 256) > extra / 2);
+    // Two chunks of the shared history for 130K, six for the whole context.
+    let steps = StepRoom {
+        compute: COMPUTE,
+        mixed: 500 * MIB,
+        image: None,
+        copies: Some(room),
+        given: 0,
+    };
+    let chunk = LAZY_CHUNK_BLOCKS * KV_BLOCK * TOKEN;
+    assert_eq!(steps.chunks(extra, chunk), 2);
+    assert_eq!(steps.chunks(room.extra(262_144), chunk), 6);
+}
+
+/// #1489: beside an expert cache that kept nothing for images, an image leaves the steps what
+/// they have not taken yet; while the cache is lent, the long step's buffer and its reserve.
+#[test]
+fn an_image_leaves_the_steps_beside_the_expert_cache_their_room() {
+    let steps = CacheSteps {
+        planned: 10,
+        lent: 40,
+    };
+    assert_eq!((steps.left(false, 0), steps.left(false, 4)), (10, 6));
+    assert_eq!((steps.left(false, 10), steps.left(false, 30)), (0, 0));
+    assert_eq!((steps.left(true, 4), steps.left(true, 30)), (36, 10));
+    let small = CacheSteps { lent: 0, ..steps };
+    assert_eq!(small.left(true, 4), 6);
 }

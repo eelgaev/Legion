@@ -154,7 +154,9 @@ pub struct Draft {
     /// when the drafter samples.
     pub probs: Vec<Vec<f32>>,
     /// `confidence[i]`: the drafter's probability for `tokens[i]`, when it reports one (MTP
-    /// heads; the depth policy calibrates its confidence floor on them, [`depth`]).
+    /// heads; the depth policy calibrates its confidence floor on them, [`depth`]). Of drafts
+    /// drawn from `probs`, a chance that does not depend on any of the draws (DFlash 2: its
+    /// greedy path's), as drafts are dropped by it.
     pub confidence: Vec<f32>,
     /// The same block's candidates as a tree ([`tree`], `--spec-draft-tree`), when asked for. In
     /// a verify step's drafts: `tokens` are its nodes, not a line.

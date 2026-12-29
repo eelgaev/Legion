@@ -32,7 +32,7 @@ pub use kv_vmm::{
 mod tp_tier;
 pub use tp_tier::{
     LAZY_CHUNK_ROWS, tp_tier_back, tp_tier_devices, tp_tier_granularity, tp_tier_lend,
-    tp_tier_trim, tp_tier_unlend,
+    tp_tier_mend, tp_tier_torn, tp_tier_trim, tp_tier_unlend,
 };
 
 /// The driver and runtime API calls used here (`libcuda` and `libcudart` are linked with the

@@ -22,6 +22,12 @@
 //!   `--scheduling-policy priority` class. With both targets, the budget is raised above the ITL
 //!   budget as far as the at-risk prompts that can still make their deadline need; a prompt
 //!   past its deadline (or one no budget can save) keeps its place but raises nothing.
+//! - **Writing floor** (`--decode-floor`, [`Floor`]): a prompt step deep in a long chat can take
+//!   far longer than any target even with one block, and a writing chat gets one step's tokens
+//!   out of it. After a step with a prompt chunk the next ones run without until every writing
+//!   sequence is back at the floor, or as long as the prompt step took, up to one step over: the
+//!   prompt keeps about half the time or more. A prompt that needs more than that for its TTFT
+//!   target, and can still make it, goes first.
 //!
 //! Only step boundaries move: every prompt token and decode row is computed as without
 //! targets, in other chunks (see the determinism notes in `docs/serving.md`).
@@ -32,16 +38,18 @@ use super::{Seq, Worker};
 use crate::engine::queue::SchedulingPolicy;
 use crate::model::core::KV_BLOCK;
 
-/// `--itl-target` / `--ttft-target` in milliseconds (`None`: off).
+/// `--itl-target` / `--ttft-target` in milliseconds, `--decode-floor` in tokens per second
+/// (`None`: off).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct SloTargets {
     pub itl_ms: Option<f64>,
     pub ttft_ms: Option<f64>,
+    pub decode_floor: Option<f64>,
 }
 
 impl SloTargets {
     pub fn is_on(&self) -> bool {
-        self.itl_ms.is_some() || self.ttft_ms.is_some()
+        self.itl_ms.is_some() || self.ttft_ms.is_some() || self.decode_floor.is_some()
     }
 }
 
@@ -63,17 +71,18 @@ pub(super) fn check(
         .itl_ms
         .into_iter()
         .chain(targets.ttft_ms)
+        .chain(targets.decode_floor)
         .find(|ms| !ms.is_finite() || *ms <= 0.0)
     {
         return Err(format!(
-            "--itl-target / --ttft-target must be above 0 ms (got {ms})"
+            "--itl-target / --ttft-target / --decode-floor must be above 0 (got {ms})"
         ));
     }
     if pipeline_groups > 1 || (two_machines && pipeline_groups == 0) {
         return Err(
-            "--itl-target / --ttft-target need whole steps: decoding groups in flight over the \
-             pipeline stages (--pipeline-groups, two by default over two machines) are not \
-             supported; pass --pipeline-groups 1 or drop the targets"
+            "--itl-target / --ttft-target / --decode-floor need whole steps: decoding groups in \
+             flight over the pipeline stages (--pipeline-groups, two by default over two \
+             machines) are not supported; pass --pipeline-groups 1 or drop the targets"
                 .into(),
         );
     }
@@ -88,6 +97,7 @@ pub(super) fn start(targets: SloTargets) -> Option<Slo> {
     tracing::info!(
         itl_target_ms = targets.itl_ms,
         ttft_target_ms = targets.ttft_ms,
+        decode_floor_tok_s = targets.decode_floor,
         "step budget from a step-time model: prompt tokens per step sized for the targets"
     );
     Some(Slo::new(targets))
@@ -114,7 +124,7 @@ impl Shape {
 }
 
 /// The model's terms.
-const N: usize = 6;
+const N: usize = 7;
 
 /// A step's terms, scaled to about 1 at typical sizes so the fit stays well conditioned.
 fn features(s: &Shape) -> [f64; N] {
@@ -125,6 +135,13 @@ fn features(s: &Shape) -> [f64; N] {
         if s.prefill > 0 { 1.0 } else { 0.0 },
         s.prefill as f64 / 1024.0,
         s.prefill_ctx / 1e8,
+        // Where in its chat the chunk is: what a step costs per position of the span however few
+        // tokens it reads (sequence slots' copy of the span, #1409).
+        if s.prefill > 0 {
+            s.prefill_ctx / s.prefill as f64 / 1e5
+        } else {
+            0.0
+        },
     ]
 }
 
@@ -307,6 +324,52 @@ pub(super) struct Plan {
     pub budget: usize,
     /// Prompts at risk of missing their TTFT target.
     pub at_risk: usize,
+    /// A prompt can still make its TTFT target at `budget`, but not on half the time:
+    /// `--decode-floor` waits for it.
+    pub hurry: bool,
+}
+
+/// `--decode-floor`: what the writing sequences got since the last step with a prompt chunk
+/// began.
+#[derive(Debug, Default)]
+pub(super) struct Floor {
+    /// When that step began and how long it took, planning included, once it is over.
+    step: Option<(Instant, Duration)>,
+    /// Each writing sequence before it: its arrival and the tokens it had.
+    had: Vec<(u64, u32)>,
+}
+
+impl Floor {
+    /// A step with a prompt chunk is planned beside `writing` (arrival, tokens so far).
+    pub fn begins(&mut self, writing: impl Iterator<Item = (u64, u32)>) {
+        self.step = None;
+        self.had.clear();
+        self.had.extend(writing);
+    }
+
+    /// That step is over at `now` and took `took` as a whole.
+    pub fn ended(&mut self, now: Instant, took: Duration) {
+        self.step = now.checked_sub(took).map(|began| (began, took));
+    }
+
+    /// Whether the step at `now` runs without a prompt chunk: a sequence that wrote through the
+    /// last one is under `rate` tokens per second since it began, and the steps since took less
+    /// than it did (the last of them may run past that).
+    pub fn owes(&self, rate: f64, now: Instant, writing: impl Iterator<Item = (u64, u32)>) -> bool {
+        let Some((began, took)) = self.step else {
+            return false;
+        };
+        let since = now.saturating_duration_since(began);
+        if since >= took * 2 {
+            return false;
+        }
+        let due = rate * since.as_secs_f64();
+        writing.into_iter().any(|(id, n)| {
+            (self.had.iter())
+                .find(|h| h.0 == id)
+                .is_some_and(|h| f64::from(n.saturating_sub(h.1)) < due)
+        })
+    }
 }
 
 /// The first ITL probe budget, before the model is ready.
@@ -327,6 +390,9 @@ pub(super) struct Slo {
     probe: usize,
     /// The step in flight's shape, set when it is planned.
     planned: Option<Shape>,
+    floor: Floor,
+    /// The last plan's [`Plan::hurry`].
+    hurry: bool,
     /// Prompt reading pace over every step with a prompt chunk: decayed tokens and ms.
     pace_tokens: f64,
     pace_ms: f64,
@@ -347,6 +413,8 @@ impl Slo {
             model: StepModel::default(),
             probe: PROBE_START,
             planned: None,
+            floor: Floor::default(),
+            hurry: false,
             pace_tokens: 0.0,
             pace_ms: 0.0,
             logged: Instant::now(),
@@ -377,6 +445,7 @@ impl Slo {
                 order,
                 budget: cap,
                 at_risk: 0,
+                hurry: false,
             };
         }
         let base = Shape {
@@ -396,7 +465,7 @@ impl Slo {
             }
             _ => cap,
         };
-        let mut at_risk = 0;
+        let (mut at_risk, mut hurry) = (0, false);
         let mut budget = itl;
         if self.targets.ttft_ms.is_some() {
             let pace = self.pace(&base, prompts, &order, itl, rows);
@@ -433,14 +502,29 @@ impl Slo {
             if rows > 0 && self.targets.itl_ms.is_some() && self.model.ready() && at_risk > 0 {
                 budget = self.ttft_budget(&base, prompts, &order, &risky, itl, cap);
             }
+            // In the order they read, at the pace of the step they get (at least one block).
+            let step = budget.max(KV_BLOCK).min(cap);
+            if rows > 0
+                && self.targets.decode_floor.is_some()
+                && let Some(tok_per_ms) = self.pace(&base, prompts, &order, step, rows)
+            {
+                let mut ahead = 0usize;
+                hurry = order.iter().any(|&i| {
+                    ahead += prompts[i].left;
+                    let takes = ahead as f64 / tok_per_ms;
+                    takes <= prompts[i].due_ms && 2.0 * takes > prompts[i].due_ms
+                });
+            }
         }
         if rows > 0 {
             self.at_risk_max = self.at_risk_max.max(at_risk);
         }
+        self.hurry = hurry;
         Plan {
             order,
             budget,
             at_risk,
+            hurry,
         }
     }
 
@@ -547,6 +631,9 @@ impl Slo {
             self.pace_ms = self.pace_ms * DECAY + ms;
         }
         if s.rows > 0 {
+            if s.prefill > 0 {
+                self.floor.ended(Instant::now(), elapsed);
+            }
             if let Some(target) = self.targets.itl_ms {
                 if s.prefill > 0 && !self.model.ready() {
                     if ms <= target * PROBE_GROW {
@@ -597,7 +684,26 @@ impl Slo {
     }
 }
 
+/// A writing sequence as [`Floor`] counts it.
+fn wrote(s: &Seq<'_>) -> (u64, u32) {
+    (s.ticket.order().1, s.active.generated)
+}
+
 impl Worker {
+    /// `--decode-floor`: whether the next step leaves the prompts out ([`Floor::owes`]), unless
+    /// one of them needs it for its TTFT target ([`Plan::hurry`]). After [`Self::slo_budget`].
+    pub(super) fn floor_owes(&self, decoding: &[Seq<'_>]) -> bool {
+        let Some((slo, rate)) =
+            (self.slo.as_ref()).and_then(|s| s.targets.decode_floor.map(|r| (s, r)))
+        else {
+            return false;
+        };
+        !slo.hurry
+            && slo
+                .floor
+                .owes(rate, Instant::now(), decoding.iter().map(wrote))
+    }
+
     /// With targets: puts `prefilling` in the step's order and returns its prompt budget, at
     /// most `cap` (the budget without targets). Decoding sequences feed `n_tok` tokens each;
     /// a prompt takes at most `chunk` tokens.
@@ -699,6 +805,9 @@ impl Worker {
         for &(i, len) in chunks {
             s.prefill += len;
             s.prefill_ctx += Shape::prompt_ctx(prefilling[i].n_past, len);
+        }
+        if s.prefill > 0 && s.rows > 0 {
+            slo.floor.begins(decoding.iter().map(wrote));
         }
         slo.planned(s);
     }
