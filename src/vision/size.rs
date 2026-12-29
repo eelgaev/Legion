@@ -3,6 +3,8 @@
 
 use std::ffi::c_int;
 
+use super::heic;
+
 unsafe extern "C" {
     fn stbi_info_from_memory(
         buffer: *const u8,
@@ -97,6 +99,9 @@ pub(super) fn is_webp(bytes: &[u8]) -> bool {
 pub fn unpacked(bytes: &[u8]) -> Option<Size> {
     if is_webp(bytes) {
         return webp(&bytes[12..], 0);
+    }
+    if heic::is_heif(bytes) {
+        return heic::size(bytes).ok();
     }
     if let Some(chunks) = bytes.strip_prefix(b"\x89PNG\r\n\x1a\n") {
         return png(chunks);

@@ -151,7 +151,14 @@ const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 const MAX_IMAGES: usize = 16;
 
 /// Image mime types the server accepts.
-const IMAGE_MIMES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+const IMAGE_MIMES: [&str; 6] = [
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+    "image/heic",
+    "image/heif",
+];
 
 /// Decodes a `data:<mime>;base64,<data>` URL. Remote URLs are rejected outright: the server
 /// never fetches.

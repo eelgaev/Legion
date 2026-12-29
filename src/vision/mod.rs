@@ -6,6 +6,7 @@ mod gemma4v;
 mod glm5v;
 #[cfg(feature = "cuda")]
 mod gpu;
+mod heic;
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub mod hold;
 mod pixtral;
@@ -38,6 +39,8 @@ pub enum VisionError {
     MoreThanHeader,
     #[error("invalid or unsupported image for stb_image decoding")]
     StbDecode,
+    #[error("the HEIC/HEIF picture does not decode: {0}")]
+    Heic(#[from] heic_rs::Error),
     #[error(transparent)]
     Decode(#[from] image::ImageError),
     #[error("{0}")]

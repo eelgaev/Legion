@@ -4,6 +4,7 @@ use std::io::Cursor;
 use std::ptr::{NonNull, null_mut};
 
 use super::VisionError;
+use super::heic;
 use super::size::{self, MAX_MEGAPIXELS, Size};
 
 unsafe extern "C" {
@@ -102,6 +103,9 @@ unsafe extern "C" fn legion_stb_free(ptr: *mut c_void) {
 }
 
 pub(super) fn decode(bytes: &[u8]) -> Result<image::RgbImage, VisionError> {
+    if heic::is_heif(bytes) {
+        return heic::decode(bytes);
+    }
     let size = size::unpacked(bytes);
     if let Some(size) = size.filter(|s| s.over(MAX_MEGAPIXELS)) {
         return Err(VisionError::TooLarge(size));

@@ -116,12 +116,17 @@ whole cache holds, is HTTP 400 `invalid_request_error` with `"code": "context_le
 on every OpenAI endpoint, streaming or not (the Anthropic endpoints give the same 400 without
 a code).
 
-A request carries at most 16 images, each a base64 PNG, JPEG, WebP or GIF of up to 20 MB (a `data:`
-URL; on `/v1/messages` a `base64` source). The server fetches no URLs. An image that unpacks to more
+A request carries at most 16 images, each a base64 PNG, JPEG, WebP, GIF or HEIC/HEIF of up to 20 MB
+(a `data:` URL; on `/v1/messages` a `base64` source). The server fetches no URLs. An image that unpacks to more
 than `--max-image-megapixels` (default 256), or images that unpack to more than twice that together,
 are HTTP 400 `invalid_request_error` on every endpoint that takes images. The size is read from the
 file's header, and the message names it and the limit:
 `image 1 of 1 is 60000 x 50000 pixels (3000 megapixels), more than the 256 megapixels an image may have (--max-image-megapixels)`.
+
+The format is told by the file's content, not by the MIME type. Of a HEIC/HEIF file (`image/heic`,
+`image/heif`: iPhone photos) the main picture is used, turned as the phone shows it; its depth map, HDR gain map and
+Live Photo frames are ignored. Colours are taken as sRGB, as for the other formats, so a Display P3 photo
+looks slightly paler. HEVC-coded pictures only: an AVIF file is a 400.
 
 With thinking off (and for JSON output), a Qwen model's reply comes right after the think block
 the template closed, and its first token often starts with a space (` red`). The content's

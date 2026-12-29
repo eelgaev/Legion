@@ -35,6 +35,11 @@ in `third_party/stb`). The 640x480 reference image is already aligned and within
 the pixel budget, so no resampling occurs. The strict fixture and tolerance
 are unchanged. WebP uses the `image` crate and has no llama.cpp parity requirement.
 
+`rgb-strips-96.heic` (8 bits, one coded picture) and `full-range-no-colr.heic` (10 bits, a grid
+of 2 x 2 tiles) are copied unchanged from `tests/fixtures/` of heic-rs 0.2.0, with their
+`.ref.png`: Apple's decode of the same file. All are synthetic, without metadata, and covered by
+`heic-rs.LICENSE` (MIT, copyright Thomas Braun).
+
 The tiny synthetic format fixtures were generated with Pillow: `transparent.png`
 is a 2x1 RGBA image filled with `(12, 34, 56, 0)`; `color.bmp` is a 2x1 RGB image
 filled with `(12, 34, 56)`; `animated.gif` has that same first frame followed by

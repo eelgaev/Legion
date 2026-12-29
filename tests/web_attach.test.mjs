@@ -2,12 +2,12 @@
 // Only the pure helpers of web/js/attach.js; FileReader, object URLs and the DOM are browser-only.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { MAX_IMAGES, buildContent, isVisionModel, validateImage } from "../web/js/attach.js";
+import { MAX_IMAGES, buildContent, isVisionModel, typedFile, validateImage } from "../web/js/attach.js";
 
 const file = (over = {}) => ({ name: "photo.png", type: "image/png", size: 1024, ...over });
 
-test("validateImage accepts the four supported types", () => {
-  for (const type of ["image/png", "image/jpeg", "image/webp", "image/gif"]) {
+test("validateImage accepts the supported types", () => {
+  for (const type of ["image/png", "image/jpeg", "image/webp", "image/gif", "image/heic", "image/heif"]) {
     assert.equal(validateImage(file({ type }), 0), null);
   }
 });
@@ -16,6 +16,15 @@ test("validateImage rejects other types", () => {
   assert.match(validateImage(file({ type: "image/svg+xml" }), 0), /unsupported image type/);
   assert.match(validateImage(file({ type: "application/pdf" }), 0), /unsupported image type/);
   assert.match(validateImage(file({ type: "" }), 0), /unsupported image type/);
+});
+
+test("typedFile names the type of a HEIC file the browser has none for", async () => {
+  const typed = typedFile(new File(["abc"], "IMG_0001.HEIC"));
+  assert.deepEqual([typed.type, typed.name, await typed.text()], ["image/heic", "IMG_0001.HEIC", "abc"]);
+  assert.equal(typedFile(new File([], "a.heif")).type, "image/heif");
+  for (const known of [file(), file({ type: "" }), file({ name: undefined, type: "" })]) {
+    assert.equal(typedFile(known), known);
+  }
 });
 
 test("validateImage rejects files over 20 MiB", () => {

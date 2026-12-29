@@ -297,6 +297,7 @@ HTTP clients ──► src/server ──► src/engine (trait Engine) ──► 
 | `src/vision/` | Vision for Qwen3-VL mmproj files (`--mmproj`, #146), Gemma 4's (#1217), GLM-5.3-Flash's (`glm5v`, #1219) and NemoChonk Nano's (`pixtral`, #1489): preprocessing and the vision towers, on the CPU (ggml, the oracle) and on the GPU (`src/vision/gpu.rs`, `src/cuda/vision.cu`). |
 | `src/vision/size.rs` | An image's unpacked size, read from its header before it is decoded, and the limits on it per image and per request (`--max-image-megapixels`, #1503). |
 | `src/vision/decode.rs` | Image decoding; stb allocates through it, within a budget from the header's size. |
+| `src/vision/heic.rs` | HEIC/HEIF photos (#1510) through the `heic-rs` crate, behind checks of its own on what the file unpacks to. |
 | `src/vision/preprocess.rs` | Image resizing and cropping. |
 | `src/vision/qwen3vl.rs` | The `qwen3vl_merger` vision tower as a ggml graph, mtmd's op for op: patch convolutions, resampled learned positions, ViT blocks with 2D RoPE, the 2 × 2 merger; one row per merged patch in the language model's width. The CPU tower, and the oracle of the GPU one. |
 | `src/vision/pixtral.rs` | The `pixtral` tower with Mistral's patch merger as a ggml graph (RMS norms, SwiGLU, 2D RoPE with the columns' frequencies between the rows'), and the `[IMG_BREAK]` rows after each line of tokens; `src/vision/gpu/pixtral.rs` is its GPU twin. |
