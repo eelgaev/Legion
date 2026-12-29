@@ -513,8 +513,8 @@ pub(super) struct ModelArgs {
     /// its experts' own scalars. A layer whose pool cannot exist stays out of the cache: read
     /// from the host, as without the flag. Off: such models keep plain experts, read from the
     /// host every window. A cache of a given size (--expert-cache-gib) takes them in without this
-    /// flag. Replaces `LEGION_NVFP4_CACHE=1`. The design and its gates:
-    /// `docs/ac922-nvfp4-residency.md`.
+    /// flag, and then stages long prompts too (--nvfp4-stage). Replaces
+    /// `LEGION_NVFP4_CACHE=1`. The design and its gates: `docs/ac922-nvfp4-residency.md`.
     #[arg(long)]
     pub nvfp4_cache: bool,
     /// With --nvfp4-cache: a scaled cache also lends its slots to long prompts and stages
@@ -1187,6 +1187,14 @@ pub(super) struct ModelArgs {
 }
 
 impl ModelArgs {
+    /// Whether `--expert-cache-gib` alone lets an NVFP4 model's experts into the cache. A size
+    /// asked for is one to fill: without the scale pool such a cache holds nothing. It stages as
+    /// well, else a long prompt reads the experts in place over the link, slower than with no
+    /// cache at all. With `--nvfp4-cache` the flags decide.
+    fn sized_nvfp4_cache(&self) -> bool {
+        !self.nvfp4_cache && self.expert_cache_gib.is_some_and(|g| g > 0.0)
+    }
+
     /// How the n-gram table is read (`--ngram-io`, `--ngram-ram` or its old spelling
     /// `--ngram-ram-gib`, `--ngram-inflight`, `--ngram-aio-max`, `--ngram-keep-awake-ms`,
     /// `--ngram-keep-awake-for`).
@@ -1404,10 +1412,8 @@ impl ModelArgs {
             lend_more: None,
             route_gate: 0,
             stage_below: None,
-            // A size asked for is one to fill: without the scale pool an NVFP4 model's cache holds
-            // nothing, and the same size of VRAM stays empty.
-            nvfp4_cache: self.nvfp4_cache || self.expert_cache_gib.is_some_and(|g| g > 0.0),
-            nvfp4_stage: self.nvfp4_stage,
+            nvfp4_cache: self.nvfp4_cache || self.sized_nvfp4_cache(),
+            nvfp4_stage: self.nvfp4_stage || self.sized_nvfp4_cache(),
             lend_audit: self.lend_audit,
             learn_long: !self.no_prefill_learn,
             cpu_share: legion::residency::cpu_share::CpuShareConfig {
