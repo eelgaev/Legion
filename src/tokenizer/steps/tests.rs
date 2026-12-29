@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::json;
 
 /// Expressions written for the library's engine mean the same here.
 #[test]
@@ -29,4 +30,41 @@ fn newer_characters_stay_where_they_are() {
         change::apply(&nfc, "e\u{301}\u{1DF9}e\u{301}"),
         "é\u{1DF9}é"
     );
+}
+
+/// "In front of the first word" goes by the first character's own place in the text: where it is
+/// dropped, no word is the first one.
+#[test]
+fn the_front_of_a_text_is_where_it_was() {
+    let read = |j: Json| change::read(Some(&j)).unwrap();
+    let drop = json!({"type": "Replace", "pattern": {"Regex": "\\r"}, "content": ""});
+    let prepend = json!({"type": "Prepend", "prepend": "_"});
+    let wide = json!({"type": "Replace", "pattern": {"String": "a"}, "content": "xyz"});
+    let some = json!({"type": "Replace", "pattern": {"Regex": " {2,}"}, "content": " "});
+    let strip = json!({"type": "Strip", "strip_left": true, "strip_right": true});
+    for (j, text, new, front) in [
+        (&drop, "\r\n", "\n", 0),
+        (&drop, "\n\r", "\n", 1),
+        (&prepend, "ab", "_ab", 2),
+        (&wide, "ab", "xyzb", 3),
+        // Several characters became one: it counts as the last of them.
+        (&some, "  a", " a", 0),
+        (&strip, " a", "a", 0),
+        (&strip, "a ", "a", 1),
+        (&json!({"type": "NFC"}), "e\u{301}a", "éa", 2),
+        (&json!({"type": "NFKC"}), "ﬁa", "fia", 2),
+    ] {
+        let first = text.chars().next().unwrap().len_utf8();
+        let (t, n) = change::apply_from(&read(j.clone()), text, first);
+        assert_eq!((&*t, n), (new, front), "{text:?} by {j}");
+    }
+    let first = json!({"type": "Sequence", "pretokenizers": [
+        {"type": "Split", "pattern": {"Regex": "\\n"}, "behavior": "Isolated"},
+        {"type": "Metaspace", "replacement": "_", "prepend_scheme": "first", "split": false}]});
+    let cuts = Cuts::read(Some(&first)).unwrap();
+    for (front, want) in [(1, ["_\n", "b"]), (0, ["\n", "b"])] {
+        let all = cuts.words(Cow::Borrowed("\nb"), front);
+        let words: Vec<_> = all.iter().map(|w| &*w.text).collect();
+        assert_eq!(words, want);
+    }
 }

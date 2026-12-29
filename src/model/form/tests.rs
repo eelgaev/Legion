@@ -29,6 +29,9 @@ pub(crate) struct Made {
     /// Tensors that are there besides, and ones that are not.
     more: Vec<Stored>,
     gone: Vec<String>,
+    /// Coded weights that are a part of a larger tensor of the file: so many rows and columns of
+    /// it stand before the part, and as many behind.
+    inside: BTreeMap<usize, (usize, usize)>,
 }
 
 /// How the files have a weight, but for F32.
@@ -196,6 +199,26 @@ impl Made {
         let (rows, cols) = (shape[shape.len() - 2], shape[shape.len() - 1]);
         let x = self.plain_values(w);
         let all = x.iter().fold(0f32, |m, x| m.max(x.abs()));
+        if let Some(&(r, c)) = self.inside.get(&w) {
+            let (all_rows, wide) = (rows + 2 * r, cols + 2 * c);
+            let is_in = |i: usize| {
+                let (row, col) = (i / wide, i % wide);
+                ((r..r + rows).contains(&row) && (c..c + cols).contains(&col))
+                    .then(|| (row - r) * cols + col - c)
+            };
+            let big: Vec<f32> = (0..all_rows * wide)
+                .map(|i| is_in(i).map_or((i * 31 % 97) as f32 / 97.0 - 0.5, |at| x[at]))
+                .collect();
+            let (tensors, y) = code(how, &format!("t{w}.p0"), &big, wide, all);
+            let said = (0..big.len()).filter(|i| is_in(*i).is_some()).map(|i| y[i]);
+            let place = json!([
+                "take",
+                1,
+                [[c, c + cols]],
+                ["take", 0, [[r, r + rows]], format!("t{w}.p0.weight")]
+            ]);
+            return Some((tensors, place, said.collect()));
+        }
         let (mut tensors, mut said) = (Vec::new(), Vec::new());
         for (i, x) in x.chunks(each * cols).enumerate() {
             let name = format!("t{w}.p{i}");
@@ -1899,6 +1922,35 @@ fn codes_of_the_files_stay_codes_and_give_the_same() {
     codes_are_the_files(&m, &form, &model);
 }
 
+/// The whole matrices of [`coded_parts`], each a part of a larger tensor of the file.
+fn coded_inside(four: bool, before: (usize, usize)) -> (Made, Json) {
+    let (mut m, form) = coded_parts(four);
+    for (&w, &(how, each)) in &m.coded {
+        if m.shapes[w].len() == 2 && m.shapes[w][0] == each && how != Coded::Fp8Shards {
+            m.inside.insert(w, before);
+        }
+    }
+    assert_eq!(m.inside.len(), 3);
+    (m, form)
+}
+
+#[test]
+fn a_part_of_a_coded_tensor_stays_codes() {
+    // Rows alone, and rows and columns.
+    for before in [(5, 0), (3, 48)] {
+        let (m, form) = coded_inside(false, before);
+        let model = check(&m, &form);
+        codes_are_the_files(&m, &form, &model);
+        let (m, form) = coded_inside(true, before);
+        let model = check_as(&m, &form, Backend::cpu().unwrap(), [4e-2; 3]);
+        codes_are_the_files(&m, &form, &model);
+    }
+    // 16 numbers of a row share a scale: no cut goes through them.
+    let (m, form) = coded_inside(true, (0, 8));
+    let e = refusal(&m, &form);
+    assert!(e.contains("put together from parts of groups"), "{e}");
+}
+
 #[test]
 #[ignore = "needs a GPU"]
 fn codes_of_the_files_give_the_same_on_a_gpu() {
@@ -2041,6 +2093,10 @@ fn a_form_of_another_checkpoint_is_refused() {
     assert!(e.contains("tensors put together by `\"sum\"`"), "{e}");
     let e = open(&edit("from", json!(["stack", 0, "t0", "t1"]))).unwrap();
     assert!(e.contains("joined at dim 0 with others"), "{e}");
+    let e = open(&edit("from", json!(["take", 0, [[0, 999]], "t0"]))).unwrap();
+    assert!(e.contains("0 to 999 of dim 0"), "{e}");
+    let e = open(&edit("from", json!(["take", 0, "t0"]))).unwrap();
+    assert!(e.contains("no part of a tensor"), "{e}");
     let e = open(&edit("from", json!("nowhere"))).unwrap();
     assert!(e.contains("missing tensor `nowhere`"), "{e}");
     let e = open(&edit("from", json!("t0"))).unwrap();

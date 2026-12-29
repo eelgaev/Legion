@@ -1,5 +1,7 @@
 //! A weight of a form as pieces of the checkpoint's tensors: one tensor, or several put together
-//! (`["stack", dim, ..]`, `["cat", dim, ..]`, each part a tensor's name or again such a list).
+//! (`["stack", dim, ..]`, `["cat", dim, ..]`, each part a tensor's name or again such a list), or a
+//! part of one (`["take", dim, [[from, to], ..], one]`: these stretches of the dim, one behind the
+//! other), as where a file keeps query, key and value in one tensor.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -67,6 +69,15 @@ impl Pieces {
                 .map_err(|_| format!("where.json: no rows `{dim}`"))?;
             return Self::of(b, &parts[0])?.with_rows(&others);
         }
+        if how.as_str() == Some("take") {
+            let [ranges, one] = parts else {
+                return Err(format!("where.json: no part of a tensor `{from}`"));
+            };
+            let dim = dim.as_u64().ok_or("where.json: a dim that is no number")? as usize;
+            let ranges: Vec<[usize; 2]> = serde_json::from_value(ranges.clone())
+                .map_err(|_| format!("where.json: no stretches `{ranges}`"))?;
+            return Self::of(b, one)?.take(dim, &ranges);
+        }
         let parts = (parts.iter())
             .map(|p| Self::of(b, p))
             .collect::<Result<Vec<_>, _>>()?;
@@ -108,6 +119,54 @@ impl Pieces {
             shape: self.shape,
             runs,
         })
+    }
+
+    /// The stretches `ranges` (`[from, to]`) of dim `dim`, one behind the other.
+    fn take(self, dim: usize, ranges: &[[usize; 2]]) -> Result<Self, String> {
+        let size = self.shape.get(dim).copied().unwrap_or(0);
+        if let Some([a, z]) = ranges.iter().find(|[a, z]| a >= z || *z > size) {
+            return Err(format!(
+                "where.json: `{}`: {a} to {z} of dim {dim} of {:?}",
+                self.first(),
+                self.shape
+            ));
+        }
+        if ranges.is_empty() {
+            return Err(format!("where.json: `{}`: nothing taken", self.first()));
+        }
+        let each: usize = self.shape[dim + 1..].iter().product();
+        let times: usize = self.shape[..dim].iter().product();
+        // Where each run starts among this weight's numbers.
+        let starts: Vec<usize> = (self.runs.iter())
+            .scan(0, |at, r| Some(std::mem::replace(at, *at + r.n)))
+            .collect();
+        let mut runs = Vec::new();
+        for t in 0..times {
+            for [a, z] in ranges {
+                let (mut at, end) = ((t * size + a) * each, (t * size + z) * each);
+                let mut i = starts.partition_point(|s| *s <= at).saturating_sub(1);
+                while at < end {
+                    let r = &self.runs[i];
+                    let skip = at - starts[i];
+                    let n = (r.n - skip).min(end - at);
+                    push(
+                        &mut runs,
+                        Run {
+                            src: r.src.clone(),
+                            at: r.at + skip,
+                            n,
+                        },
+                    );
+                    (at, i) = (at + n, i + 1);
+                }
+            }
+            if runs.len() > MOST_RUNS {
+                return Err("where.json: a weight in too many pieces".into());
+            }
+        }
+        let mut shape = self.shape;
+        shape[dim] = ranges.iter().map(|[a, z]| z - a).sum();
+        Ok(Self { shape, runs })
     }
 
     fn stack(dim: usize, mut parts: Vec<Self>) -> Result<Self, String> {
@@ -329,7 +388,7 @@ impl Pieces {
                 Some(format!("with rows of {cols}, no multiple of 64,"))
             }
             _ if !self.runs.iter().all(|r| whole(&(r.at..r.at + r.n))) => {
-                Some("put together from parts of groups".to_string())
+                Some("put together from parts of groups of 16 numbers, which share a scale,".into())
             }
             _ => None,
         };
@@ -656,11 +715,16 @@ impl<'r> Reader<'r> {
                 r.n = now;
             }
             n -= now;
-            match out.last_mut() {
-                Some(l) if l.src == r.src && l.at + l.n == r.at => l.n += r.n,
-                _ => out.push(r),
-            }
+            push(out, r);
         }
+    }
+}
+
+/// Adds a run, as more of the last one if it goes on from there.
+fn push(out: &mut Vec<Run>, r: Run) {
+    match out.last_mut() {
+        Some(l) if l.src == r.src && l.at + l.n == r.at => l.n += r.n,
+        _ => out.push(r),
     }
 }
 

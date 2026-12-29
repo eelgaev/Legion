@@ -31,7 +31,8 @@ enum Op {
     /// `true`: what is between the matches counts as them.
     Cut(Regex, Keep, bool),
     Replace(String, String),
-    /// Put in front of every piece that doesn't start with it; `true`: only of the text's first.
+    /// Put in front of every piece that doesn't start with it; `true`: only of one that starts
+    /// with the text's first character.
     Lead(String, bool),
     Bytes,
 }
@@ -67,10 +68,11 @@ impl Cuts {
         Ok(Cuts(ops))
     }
 
-    /// The words of `text`; `start`: nothing stands before it.
-    pub(super) fn words<'t>(&self, text: Cow<'t, str>, start: bool) -> Vec<Words<'t>> {
+    /// The words of `text`; `front`: how many bytes at its start are what became of the first
+    /// character of the whole text.
+    pub(super) fn words<'t>(&self, text: Cow<'t, str>, front: usize) -> Vec<Words<'t>> {
         let mut out = Vec::new();
-        run(&self.0, text, start, &mut out);
+        run(&self.0, text, front, &mut out);
         out
     }
 }
@@ -139,7 +141,7 @@ fn one(p: &Json, ops: &mut Vec<Op>) -> Result<(), String> {
 /// With the characters the library's tables know, those of Unicode 8.
 const PUNCTUATION: &str = r"[[\p{P}\x{166D}\x{111C9}&&\p{age:8.0}]$+<=>^`|~]";
 
-fn run<'t>(ops: &[Op], mut text: Cow<'t, str>, start: bool, out: &mut Vec<Words<'t>>) {
+fn run<'t>(ops: &[Op], mut text: Cow<'t, str>, mut front: usize, out: &mut Vec<Words<'t>>) {
     if text.is_empty() {
         return;
     }
@@ -163,7 +165,8 @@ fn run<'t>(ops: &[Op], mut text: Cow<'t, str>, start: bool, out: &mut Vec<Words<
                 });
             }
             _ if whole => {
-                if let Some(new) = change(op, &text, start) {
+                if let Some(new) = change(op, &text, front > 0) {
+                    front = ahead(op, &text, front);
                     text = Cow::Owned(new);
                 }
                 at = vec![(0, text.len())];
@@ -174,7 +177,7 @@ fn run<'t>(ops: &[Op], mut text: Cow<'t, str>, start: bool, out: &mut Vec<Words<
                     run(
                         &ops[i..],
                         Cow::Owned(text[s..e].into()),
-                        start && s == 0,
+                        front.saturating_sub(s),
                         out,
                     );
                 }
@@ -196,6 +199,18 @@ fn change(op: &Op, t: &str, start: bool) -> Option<String> {
             .then(|| format!("{p}{t}")),
         Op::Bytes => Some(byte_letters(t)),
         Op::Cut(..) => None,
+    }
+}
+
+/// [`run`]'s `front` after [`change`].
+fn ahead(op: &Op, t: &str, front: usize) -> usize {
+    let head = &t[..front.min(t.len())];
+    match op {
+        _ if front == 0 => 0,
+        Op::Replace(a, b) => head.replace(a.as_str(), b).len(),
+        Op::Lead(p, _) => p.len() + front,
+        Op::Bytes => byte_letters(head).len(),
+        Op::Cut(..) => front,
     }
 }
 

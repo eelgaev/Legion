@@ -49,6 +49,12 @@ impl Charsmap {
         None
     }
 
+    /// Whether the first letter of `t` is looked up together with marks behind it.
+    pub(super) fn takes_marks(&self, t: &str) -> bool {
+        let first = t.graphemes(true).next().unwrap_or_default();
+        first.len() < 6 && first.chars().nth(1).is_some() && self.find(first).is_some()
+    }
+
     /// `t` with every character the table has replaced; letters with their marks are looked up
     /// together first, when they are short.
     pub(super) fn of(&self, t: &str) -> Option<String> {

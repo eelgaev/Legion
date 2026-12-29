@@ -82,3 +82,33 @@ fn a_row_with_the_numbers_of_another() {
     }
     assert!(whole("a", &[4]).with_rows(&[[0, 1]]).is_err());
 }
+
+#[test]
+fn a_part_of_a_tensor() {
+    // Query, key and value as one tensor's rows: 4 + 2 + 2.
+    let qkv = whole("qkv", &[8, 3]);
+    let k = qkv.clone().take(0, &[[4, 6]]).unwrap();
+    assert_eq!(
+        (&k.shape[..], runs(&k)),
+        (&[2, 3][..], vec![("qkv", 12, 6)])
+    );
+    // Columns: a run per row. All of them: the tensor again.
+    let c = qkv.clone().take(1, &[[1, 3]]).unwrap();
+    assert_eq!((&c.shape[..], c.runs.len()), (&[8, 2][..], 8));
+    assert_eq!(runs(&c)[1], ("qkv", 4, 2));
+    assert_eq!(qkv.clone().take(1, &[[0, 1], [1, 3]]).unwrap(), qkv);
+    // Blocks of rows that take turns.
+    let q = qkv.clone().take(0, &[[0, 2], [4, 6]]).unwrap();
+    assert_eq!(
+        (&q.shape[..], runs(&q)),
+        (&[4, 3][..], vec![("qkv", 0, 6), ("qkv", 12, 6)])
+    );
+    // Across a seam of a weight that is several tensors itself, and in another order.
+    let two = Pieces::cat(0, vec![whole("a", &[2, 3]), whole("b", &[2, 3])]).unwrap();
+    let t = two.take(0, &[[1, 4], [0, 1]]).unwrap();
+    assert_eq!(runs(&t), [("a", 3, 3), ("b", 0, 6), ("a", 0, 3)]);
+    for (dim, wrong) in [(0, [7, 9]), (0, [2, 2]), (0, [3, 2]), (2, [0, 1])] {
+        assert!(qkv.clone().take(dim, &[wrong]).is_err(), "{dim} {wrong:?}");
+    }
+    assert!(qkv.take(0, &[]).is_err());
+}

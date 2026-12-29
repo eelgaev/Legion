@@ -91,15 +91,29 @@ fn one(n: &Json) -> Result<Change, String> {
     })
 }
 
-/// Whether anything of `changes` moves more than a composed letter.
+/// `text` after all of `changes`.
 pub(super) fn apply<'t>(changes: &[Change], text: &'t str) -> Cow<'t, str> {
+    apply_from(changes, text, 0).0
+}
+
+/// [`apply`], and how many bytes at its start came from the first `front` bytes of `text`.
+/// "In front of the text's first word" goes by that place, not by what is first in the end: where
+/// a change drops the text's first character, no word is its first one.
+pub(super) fn apply_from<'t>(
+    changes: &[Change],
+    text: &'t str,
+    mut front: usize,
+) -> (Cow<'t, str>, usize) {
     let mut t = Cow::Borrowed(text);
     for c in changes {
         if let Some(new) = c.of(&t) {
+            if front > 0 {
+                front = c.front(&t, &new, front).min(new.len());
+            }
             t = Cow::Owned(new);
         }
     }
-    t
+    (t, front)
 }
 
 impl Change {
@@ -151,6 +165,72 @@ impl Change {
             Change::Bytes => Some(byte_letters(t)),
         }
     }
+}
+
+impl Change {
+    /// How many bytes at the start of `new`, which [`Self::of`] made of `t`, are what became of
+    /// the first `front` bytes of `t`, as the library counts it.
+    fn front(&self, t: &str, new: &str, front: usize) -> usize {
+        let head = &t[..front];
+        let head = self.of(head).unwrap_or_else(|| head.to_string());
+        // A mark behind may join a letter: characters are counted, not bytes.
+        let chars = |n: usize| new.chars().take(n).map(char::len_utf8).sum();
+        match self {
+            Change::Nfc | Change::Nfd | Change::Nfkd => chars(head.chars().count()),
+            // Where a letter became several and a mark joins a later one, that is not the front.
+            Change::Nfkc => {
+                let same = new.chars().zip(head.chars()).take_while(|(a, b)| a == b);
+                chars(same.count().max(1))
+            }
+            Change::Trim(left, _) => {
+                let gone = if *left {
+                    t.len() - t.trim_start().len()
+                } else {
+                    0
+                };
+                front.saturating_sub(gone)
+            }
+            Change::Prepend(p) => p.len() + front,
+            Change::Replace(a, b) => {
+                let all = t.match_indices(a.as_str()).map(|(s, m)| (s, s + m.len()));
+                replaced(t, all, b.len(), front)
+            }
+            Change::ReplaceAll(re, b) => {
+                let all = re.find_iter(t).map_while(Result::ok);
+                replaced(t, all.map(|m| (m.start(), m.end())), b.len(), front)
+            }
+            // What the table drops at the start, the library takes for the character behind it.
+            Change::Table(map) if head.is_empty() || map.takes_marks(t) => chars(1),
+            Change::Table(_) => chars(head.chars().count()),
+            Change::Lower | Change::Marks | Change::Quiet | Change::Bert(_) | Change::Bytes => {
+                head.len()
+            }
+        }
+    }
+}
+
+/// [`Change::front`] where each of `matches` in `t` became `len` bytes. Those count as what the
+/// match's last character was.
+fn replaced(
+    t: &str,
+    matches: impl Iterator<Item = (usize, usize)>,
+    len: usize,
+    front: usize,
+) -> usize {
+    let (mut out, mut from) = (0, 0);
+    for (s, e) in matches {
+        if s >= front {
+            break;
+        }
+        out += s - from;
+        from = e;
+        let last = t[s..e].char_indices().next_back().map_or(s, |(i, _)| s + i);
+        if last >= front {
+            return out;
+        }
+        out += len;
+    }
+    out + front.saturating_sub(from)
 }
 
 /// A character that came with Unicode 10 or later.

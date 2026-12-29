@@ -346,13 +346,16 @@ impl Steps {
                 }
                 Part::Text(s, e) => (s, e),
             };
-            let t = change::apply(&self.changes, &text[s..e]);
+            // The text's first character, whose place a first word has.
+            let first = text[s..e].chars().next().map_or(0, char::len_utf8);
+            let first = if s == 0 { first } else { 0 };
+            let (t, front) = change::apply_from(&self.changes, &text[s..e], first);
             for p in self.added.changed(&t, special) {
                 match p {
                     Part::Token(id) => out.push(id),
                     Part::Text(a, z) => {
-                        let start = s == 0 && a == 0;
-                        for w in self.cuts.words(Cow::Borrowed(&t[a..z]), start) {
+                        let front = front.saturating_sub(a);
+                        for w in self.cuts.words(Cow::Borrowed(&t[a..z]), front) {
                             self.words(&w, &mut out);
                         }
                     }
