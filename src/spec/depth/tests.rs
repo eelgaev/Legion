@@ -2404,3 +2404,63 @@ fn a_choice_explains_its_prices() {
         "{s}"
     );
 }
+
+/// A block drafter whose steps of `seqs` sequences took `ms(rows a sequence)`, every width twice
+/// in a row.
+fn rounds_timed(seqs: usize, whole: usize, ms: impl Fn(usize) -> f64) -> DepthModel {
+    let mut m = DepthModel::block();
+    for each in 1..=whole + 1 {
+        m.record_round(seqs, each, ms(each));
+        m.record_round(seqs, each, ms(each));
+    }
+    m.record_passes(seqs, 1, 5.0);
+    m
+}
+
+#[test]
+fn round_window_takes_the_whole_block_until_it_is_timed() {
+    let mut m = DepthModel::block();
+    let unsure = [0.2f32; 7];
+    assert_eq!(m.round_window(&[&unsure, &unsure]), 7);
+    // Narrow steps alone do not price the wide ones.
+    (0..4).for_each(|_| m.record_round(2, 2, 40.0));
+    assert_eq!(m.round_window(&[&unsure, &unsure]), 7);
+    (0..2).for_each(|_| m.record_round(2, 8, 90.0));
+    assert!(m.round_window(&[&unsure, &unsure]) < 3);
+    // Three sequences are another batch, and no drafts need no window.
+    assert_eq!(m.round_window(&[&unsure, &unsure, &unsure]), 7);
+    assert_eq!(m.round_window(&[&[], &[]]), 0);
+}
+
+#[test]
+fn round_window_sums_the_batch() {
+    let m = rounds_timed(4, 7, |each| 30.0 + 12.0 * each as f64);
+    let (sure, unsure) = ([0.999f32; 7], [0.2f32; 7]);
+    assert_eq!(m.round_window(&[&sure[..]; 4]), 7);
+    let low = m.round_window(&[&unsure[..]; 4]);
+    assert!(low <= 1, "{low}");
+    // Sequences without drafts, or with fewer, add nothing past their own.
+    let mixed = m.round_window(&[&sure, &unsure, &[], &unsure]);
+    assert!(mixed < 7 && mixed >= low, "{mixed}");
+    assert_eq!(m.round_window(&[&sure[..3]; 4]), 3);
+}
+
+#[test]
+fn round_window_stays_where_a_change_costs_more_than_it_brings() {
+    let ms = |each: usize| 30.0 + 5.0 * each as f64;
+    let mut m = rounds_timed(4, 7, ms);
+    // About as good at a few widths.
+    let chance = [0.93f32, 0.9, 0.86, 0.75, 0.7, 0.6, 0.5];
+    let free = m.round_window(&[&chance[..]; 4]);
+    assert!((2..7).contains(&free), "{free}");
+    // Every change of width costs 12 ms more; steps after one as wide do not.
+    for each in [1, 8, 2, 7, 3, 6, 4, 5].repeat(6) {
+        m.record_round(4, each, ms(each) + 12.0);
+        m.record_round(4, each, ms(each));
+    }
+    let next = free + 1;
+    (0..2).for_each(|_| m.record_round(4, next + 1, ms(next + 1)));
+    assert_eq!(m.round_window(&[&chance[..]; 4]), next, "stays");
+    // Far better elsewhere, it moves all the same.
+    assert!(m.round_window(&[&[0.05f32; 7][..]; 4]) < next);
+}

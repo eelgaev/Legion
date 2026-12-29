@@ -517,6 +517,9 @@ struct Costs {
     /// By rows, the steps of one decoding sequence ([`DepthModel::record_lone_step`]): what
     /// [`DepthModel::block_window`] prices a lone sequence's window at.
     lone: Vec<Mean>,
+    /// By decoding sequences, their steps by width ([`DepthModel::record_round`]): what
+    /// [`DepthModel::round_window`] prices a batch's window at.
+    rounds: Vec<Rounds>,
     /// Block drafters ([`DepthModel::block`]): by verify shape, the steps that ran the shape of
     /// the step before (a shape's price, [`DepthModel::shape_ms`]).
     steady: Vec<Mean>,
@@ -541,6 +544,21 @@ struct Costs {
     plain_tries: Vec<usize>,
     /// By verify shape (rows), step time over the rows that carry drafts.
     fill: Vec<Fill>,
+}
+
+/// The steps of one number of sequences ([`DepthModel::record_round`]).
+#[derive(Debug, Clone, Default)]
+struct Rounds {
+    /// By rows a sequence: the step's time, without what a change of width adds.
+    each: Vec<Mean>,
+    /// What the first step of a width took more than its steps after one as wide.
+    switch: Mean,
+}
+
+impl Rounds {
+    fn trusted(&self, each: usize) -> Option<f64> {
+        (self.each.get(each).filter(|m| m.n >= WINDOW_TRUSTED)).map(|m| m.ms)
+    }
 }
 
 /// Per sample, the weight a [`Fill`] keeps of what it knew before (about 50 steps).
@@ -748,6 +766,8 @@ pub struct DepthModel {
     host: Mean,
     /// A block drafter's drafts' acceptance by their stated chance ([`Self::block_window`]).
     chances: Chances,
+    /// The sequences and the rows a sequence of the last [`Self::record_round`].
+    round: Option<(usize, usize)>,
     /// Where [`Self::fixed_or_none`] stands.
     fixed: FixedDepth,
 }
@@ -801,6 +821,7 @@ impl DepthModel {
             ticked: None,
             fast_climb: false,
             chances: Chances::default(),
+            round: None,
             fixed: FixedDepth::default(),
         }
     }
@@ -861,6 +882,87 @@ impl DepthModel {
         let left = draft.tokens.len();
         let of = if draft.probs.is_empty() { left } else { made };
         self.block_window(&draft.confidence[..of]).min(left)
+    }
+
+    /// The drafts each sequence of a batch keeps of its block (`--spec-batch-window`), whose
+    /// drafts the drafter stated `chance[i]` for (empty: a sequence without drafts):
+    /// [`Self::block_window`] for several sequences. A verify step runs as many rows for each
+    /// of them, so there is one window for all: the one with the most expected tokens, summed
+    /// over the sequences, per millisecond of the step and the pass. The step is priced by the
+    /// steps of as many sequences ([`Self::record_round`]), and another width than the last
+    /// step's also at what a change of width costs, so it has to win by more than that.
+    /// The whole block until a step that wide is timed in this context, which gives the prices
+    /// between it and a narrower one something to stand on.
+    ///
+    /// The chances must not depend on what was drawn (see [`crate::spec::Draft::confidence`]);
+    /// of drawn drafts they are the whole block's, as in [`Self::draft_window`].
+    pub fn round_window(&self, chance: &[&[f32]]) -> usize {
+        let b = chance.len();
+        let whole = chance.iter().map(|c| c.len()).max().unwrap_or(0);
+        let here = self.buckets[self.active].rounds.get(b);
+        let timed = |r: &Rounds| (whole + 1..r.each.len()).any(|n| r.trusted(n).is_some());
+        if whole == 0 || !here.is_some_and(timed) {
+            return whole;
+        }
+        let pass = self.pass_ms(b).unwrap_or(0.0);
+        let learned = |c: &Costs| Some(c.rounds.get(b)?.switch).filter(|m| m.n > 0);
+        let switch = self.nearest(learned).map_or(0.0, |m| m.ms.max(0.0));
+        // Each sequence's chance that all its drafts so far are accepted.
+        let mut all = vec![1.0f64; b];
+        let mut tokens = b as f64;
+        let (mut best, mut best_t) = (0.0, whole);
+        for t in 0..=whole {
+            if t > 0 {
+                for (all, c) in all.iter_mut().zip(chance) {
+                    *all *= c
+                        .get(t - 1)
+                        .map_or(0.0, |&c| f64::from(self.chances.rate(c)));
+                    tokens += *all;
+                }
+            }
+            let Some(ms) = here.and_then(|r| window_price(r.each.len(), |n| r.trusted(n), t + 1))
+            else {
+                return whole;
+            };
+            let change = if self.round == Some((b, t + 1)) {
+                0.0
+            } else {
+                switch
+            };
+            let rate = tokens / (ms + pass + change);
+            if rate > best {
+                (best, best_t) = (rate, t);
+            }
+        }
+        best_t
+    }
+
+    /// A step of `seqs` sequences with `each` rows for each of them (decode or verify, no prompt
+    /// chunk) took `ms` (given to [`Self::record_step`] as well): what [`Self::round_window`]
+    /// prices. The first step of another width runs dearer than the ones after it (a GB10 at
+    /// 4 users: ~5% of a round), which is learned apart, so that a width the window only visits
+    /// does not look dearer than one it stays at.
+    pub fn record_round(&mut self, seqs: usize, each: usize, ms: f64) {
+        if seqs == 0 || each == 0 || !ms.is_finite() {
+            return;
+        }
+        let changed = self.round.replace((seqs, each)) != Some((seqs, each));
+        let rounds = &mut self.buckets[self.active].rounds;
+        if rounds.len() <= seqs {
+            rounds.resize_with(seqs + 1, Rounds::default);
+        }
+        let r = &mut rounds[seqs];
+        if r.each.len() <= each {
+            r.each.resize(each + 1, Mean::default());
+        }
+        let mut own = ms;
+        if changed {
+            if let Some(price) = r.trusted(each) {
+                r.switch.follow((ms - price).min((SPIKE - 1.0) * price));
+            }
+            own -= r.switch.ms.max(0.0);
+        }
+        r.each[each].add(own);
     }
 
     /// What [`Self::block_window`] weighed for `chance` (`LEGION_DEBUG_DRAFT_LOG`): per window of

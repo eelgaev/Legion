@@ -14257,6 +14257,18 @@ impl Worker {
             && self.depth.as_ref().is_some_and(|d| d.is_block())
     }
 
+    /// Whether `--spec-batch-window` picks one window for the `decoding` sequences of a step:
+    /// several, all of the batch (`seqs`; not one of the groups in flight), under a block
+    /// drafter's depth policy that is free to choose.
+    fn block_window_batch(&self, decoding: usize, seqs: usize) -> bool {
+        self.spec_config.batch_window
+            && seqs > 1
+            && decoding == seqs
+            && self.depth.as_ref().is_some_and(|d| d.is_block())
+            && !crate::spec::adaptive::fixed_at(seqs, &self.spec_config)
+            && (self.warm_depths.as_ref()).is_none_or(|w| w.now.is_none())
+    }
+
     /// A step's plan: drops cancelled prompts, has the model-free drafters propose, grows the
     /// decoding sequences' block tables and picks the prompt chunks within the token budget.
     /// `batch`: the decoding sequences of the whole batch (with groups in flight, of every
@@ -14299,6 +14311,9 @@ impl Worker {
         // `--spec-block-window`: one sequence decoding in the whole batch (with groups in
         // flight, of every group), under a block drafter's depth policy.
         let block_window = self.block_window_solo(batch);
+        // `--spec-batch-window`: per sequence, how many of its drafts' chances the window reads.
+        let batch_window = self.block_window_batch(decoding.len(), batch);
+        let mut read = Vec::new();
         let n_vocab = self.exec.model().hp.n_vocab as usize;
         if self.spec_k > 0 {
             for seq in decoding.iter_mut() {
@@ -14376,6 +14391,29 @@ impl Worker {
                     seq.draft.tokens.truncate(n);
                     seq.draft.confidence.truncate(n);
                 }
+                if batch_window {
+                    // Of drawn drafts the whole block's, as the cuts above read the draws (#1495).
+                    let of = if seq.draft.probs.is_empty() { n } else { made };
+                    read.push(of.min(seq.draft.confidence.len()));
+                }
+                seq.draft.probs.truncate(n);
+                n_tok = n_tok.max(1 + seq.draft.tokens.len());
+            }
+        }
+        if let (true, Some(d)) = (batch_window && n_tok > 1, &self.depth) {
+            let chance: Vec<&[f32]> = (decoding.iter().zip(&read))
+                .map(|(s, &of)| &s.draft.confidence[..of])
+                .collect();
+            let n = d.round_window(&chance);
+            draft_log(|| format!("R {batch} {} {n}", n_tok - 1));
+            n_tok = 1;
+            for seq in decoding.iter_mut() {
+                // As for one sequence: the drafts dropped are never judged.
+                if n < seq.draft.tokens.len() {
+                    seq.draft_cap = n;
+                }
+                seq.draft.tokens.truncate(n);
+                seq.draft.confidence.truncate(n);
                 seq.draft.probs.truncate(n);
                 n_tok = n_tok.max(1 + seq.draft.tokens.len());
             }
@@ -14396,7 +14434,7 @@ impl Worker {
                 // Never fewer rows than a draft made.
                 .max(n_tok - 1),
                 // The block window picks the rows itself.
-                self.spec_config.pad_longest || block_window,
+                self.spec_config.pad_longest || block_window || batch_window,
             );
         }
         for seq in decoding.iter_mut() {
@@ -15355,6 +15393,9 @@ impl Worker {
                 if self.spec_config.block_window && batch == 1 {
                     d.record_lone_step(rows, ms);
                 }
+                if self.spec_config.batch_window && batch > 1 && decoding.len() == batch {
+                    d.record_round(batch, n_tok, ms);
+                }
                 if self.spec_config.row_cost && priced {
                     d.record_fill(rows, drafted, ms);
                 }
@@ -15367,6 +15408,9 @@ impl Worker {
             let priced = d.record_step_timed(rows, ms, built);
             if self.spec_config.block_window && batch == 1 {
                 d.record_lone_step(rows, ms);
+            }
+            if self.spec_config.batch_window && batch > 1 && decoding.len() == batch {
+                d.record_round(batch, n_tok, ms);
             }
             if self.spec_config.row_cost && priced {
                 d.record_decode_fill(rows, ms);
@@ -15446,6 +15490,10 @@ impl Worker {
                     && draft_batch == 1
                     && drafting.len() == 1;
                 let runs = |s: &&Seq<'_>| s.runs_depth(crate::spec::depth::FIRST_TIMED, max_ctx);
+                let batch_window = self.spec_config.batch_window
+                    && d.is_block()
+                    && draft_batch > 1
+                    && drafting.len() == draft_batch;
                 d.set_runs_choice(!fixed && !window && drafting.iter().all(runs));
                 // A MTP head's fixed depth, or no drafts where they are measured to lose (a
                 // dense head in a long chat, #1479), unless `--spec-fixed-from` asks for them.
@@ -15476,6 +15524,11 @@ impl Worker {
                 // ([`DepthModel::block_window`]). The policy still chooses, so its depth follows
                 // the measured steps for when several sequences decode again.
                 if window {
+                    return (k_max, p_min, p_min, None);
+                }
+                // `--spec-batch-window`: the same for several ([`DepthModel::round_window`]),
+                // where the policy drafts at all.
+                if batch_window && c > 0 {
                     return (k_max, p_min, p_min, None);
                 }
                 (

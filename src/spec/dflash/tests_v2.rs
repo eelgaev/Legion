@@ -1179,8 +1179,8 @@ impl crate::spec::accept::Target for BigramTarget<'_> {
     }
 }
 
-/// `--spec-block-window` with and without a draft temperature (#1495): the server's steps for
-/// one sequence (the selector's walk, the window, the rejection sampler), round after round until
+/// `--spec-block-window`, and `--spec-batch-window` next to a second sequence, with and without a
+/// draft temperature (#1495): the server's steps for one sequence (the selector's walk, the window, the rejection sampler), round after round until
 /// three tokens are there. How often each three come up is compared with the product of the
 /// target's own chances. The drafter's scores depend on the draft before, so a window that looks
 /// at the drawn drafts' chances fails. So does one that looks at the shape of the distributions
@@ -1249,7 +1249,13 @@ fn the_block_window_keeps_the_targets_distribution() {
                 (2, 23.0, 0.1),
                 (4, 23.0, 0.1),
             ] {
-                for draft_temperature in [0.0f32, 0.8, 1.0] {
+                for (draft_temperature, users) in
+                    [(0.0f32, 1), (0.8, 1), (1.0, 1), (0.0, 2), (0.8, 2)]
+                {
+                    // The batch's window is the lone one over a sum: two settings do.
+                    if users == 2 && !matches!(*name, "plain" | "top-p") {
+                        continue;
+                    }
                     let mut m = DepthModel::block();
                     for _ in 0..4 {
                         for rows in 1..=depth + 1 {
@@ -1259,6 +1265,7 @@ fn the_block_window_keeps_the_targets_distribution() {
                             };
                             m.record_step(rows, ms);
                             m.record_lone_step(rows, ms);
+                            m.record_round(2, rows, ms);
                         }
                     }
                     let params = SamplingParams {
@@ -1304,7 +1311,21 @@ fn the_block_window_keeps_the_targets_distribution() {
                                 probs,
                                 confidence: w.confidence,
                             };
-                            let n = m.block_window(&d.confidence);
+                            let n = if users == 1 {
+                                m.block_window(&d.confidence)
+                            } else {
+                                // The other sequence's block, after some token of its own.
+                                let last = (rng.next_f64() * 4.0) as u32;
+                                let w = s.walk(
+                                    last,
+                                    &candidates,
+                                    &unary,
+                                    &proj,
+                                    draft_temperature,
+                                    &mut rng,
+                                );
+                                m.round_window(&[&d.confidence, &w.confidence])
+                            };
                             partial += usize::from(n > 0 && n < depth);
                             d.tokens.truncate(n);
                             d.probs.truncate(n);
@@ -1325,7 +1346,7 @@ fn the_block_window_keeps_the_targets_distribution() {
                         .fold(0.0, f64::max);
                     if off > 5.0 {
                         wrong.push(format!(
-                            "{target_name} target, {name}, {depth} drafts, second row {second} ms, \
+                            "{users} users, {target_name} target, {name}, {depth} drafts, second row {second} ms, \
                              draft temperature {draft_temperature}: {off:.1} standard deviations off"
                         ));
                     }
@@ -1336,7 +1357,7 @@ fn the_block_window_keeps_the_targets_distribution() {
     assert!(partial > 0, "no window ended inside its block");
     assert!(
         wrong.is_empty(),
-        "{} of 150:\n{}",
+        "{} of 190:\n{}",
         wrong.len(),
         wrong.join("\n")
     );

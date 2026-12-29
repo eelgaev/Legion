@@ -170,7 +170,7 @@ fn chain_stop_and_fast_climb_default_off_and_turn_on() {
 }
 
 #[test]
-fn block_window_defaults_off_and_turns_on() {
+fn block_and_batch_window_default_off_and_turn_on() {
     let parse = |extra: &[&str]| {
         let Command::Serve(args) = crate::cli::try_parse(
             [
@@ -189,10 +189,13 @@ fn block_window_defaults_off_and_turns_on() {
         else {
             unreachable!()
         };
-        Some(args.engine.spec().unwrap().block_window)
+        let spec = args.engine.spec().unwrap();
+        Some((spec.block_window, spec.batch_window))
     };
-    assert_eq!(parse(&[]), Some(false));
-    assert_eq!(parse(&["--spec-block-window", "on"]), Some(true));
-    assert_eq!(parse(&["--spec-block-window=off"]), Some(false));
+    assert_eq!(parse(&[]), Some((false, false)));
+    assert_eq!(parse(&["--spec-block-window", "on"]), Some((true, false)));
+    assert_eq!(parse(&["--spec-block-window=off"]), Some((false, false)));
+    assert_eq!(parse(&["--spec-batch-window", "on"]), Some((false, true)));
+    assert_eq!(parse(&["--spec-batch-window=maybe"]), None);
     assert_eq!(parse(&["--spec-block-window=maybe"]), None);
 }

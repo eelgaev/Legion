@@ -126,6 +126,16 @@ pub(super) struct AdaptiveSettings {
     #[arg(long, value_name = "on|off", default_value = "off", action = clap::ArgAction::Set,
         value_parser = clap::builder::BoolishValueParser::new())]
     pub spec_block_window: bool,
+    /// Block drafters that state a chance for each draft (DFlash 2) without --spec-fixed: while
+    /// several sequences decode, each drafts the whole block and the verify step takes, for all
+    /// of them, the window with the most expected tokens per millisecond, from how often drafts
+    /// stated about as sure were accepted and the measured steps of that many sequences by width
+    /// (a change of width priced too). Without it their depth follows past steps only. One
+    /// sequence: --spec-block-window. Default `off`. Greedy text moves as with any depth change;
+    /// --deterministic and --spec-fixed ignore it.
+    #[arg(long, value_name = "on|off", default_value = "off", action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new())]
+    pub spec_batch_window: bool,
     /// `--spec mtp` and block drafters without --spec-fixed: the most rows a verify step takes
     /// (each drafting sequence's token and its drafts). The depth policy drafts less at large
     /// batches to stay within it, and nothing once a row per sequence fills it. 0, the default:
