@@ -389,36 +389,43 @@ async fn repetition_penalty_counts_the_prompt() {
     tiny::write(&path, &TinyConfig::default()).unwrap();
     let gguf = GgufFile::open(&path).unwrap();
     let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
-    let want = |count_prompt| -> Vec<String> {
+    // Prompts and penalized replies as tokens, and the replies as text.
+    let want = |count_prompt| -> (Vec<(Vec<u32>, Vec<u32>)>, Vec<String>) {
         let backend = Backend::cpu().unwrap();
         let model = Model::load(&gguf, |_| backend.buffer_type()).unwrap();
         (prompts().iter())
             .map(|p| {
+                let reply = penalized_truth(&model, p, PENALTY, count_prompt);
                 let mut detok = tokenizer.decode_stream();
                 let mut text = String::new();
-                for t in penalized_truth(&model, p, PENALTY, count_prompt) {
+                for &t in &reply {
                     text += &detok.push(t);
                 }
-                text + &detok.finish()
+                ((p.bytes().map(u32::from).collect(), reply), text + &detok.finish())
             })
-            .collect()
+            .unzip()
     };
-    let expected = want(true);
+    let (truths, expected) = want(true);
     assert_ne!(
         expected,
-        want(false),
+        want(false).1,
         "the prompt's tokens make no difference"
     );
     let sampling = SamplingParams {
         repetition_penalty: PENALTY,
         ..greedy()
     };
-    let truths = Arc::new(truths(&path));
-    for spec in [SpecConfig::default(), spec(&truths, Mode::Noisy(0.8))] {
+    // The drafter knows the penalized replies, so that drafts are accepted.
+    let drafting = spec(&Arc::new(truths), Mode::Noisy(0.8));
+    for (spec, drafts) in [(SpecConfig::default(), false), (drafting, true)] {
         let e = engine(&path, spec);
         // The second round's prompts come from the prefix cache.
         for round in 0..2 {
             let replies = run_all_with(&e, sampling.clone(), |r| r.ignore_eos = true).await;
+            if drafts {
+                let c = totals(&replies);
+                assert!(c.accepted > 0 && c.accepted < c.drafted, "round {round}");
+            }
             let got: Vec<_> = replies.into_iter().map(|r| r.text).collect();
             assert_eq!(got, expected, "round {round}");
         }
