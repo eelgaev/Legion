@@ -47,12 +47,30 @@ impl KvCache {
         Ok(Self { ctx, cap, kv_dim })
     }
 
-    /// Room for at least `need` cells, keeping the first `used`.
-    pub fn reserve(&mut self, backend: &Backend, need: usize, used: usize) -> Result<(), String> {
+    /// Bytes of a cache with room for `cap` cells.
+    pub fn bytes_for(kv_dim: usize, cap: usize) -> usize {
+        // K and V, 2 bytes a value.
+        2 * 2 * kv_dim * cap.max(1).next_multiple_of(CAP_STEP)
+    }
+
+    /// Bytes this cache holds.
+    pub fn held(&self) -> usize {
+        Self::bytes_for(self.kv_dim, self.cap)
+    }
+
+    /// Room for at least `need` cells, keeping the first `used`. It grows by doubling, but
+    /// not past `most` cells (the longest sequence) unless `need` is more.
+    pub fn reserve(
+        &mut self,
+        backend: &Backend,
+        need: usize,
+        used: usize,
+        most: usize,
+    ) -> Result<(), String> {
         if need <= self.cap {
             return Ok(());
         }
-        let new = Self::new(backend, self.kv_dim, need.max(self.cap * 2))?;
+        let new = Self::new(backend, self.kv_dim, need.max((self.cap * 2).min(most)))?;
         let row = self.kv_dim * 2;
         for name in ["k", "v"] {
             if used > 0 {

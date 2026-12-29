@@ -18,6 +18,7 @@
 //! expert cache routed to (from its route log, [`ExpertTraffic`]), the KV attention reads
 //! (from the sequences' lengths), and each pipeline stage's part ([`StageTotals`]).
 
+use super::addr_hash::AddrBuild;
 use std::collections::HashSet;
 
 use super::ffi;
@@ -386,8 +387,8 @@ pub unsafe fn count(
     // (weight, view offset, bytes) already counted: a weight several nodes read counts once.
     // Keyed by the tensor, not its data address: a meta (`--tp`) buffer gives every weight
     // the same placeholder address.
-    let mut seen: HashSet<(usize, usize, u64)> = HashSet::new();
-    let mut stacks: HashSet<(usize, usize)> = HashSet::new();
+    let mut seen: HashSet<(usize, usize, u64), AddrBuild> = HashSet::default();
+    let mut stacks: HashSet<(usize, usize), AddrBuild> = HashSet::default();
     unsafe {
         for i in 0..ffi::ggml_graph_n_nodes(graph) {
             let node = ffi::ggml_graph_node(graph, i);

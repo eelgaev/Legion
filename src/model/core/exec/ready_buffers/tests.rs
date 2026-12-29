@@ -1,6 +1,6 @@
 use super::{
-    KEEP_FREE, PROMPT_BUFFERS, fits, kept_as_reserved, prompt_buffers, shared, sharing, size,
-    wanted,
+    KEEP_FREE, KEEP_FREE_DISCRETE, PROMPT_BUFFERS, fits, fits_discrete, kept_as_reserved,
+    kept_beside, prompt_buffers, shared, sharing, size, wanted,
 };
 use crate::ggml::DeviceKind;
 
@@ -109,9 +109,34 @@ fn a_buffer_must_leave_the_reserve_free() {
     assert!(!fits(0, gib));
 }
 
+/// `--prompt-buffer-reserve` on a discrete GPU leaves `--keep-vram-free` to other programs.
+#[test]
+fn a_discrete_gpus_buffer_leaves_the_keep_vram_free() {
+    let gib = 1usize << 30;
+    let with_headroom = 2 * gib + 2 * gib / 16;
+    for keep in [0, 4 * gib] {
+        let free = keep + KEEP_FREE_DISCRETE + with_headroom;
+        assert!(fits_discrete(free, 2 * gib, keep));
+        assert!(!fits_discrete(free - 1, 2 * gib, keep));
+    }
+    assert!(!fits_discrete(4 * gib, 1, 4 * gib));
+    assert!(!fits_discrete(usize::MAX, 1, usize::MAX));
+}
+
+/// A prompt graph whose buffer did not fit beside `--keep-vram-free` is not kept.
+#[test]
+fn graphs_without_a_buffer_are_not_kept_beside_the_keep_vram_free() {
+    assert_eq!(kept_beside(PROMPT_BUFFERS, 1), None);
+    assert_eq!((kept_beside(1, 1), kept_beside(0, 1)), (Some(1), Some(1)));
+    for reserved in 0..=PROMPT_BUFFERS {
+        assert_eq!(kept_beside(reserved, 0), None);
+    }
+}
+
 #[test]
 fn an_empty_measurement_reserves_nothing() {
     assert!(!fits(usize::MAX, 0));
+    assert!(!fits_discrete(usize::MAX, 0, 0));
 }
 
 #[test]

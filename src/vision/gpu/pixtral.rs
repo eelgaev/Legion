@@ -30,7 +30,8 @@ use crate::vision::{Preprocessed, VisionError, VisionHparams};
 
 /// The patches of a block's wide products at a time: whole tiles, so the bits are those of one
 /// product over all of them. The largest picture's q, k and v alone took 284 MiB at once, more
-/// than a loaded server has free.
+/// than a loaded server has free. Where the scratch is in host memory all the same, an image takes
+/// its patches at once: parts would only read more over the link.
 const STEP: usize = 8 * TILE;
 
 struct Block {
@@ -76,9 +77,11 @@ pub struct PixtralGpu {
 // one thread at a time.
 unsafe impl Send for PixtralGpu {}
 
-/// The parts of `n` patches the wide products take: each one's first patch and its patches.
-fn steps(n: usize) -> impl Iterator<Item = (usize, usize)> {
-    (0..n).step_by(STEP).map(move |i| (i, STEP.min(n - i)))
+/// The parts of `n` patches the wide products take, `step` at a time (`None`: all at once): each
+/// one's first patch and its patches.
+fn steps(n: usize, step: Option<usize>) -> impl Iterator<Item = (usize, usize)> {
+    let step = step.unwrap_or(n.max(1));
+    (0..n).step_by(step).map(move |i| (i, step.min(n - i)))
 }
 
 /// `rows` of `k` values (a `q` or `k` matrix: the outputs of heads of `d` values) with each
@@ -360,23 +363,6 @@ impl PixtralGpu {
         let side = gx.max(gy);
         let cs = rotation(side, d);
 
-        let Scratch {
-            pix: o_pix,
-            cs: o_cs,
-            x: o_x,
-            h: o_h,
-            big: o_big,
-            ff: o_ff,
-            q: o_q,
-            k: o_k,
-            vt: o_vt,
-            s: o_s,
-            p: o_p,
-            out: o_out,
-            total,
-            chunk,
-        } = self.dims().scratch(n, p.pixels.len(), cs.len());
-
         let in_bytes = (p.pixels.len() + cs.len()) * 4;
         let out_bytes = n_tok * n_out * 4;
         // SAFETY: the calling thread's current device.
@@ -394,9 +380,37 @@ impl PixtralGpu {
             );
         }
 
+        // In parts where that brings the scratch into VRAM, beside the weights brought there.
+        let mut dims = self.dims();
+        let parts = dims.scratch(n, p.pixels.len(), cs.len());
+        self.weights.bring(parts.total, &self.rooms)?;
+        if !self.rooms.fits(parts.total, parts.out - parts.s) {
+            dims.step = None;
+        }
+        let Scratch {
+            pix: o_pix,
+            cs: o_cs,
+            x: o_x,
+            h: o_h,
+            big: o_big,
+            ff: o_ff,
+            q: o_q,
+            k: o_k,
+            vt: o_vt,
+            s: o_s,
+            p: o_p,
+            out: o_out,
+            total,
+            chunk,
+        } = dims.scratch(n, p.pixels.len(), cs.len());
+
+        // The host memory is made for the largest image with its patches at once.
+        let largest = Dims {
+            step: None,
+            ..self.dims()
+        }
+        .scratch_bound(self.hp.image_max_pixels as usize, c.patch_size, d);
         // The scores and probabilities are one range, up to the rows' offset.
-        let largest = self.scratch_bytes();
-        self.weights.bring(total, &self.rooms)?;
         let room = self.rooms.take(total, o_s..o_out, largest)?;
         let ptr = |o: usize| room.at(o);
         let run = Run {
@@ -469,7 +483,7 @@ impl PixtralGpu {
             };
             run.launch(Kernel::Im2col, n, 256, &mut o)?;
             let w = self.weights.matrix(self.patch.w)?;
-            for (i, m) in steps(n) {
+            for (i, m) in steps(n, dims.step) {
                 // SAFETY: rows of the `n` patches', here and in the blocks' parts below.
                 let (from, y) = unsafe { (ffp.cast::<u16>().add(i * self.patch.k), x.add(i * e)) };
                 run.linear_at(&self.patch, w, 1.0, from.cast(), m, bigp, null, 0)?;
@@ -487,7 +501,7 @@ impl PixtralGpu {
             for (il, blk) in self.blocks.iter().enumerate() {
                 norm(blk.ln1)?;
                 let w = self.weights.matrix(blk.qkv.w)?;
-                for (i, m) in steps(n) {
+                for (i, m) in steps(n, dims.step) {
                     // SAFETY: as above.
                     let from = unsafe { h.add(i * e) };
                     run.linear_at(&blk.qkv, w, 1.0, from.cast(), m, bigp, null, 0)?;
@@ -508,7 +522,7 @@ impl PixtralGpu {
                 tap(format!("blk.{il}.attn"), x.cast::<c_void>(), n * e, false)?;
                 norm(blk.ln2)?;
                 let w = self.weights.matrix(blk.gate_up.w)?;
-                for (i, m) in steps(n) {
+                for (i, m) in steps(n, dims.step) {
                     // SAFETY: as above.
                     let (from, to) =
                         unsafe { (h.add(i * e), ffp.cast::<u16>().add(i * self.n_ff)) };

@@ -59,6 +59,7 @@ pub(crate) mod shape_diff;
 pub(crate) mod shared_q8;
 pub use shared_q8::set_shared_q8;
 pub use shared_q8::small::set_shared_q8_small;
+mod join_cols;
 mod joined;
 pub use joined::{
     joined_matmuls_built, set_joined_matmuls,
@@ -1781,12 +1782,47 @@ pub struct Pass<'a> {
     pub(crate) steer: Option<Tensor<'a>>,
 }
 
+/// `legion serve --prompt-bf16-mixed` ([`set_bf16_mixed`]; off by default).
+static BF16_MIXED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Fewest tokens of a mixed step [`Pass::prompt_bf16`] takes: its prompts are most of it.
+const BF16_MIXED_MIN_N: i64 = 256;
+
+/// Sets whether big steps that mix prompts and decoding sequences run the BF16 paths of
+/// prompt-only steps too (#1375). The decoding rows of such a step then move as the prompts'
+/// do.
+pub fn set_bf16_mixed(on: bool) {
+    BF16_MIXED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`set_bf16_mixed`] is on.
+fn bf16_mixed() -> bool {
+    BF16_MIXED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Most output rows of a step that reads the BF16 projections (a prompt step, a verify step of
+/// more tokens than the int8 copies take) whose logits come from the head's FP8 copy
+/// ([`Model::head_of`]): the prompts' last rows or the users' drafts, not a step that returns
+/// every row's logits.
+const HEAD_COPY_ROWS: i64 = 255;
+
 impl<'a> Pass<'a> {
     /// Whether every group of this pass is a prompt step: more than one token per sequence and
     /// no speculative verify ([`GroupShape::verify`]). Decode and verify groups, also in a
     /// mixed pass, make it false.
     pub(crate) fn prompt_only(&self) -> bool {
         self.shape.iter().all(|g| !g.verify && g.n_tok > 1)
+    }
+
+    /// Whether this pass takes what the opt-in BF16 paths of prompt steps ask for (`--hc-bf16`,
+    /// `--nvfp4-expert-rows-bf16`): [`Self::prompt_only`], or, with `--prompt-bf16-mixed`
+    /// ([`set_bf16_mixed`]), a big step whose prompts run beside decoding sequences, their
+    /// drafts included.
+    pub(crate) fn prompt_bf16(&self) -> bool {
+        self.prompt_only()
+            || bf16_mixed()
+                && self.n >= BF16_MIXED_MIN_N
+                && self.shape.iter().any(|g| !g.verify && g.n_tok > 1)
     }
 
     /// The cells this step's tokens take in layer `il`'s cache: their ring cells if it is a
@@ -1883,8 +1919,14 @@ pub(crate) fn gather_mask<'a>(
     )
 }
 
-/// Concatenates per-group outputs `[x, n_g]` along the token dim.
-pub(crate) fn concat_cols<'a>(ctx: &'a Context, parts: Vec<Tensor<'a>>) -> Tensor<'a> {
+/// Concatenates per-group outputs `[x, n_g]` along the token dim: three or more in one node
+/// (`join_cols`), unless `meta`: the graph runs on a meta device (tensor parallelism in one
+/// process), which can split ggml's own nodes over its GPUs, not an external op whose sources are
+/// split. Layers call [`Model::concat_cols`], which knows.
+pub(crate) fn concat_cols<'a>(ctx: &'a Context, parts: Vec<Tensor<'a>>, meta: bool) -> Tensor<'a> {
+    if !meta && join_cols::fits(&parts) {
+        return join_cols::join_cols(ctx, &parts);
+    }
     let mut it = parts.into_iter();
     let first = it.next().expect("no groups");
     it.fold(first, |acc, t| ctx.concat(acc, t, 1))
@@ -2612,6 +2654,11 @@ impl Model {
         if !self.dense_twins.reads_copies() {
             return None;
         }
+        self.head_codes()
+    }
+
+    /// The output head's FP8 copy, whatever step is being built.
+    fn head_codes(&self) -> Option<(Tensor<'_>, Tensor<'_>)> {
         let (codes, scale) = crate::hf::dense_fp8::copy_names(crate::hf::dense_fp8::HEAD);
         let (codes, scale) = (self.weights.get(&codes)?, self.weights.get(&scale)?);
         (codes.ty() == types::I8
@@ -2893,7 +2940,9 @@ impl Model {
     /// The addresses of every weight tensor (the model's and its MTP head's), for counting
     /// what graphs read of them ([`crate::ggml::model_bytes`]). Tiered experts' cache and host
     /// tensors and NVFP4's widened copies are not among them.
-    pub(crate) fn weight_addrs(&self) -> std::collections::HashSet<usize> {
+    pub(crate) fn weight_addrs(
+        &self,
+    ) -> std::collections::HashSet<usize, crate::ggml::addr_hash::AddrBuild> {
         self.weights
             .tensors()
             .chain(self.mtp.iter().flat_map(|m| m.tensors()))
@@ -3291,6 +3340,13 @@ impl Model {
             return None;
         }
         let names: Vec<String> = names.iter().map(|m| format!("blk.{il}.{m}")).collect();
+        // `--dense-int8-prompt`: a run of int8 copies.
+        if let Some(r) = self.prompt_int8(ctx, &names, x) {
+            let rows = (names.iter())
+                .map(|m| self.w(m).ok().map(|w| w.ne()[1]))
+                .collect::<Option<Vec<_>>>()?;
+            return Some(joined::split_run(ctx, r, &rows));
+        }
         // `--dense-fp8-prompt`: a run of FP8 copies.
         if x.ne()[1] > dense_twins::STEP_MAX_TOKENS {
             let ws = names
@@ -3454,6 +3510,9 @@ impl Model {
         if let Some(out) = self.lmm_dense_i8(ctx, il, names, x) {
             return Some(out);
         }
+        if let Some(out) = self.lmm_dense_int8(ctx, il, names, x) {
+            return Some(out);
+        }
         let ws = self.dense_weights(il, names)?;
         if let Some(packs) = self.bf16_packs.get() {
             if let Some(out) = packs.mul_mats(ctx, &ws, x) {
@@ -3560,6 +3619,66 @@ impl Model {
         }
         let ms: Vec<i64> = ws.iter().map(|w| w.0.ne()[1]).collect();
         i8_mm::takes_many(n, &ms).then(|| i8_mm::mul_mat_many(ctx, &ws, x))
+    }
+
+    /// `--dense-int8-prompt` (#1375): the weights `names`, one below the other, times a prompt
+    /// step's `x`, from their int8 copies with int8 activations ([`dense_i8::gemm`]), where
+    /// every one has a copy, the step is long enough and the GPU an Ada one.
+    ///
+    /// [`dense_i8::gemm`]: crate::model::dense_i8::gemm
+    fn prompt_int8<'a>(
+        &'a self,
+        ctx: &'a Context,
+        names: &[impl AsRef<str>],
+        x: Tensor<'a>,
+    ) -> Option<Tensor<'a>> {
+        use crate::model::dense_i8::gemm;
+        let [k, n, n2, n3] = x.ne();
+        if !gemm::on() || n < gemm::MIN_TOKENS || [n2, n3] != [1, 1] {
+            return None;
+        }
+        let ws = (names.iter())
+            .map(|name| {
+                let (codes, scale) = crate::hf::dense_fp8::copy_names(name.as_ref());
+                Some((self.weights.get(&codes)?, self.weights.get(&scale)?))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let ada = |w: Tensor<'_>| {
+            w.cuda_device()
+                .is_some_and(|d| crate::hw::per_device::compute_capability(d) == Some(89))
+        };
+        if !gemm::takes(&ws, k, n) || !ws.iter().all(|w| ada(w.0)) {
+            return None;
+        }
+        let x = match x.ty() {
+            types::F32 => ctx.cast_shared(x, types::BF16),
+            types::BF16 if x.is_contiguous() => x,
+            _ => return None,
+        };
+        let codes = ctx.shared_codes(x, gemm::quantized);
+        Some(gemm::mul_mats(ctx, &ws, codes, n))
+    }
+
+    /// Layer `il`'s projections `names` of `x` from their int8 copies (`--dense-int8`) in one
+    /// launch ([`crate::model::dense_i8::mul_mats`]), where every one has a copy that this step
+    /// reads.
+    fn lmm_dense_int8<'a>(
+        &'a self,
+        ctx: &'a Context,
+        il: usize,
+        names: &[&str],
+        x: Tensor<'a>,
+    ) -> Option<Vec<Tensor<'a>>> {
+        use crate::model::dense_i8;
+        let ws = (names.iter())
+            .map(|name| {
+                let name = format!("blk.{il}.{name}");
+                let w = self.w(&name).ok()?;
+                (w.ty() == types::I8).then_some(())?;
+                Some((w, self.w(&linear::scale_name(&name)?).ok()?))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        dense_i8::takes_many(&ws, x).then(|| dense_i8::mul_mats(ctx, &ws, x))
     }
 
     /// Layer `il`'s weights `names` (2 or more), if every one is a plain weight (no scales) that
@@ -3687,6 +3806,13 @@ impl Model {
         h
     }
 
+    /// The groups' rows of a step joined ([`concat_cols`]), as the model's device can run it. A
+    /// weight tells: the rows have no buffer yet.
+    pub(crate) fn concat_cols<'a>(&self, ctx: &'a Context, parts: Vec<Tensor<'a>>) -> Tensor<'a> {
+        let meta = self.w("output_norm.weight").is_ok_and(|w| w.is_meta());
+        concat_cols(ctx, parts, meta)
+    }
+
     pub(crate) fn lw(&self, il: usize, name: &str) -> Result<Tensor<'_>, ModelError> {
         self.w(&format!("blk.{il}.{name}"))
     }
@@ -3708,6 +3834,9 @@ impl Model {
         name: &str,
         x: Tensor<'a>,
     ) -> Result<Tensor<'a>, ModelError> {
+        if let Some(r) = self.prompt_int8(ctx, &[name], x) {
+            return Ok(r);
+        }
         let w = self.w(name)?;
         let scale = linear::scale_name(name).and_then(|s| self.w(&s).ok());
         let input_scale = name
@@ -4456,7 +4585,12 @@ impl Model {
             },
             ple: {
                 let w = hp.arch.token_rows(hp, &layers);
-                (extras && w > 0).then(|| input(types::F32, &[w, n], "ple_rows"))
+                let ty = if hp.arch.token_rows_as_codes(n) {
+                    types::I8
+                } else {
+                    types::F32
+                };
+                (extras && w > 0).then(|| input(ty, &[w, n], "ple_rows"))
             },
             group: if extras && hp.arch.group_inputs_len() > 0 {
                 shape
@@ -4788,8 +4922,14 @@ impl Model {
                 let w = self.w(head)?;
                 // `--head-fp8` (#1375): the head's FP8 copy in the steps that read the
                 // dense projections' copies.
+                // `--prompt-bf16-mixed`: a prompt step reads the BF16 projections, but its last
+                // rows' tokens are a decode step's, so from the copy as those are.
                 let twin = if head == crate::hf::dense_fp8::HEAD {
-                    self.head_twin()
+                    self.head_twin().or_else(|| {
+                        (bf16_mixed() && x.ne()[1] <= HEAD_COPY_ROWS)
+                            .then(|| self.head_codes())
+                            .flatten()
+                    })
                 } else {
                     None
                 };
@@ -4820,7 +4960,7 @@ impl Model {
                     }
                     // The W8A16 matmul of the copy, its row scales in the epilogue.
                     (_, Some((codes, scale))) => {
-                        let logits = crate::model::fp8::mul_mat(ctx, codes, x, Some(scale));
+                        let logits = crate::model::fp8::mul_mat_stream(ctx, codes, x, scale);
                         let logits = arch.logits(ctx, logits);
                         let argmax = crate::model::cluster_select::argmax_of(ctx, logits, codes);
                         (logits, argmax)
@@ -5088,11 +5228,11 @@ impl Model {
         let ([q, k, v, g, beta], history0) = inputs(0, n0, conv_state)?;
         let a = gdn_scan::gdn_scan(ctx, q, k, v, g, beta, ssm_state);
         let z0 = self.lmm_cols(ctx, il, users[1], h, (0, n0))?;
-        let out0 = self.delta_net_out(pass, il, rows(a, n0), z0, None, None, None)?;
+        let out0 = self.delta_net_out(pass, il, rows(a, n0), z0, None, None, &[], None)?;
         let ([q, k, v, g, beta], history1) = inputs(n0, n1, history0)?;
         let b = gdn_scan::gdn_scan(ctx, q, k, v, g, beta, state_of(a, n0));
         let z1 = self.lmm_cols(ctx, il, users[1], h, (n0, n1))?;
-        let out1 = self.delta_net_out(pass, il, rows(b, n1), z1, None, None, None)?;
+        let out1 = self.delta_net_out(pass, il, rows(b, n1), z1, None, None, &[], None)?;
         // Both into the pool once half 1 read them: the conv's history after the step, and
         // the delta rule's final states.
         let after = [
@@ -5279,8 +5419,13 @@ impl Model {
             .then(|| self.lw(il, "ssm_norm.weight").ok())
             .flatten();
         let mut gn_node = None;
+        // Steps of several groups (#1375): the groups whose delta rule wrote its gated norm
+        // too, by their place in `outs`, for [`Self::delta_net_out`] to join.
+        let several = pass.groups().count() > 1;
+        let mut gn_groups: Vec<Option<(Tensor<'a>, Tensor<'a>)>> = Vec::new();
         let mut outs = Vec::new();
         for (off, sh) in pass.groups() {
+            gn_groups.resize(outs.len(), None);
             let (nt, ns) = (sh.n_tok as i64, sh.n_seqs as i64);
             let ng = nt * ns;
             let qkv = ctx.reshape_3d(cols(ctx, qkv, off, ng), qkv_dim, nt, ns);
@@ -5310,12 +5455,21 @@ impl Model {
             // nodes'), except on a tensor parallel rank: it gets neither of those two (the
             // epilogue is not for its GEMMs, and its few heads run the value slices, which make
             // no norm), and its heads leave SMs idle for `gdn_pipe` (#1456).
+            // Nor on Ada under `--ada-prompt-kernels` (#1375): its FP8 GEMMs have no such epilogue,
+            // and the conv and the norm in kernels of their own cost more than the joined one.
+            let ada_fold = conv_w
+                .cuda_device()
+                .is_some_and(crate::hw::per_device::ada_prompt_on);
+            // Several groups on such a GPU too: each its own launch, its rows of z, and the norm's
+            // rows of all groups joined for the projection.
+            let (one, z_g) = (nt == n, cols(ctx, z, off, ng));
             if let Some(w) = gn_w
                 && conv_norm
-                && nt == n
+                && (one || ada_fold)
                 && ns == 1
                 && sh.captures.is_empty()
                 && (self.tp_on()
+                    || ada_fold
                     || !self.twin_prompt_reads(il, "attn_qkv.weight", h)
                         && !self.twin_prompt_reads(il, "ssm_out.weight", qkv))
             {
@@ -5347,7 +5501,7 @@ impl Model {
                 let state_in = gdn::f32_state(ctx, ssm_state);
                 let parts = [q, k, v, g, beta];
                 if !gdn_scan::fits(q, v, g, state_in, nt, true)
-                    && gdn_mma::conv_fits(qkv, conv_w, conv_state, parts, state_in, z, w)
+                    && gdn_mma::conv_fits(qkv, conv_w, conv_state, parts, state_in, z_g, w)
                 {
                     let silu = !hp.arch.sigmoid_gate();
                     let (out, ob, history) = gdn_mma::gdn_mma_gn_conv(
@@ -5357,11 +5511,15 @@ impl Model {
                         conv_state,
                         parts,
                         state_in,
-                        z,
+                        z_g,
                         w,
                         (hp.rms_eps, silu, prep_eps),
                     );
-                    gn_node = Some((out, ob));
+                    if one {
+                        gn_node = Some((out, ob));
+                    } else {
+                        gn_groups.push(Some((out, ob)));
+                    }
                     let es = out.element_size();
                     let final_state = ctx.view_4d(
                         out,
@@ -5615,8 +5773,8 @@ impl Model {
                 let after = [Some(ctx.cpy(state_of(b, n1), ssm_state)), None];
                 let (z0, z1) = (cols(ctx, z, 0, n0), cols(ctx, z, n0, n1));
                 let out = [
-                    self.delta_net_out(pass, il, rows(a, n0), z0, None, None, None)?,
-                    self.delta_net_out(pass, il, rows(b, n1), z1, None, None, None)?,
+                    self.delta_net_out(pass, il, rows(a, n0), z0, None, None, &[], None)?,
+                    self.delta_net_out(pass, il, rows(b, n1), z1, None, None, &[], None)?,
                 ];
                 return Ok(Mixed::Halves { out, after });
             }
@@ -5654,8 +5812,14 @@ impl Model {
             }
             outs.push(ctx.view_2d(out, [head_v * n_v, ng], out.nb()[1], 0));
         }
-        let o = concat_cols(ctx, outs);
-        self.delta_net_out(pass, il, o, z, res, gn_node, z_join)
+        gn_groups.resize(outs.len(), None);
+        let groups: Vec<_> = if several && gn_groups.iter().any(Option::is_some) {
+            outs.iter().copied().zip(gn_groups).collect()
+        } else {
+            Vec::new()
+        };
+        let o = self.concat_cols(ctx, outs);
+        self.delta_net_out(pass, il, o, z, res, gn_node, &groups, z_join)
             .map(Mixed::Whole)
     }
 
@@ -5724,7 +5888,8 @@ impl Model {
     /// [`Self::delta_net_layer`]'s rest from the delta rule's rows `o` (F32 `[head_v * n_v,
     /// nt]`: the step's tokens, or a half's, [`Self::delta_net_halves`]) and those tokens'
     /// gate rows `z`: the gated norm and the output projection (plus `res`). `gn_node`: the
-    /// delta rule's node that wrote the norm's BF16 rows too; `z_join`: z's side-stream GEMM,
+    /// delta rule's node that wrote the norm's BF16 rows too; `gn_groups`: the same per group of
+    /// a step of several, with the group's rows of `o` (empty: no group's did); `z_join`: z's side-stream GEMM,
     /// joined behind `o`.
     #[allow(clippy::too_many_arguments)]
     fn delta_net_out<'a>(
@@ -5735,6 +5900,7 @@ impl Model {
         z: Tensor<'a>,
         res: Option<Tensor<'a>>,
         gn_node: Option<(Tensor<'a>, Tensor<'a>)>,
+        gn_groups: &[(Tensor<'a>, Option<(Tensor<'a>, Tensor<'a>)>)],
         z_join: Option<[Tensor<'a>; 2]>,
     ) -> Result<Tensor<'a>, ModelError> {
         let (ctx, tap) = (pass.ctx, &pass.tap);
@@ -5864,6 +6030,32 @@ impl Model {
                 Some((node, ob)) => {
                     gdn_mma::norm_on(node);
                     Some(ob)
+                }
+                // Per group (#1375): from the group's own node, or the norm's kernel over its rows.
+                None if !gn_groups.is_empty() => {
+                    let mut at = 0;
+                    let rows = (gn_groups.iter())
+                        .map(|&(o, node)| {
+                            let ng = o.ne()[1];
+                            at += ng;
+                            match node {
+                                Some((node, ob)) => {
+                                    gdn_mma::norm_on(node);
+                                    ob
+                                }
+                                None => fused::gated_norm_bf16(
+                                    ctx,
+                                    o,
+                                    norm_w,
+                                    cols(ctx, z_rows, at - ng, ng),
+                                    head_v,
+                                    hp.rms_eps,
+                                    silu,
+                                ),
+                            }
+                        })
+                        .collect();
+                    Some(self.concat_cols(ctx, rows))
                 }
                 None => Some(fused::gated_norm_bf16(
                     ctx, o2, norm_w, z_rows, head_v, hp.rms_eps, silu,
@@ -6377,7 +6569,7 @@ impl Model {
             let kqv = ctx.mul_mat(vt, kq); // [d, tokens, n_head, seqs]
             outs.push(ctx.cont_2d(ctx.permute(kqv, [0, 2, 1, 3]), d * hp.n_head, nt * ns));
         }
-        Ok(concat_cols(ctx, outs))
+        Ok(self.concat_cols(ctx, outs))
     }
 
     /// Dense SwiGLU FFN.
@@ -6670,6 +6862,32 @@ impl Model {
             "ffn_gate_inp_shexp.weight",
         ];
         let hq = self.share_q8(ctx, tap.on, il, &users, h);
+        let fused = self.fused_moe(n);
+        // `--mtp-moe-fused-rows` (#858): an MTP head's passes from that many rows on.
+        let fused = if mtp_moe::is_head(il, hp.n_layer) {
+            let floor = mtp_moe::rows();
+            mtp_moe::choose(self.moe_kernel, fused, n, floor, cfg!(feature = "cuda"))
+        } else {
+            fused
+        };
+        // `--shexp-side` (#1456): the shared expert on a side stream from here on, beside the
+        // router and then the routed experts; launched after those ([`shexp_side::start`]), and
+        // joined after them. Several users' steps (`--shexp-side-max`) are launched here already:
+        // beside the routed experts their SwiGLU and down matmul waited until those had left.
+        let mut shexp_side = None;
+        let mut shexp_built = None;
+        if shexp_side::on()
+            && !tap.on
+            && fused.is_none()
+            && !df
+            && !gate_op
+            && !h.is_host()
+            && let Some((node, sh, g, rows)) = self.shexp_side(ctx, il, h, hq)?
+        {
+            graph.borrow_mut().expand(node);
+            shexp_side = Some((node, rows));
+            shexp_built = Some((sh, g));
+        }
         // The selection where `router_mv` made it with the logits.
         let mut routed = None;
         // Small steps: the router's and the shared expert's gate logits from one matmul (#256),
@@ -6804,19 +7022,10 @@ impl Model {
         let h_q8_1 = (q8_group::part(hp.arch.name(), q8_group::PART_EXPERTS)
             && q8_group::has_quantized(ctx, h))
         .then(|| q8_group::quantized(ctx, h));
-        let fused = self.fused_moe(n);
-        // `--mtp-moe-fused-rows` (#858): an MTP head's passes from that many rows on.
-        let fused = if mtp_moe::is_head(il, hp.n_layer) {
-            let floor = mtp_moe::rows();
-            mtp_moe::choose(self.moe_kernel, fused, n, floor, cfg!(feature = "cuda"))
-        } else {
-            fused
-        };
         // The fused op's result is weighted and summed already; the graph path's is per expert.
         let mut summed = None;
-        // The shared expert's output and gate logits if built before the experts, and whether
-        // the fused op added them.
-        let mut shexp_built = None;
+        // Whether the fused op added the shared expert's output (`shexp_built`: that and its gate
+        // logits, built before the experts).
         let mut shexp_summed = false;
         // `--hc-fuse` (#774; qwen4exp on a V100, or on sm_80+, #826): the gated
         // shared expert added in the fused op's sum (ggml's sigmoid, mul and add bits, #526),
@@ -6847,22 +7056,6 @@ impl Model {
             // Expanded, the join pulls in sh's chain and then g's, the order `shexp` made them.
             let join = l2_prefetch::side_join(ctx, sh, &[g, logits, ids, wts, h]);
             graph.borrow_mut().expand(join);
-            shexp_built = Some((sh, g));
-        }
-        // `--shexp-side` (#1456): the shared expert on a side stream beside the routed experts,
-        // which go into the graph after it; the join after them keeps its node and input.
-        let mut shexp_side = None;
-        if shexp_side::on()
-            && !tap.on
-            && fused.is_none()
-            && !df
-            && gate_logit.is_none()
-            && shexp_built.is_none()
-            && !h.is_host()
-            && let Some((node, sh, g)) = self.shexp_side(ctx, il, h)?
-        {
-            graph.borrow_mut().expand(node);
-            shexp_side = Some(node);
             shexp_built = Some((sh, g));
         }
         let experts = if let Some(t) = self.experts.as_ref().and_then(|r| r.layer(il)) {
@@ -7314,8 +7507,10 @@ impl Model {
                 Some(self.lmm_id(ctx, il, "ffn_down_exps.weight", act, selected)?)
             }
         };
-        if let (Some(node), Some(after)) = (shexp_side, summed.or(experts)) {
-            let join = l2_prefetch::side_join(ctx, after, &[node, h]);
+        if let (Some((node, rows)), Some(after)) = (shexp_side, summed.or(experts)) {
+            graph.borrow_mut().expand(after);
+            let start = shexp_side::start(ctx, node, after);
+            let join = l2_prefetch::side_join(ctx, start, &[node, rows]);
             graph.borrow_mut().expand(join);
         }
         if df
@@ -7374,20 +7569,40 @@ impl Model {
     }
 
     /// [`Self::shexp`] of `h` as one op on a side stream ([`shexp_side`]) where the FP8 copies of
-    /// the shared expert's matrices are read and the op takes them.
+    /// the shared expert's matrices are read and the op takes them: `(node, sh, g, the rows it reads)`.
+    #[allow(clippy::type_complexity)]
     fn shexp_side<'a>(
         &'a self,
         ctx: &'a Context,
         il: usize,
         h: Tensor<'a>,
-    ) -> Result<Option<(Tensor<'a>, Tensor<'a>, Tensor<'a>)>, ModelError> {
+        hq: Option<shared_q8::Shared<'a>>,
+    ) -> Result<Option<(Tensor<'a>, Tensor<'a>, Tensor<'a>, Tensor<'a>)>, ModelError> {
         let copy = |p: &str| self.mixer_twin(&format!("blk.{il}.ffn_{p}_shexp.weight"));
-        let (Some(gate), Some(up), Some(down)) = (copy("gate"), copy("up"), copy("down")) else {
-            return Ok(None);
+        // Without copies the checkpoint's own BF16 matrices (#1375; `fits` checks their type).
+        let (gate, up, down) = match (copy("gate"), copy("up"), copy("down")) {
+            (Some(gate), Some(up), Some(down)) => (gate, up, down),
+            _ => {
+                let own = |p: &str| {
+                    let w = self.lw(il, &format!("ffn_{p}_shexp.weight"))?;
+                    Ok::<_, ModelError>(shexp_side::plain(w))
+                };
+                (own("gate")?, own("up")?, own("down")?)
+            }
         };
         let gi = self.lw(il, "ffn_gate_inp_shexp.weight")?;
-        Ok(shexp_side::fits(gate, up, down, gi, h)
-            .then(|| shexp_side::shexp(ctx, gate, up, down, gi, h)))
+        if shexp_side::fits(gate, up, down, gi, h) {
+            let (node, sh, g) = shexp_side::shexp(ctx, gate, up, down, gi, h);
+            return Ok(Some((node, sh, g, h)));
+        }
+        // Several users' steps (`--shexp-side-max`): the kernels of `shexp`, and its gate logit.
+        let small = crate::model::fp8::small_batch();
+        if h.ne()[1] > shexp_side::max() || !shexp_side::fits_wide(gate, up, down, h, small) {
+            return Ok(None);
+        }
+        let (node, sh, rows) = shexp_side::wide(ctx, gate, up, down, h, small);
+        let g = self.lmm_q(ctx, il, "ffn_gate_inp_shexp.weight", h, hq)?;
+        Ok(Some((node, sh, g, rows)))
     }
 
     /// Layer `il`'s shared expert of `h` (`hq`: `h` quantized for its projections) and its gate

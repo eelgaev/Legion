@@ -18,6 +18,7 @@ use fancy_regex::Regex;
 
 use crate::gguf::{GgufFile, Value};
 
+mod ascii;
 mod gemma4;
 mod parallel;
 
@@ -204,6 +205,8 @@ pub struct Tokenizer {
     splits: Vec<Regex>,
     /// A pre-token found whole in the vocabulary is that token, merges or not.
     ignore_merges: bool,
+    /// `regex` is a pattern [`ascii::word_end`] knows.
+    ascii_words: bool,
     gemma4: bool,
     byte_to_char: [char; 256],
     /// Special-token candidates for `parse_special`, longest text first (llama.cpp's special cache).
@@ -352,6 +355,7 @@ impl Tokenizer {
             regex,
             splits,
             ignore_merges,
+            ascii_words: re == RE_QWEN2 || re == RE_QWEN35,
             gemma4,
             byte_to_char,
             specials,
@@ -550,6 +554,27 @@ impl Tokenizer {
                 out.extend(ids);
                 return;
             }
+        }
+        if self.ascii_words {
+            let (mut from, start) = (0, out.len());
+            // The regex's matches one after another: neither pattern matches an empty string or
+            // skips a character.
+            while from < text.len() {
+                let end = match ascii::word_end(text.as_bytes(), from) {
+                    Some(end) => end,
+                    None => match self.regex.find_from_pos(text, from) {
+                        Ok(Some(m)) if m.start() == from && m.end() > from => m.end(),
+                        _ => break,
+                    },
+                };
+                self.encode_word(&text[from..end], scratch, out);
+                from = end;
+            }
+            if from == text.len() {
+                return;
+            }
+            // A backtracking limit: the whole text again on the regex alone, as below.
+            out.truncate(start);
         }
         for m in self.regex.find_iter(text) {
             // The patterns only fail on backtracking limits; llama.cpp has no such failure mode,

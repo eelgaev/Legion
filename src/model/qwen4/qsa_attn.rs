@@ -1860,6 +1860,26 @@ pub fn top_k<'a>(ctx: &'a Context, score: Tensor<'a>, k: i64) -> Tensor<'a> {
     ctx.external(&TOPK, types::I32, [k, rows, 1, 1], &[score])
 }
 
+/// [`top_k`] of a writing step's scores, the same picks: `vis` (I32 `[2, rows]`) are the entries
+/// each row can have finite scores at (`first <= j < end`), so on CUDA a row with at least `k` of
+/// them is searched there only (#1375: with 16 sequences a row is their pools together, 16 times
+/// its own).
+pub fn top_k_vis<'a>(ctx: &'a Context, score: Tensor<'a>, vis: Tensor<'a>, k: i64) -> Tensor<'a> {
+    let rows = score.ne()[1];
+    if !vis_takes(rows, vis) {
+        return top_k(ctx, score, k);
+    }
+    ctx.external(&TOPK, types::I32, [k, rows, 1, 1], &[score, vis])
+}
+
+/// Whether [`top_k_vis`] searches `rows` rows by the ranges `vis`.
+fn vis_takes(rows: i64, vis: Tensor<'_>) -> bool {
+    rows <= TOPK_VIS_ROWS && vis.is_contiguous() && vis.ty() == types::I32
+}
+
+/// Most rows [`top_k_vis`] searches by their own ranges.
+const TOPK_VIS_ROWS: i64 = 16;
+
 /// Whether the paged path takes [`top_k`] (default) rather than ggml's ([`set_ggml_paths`]).
 pub fn own_top_k() -> bool {
     !TOPK_GGML.load(std::sync::atomic::Ordering::Relaxed)
@@ -1929,6 +1949,9 @@ pub(crate) unsafe fn cuda_topk(dst: &ffi::ggml_tensor, stream: *mut c_void) -> R
             k: dst.ne[0] as i32,
             rows: dst.ne[1] as i32,
             cand_cap: crate::ggml::external_params(dst)[0],
+            vis: dst.src[1]
+                .as_ref()
+                .map_or(std::ptr::null(), |v| v.data as *const i32),
         };
         launched("qsa_topk", cuda::legion_qsa_topk_launch(&p, stream))
     }
@@ -2406,6 +2429,8 @@ mod cuda {
         pub rows: i32,
         /// [`super::score_top_k`]'s rows: their candidates' room (0: plain rows).
         pub cand_cap: i32,
+        /// [`super::top_k_vis`]'s ranges, or null.
+        pub vis: *const i32,
     }
 
     unsafe extern "C" {

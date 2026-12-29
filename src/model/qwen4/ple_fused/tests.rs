@@ -175,7 +175,7 @@ fn chain<'a>(
         outs.push(ple_conv_rows(ctx, graph, w, state, x, ple, mark));
         off += nt * ns;
     }
-    let conv = ctx.silu(concat_cols(ctx, outs));
+    let conv = ctx.silu(concat_cols(ctx, outs, false));
     let conv = ctx.reshape_3d(ctx.cont(conv), e, hc, n);
     ChainOut {
         out: named(ctx.add(res, ctx.add(gated, conv)), OUT),
@@ -303,7 +303,7 @@ fn step(backend: &mut Backend, c: &Case, hist: &[Vec<f32>]) -> (Outs, Outs) {
         ));
         off += m;
     }
-    let oa = ctx.cont(concat_cols(&ctx, outs)).as_output();
+    let oa = ctx.cont(concat_cols(&ctx, outs, false)).as_output();
     // The chain's stages last, read after it: its own nodes keep their order.
     let gate_b = ctx.cont(cb.gate).as_output();
     let xn_b = ctx.cont(cb.xn).as_output();

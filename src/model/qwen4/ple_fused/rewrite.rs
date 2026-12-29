@@ -25,6 +25,7 @@ use std::ffi::CStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{PLE_CONV, PLE_GATE, PLE_HC, PLE_MIN_E};
+use crate::ggml::addr_hash::AddrBuild;
 use crate::ggml::{ffi, make_external};
 
 type Node = *mut ffi::ggml_tensor;
@@ -287,7 +288,7 @@ impl Chain {
             }
             let eps = f32::from_bits((*norm).op_params[0] as u32);
 
-            let index: HashMap<Node, usize> =
+            let index: HashMap<Node, usize, AddrBuild> =
                 nodes.iter().enumerate().map(|(i, &t)| (t, i)).collect();
             let (ix, io) = (index[&xn], index[&out]);
             if ix >= io {
@@ -300,11 +301,11 @@ impl Chain {
             }
 
             // The chain: what the new streams and the history copy read, back to the inputs.
-            let stop: HashSet<Node> = [key, value, res, state, w]
+            let stop: HashSet<Node, AddrBuild> = [key, value, res, state, w]
                 .into_iter()
                 .chain(gammas)
                 .collect();
-            let mut chain: HashSet<Node> = HashSet::new();
+            let mut chain: HashSet<Node, AddrBuild> = HashSet::default();
             let mut todo = vec![out, keep];
             while let Some(t) = todo.pop() {
                 if stop.contains(&t) || !index.contains_key(&t) || !chain.insert(t) {
@@ -320,7 +321,7 @@ impl Chain {
             }
             // Read from outside the chain: the new streams, `xn` and views within `xn` only.
             let xn_bytes = (e * hc * n) as usize * 4;
-            let mut kept: HashSet<Node> = HashSet::from([x]);
+            let mut kept: HashSet<Node, AddrBuild> = HashSet::from_iter([x]);
             for &u in nodes {
                 if chain.contains(&u) {
                     continue;

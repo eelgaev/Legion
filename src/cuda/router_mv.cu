@@ -84,7 +84,7 @@ __global__ void __launch_bounds__(256) router_mv_kernel(legion_router_mv p) {
     const float2 * y2 = (const float2 *) p.x;
     const int64_t y_ld2 = p.x_ld / 2;
 
-    __shared__ float buf_iw[32];
+    __shared__ float warp_sums[NT][8];
     __shared__ bool last;
 
     // The weights do not depend on the kernel ahead: their first chunks in flight before it ends.
@@ -95,13 +95,6 @@ __global__ void __launch_bounds__(256) router_mv_kernel(legion_router_mv p) {
         pre[i] = col2 < ncols2 ? ldw(col2) : make_float2(0.0f, 0.0f);
     }
     pdl_wait();
-
-    if (bs > 32) {
-        if (tid < 32) {
-            buf_iw[tid] = 0.0f;
-        }
-        __syncthreads();
-    }
 
     // mul_mat_vec_f's loop over col2 = tid, tid + bs, ... and its sums (ggml_cuda_mad: one FMA
     // per value).
@@ -128,17 +121,25 @@ __global__ void __launch_bounds__(256) router_mv_kernel(legion_router_mv p) {
         }
     }
 
+    // Each token's warp sums, then their sum over 32 lanes (0 past the last warp), as ggml sums
+    // them, with one barrier for all tokens.
 #pragma unroll
     for (int j = 0; j < NT; ++j) {
         sumf[j] = warp_reduce_sum<32>(sumf[j]);
-        if (bs > 32) {
-            buf_iw[tid / 32] = sumf[j];
-            __syncthreads();
-            if (tid < 32) {
-                sumf[j] = buf_iw[tid];
-                sumf[j] = warp_reduce_sum<32>(sumf[j]);
+    }
+    if (bs > 32) {
+        if (tid % 32 == 0) {
+#pragma unroll
+            for (int j = 0; j < NT; ++j) {
+                warp_sums[j][tid / 32] = sumf[j];
             }
-            __syncthreads();
+        }
+        __syncthreads();
+        if (tid < 32) {
+#pragma unroll
+            for (int j = 0; j < NT; ++j) {
+                sumf[j] = warp_reduce_sum<32>(tid < bs / 32 ? warp_sums[j][tid] : 0.0f);
+            }
         }
     }
     if (tid < NT) {

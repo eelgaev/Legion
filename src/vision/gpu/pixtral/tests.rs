@@ -89,8 +89,9 @@ fn scratch_bound_of_the_real_tower() {
 #[test]
 fn the_parts_cover_every_patch() {
     for n in [4, STEP - 4, STEP, STEP + 4, 12100] {
+        assert_eq!(steps(n, None).collect::<Vec<_>>(), [(0, n)]);
         let mut next = 0;
-        for (i, m) in steps(n) {
+        for (i, m) in steps(n, Some(STEP)) {
             assert_eq!(i, next);
             assert!(m > 0 && (m == STEP || i + m == n));
             next = i + m;

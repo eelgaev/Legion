@@ -29,6 +29,7 @@
 #include "device_cache.cuh"
 #include "ggml-cuda/common.cuh"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 
@@ -316,12 +317,51 @@ template <int KS> bool launch_bf16_reg_ks(const legion_hc_up_mix & p, cudaStream
                                   launch_reg<KS, false, false>(p, s, r);
 }
 
+// Ada's form (compute capability 8.9, #1375): 64 columns a CTA, so its pieces of the BF16 streams
+// are whole 128-byte lines (F32 ones two), one CTA an SM, and as many token runs as the SMs hold
+// column blocks at once: every CTA runs from the start and loads its up rows once. No L2 prefetch
+// (the copies into shared memory are far enough ahead). L40S, Qwen4-35B-A3B's mixer, us: 1,024
+// tokens 42 -> 34, 1,978 78 -> 59, 4,096 148 -> 115, 8,192 335 -> 262, near the 745 GB/s the memory
+// gives. The same bits.
+constexpr int ADA_CG = 4;
+
+template <int KS, bool RB, bool S16, bool PRE> bool launch_ada(const legion_hc_up_mix & p, cudaStream_t s) {
+    constexpr int COLS   = ADA_CG * ROWS;
+    constexpr int SMEM   = up_mix_bf16_reg_smem<KS, ADA_CG, REG_TT, RB, S16, PRE, true>();
+    const auto    kernel = up_mix_bf16_reg<KS, ADA_CG, REG_TT, 1, RB, S16, PRE, false, true, true>;
+    static std::atomic<int8_t> opt[GGML_CUDA_MAX_DEVICES];
+    if (!legion_device::smem_opt_in(opt, kernel, SMEM)) {
+        return false;
+    }
+    const int runs  = std::max(1, legion_device::sm_count() / (p.e / COLS));
+    const int chunk = ((p.n + runs - 1) / runs + REG_TT - 1) / REG_TT * REG_TT;
+    kernel<<<dim3((unsigned) (p.e / COLS), (unsigned) ((p.n + chunk - 1) / chunk)), ADA_CG * HC * 32, SMEM, s>>>(
+        p, chunk, 0, 0);
+    last_opts.store(REG_XS | REG_LD, std::memory_order_relaxed);
+    return true;
+}
+
+template <int KS> bool launch_ada_ks(const legion_hc_up_mix & p, cudaStream_t s) {
+    const bool rb = p.res != nullptr, s16 = rb && p.res_bf16 != 0;
+    return s16                  ? launch_ada<KS, true, true, false>(p, s) :
+           p.pre_out != nullptr ? launch_ada<KS, true, false, true>(p, s) :
+           rb                   ? launch_ada<KS, true, false, false>(p, s) :
+                                  launch_ada<KS, false, false, false>(p, s);
+}
+
 bool launch_bf16_reg(const legion_hc_up_mix & p, cudaStream_t s) {
     const int k = p.kernel % 1000;  // 1000 / 2000 and up: the same kernel, lo through L2 / L1
     const bool ranked = p.rank == REG_KS * 16 || p.rank == REG_KS2 * 16;
     if (k == 1 || !ranked || p.e % (REG_CG * ROWS) != 0 || (k == 0 && p.n < REG_MIN_N) ||
         (p.q != nullptr && p.e != Q_E)) {
         return false;
+    }
+    if (p.kernel == 0 && p.q == nullptr && p.e % (ADA_CG * ROWS) == 0 && xs_aligned(p) &&
+        legion_device::compute_capability() == 89) {
+        if (p.rank == REG_KS * 16 ? launch_ada_ks<REG_KS>(p, s) : launch_ada_ks<REG_KS2>(p, s)) {
+            last_kernel.store(2, std::memory_order_relaxed);
+            return true;
+        }
     }
     const bool s16 = p.res != nullptr && p.res_bf16 != 0;
     const int  r   = k / 100 > 0 ? k / 100 : s16 ? REG_RUN_16 : REG_RUN;

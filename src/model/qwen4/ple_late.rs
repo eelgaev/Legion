@@ -36,6 +36,8 @@ pub(crate) fn on() -> bool {
 pub(crate) struct LateRows {
     pub(crate) rows: Vec<i32>,
     reads: Option<Ticket>,
+    /// Their gather, where it was made while the step before computed (`ple_ahead`).
+    pub(crate) values: Option<super::ple_ahead::PleBuf>,
 }
 
 impl LateRows {
@@ -49,7 +51,23 @@ impl LateRows {
     pub(crate) fn new(rows: Vec<i32>, store: &LookupTable, prompt: bool) -> Self {
         let defer = prompt && store.prefetches_out();
         let reads = (on() && !defer).then(|| store.issue(&ids(&rows)));
-        Self { rows, reads }
+        Self {
+            rows,
+            reads,
+            values: None,
+        }
+    }
+
+    /// `rows` of a table in RAM for a big prompt step's compute (#1375), with their gather if
+    /// there is one already: gathering a step's rows and copying them to the GPU took 3 ms of a
+    /// 2K prompt's 125 on an L40S and ~10 ms of a 12,288-token step's of several prompts, before
+    /// the step's first kernel; the layers before the embedding's hide it. The same bytes.
+    pub(crate) fn in_ram(rows: Vec<i32>, values: Option<super::ple_ahead::PleBuf>) -> Self {
+        Self {
+            rows,
+            reads: None,
+            values,
+        }
     }
 
     /// The rows' bytes from `store` (the one [`Self::new`] issued on): the issued reads'
@@ -62,7 +80,6 @@ impl LateRows {
     }
 
     /// Whether the fill issued the reads.
-    #[cfg(test)]
     pub(crate) fn issued(&self) -> bool {
         self.reads.is_some()
     }

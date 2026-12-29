@@ -125,7 +125,10 @@ fn sequences_beside_a_long_prompt_run_alike_on_both_ranks() {
                         settings: vec![],
                     },
                     16,
-                    vec![],
+                    RingRoom {
+                        bufts: vec![],
+                        reserve: None,
+                    },
                     None,
                     None,
                     2,

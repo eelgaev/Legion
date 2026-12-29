@@ -111,8 +111,8 @@ pub(in crate::cli) struct SwitchArgs {
     #[arg(long, help_heading = HEADING)]
     ada_prompt_kernels: bool,
     /// CUDA, compute capability 8.9 (RTX 40, L40S), NVFP4 routed experts, prompt steps: the GEMMs
-    /// prefetch each weight row into L2 a few blocks ahead, as they always do from sm_90 on. The
-    /// same output; an L40S's gate/up GEMM takes about half the time where a step uses most of
+    /// prefetch each weight row into L2 a few blocks ahead, as they always do from sm_90 on, and load each expert's rows in
+    /// runs. The same output; an L40S's gate/up GEMM takes about half the time where a step uses most of
     /// 512 experts, and prompts read 5-7% faster. Off by default.
     #[arg(long, help_heading = HEADING)]
     nvfp4_ada_prefetch: bool,
@@ -153,12 +153,20 @@ pub(in crate::cli) struct SwitchArgs {
         value_parser = clap::value_parser!(u8).range(1..=16)
     )]
     hc_fp8_mma: Option<u8>,
-    /// With --hc-fp8-mma: steps of up to TOKENS tokens take those kernels (16-32, default 16). A
-    /// verify step of 4 users has 24-32 rows; past the limit its mixers read the BF16 matrices.
+    /// With --hc-fp8-mma: steps of up to TOKENS tokens take those kernels (16-128, default 16). A
+    /// verify step of 4 users has 24-32 rows and one of 16 users up to 112; past the limit its mixers
+    /// read the BF16 matrices.
     /// Greedy text can differ, as with --hc-fp8-mma.
     #[arg(long, help_heading = HEADING, value_name = "TOKENS",
-          value_parser = clap::value_parser!(u8).range(16..=32))]
+          value_parser = clap::value_parser!(u8).range(16..=128))]
     hc_fp8_mma_max: Option<u8>,
+    /// With --hc-fp8-mma: steps of TOKENS (9-128) or more that take those kernels keep the
+    /// hyper-connection residual streams in BF16 between the mixers instead of F32, as --hc-bf16
+    /// does in prompts (off by default). Each new stream value is rounded to BF16, so the generated
+    /// text can differ.
+    #[arg(long, help_heading = HEADING, value_name = "TOKENS",
+          value_parser = clap::value_parser!(u8).range(9..=128))]
+    hc_bf16_steps: Option<u8>,
     /// CUDA, gated DeltaNet layers in MTP verify and commit steps: ggml's gated_delta_net
     /// instead of Legion's op (the default: the same bits; the verify step skips the final
     /// states it never reads, the commit writes them in place instead of computing the rows and
@@ -303,7 +311,7 @@ pub(in crate::cli) struct SwitchArgs {
     /// read strided in place; the same bits). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_joined_prompt_qkv: bool,
-    /// CUDA, compute capability 9.0+ (GB10, Hopper, RTX 50): BF16 matmuls of 2-16 tokens on
+    /// CUDA, compute capability 8.9 or 9.0+ (L40S, RTX 40, GB10, Hopper): BF16 matmuls of 2-16 tokens on
     /// ggml's kernel instead of Legion's dense matmul op (the default for weights of 16 MiB or
     /// more: ggml's bits, its weights read on the read-only path that ggml's sm_90+ builds give
     /// up). For comparisons.
@@ -489,12 +497,18 @@ pub(in crate::cli) struct SwitchArgs {
     /// experts (see --router-side). For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_router_side: bool,
-    /// CUDA, MoE layers with FP8 copies of the shared expert (--dense-fp8), steps of 1-9 tokens:
-    /// the shared expert as two kernels on a side stream beside the routed experts, instead of
+    /// CUDA, MoE layers whose shared expert is BF16 (steps of 1-16 tokens) or has FP8 copies
+    /// (--dense-fp8, steps of 1-9 tokens): the shared expert as two kernels on a side stream beside the routed experts, instead of
     /// six launches after them (#1456, after vLLM). Its gate logit is summed in another order
     /// than ggml's, so output can move. Off by default.
     #[arg(long, help_heading = HEADING)]
     shexp_side: bool,
+    /// With --shexp-side: steps of up to TOKENS tokens (9-32, default 9) run the shared expert beside
+    /// the routed ones. A verify step of 4 users has 24-32 rows. Past 9 tokens it runs the kernels it
+    /// runs without this, only at another time: the same output.
+    #[arg(long, help_heading = HEADING, value_name = "TOKENS",
+          value_parser = clap::value_parser!(u8).range(9..=32))]
+    shexp_side_max: Option<u8>,
     /// Read a decode step's dense weights into L2 ahead of their matvecs (#1427, after
     /// NInfer-all's weight read-ahead): at each layer's start a small grid on a lane beside the
     /// compute stream reads the layer's output projection, mixers, router and shared expert and
@@ -1109,7 +1123,8 @@ pub(in crate::cli) struct SwitchArgs {
     /// it changes the sums' rounding. Replaces LEGION_QSA_ATTN_CHAIN=1.
     #[arg(long, help_heading = HEADING)]
     qsa_attn_chain: bool,
-    /// qwen4exp prompt steps on a GB10 (compute capability 12.x, F16 cache, head size 256):
+    /// qwen4exp prompt steps on a GB10 (compute capability 12.x, F16 cache, head size 256), and
+    /// `union` also on Ada GPUs (8.9: L40S, RTX 40):
     /// the sparse-attention kernel keeps the softmax weights (`p`), or the query and the
     /// weights (`qp`), as one F16 value each instead of an exact hi + lo pair, so its p.v (and
     /// q.k) products take one tensor-core MMA instead of two (F16 q and P with F32 sums, as
@@ -1479,6 +1494,18 @@ pub(in crate::cli) struct SwitchArgs {
     /// steps keep F32 streams (off by default).
     #[arg(long, help_heading = HEADING)]
     hc_bf16: bool,
+    /// With --hc-bf16 or --nvfp4-expert-rows-bf16, opt-in, moves output: big steps (256+
+    /// tokens) that carry prompts beside sequences that are writing take those BF16 paths too,
+    /// not only steps of prompts alone. The writing sequences' rows of such a step then move as
+    /// the prompts' do. Drafts to verify in such a step too (off by default).
+    #[arg(long, help_heading = HEADING)]
+    prompt_bf16_mixed: bool,
+    /// With --dense-int8, on an Ada GPU (RTX 40, L40S), opt-in, moves output: prompt steps of
+    /// 256 or more tokens read the attention and DeltaNet projections' int8 copies too, with
+    /// activations rounded to int8 (a scale per 64 values of a token), on the int8 tensor cores.
+    /// Reads prompts faster (off by default).
+    #[arg(long, help_heading = HEADING)]
+    dense_int8_prompt: bool,
     /// qwen4exp prompt steps of 64+ tokens on a V100 (compute capability 7.0; no effect
     /// elsewhere): the hyper-connection mix as one op that also writes the block input as F16,
     /// which its Q8_0 projections (cuBLAS F16 GEMMs) then take with an F16 copy of their weight
@@ -1896,6 +1923,17 @@ pub(in crate::cli) struct SwitchArgs {
     /// the memory or to compare against the old behaviour.
     #[arg(long, help_heading = HEADING)]
     no_prompt_buffer_reserve: bool,
+    /// Allocate the kept prompt graphs' compute buffers at load on a discrete GPU too
+    /// (#1375; one GPU, no expert cache): two, each as big as a full --max-batch-tokens step at
+    /// the end of --ctx-size, and two prompt graphs kept instead of three. Long prompts then
+    /// never free and grow a buffer between steps (~60 ms of a 32K prompt in steps of 8,192 on
+    /// an L40S). Holds that memory from load, so leave it beside the KV pool
+    /// (--kv-cache-tokens or --compute-headroom); a buffer that does not fit beside
+    /// --keep-vram-free and 512 MiB is not reserved, and with --keep-vram-free its graph is
+    /// not kept either, down to one prompt graph.
+    /// The same plans in bigger buffers, so the same bits.
+    #[arg(long, help_heading = HEADING, conflicts_with = "no_prompt_buffer_reserve")]
+    prompt_buffer_reserve: bool,
     /// Log one line per prompt step of 1,024 tokens or more (#836): its host phases (graph
     /// build and plan, inputs, launch, GPU wait, outputs, the next chunk's graph built ahead),
     /// whether it built its graph, and what grew meanwhile: direct reclaim, compaction stalls,
@@ -2130,6 +2168,7 @@ impl SwitchArgs {
             tp_sum_bf16: self.tp_sum_bf16.then_some(true),
             hc_fp8_mma: self.hc_fp8_mma.map(i64::from),
             hc_fp8_mma_max: self.hc_fp8_mma_max.map(i64::from),
+            hc_bf16_steps: self.hc_bf16_steps.map(i64::from),
             gdn: self.gdn_ggml.then_some(false),
             gdn_decode: self.gdn_decode_ggml.then_some(false),
             gdn_replay_staged: self.gdn_replay_smem.then_some(true),
@@ -2196,6 +2235,7 @@ impl SwitchArgs {
                 self.no_router_side.then_some(false)
             },
             shexp_side: self.shexp_side.then_some(true),
+            shexp_side_max: self.shexp_side_max.map(i64::from),
             read_ahead: if self.read_ahead {
                 Some(true)
             } else {
@@ -2348,6 +2388,8 @@ impl SwitchArgs {
             hc_xn_rebuild: self.hc_xn_written.then_some(false),
             hc_streams_bf16: self.hc_streams_bf16.then_some(true),
             hc_bf16: self.hc_bf16.then_some(true),
+            prompt_bf16_mixed: self.prompt_bf16_mixed.then_some(true),
+            dense_int8_prompt: self.dense_int8_prompt.then_some(true),
             hc_mix16: self.hc_mix_f16.then_some(true),
             hc_mix_rebuild_bf16: self.hc_mix_rebuild_bf16.then_some(true),
             hc_chain: self.hc_chain_ggml.then_some(false),
@@ -2426,7 +2468,11 @@ impl SwitchArgs {
             stage_graph_hold_kept: self.stage_graph_hold_kept.then_some(true),
             stage_graph_stats: self.stage_graph_stats.then_some(true),
             prompt_build_ahead: self.no_prompt_build_ahead.then_some(false),
-            prompt_buffer_reserve: self.no_prompt_buffer_reserve.then_some(false),
+            prompt_buffer_reserve: match (self.prompt_buffer_reserve, self.no_prompt_buffer_reserve)
+            {
+                (true, _) => Some(true),
+                (_, off) => off.then_some(false),
+            },
             prompt_step_stats: self.prompt_step_stats.then_some(true),
             audit_graph_inputs: self.audit_graph_inputs.then_some(true),
             stage_graph_cache: self.stage_graph_cache.map(usize::from),

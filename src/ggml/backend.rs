@@ -1180,6 +1180,31 @@ unsafe fn run_graph(
     late: Option<LateInput<'_>>,
     kept: Option<super::stage_graph::kept_words::KeptRun<'_>>,
 ) -> Result<(), GgmlError> {
+    // SAFETY: the caller's.
+    let done = unsafe { launch_graph(raw, g, sync, late, kept) };
+    #[cfg(feature = "cuda")]
+    // SAFETY: the caller's.
+    if done.is_err() && unsafe { ffi::ggml_backend_is_cuda(raw) } {
+        // What the graph put on the device's side stream may still run, its join not reached.
+        // (A meta backend's devices do this themselves, `meta_ext`.)
+        // SAFETY: a CUDA backend.
+        unsafe { super::external::cuda::legion_cuda_set_device(raw) };
+        crate::model::core::l2_prefetch::drain();
+    }
+    done
+}
+
+/// [`run_graph`], a failed graph's side stream left running.
+///
+/// # Safety
+/// As for [`run_graph`].
+unsafe fn launch_graph(
+    raw: *mut ffi::ggml_backend,
+    g: *mut ffi::ggml_cgraph,
+    sync: bool,
+    late: Option<LateInput<'_>>,
+    kept: Option<super::stage_graph::kept_words::KeptRun<'_>>,
+) -> Result<(), GgmlError> {
     let mut late = late;
     if let Some(k) = &kept {
         super::input_audit::on_run(k.serial);

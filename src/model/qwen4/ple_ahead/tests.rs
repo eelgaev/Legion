@@ -1,23 +1,31 @@
 use super::*;
 
+fn plain(v: Vec<f32>) -> PleBuf {
+    PleBuf::Plain(v)
+}
+
+fn taken(a: &mut PleAhead, rows: &[i32]) -> Option<Vec<f32>> {
+    a.take(rows).map(|v| v.to_vec())
+}
+
 #[test]
 fn held_values_go_to_the_same_rows_only() {
     let mut a = PleAhead::default();
-    assert_eq!(a.take(&[1, 2]), None);
-    a.put(vec![1, 2], vec![0.5, 1.5]);
-    assert_eq!(a.take(&[1, 2]), Some(vec![0.5, 1.5]));
+    assert_eq!(taken(&mut a, &[1, 2]), None);
+    a.put(vec![1, 2], plain(vec![0.5, 1.5]));
+    assert_eq!(taken(&mut a, &[1, 2]), Some(vec![0.5, 1.5]));
     assert_eq!(a.hits(), 1);
     // Taken once.
-    assert_eq!(a.take(&[1, 2]), None);
+    assert_eq!(taken(&mut a, &[1, 2]), None);
     // Other rows: nothing, and the held values are gone.
-    a.put(vec![1, 2], vec![0.5, 1.5]);
-    assert_eq!(a.take(&[1, 3]), None);
-    assert_eq!(a.take(&[1, 2]), None);
+    a.put(vec![1, 2], plain(vec![0.5, 1.5]));
+    assert_eq!(taken(&mut a, &[1, 3]), None);
+    assert_eq!(taken(&mut a, &[1, 2]), None);
     assert_eq!(a.hits(), 1);
     // The newest put wins.
-    a.put(vec![4], vec![4.0]);
-    a.put(vec![5], vec![5.0]);
-    assert_eq!(a.take(&[5]), Some(vec![5.0]));
+    a.put(vec![4], plain(vec![4.0]));
+    a.put(vec![5], plain(vec![5.0]));
+    assert_eq!(taken(&mut a, &[5]), Some(vec![5.0]));
     assert_eq!(a.hits(), 2);
 }
 
@@ -36,10 +44,31 @@ fn big_buffers_are_reused_small_ones_are_not() {
     a.give_back(v);
     // A small gather: a new buffer, and the big one is dropped.
     let v = a.buffer(16);
-    assert_eq!(v, vec![0.0; 16]);
+    assert_eq!(v[..], [0.0; 16]);
     a.give_back(v);
     assert_eq!(a.buffer(SPARE_MIN).len(), SPARE_MIN);
     assert!(a.spare.is_empty());
+}
+
+/// Page-locked buffers hold what a plain one does, and one stays for later prompts.
+#[test]
+fn locked_buffers_are_kept() {
+    let mut a = PleAhead::default();
+    a.lock_pages(true);
+    let mut v = a.buffer(SPARE_MIN);
+    v[7] = 3.0;
+    let (at, locked) = (v.as_ptr(), matches!(v, PleBuf::Locked(..)));
+    a.put(vec![1], v);
+    let v = a.take(&[1]).unwrap();
+    assert_eq!((v.len(), v.as_ptr(), v[7]), (SPARE_MIN, at, 3.0));
+    a.give_back(v);
+    // A decode step's small gather in between.
+    let small = a.buffer(16);
+    assert!(matches!(small, PleBuf::Plain(_)));
+    a.give_back(small);
+    if locked {
+        assert_eq!(a.buffer(SPARE_MIN).as_ptr(), at);
+    }
 }
 
 /// The tiny qwen4exp over two CPU stages, the per-layer n-gram embedding in the first, a

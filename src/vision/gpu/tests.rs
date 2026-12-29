@@ -766,10 +766,13 @@ fn gpu_tower_rows_do_not_depend_on_where_the_scratch_is() {
     tiny::write(&path("qwen"), 64, 7, false).unwrap();
     tiny::write_gemma4v(&path("gemma"), 64, 5).unwrap();
     tiny::write_glm5v(&path("glm"), 64, 11, true).unwrap();
+    tiny::write_pixtral(&path("pixtral"), 64, 11).unwrap();
     for (name, sizes) in [
         ("qwen", [(16, 16), (200, 120)]),
         ("gemma", [(16, 16), (400, 400)]),
         ("glm", [(24, 24), (96, 96)]),
+        // More patches than one part takes; in host memory they go at once.
+        ("pixtral", [(48, 48), (900, 700)]),
     ] {
         let mut cpu = Backend::cpu().unwrap();
         cpu.set_threads(2);

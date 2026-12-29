@@ -472,6 +472,10 @@ impl Linear {
             let scale = scale.ok_or_else(|| ModelError::Tensor(format!("{name} scale")))?;
             return Ok(crate::model::i8_mm::mul_mat(ctx, w, x, scale));
         }
+        // Int8 copies of BF16 projections (`--dense-int8`): a scale per 64 values of a row.
+        if let Some(s) = scale.filter(|&s| crate::model::dense_i8::is_copy(w, s)) {
+            return Ok(crate::model::dense_i8::mul_mat(ctx, w, x, s));
+        }
         // FP8 E4M3 bytes: Legion's FP8 matmul (W8A8 or W8A16), with the weight scale (per
         // tensor, or per row on W8A16) folded into its epilogue.
         if self.is_fp8(name, w) {

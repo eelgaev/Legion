@@ -3,7 +3,7 @@
 //! sequence-slot and paged paths, each windowed on the sliding layers and reading a ring
 //! where the layer's cache is one. The attention scale is the architecture's.
 
-use super::{AttnInputs, Model, ModelError, Pass, concat_cols, gather_mask, paged};
+use super::{AttnInputs, Model, ModelError, Pass, gather_mask, paged};
 use crate::ggml::{Graph, Tensor};
 
 /// The keys and values a pass gathered around its ring writes ([`super::GroupShape::early`]):
@@ -244,7 +244,7 @@ impl Model {
             let kqv = ctx.mul_mat(vt, kq);
             outs.push(ctx.cont_2d(ctx.permute(kqv, [0, 2, 1, 3]), d * n_head, nt * ns));
         }
-        Ok(concat_cols(ctx, outs))
+        Ok(self.concat_cols(ctx, outs))
     }
 }
 

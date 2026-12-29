@@ -69,23 +69,21 @@ fn two_ranks_match_one() {
         // The order of the sums alone moves a row by at most some 1e-5 of its scale, but
         // attention reads every key and value back from the F16 cache, a chunk's own ones too,
         // where such a difference can round the other way: that moves the row and the later ones
-        // that read it by some 1e-4 (the bound of the paged and gather paths' comparison). Which
-        // row it first happens to depends on the CPU's sums, so no row is promised the tight
-        // bound, but most of the first chunk's are: a wrong share would move them all.
-        let mut tight = 0;
+        // that read it by some 1e-4. On the gather path ggml's CPU matmul can also round one
+        // executor's queries to F16 but not a rank's (whose one head is contiguous), depending on
+        // the CPU's kernels: that moves nearly every row by 1e-4. So no count of rows within 2e-5
+        // is promised: one executor whose matmul results are moved by one ulp at random has 3 to
+        // 16 of the first 16 there, and is off by up to 4.6e-4 (2000 runs over five builds of the
+        // ARM kernels). The bound for every row is what finds a wrong share: one token of one
+        // rank's part of one of the first chunk's sums left out, or taken from the token before,
+        // moves a row by 0.042 or more.
         for (i, (w, r)) in want.iter().zip(&a).enumerate() {
             let (diff, scale) = max_diff(w, r);
             assert!(
                 diff <= 2e-3 * scale.max(1.0),
                 "{attention:?} cache {cache:?} whole {by_expert} row {i}: max |diff| {diff} of {scale}"
             );
-            tight += usize::from(i < 16 && diff <= 2e-5 * scale.max(1.0));
         }
-        assert!(
-            tight > 8,
-            "{attention:?} cache {cache:?} whole {by_expert}: only {tight} of the first 16 rows \
-             within the sums' rounding"
-        );
     }
 }
 

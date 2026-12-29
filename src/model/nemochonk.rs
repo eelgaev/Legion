@@ -81,7 +81,7 @@ use crate::model::core::mtp::MtpGraph;
 use crate::model::core::state::KvPool;
 use crate::model::core::{
     Arch, ArchRef, AttnInputs, Group, GroupShape, Hparams, InputSink, Inputs, KV_BLOCK, Model,
-    ModelError, Pass, Recurrent, Replay, SpecPool, StatePool, cols, concat_cols,
+    ModelError, Pass, Recurrent, Replay, SpecPool, StatePool, cols,
 };
 use crate::model::core::{fused, gdn, gdn_scan, stable_fusions};
 use crate::model::qwen4::qsa_attn;
@@ -1407,7 +1407,7 @@ impl Model {
                     .into_iter()
                     .map(|o| ctx.cont_2d(o, v * heads, o.ne()[2]))
                     .collect();
-                let o = concat_cols(ctx, outs);
+                let o = self.concat_cols(ctx, outs);
                 let o = ctx.mul(o, ctx.silu(gate));
                 let o = ctx.rms_norm(ctx.reshape_3d(o, v, heads, n), hp.rms_eps);
                 ctx.mul(ctx.reshape_2d(o, v * heads, n), norm_w)

@@ -1853,14 +1853,114 @@ fn cuda_low_bit_types_match_oracle() {
     println!("worst {worst:.1e}");
 }
 
-/// Gate and up of the 9 to 64 token steps [`few_tokens`] takes (#1431) against ggml's
-/// `mul_mat_id`s of the same weights, for its types at both models' experts. Not the same bits:
-/// both round the activations to 8 bits, but ggml's MMQ keeps their scales in F32 for the IQ2 and
-/// IQ3 types, where the matvec's Q8_1 blocks hold them in F16 (a rounding of up to 2^-11).
+/// `x` as a matvec with Q8_1 activations sees it (`quantize_q8_1`): blocks of 32 values in 8 bits,
+/// each block's scale held in F16.
+#[cfg(feature = "cuda")]
+fn as_q8_1(x: &[f32]) -> Vec<f32> {
+    use crate::cpu::gpu_exact::{f16_to_f32, f32_to_f16};
+    x.chunks(32)
+        .flat_map(|b| {
+            let d = b.iter().fold(0f32, |m, v| m.max(v.abs())) / 127.0;
+            let held = f16_to_f32(f32_to_f16(d));
+            b.iter().map(move |&v| {
+                if d == 0.0 {
+                    0.0
+                } else {
+                    (v / d).round() * held
+                }
+            })
+        })
+        .collect()
+}
+
+/// What the GPU kernels add to all 32 weights of an IQ1_S group, per group: `scale * (±0.125 - 1)`,
+/// their codes being 0 to 2 for -1 to 1. Empty for the other types, which have no such shift.
+#[cfg(feature = "cuda")]
+fn iq1_s_shifts(ty: ffi::ggml_type, q: &[u8]) -> Vec<f64> {
+    if ty != types::IQ1_S {
+        return Vec::new();
+    }
+    let u16_at = |b: &[u8], i: usize| u16::from_le_bytes([b[i], b[i + 1]]);
+    q.chunks(50)
+        .flat_map(|b| {
+            let d = crate::cpu::gpu_exact::f16_to_f32(u16_at(b, 0)) as f64;
+            (0..8).map(move |g| {
+                let h = u16_at(b, 34 + 2 * g);
+                let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+                d * (2 * ((h >> 12) & 7) + 1) as f64 * (0.125 * sign - 1.0)
+            })
+        })
+        .collect()
+}
+
+/// `silu(gate_e x_t) * (up_e x_t)` in f64, `[n_ff, n_used, n_tok]`, of gate and up (dequantized
+/// weights, [`iq1_s_shifts`]) and the activations `x` read as `xq`. The shifts multiply the sums
+/// of `x` itself: a Q8_1 block keeps the sum of its values from before the rounding.
+#[cfg(feature = "cuda")]
+fn glu_oracle(
+    gate: (&[f32], &[f64]),
+    up: (&[f32], &[f64]),
+    x: &[f32],
+    xq: &[f32],
+    picks: &[i32],
+    n_embd: usize,
+) -> Vec<f64> {
+    let n_tok = x.len() / n_embd;
+    let (n_used, slot) = (picks.len() / n_tok, gate.0.len() / 24);
+    // Per 32 values: what the rounding took from the sum.
+    let lost: Vec<f64> = x
+        .chunks(32)
+        .zip(xq.chunks(32))
+        .map(|(x, q)| x.iter().zip(q).map(|(&x, &q)| x as f64 - q as f64).sum())
+        .collect();
+    let token = |t: usize| -> Vec<f64> {
+        let xt = &xq[t * n_embd..][..n_embd];
+        let lost = &lost[t * n_embd / 32..][..n_embd / 32];
+        let pairs = picks[t * n_used..][..n_used].iter();
+        pairs
+            .flat_map(|&e| {
+                let at = e as usize * slot;
+                let rows = |(w, shift): (&[f32], &[f64])| -> Vec<f64> {
+                    let row = |i: usize| -> f64 {
+                        let w = w[at + i * n_embd..][..n_embd].iter();
+                        let sum: f64 = w.zip(xt).map(|(&w, &x)| w as f64 * x as f64).sum();
+                        let shift = shift.iter().skip((at + i * n_embd) / 32);
+                        sum + shift.zip(lost).map(|(s, l)| s * l).sum::<f64>()
+                    };
+                    (0..slot / n_embd).map(row).collect()
+                };
+                let (g, u) = (rows(gate), rows(up));
+                g.into_iter()
+                    .zip(u)
+                    .map(|(g, u)| g / (1.0 + (-g).exp()) * u)
+                    .collect::<Vec<f64>>()
+            })
+            .collect()
+    };
+    let part = n_tok.div_ceil(16);
+    let mut out = vec![Vec::new(); n_tok];
+    std::thread::scope(|s| {
+        for (i, chunk) in out.chunks_mut(part).enumerate() {
+            let token = &token;
+            s.spawn(move || {
+                for (j, o) in chunk.iter_mut().enumerate() {
+                    *o = token(i * part + j);
+                }
+            });
+        }
+    });
+    out.concat()
+}
+
+/// Gate and up of the 9 to 64 token steps [`few_tokens`] takes (#1431), for its types at both
+/// models' experts, against an f64 oracle of the same weights and Q8_1 activations. ggml's
+/// `mul_mat_id` runs beside it and is printed only: it rounds the activations to 8 bits as well
+/// in its MMQ, but a V100 leaves MMQ at 64 tokens for FP16 GEMMs that don't, so there the two
+/// differ by that rounding (6e-3 for IQ1_S, #1492) with both right.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs a GPU"]
-fn cuda_low_bit_types_few_tokens_match_ggml() {
+fn cuda_low_bit_types_few_tokens_match_oracle() {
     use crate::ggml::{DeviceKind, device_by_kind};
     use crate::model::core::expert_mv;
     expert_mv::set_enabled(true);
@@ -1869,6 +1969,7 @@ fn cuda_low_bit_types_few_tokens_match_ggml() {
         .expect("no GPU device")
         .init()
         .unwrap();
+    let mut worst = 0f64;
     for (n_embd, n_ff, n_used) in [(2560usize, 640usize, 10usize), (2048, 512, 8)] {
         for ty in [
             types::IQ1_S,
@@ -1883,8 +1984,11 @@ fn cuda_low_bit_types_few_tokens_match_ggml() {
             let up = wctx.new_tensor(ty, &[e, f, 24]);
             let gate = wctx.new_tensor(ty, &[e, f, 24]);
             wctx.alloc_tensors(backend.buffer_type()).unwrap();
-            up.set_bytes(&weights(ty, n_embd, n_ff, 24, 1).0);
-            gate.set_bytes(&weights(ty, n_embd, n_ff, 24, 2).0);
+            let (uq, ud) = weights(ty, n_embd, n_ff, 24, 1);
+            let (gq, gd) = weights(ty, n_embd, n_ff, 24, 2);
+            let (us, gs) = (iq1_s_shifts(ty, &uq), iq1_s_shifts(ty, &gq));
+            up.set_bytes(&uq);
+            gate.set_bytes(&gq);
             for n_tok in [9usize, 16, 32, FEW_MAX_TOKENS as usize] {
                 let ctx = Context::new(64, 64);
                 let input = |t, ne: &[i64]| ctx.new_tensor(t, ne).as_input().as_output();
@@ -1905,7 +2009,8 @@ fn cuda_low_bit_types_few_tokens_match_ggml() {
                 graph.expand(ggml);
                 ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
                     .unwrap();
-                x.set_f32(&noise(n_embd * n_tok, 4));
+                let xv = noise(n_embd * n_tok, 4);
+                x.set_f32(&xv);
                 // Every token picks expert 0, the rest go round.
                 let picks: Vec<i32> = (0..n_tok)
                     .flat_map(|t| {
@@ -1921,21 +2026,32 @@ fn cuda_low_bit_types_few_tokens_match_ggml() {
                 ids.set_i32(&picks);
                 backend.compute(&graph).unwrap();
                 let (a, b) = (few.to_f32(), ggml.to_f32());
-                let same = a
+                let oracle =
+                    |xq: &[f32]| glu_oracle((&gd, &gs), (&ud, &us), &xv, xq, &picks, n_embd);
+                let (q8, exact) = (oracle(&as_q8_1(&xv)), oracle(&xv));
+                let r = rel(&a, &q8);
+                // ggml's rows of the expert every token picks: the one with a row per token.
+                let (first, first_exact): (Vec<f32>, Vec<f64>) = b
                     .iter()
-                    .zip(&b)
-                    .filter(|(a, b)| a.to_bits() == b.to_bits())
-                    .count();
-                let want: Vec<f64> = b.iter().map(|&v| v as f64).collect();
-                let r = rel(&a, &want);
+                    .zip(&exact)
+                    .enumerate()
+                    .filter(|(i, _)| i / n_ff % n_used == 0)
+                    .map(|(_, (&b, &e))| (b, e))
+                    .unzip();
                 println!(
-                    "few {n_embd} type {ty}, {n_tok} tokens: {same} of {} bits equal, {r:.1e}",
-                    a.len()
+                    "few {n_embd} type {ty}, {n_tok} tokens: {r:.1e} (exact activations {:.1e}); \
+                     ggml {:.1e} (exact activations {:.1e}, expert 0 {:.1e})",
+                    rel(&a, &exact),
+                    rel(&b, &q8),
+                    rel(&b, &exact),
+                    rel(&first, &first_exact)
                 );
-                assert!(a.iter().all(|v| v.is_finite()) && r < 2e-3, "{r:e}");
+                assert!(a.iter().all(|v| v.is_finite()));
+                worst = worst.max(r);
             }
         }
     }
+    assert!(worst < 2e-3, "{worst:e}");
 }
 
 /// Where `--moe-low-bit`'s types leave ggml (#1431): the later limit of gate/up and down decides, and the

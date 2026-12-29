@@ -85,7 +85,7 @@ fn close(want: &[f32], got: &[f32], tol: f32, what: &str) {
 #[test]
 fn ranks_steer_the_summed_writes() {
     let dir = tempfile::tempdir().unwrap();
-    check_writes(&dir, &tiny_gguf(&dir), "nemochonk");
+    check_writes(&dir, &tiny_gguf(&dir), "nemochonk", 2e-3);
 }
 
 /// The same for Qwen4 (DeltaNet, sparse attention, hyper-connections, half of every expert).
@@ -93,7 +93,15 @@ fn ranks_steer_the_summed_writes() {
 fn qwen4_ranks_steer_the_summed_writes() {
     let dir = tempfile::tempdir().unwrap();
     let g = tiny_qwen4(&dir);
-    check_writes(&dir, &g, "qwen4exp");
+    // Its matrices are Q8_0, so the CPU rounds what they multiply to int8. The ranks' sums differ
+    // from one executor's in the last bit; where that makes an int8 round the other way, the write
+    // moves by some 1e-3, and in the 20-token step so do the later tokens that read it. Which
+    // values are that close to a tie depends on the CPU's kernels: one executor whose matmul
+    // results are moved by one ulp at random is itself off by up to 8.1e-3 there (3000 runs over
+    // five builds of the ARM kernels, 1 in 6 beyond 2e-3), but by 3e-7 at most in the 3-token
+    // step. A wrong share is far outside: one token of one rank's part of one sum left out, or
+    // taken from the token before, moves a write by 0.088 or more.
+    check_writes(&dir, &g, "qwen4exp", 1e-2);
 }
 
 /// The same for DeepSeek V4.1.
@@ -102,7 +110,7 @@ fn deepseek41_ranks_steer_the_summed_writes() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ds.gguf");
     crate::model::deepseek41::tiny::write(&path, 3).unwrap();
-    check_writes(&dir, &GgufFile::open(&path).unwrap(), "deepseek41");
+    check_writes(&dir, &GgufFile::open(&path).unwrap(), "deepseek41", 2e-3);
 }
 
 /// The same for dense Qwen3.5, whose served steps steer after the residual sum instead.
@@ -111,7 +119,7 @@ fn qwen35_ranks_steer_the_summed_writes() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("q35.gguf");
     crate::model::qwen35::tiny::write(&path, &Default::default()).unwrap();
-    check_writes(&dir, &GgufFile::open(&path).unwrap(), "qwen35");
+    check_writes(&dir, &GgufFile::open(&path).unwrap(), "qwen35", 2e-3);
 }
 
 /// Gemma 4, whose served steps steer after the residual sum too: the writes, and a batch of two
@@ -122,7 +130,7 @@ fn gemma4_ranks_steer_the_summed_writes() {
     let path = dir.path().join("g4.gguf");
     crate::model::gemma4::tiny::write_dense(&path, 3).unwrap();
     let g = GgufFile::open(&path).unwrap();
-    check_writes(&dir, &g, "gemma4");
+    check_writes(&dir, &g, "gemma4", 2e-3);
     let hp = Hparams::from_gguf(&g).unwrap();
     each_factor(
         &g,
@@ -137,10 +145,12 @@ fn tiny_qwen4(dir: &tempfile::TempDir) -> GgufFile {
     GgufFile::open(&path).unwrap()
 }
 
-fn check_writes(dir: &tempfile::TempDir, g: &GgufFile, arch: &str) {
+/// `tol`: how far a write of the 20-token step may be from one executor's, of its scale (2e-3 in
+/// the 3-token step).
+fn check_writes(dir: &tempfile::TempDir, g: &GgufFile, arch: &str, tol: f32) {
     let hp = Hparams::from_gguf(g).unwrap();
     let e = hp.n_embd as usize;
-    for n in [3u32, 20] {
+    for (n, tol) in [(3u32, 2e-3), (20, tol)] {
         let toks: Vec<u32> = (0..n).map(|i| (i * 11 + 5) % 60).collect();
         let writes = |m: Model, c: f32| -> Vec<(String, Vec<f32>)> {
             let mut b = cpu();
@@ -160,7 +170,7 @@ fn check_writes(dir: &tempfile::TempDir, g: &GgufFile, arch: &str) {
             let got = both(g, Some(&v), |m| writes(m, 1.0));
             assert_eq!(want.len(), got.len());
             for ((name, w), (_, r)) in want.iter().zip(&got) {
-                close(w, r, 2e-3, &format!("{arch} {mode:?}, {n} tokens, {name}"));
+                close(w, r, tol, &format!("{arch} {mode:?}, {n} tokens, {name}"));
                 if mode == Mode::Project && !name.starts_with("resid") {
                     let u = direction(e, name.rsplit('-').next().unwrap().parse().unwrap());
                     let size = r.iter().fold(1f32, |m, x| m.max(x.abs()));

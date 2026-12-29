@@ -201,6 +201,13 @@ impl CachePool {
         })
     }
 
+    /// Bytes of one slot over every layer (a [`SeqCache`] of its own takes at most as much).
+    pub fn slot_bytes(cfg: &Config, scratch: usize, window: usize) -> usize {
+        let cells = (scratch + window).next_multiple_of(POOL_CELLS);
+        // K and V, F16.
+        2 * cfg.n_layer * cfg.head_dim * cfg.n_head_kv * cells * 2
+    }
+
     pub fn tensor(&self, kind: &str, il: usize) -> Tensor<'_> {
         self.ctx
             .tensor(&format!("pool_{kind}-{il}"))

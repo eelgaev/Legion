@@ -57,6 +57,9 @@ pub struct Switches {
     pub hc_fp8_mma: Option<i64>,
     /// The most tokens of a step those take ([`crate::model::qwen4::hc_fp8::set_mma_max`]; 16 by default).
     pub hc_fp8_mma_max: Option<i64>,
+    /// The fewest tokens of a step whose streams stay BF16 between those
+    /// ([`crate::model::qwen4::hc_fp8::set_streams16`]; none by default).
+    pub hc_bf16_steps: Option<i64>,
     /// Gated DeltaNet verify and commit steps' delta rule as Legion's op
     /// ([`crate::model::core::set_gdn`]).
     pub gdn: Option<bool>,
@@ -180,6 +183,8 @@ pub struct Switches {
     /// Small steps' shared expert on a side stream beside the routed experts
     /// ([`crate::model::core::shexp_side::set_shexp_side`]).
     pub shexp_side: Option<bool>,
+    /// The most tokens of a step it takes ([`crate::model::core::shexp_side::set_max`]; 9 by default).
+    pub shexp_side_max: Option<i64>,
     /// The decode weight read-ahead into L2 ([`crate::model::core::read_ahead::set_mode`],
     /// #1427); `None` is automatic (an RTX 40).
     pub read_ahead: Option<bool>,
@@ -538,6 +543,12 @@ pub struct Switches {
     /// mixers (the NVFP4 checkpoints, [`crate::model::qwen4::set_hc_bf16`], opt-in, moves
     /// output).
     pub hc_bf16: Option<bool>,
+    /// The BF16 paths of prompt-only steps in big mixed steps too
+    /// ([`crate::model::core::set_bf16_mixed`], opt-in, moves output; off by default).
+    pub prompt_bf16_mixed: Option<bool>,
+    /// Prompt steps on Ada GPUs read the dense projections' int8 copies, with int8 activations
+    /// ([`crate::model::dense_i8::gemm::set_on`], opt-in, moves output; off by default).
+    pub dense_int8_prompt: Option<bool>,
     /// qwen4exp's mixer gated mix also writing the block input as F16 for its Q8_0 projections
     /// on a V100 ([`crate::model::qwen4::set_mix16`]).
     pub hc_mix16: Option<bool>,
@@ -816,6 +827,9 @@ impl Switches {
         if let Some(to) = self.hc_fp8_mma_max {
             qwen4::hc_fp8::set_mma_max(to);
         }
+        if let Some(from) = self.hc_bf16_steps {
+            qwen4::hc_fp8::set_streams16(from);
+        }
         set(self.gdn, core::set_gdn);
         set(self.gdn_decode, core::set_gdn_decode);
         set(self.gdn_replay_staged, core::set_gdn_replay_staged);
@@ -900,6 +914,9 @@ impl Switches {
         set(self.router_mv, core::set_router_mv);
         set(self.router_side, core::router_mv::set_router_side);
         set(self.shexp_side, core::shexp_side::set_shexp_side);
+        if let Some(n) = self.shexp_side_max {
+            core::shexp_side::set_max(n);
+        }
         core::read_ahead::set_mode(self.read_ahead);
         set(self.mvf_ab, core::set_mvf_ab);
         set(self.router_join, core::set_router_join);
@@ -1140,6 +1157,8 @@ impl Switches {
         set(self.hc_xn_rebuild, qwen4::set_up_mix_rebuild);
         set(self.hc_streams_bf16, qwen4::set_streams_bf16);
         set(self.hc_bf16, qwen4::set_hc_bf16);
+        set(self.prompt_bf16_mixed, core::set_bf16_mixed);
+        set(self.dense_int8_prompt, crate::model::dense_i8::gemm::set_on);
         set(self.hc_mix16, qwen4::set_mix16);
         set(self.hc_mix_rebuild_bf16, qwen4::set_mix_rebuild_bf16);
         set(self.hc_chain, qwen4::set_hc_chain);

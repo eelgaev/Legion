@@ -213,6 +213,8 @@ struct legion_qsa_topk {
     // picks' scores into the row (its only entries the scores kernel left out that anything
     // reads); the others the full row.
     int32_t cand_cap;
+    const int32_t * vis;  // [2][rows] or null: row r's entries outside vis[r][0] .. vis[r][1] - 1
+                          // are -inf, so a row with k entries inside is searched there only
 };
 
 int legion_qsa_topk_launch(const legion_qsa_topk * p, void * stream);
@@ -1079,6 +1081,9 @@ __global__ void __launch_bounds__(HD, 2) decode_fast_kernel(legion_qsa_attn p) {
                 prefetch_l2((const char *) p.v + (int64_t) cell * p.v_nb1 + (int64_t) kvh * (HD / QB) * bytes,
                             (HD / QB) * bytes);
             } else {
+                // K too (#1375: its loads below wait four times on DRAM otherwise; 147 -> 125 us
+                // at 16 sequences on an L40S).
+                prefetch_l2(p.k + (int64_t) cell * p.kv_row + (int64_t) kvh * HD, HD * 2);
                 prefetch_l2(p.v + (int64_t) cell * p.kv_row + (int64_t) kvh * HD, HD * 2);
             }
         }
@@ -1834,6 +1839,17 @@ int launch_attn(const legion_qsa_attn & p, cudaStream_t st) {
             }
             return p.gw_cg ? launch_gw_variant<HD, 0>(p, st) : launch_gw_half<HD, GW_CA>(p, st);
         }
+        if (gb == 2 && p.mma_kernel == 0 && !p.gw_cg && p.gw_half == 3 &&
+            legion_device::compute_capability() == 89) {
+            // --qsa-attn-half union on Ada (#1375): the union walk, however deep the step (Ada's
+            // own pick, attn_gb_kernel, has no passes to keep).
+            legion_qsa_attn q = p;
+            q.pass_r = 0;
+            const int u = launch_union<HD, false>(q, st);
+            if (u >= 0) {
+                return u;
+            }
+        }
         if (gb != 0) {
             // ~39 KB at HD 256: under the 48 KB default, two CTAs per SM with the largest
             // shared-memory carveout.
@@ -2231,6 +2247,29 @@ __global__ void __launch_bounds__(TK_T) topk_wide_kernel(legion_qsa_topk p) {
         return;  // topk_cand_rows_kernel's row
     }
     topk_wide_row(p, hist, sw, s_digit, s_need);
+}
+
+// topk_wide_kernel for rows whose finite entries lie in a known range (legion_qsa_topk::vis,
+// #1375): the range's top k are the row's where it holds k entries.
+__global__ void __launch_bounds__(TK_T) topk_vis_kernel(legion_qsa_topk p) {
+    __shared__ int hist[TK_BINS];
+    __shared__ int sw[TK_T / 32];
+    __shared__ uint32_t s_digit;
+    __shared__ int s_need;
+    const int32_t * v = p.vis + 2 * blockIdx.x;
+    const int first = max(v[0], 0), n = min(v[1], p.n) - first;
+    if (n < p.k) {
+        topk_wide_row(p, hist, sw, s_digit, s_need);
+        return;
+    }
+    p.score += first;
+    p.n = n;
+    topk_wide_row(p, hist, sw, s_digit, s_need);
+    __syncthreads();
+    int32_t * dst = (int32_t *) ((char *) p.dst + blockIdx.x * p.dst_nb1);
+    for (int i = threadIdx.x; i < p.k; i += TK_T) {
+        dst[i] += first;
+    }
 }
 
 // The k-th largest key among every thread's reg[0 .. nv) (nv may differ by thread, PER is the
@@ -2988,6 +3027,95 @@ __global__ void __launch_bounds__(256, 2) qsa_scores_y_kernel(legion_qsa_scores_
     (void) ns;
     __trap();
 #endif
+}
+
+// ---- qsa_scores_own_kernel (#1375): qsa_scores_y_kernel<SY_PLAIN>'s scores for a writing step of
+// many sequences, whose pools are each seen by one token (its sequence's). The y kernel makes a
+// tile's products for all 32 token places; here a thread takes one pool and
+// makes the products of the tokens that see it; the keys come in whole 128-byte lines. The same FMA chain over the
+// dims, head sum, mask and bias: the same bits. L40S, 16 sequences of 32K tokens: 133 -> 58 us.
+
+constexpr int SO_P = 128;           // pools a CTA, one a thread
+constexpr int SO_MAX_T = 16;        // most tokens a step
+constexpr int SO_C = SX_D / 8;      // 16-byte pieces of a key
+constexpr int SO_KR = SO_C + 1;     // of a staged key (1 pad: a warp's reads of a column hit
+                                    // all banks evenly)
+
+__global__ void __launch_bounds__(SO_P, 3) qsa_scores_own_kernel(legion_qsa_scores_exact p) {
+    __shared__ __align__(16) uint4 key[SO_P][SO_KR];
+    __shared__ float4 q[SX_H][SX_D / 4];
+    __shared__ int    s_cell[SO_P];
+    __shared__ bool   s_see[SO_MAX_T];
+    const int tid = threadIdx.x, j0 = blockIdx.x * SO_P, jj = j0 + tid;
+    if (tid < p.ng) {
+        const int32_t * v = p.vis + 2 * tid;
+        s_see[tid] = v[0] < min(j0 + SO_P, p.n_pool) && v[1] > j0 && v[0] < v[1];
+    }
+    const bool  in   = jj < p.n_pool;
+    const float bias = in ? p.bias[jj] : 0.0f;
+    s_cell[tid]      = in ? __ldg(p.cells + jj) : -1;
+    __syncthreads();
+    // The keys, 8 lanes a 128-byte line.
+    {
+        uint4 v[SO_C];
+#pragma unroll
+        for (int i = 0; i < SO_C; i++) {
+            const int c = s_cell[tid / SO_C + i * (SO_P / SO_C)];
+            v[i] = c < 0 ? make_uint4(0u, 0u, 0u, 0u)
+                         : __ldg((const uint4 *) ((const char *) p.keys + (int64_t) c * p.k_nb) + tid % SO_C);
+        }
+#pragma unroll
+        for (int i = 0; i < SO_C; i++) {
+            key[tid / SO_C + i * (SO_P / SO_C)][tid % SO_C] = v[i];
+        }
+    }
+    for (int t = 0; t < p.ng; t++) {
+        float * out = (float *) ((char *) p.dst + (int64_t) t * p.dst_nb1);
+        if (!s_see[t]) {
+            if (in) {
+                out[jj] = -INFINITY + bias;
+            }
+            continue;
+        }
+        // The last token's products are done with its query.
+        __syncthreads();
+        const int h0 = tid / (SX_D / 4), c0 = tid % (SX_D / 4);
+        q[h0][c0] = *(const float4 *) ((const char *) p.q + (int64_t) t * p.q_nb2 + h0 * p.q_nb1 + c0 * 16);
+        __syncthreads();
+        if (!in) {
+            continue;
+        }
+        const int32_t * v = p.vis + 2 * t;
+        if (jj < v[0] || jj >= v[1]) {
+            out[jj] = -INFINITY + bias;
+            continue;
+        }
+        float qk[SX_H] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int c = 0; c < SO_C; c++) {
+            const uint4   raw = key[tid][c];
+            const half2 * h2  = reinterpret_cast<const half2 *>(&raw);
+#pragma unroll
+            for (int e = 0; e < 2; e++) {
+                const float2 lo = __half22float2(h2[2 * e]), hi = __half22float2(h2[2 * e + 1]);
+#pragma unroll
+                for (int h = 0; h < SX_H; h++) {
+                    const float4 qv = q[h][2 * c + e];
+                    qk[h] = fmaf(lo.x, qv.x, qk[h]);
+                    qk[h] = fmaf(lo.y, qv.y, qk[h]);
+                    qk[h] = fmaf(hi.x, qv.z, qk[h]);
+                    qk[h] = fmaf(hi.y, qv.w, qk[h]);
+                }
+            }
+        }
+        const float * w = (const float *) ((const char *) p.w + (int64_t) t * p.w_nb1);
+        float score = 0.0f;
+#pragma unroll
+        for (int h = 0; h < SX_H; h++) {
+            score = fmaf(fmaxf(qk[h], 0.0f), w[h], score);
+        }
+        out[jj] = (score + 0.0f) + bias;
+    }
 }
 
 // SY_FILL's list (cand_list): the rows whose candidates do not hold their top k, in any order
@@ -3921,7 +4049,9 @@ int legion_qsa_topk_launch(const legion_qsa_topk * p, void * stream) {
         const int bytes = 2 * ((p->n + 31) / 32) * (int) sizeof(uint32_t);
         topk_cand_rows_kernel<<<p->rows, TK_T, bytes, st>>>(*p);
     }
-    if (per <= 8) {
+    if (p->vis != nullptr && p->cand_cap == 0) {
+        topk_vis_kernel<<<p->rows, TK_T, 0, st>>>(*p);
+    } else if (per <= 8) {
         topk_kernel<8><<<p->rows, TK_T, 0, st>>>(*p);
     } else if (per <= 16) {
         topk_kernel<16><<<p->rows, TK_T, 0, st>>>(*p);
@@ -3993,6 +4123,10 @@ int legion_qsa_scores_exact_launch(const legion_qsa_scores_exact * p, void * str
     // sm_80+ (#1392): the same bits with fewer shared-memory reads a product.
     if (p->cells != nullptr && (dev >= 0 || cudaGetDevice(&dev) == cudaSuccess) && scores_y_on(dev)) {
         const dim3 grid((p->n_pool + SY_P - 1) / SY_P, (p->ng + SY_T - 1) / SY_T);
+        if (!cand && p->ng <= SO_MAX_T && legion_device::compute_capability() == 89) {
+            qsa_scores_own_kernel<<<(p->n_pool + SO_P - 1) / SO_P, SO_P, 0, st>>>(*p);
+            return cudaGetLastError() == cudaSuccess ? 0 : 2;
+        }
         if (!cand) {
             qsa_scores_y_kernel<SY_PLAIN><<<grid, 256, 0, st>>>(*p, 0);
             return cudaGetLastError() == cudaSuccess ? 0 : 2;
