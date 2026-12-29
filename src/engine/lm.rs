@@ -14262,9 +14262,8 @@ impl Worker {
     /// drafter's depth policy that is free to choose.
     fn block_window_batch(&self, decoding: usize, seqs: usize) -> bool {
         self.spec_config.batch_window
-            && seqs > 1
             && decoding == seqs
-            && self.depth.as_ref().is_some_and(|d| d.is_block())
+            && self.depth.as_ref().is_some_and(|d| d.windows_batch(seqs))
             && !crate::spec::adaptive::fixed_at(seqs, &self.spec_config)
             && (self.warm_depths.as_ref()).is_none_or(|w| w.now.is_none())
     }
@@ -15491,8 +15490,7 @@ impl Worker {
                     && drafting.len() == 1;
                 let runs = |s: &&Seq<'_>| s.runs_depth(crate::spec::depth::FIRST_TIMED, max_ctx);
                 let batch_window = self.spec_config.batch_window
-                    && d.is_block()
-                    && draft_batch > 1
+                    && d.windows_batch(draft_batch)
                     && drafting.len() == draft_batch;
                 d.set_runs_choice(!fixed && !window && drafting.iter().all(runs));
                 // A MTP head's fixed depth, or no drafts where they are measured to lose (a

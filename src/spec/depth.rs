@@ -1674,6 +1674,14 @@ impl DepthModel {
             .or_else(|| self.pass_ms(seqs))
     }
 
+    /// Whether [`Self::round_window`] may pick the width of a batch of `seqs`: a block drafter
+    /// whose pass costs the same however deep it drafts. Where a pass runs only as deep as asked
+    /// ([`Self::pass_by_depth`]), drafting the whole block to verify a part of it gives that
+    /// away (a GB10 with Muse Glimmer 1.5 at 16 users: 13% slower), and the policy's depth stays.
+    pub fn windows_batch(&self, seqs: usize) -> bool {
+        self.block && seqs > 1 && !self.prices_by_depth(seqs)
+    }
+
     /// Whether a pass over `seqs` sequences is one of [`Self::pass_by_depth`]'s.
     fn prices_by_depth(&self, seqs: usize) -> bool {
         self.by_depth.is_some_and(|from| seqs >= from)

@@ -2464,3 +2464,12 @@ fn round_window_stays_where_a_change_costs_more_than_it_brings() {
     // Far better elsewhere, it moves all the same.
     assert!(m.round_window(&[&[0.05f32; 7][..]; 4]) < next);
 }
+
+#[test]
+fn batches_with_short_passes_have_no_window() {
+    let m = DepthModel::block().pass_by_depth(Some(11));
+    assert!(m.windows_batch(10) && !m.windows_batch(11));
+    assert!(!m.windows_batch(1), "a lone sequence has its own");
+    assert!(DepthModel::block().windows_batch(16));
+    assert!(!DepthModel::new(true).windows_batch(4));
+}
