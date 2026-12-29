@@ -92,6 +92,18 @@ impl Added {
         self.written.get(&id).map(String::as_str)
     }
 
+    /// The text of token `id` where it is found.
+    pub(super) fn text(&self, id: u32) -> Option<&str> {
+        (self
+            .plain
+            .0
+            .values()
+            .chain(self.changed.0.values())
+            .flatten())
+        .find(|t| t.id == id)
+        .map(|t| t.text.as_str())
+    }
+
     pub(super) fn plain(&self, text: &str, special: bool) -> Vec<Part> {
         self.plain.find(text, special)
     }

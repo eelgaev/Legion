@@ -154,12 +154,25 @@ fn added_tokens(
     map: Option<&Json>,
     own: &HashMap<&str, u32>,
 ) -> Vec<Json> {
+    let is = |a: &Json, text: &str, id: u64| {
+        content(a) == Some(text) && a.get("id").and_then(Json::as_u64) == Some(id)
+    };
     let mut all: Vec<Json> = list(Some(tok), "added_tokens").cloned().collect();
+    let listed = all.clone();
+    all.retain(|a| {
+        let own = content(a).and_then(|t| Some((t, u64::from(*own.get(t)?))));
+        own.is_none_or(|(t, id)| is(a, t, id) || !listed.iter().any(|b| is(b, t, id)))
+    });
     let more = (tc.and_then(|t| t.get("added_tokens_decoder"))).and_then(Json::as_object);
     for (id, t) in more.into_iter().flatten() {
         let (Ok(id), Some(text)) = (id.parse::<u64>(), content(t)) else {
             continue;
         };
+        // Listed twice, a text is the token the vocabulary itself has for it.
+        let own = own.get(text).map(|i| u64::from(*i)).filter(|i| *i != id);
+        if own.is_some_and(|own| all.iter().any(|a| is(a, text, own))) {
+            continue;
+        }
         let mut t = t.clone();
         t["id"] = json!(id);
         match (all.iter_mut()).find(|a| content(a) == Some(text)) {
@@ -217,8 +230,15 @@ pub(in crate::hf) fn as_stated(
     let mut texts = own.clone();
     let mut special: HashMap<u64, bool> = HashMap::new();
     let mut outside = HashSet::new();
+    // Tokens the file adds behind the model's last row, as a picture's place in a model without
+    // pictures: found in a text, which is then refused ([`crate::tokenizer::Tokenizer::beyond`]), never written.
+    let mut beyond = Vec::new();
     for a in &added {
         if let (Some(id), Some(t)) = (a.get("id").and_then(Json::as_u64), content(a)) {
+            if id >= vocab_size {
+                beyond.push(t);
+                continue;
+            }
             if own.get(&id).is_none_or(|o| o != t) {
                 outside.insert(id);
             }
@@ -230,6 +250,12 @@ pub(in crate::hf) fn as_stated(
         return Err(format!(
             "tokenizer has id {max}, beyond the model's vocab_size {vocab_size}"
         ));
+    }
+    if !beyond.is_empty() {
+        tracing::info!(
+            tokens = ?beyond,
+            "added tokens the model has no row for: a prompt with one is refused"
+        );
     }
     let id_of = |t: &str| {
         let a = (added.iter()).find(|a| content(a) == Some(t));

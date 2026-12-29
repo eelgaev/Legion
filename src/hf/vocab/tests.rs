@@ -520,6 +520,20 @@ fn scores_choose_the_tokens() {
     );
 }
 
+/// sentencepiece does not take a byte token's spelling in a text for that token.
+#[test]
+fn a_byte_tokens_spelling_is_a_text() {
+    let file = |apart: bool| {
+        serde_json::json!({
+            "decoder": {"type": "Fuse"},
+            "model": {"type": "Unigram", "unk_id": 0, "byte_fallback": true, "bytes_apart": apart,
+                      "vocab": [["<unk>", 0.0], ["<", -1.0], ["0x", -1.0], ["41>", -1.0], ["<0x41>", -2.0]]}
+        })
+    };
+    says(file(false), 5, &[("<0x41>", &[4], "<0x41>")]);
+    says(file(true), 5, &[("<0x41>", &[1, 2, 3], "<0x41>")]);
+}
+
 /// A mark at the end of a word is a space in the text, but not behind the last one.
 #[test]
 fn words_may_end_with_a_mark() {
@@ -724,4 +738,78 @@ fn post_processors_put_ids_around_a_text() {
     let both =
         serde_json::json!({"type": "Sequence", "processors": [{"type": "ByteLevel"}, roberta]});
     assert_eq!(around(both).unwrap(), [1, 0, 2]);
+}
+
+/// A decoder's expressions: in every token, and one that says it is for the text's start.
+#[test]
+fn expressions_replace_in_what_is_written() {
+    let decoder = |last: &str| {
+        serde_json::json!({
+            "decoder": {"type": "Sequence", "decoders": [
+                {"type": "ByteFallback"},
+                {"type": "Replace", "pattern": {"Regex": "▁"}, "content": " "},
+                {"type": "Fuse"},
+                {"type": "Replace", "pattern": {"Regex": last}, "content": ""}]},
+            "model": {"type": "BPE", "merges": [], "vocab": {"▁": 0, "a": 1, "\n": 2}}
+        })
+    };
+    let cases: &[(&str, &[u32], &str)] = &[
+        // Only at the text's start, not at a line's.
+        ("▁▁a\n▁a", &[0, 0, 1, 2, 0, 1], " a\n a"),
+        ("a▁", &[1, 0], "a "),
+    ];
+    says(decoder(r"(?<!\n)^ "), 3, cases);
+    says(decoder(r"\A "), 3, cases);
+    // At every line's start, or more than one character: not said yet.
+    for other in ["^ ", r"(?<!\n)^ +"] {
+        let e = stated(write_tokenizer(decoder(other)).path(), 3)
+            .err()
+            .unwrap();
+        assert!(e.contains("behind `Fuse`"), "{e}");
+    }
+}
+
+/// An added token behind the model's last row is found, for the prompt to be refused by name; one
+/// of the vocabulary itself is an error of the files.
+#[test]
+fn tokens_without_a_row_are_named() {
+    let file = |vocab: Json| {
+        serde_json::json!({
+            "decoder": {"type": "Fuse"},
+            "added_tokens": [{"id": 2, "content": "<picture>", "special": true, "normalized": false}],
+            "model": {"type": "BPE", "merges": [], "vocab": vocab}
+        })
+    };
+    let made = write_tokenizer(file(serde_json::json!({"a": 0, "b": 1})));
+    let checks = serde_json::json!({"checks": [
+        {"text": "a<picture>", "ids": [0, 2], "back": "a<picture>"}]});
+    std::fs::write(made.path().join("tokens.json"), checks.to_string()).unwrap();
+    let tok = stated_or_made(made.path(), Some(made.path()), 2).unwrap();
+    assert_eq!(tok.vocab_size(), 2);
+    let ids = tok.encode("ab<picture>", true);
+    assert_eq!(ids, [0, 1, 2]);
+    assert_eq!(tok.beyond(&ids), Some("<picture>"));
+    assert_eq!(tok.beyond(&[0, 1]), None);
+    let wrong = write_tokenizer(file(serde_json::json!({"a": 0, "b": 1, "c": 3})));
+    let e = stated(wrong.path(), 2).err().unwrap();
+    assert!(e.contains("id 3, beyond"), "{e}");
+}
+
+/// A text the file lists as two added tokens is the one the vocabulary itself has for it.
+#[test]
+fn a_text_listed_twice_is_the_vocabularys_token() {
+    let one = |id: u32| serde_json::json!({"id": id, "content": "<picture>", "special": true, "normalized": false});
+    let made = write_tokenizer(serde_json::json!({
+        "decoder": {"type": "Fuse"},
+        "added_tokens": [one(1), one(2)],
+        "model": {"type": "BPE", "merges": [], "vocab": {"a": 0, "<picture>": 1}}
+    }));
+    let config = serde_json::json!({"added_tokens_decoder": {"1": one(1), "2": one(2)}});
+    std::fs::write(
+        made.path().join("tokenizer_config.json"),
+        config.to_string(),
+    )
+    .unwrap();
+    let tok = stated(made.path(), 3).unwrap();
+    assert_eq!(tok.encode("a<picture>", true), [0, 1]);
 }

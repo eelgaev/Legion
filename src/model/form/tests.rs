@@ -2953,3 +2953,177 @@ fn streams_experts_and_chosen_groups_give_the_same_on_a_gpu() {
         check_long(&m, &form, gpu());
     }
 }
+
+/// `m`'s model steered by a vector of its own per layer: the plain computation with the vector
+/// (`project`: less the part of the row along it) in every row of `writes`, the sum itself or, with
+/// streams, the row that is added.
+fn check_steered(m: &Made, form: &Json, writes: &[Val], backend: Backend) {
+    use crate::model::core::cvec::{ControlVector, Mode, Options};
+    let (mut model, mut backend) = load(m, form, backend);
+    let gpu = !backend.buffer_type().is_host();
+    let f = read(m, form).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let make = crate::model::nemochonk::tiny::control_vector_for;
+    let ids: Vec<u32> = (0..17).map(|i| (i * i + 3) % V as u32).collect();
+    let stock = plain(&f, m, &ids.iter().map(|&i| i as usize).collect::<Vec<_>>()).concat();
+    for mode in [Mode::Add, Mode::Project] {
+        let o = Options {
+            path: make(dir.path(), 1, E as i64, f.layers.len()),
+            scale: 1.0,
+            layers: None,
+            mode: Some(mode),
+            default_on: true,
+            override_weights: false,
+        };
+        let v = ControlVector::open(&o, &model.hp, "form").unwrap();
+        model.set_control_vector(Some(&v)).unwrap();
+        let c = 2.0;
+        let dirs: Vec<Vec<f32>> = (0..f.layers.len())
+            .map(|il| {
+                let v = (0..E).map(|i| (((i + il + 1) * 48) % 101) as f32 / 50.0 - 1.0);
+                v.collect()
+            })
+            .collect();
+        let mut all = Plain {
+            f: &f,
+            m,
+            made: Vec::new(),
+            scores: HashMap::new(),
+            carried: HashMap::new(),
+        };
+        for at in 0..f.ops.len() {
+            let mut rows: Vec<Vec<f32>> = (ids.iter().enumerate())
+                .map(|(p, &id)| all.part(at, p, id as usize))
+                .collect();
+            if writes.contains(&at) {
+                let v = &dirs[f.layer_of(at).unwrap()];
+                for (p, row) in rows.iter_mut().enumerate() {
+                    let out: Vec<f32> = match f.known.writes.get(&at) {
+                        Some(&x) => row
+                            .iter()
+                            .zip(&all.made[x][p])
+                            .map(|(r, x)| r - x)
+                            .collect(),
+                        None => row.clone(),
+                    };
+                    let by = match mode {
+                        Mode::Add => c,
+                        Mode::Project => -c * dot(&out, v) / dot(v, v).sqrt(),
+                    };
+                    row.iter_mut().zip(v).for_each(|(r, v)| *r += by * v);
+                }
+            }
+            all.made.push(rows);
+        }
+        let want = all.made.pop().unwrap().concat();
+        let far = |a: &[f32], b: &[f32]| {
+            let d = a.iter().zip(b).map(|(a, b)| (a - b).abs());
+            d.fold(0f32, f32::max)
+        };
+        let big = want.iter().fold(0f32, |m, x| m.max(x.abs()));
+        // More than ten times what rounding may.
+        let moved = far(&want, &stock);
+        let limit = if gpu { 1e-2 } else { 1e-3 };
+        assert!(
+            moved > 10.0 * limit * big,
+            "{mode:?}: only {moved} of {big}"
+        );
+        let mut state = model.new_state(backend.buffer_type(), 64).unwrap();
+        state.set_steer(c);
+        let mut alloc = None;
+        // All rows; in pieces; and the last row alone, where the last layer is cropped to it.
+        for (pieces, every) in [(&[17][..], true), (&[9, 1, 7], true), (&[17], false)] {
+            state.reset();
+            let (mut at, mut got) = (0, Vec::new());
+            for n in pieces {
+                let step = &ids[at..at + n];
+                let l = model.forward(&mut backend, &mut alloc, &mut state, step, every);
+                got.extend(l.unwrap());
+                at += n;
+            }
+            let want = &want[want.len() - got.len()..];
+            let d = far(&got, want);
+            assert!(d < limit * big, "{mode:?} {pieces:?} {every}: {d} of {big}");
+        }
+    }
+}
+
+fn steered_on(gpu: impl Fn() -> Backend) {
+    for (leak, n) in [(false, 2), (true, 4)] {
+        let (m, form) = learning_parts(RULES[0], leak);
+        let f = read(&m, &form).unwrap();
+        let writes: Vec<Val> = f.known.writes.keys().copied().collect();
+        // Every sum of the rows, and nothing before the first or behind the last one.
+        let sums = (f.ops.iter().enumerate()).filter(|(_, o)| match **o {
+            Op::Pair {
+                how: Two::Add,
+                a,
+                b,
+                ..
+            } => f.size[a] == E && f.size[b] == E,
+            _ => false,
+        });
+        assert_eq!(writes, sums.map(|(at, _)| at).collect::<Vec<_>>());
+        assert_eq!(writes.len(), n);
+        check_steered(&m, &form, &writes, gpu());
+    }
+    let (m, form) = streamed_parts(false);
+    let f = read(&m, &form).unwrap();
+    assert!(f.known.writes.is_empty() && f.known.no_writes.is_none());
+    let outs: Vec<Val> = f.fused.combines.values().map(|c| c.out).collect();
+    assert_eq!(outs.len(), 4);
+    check_steered(&m, &form, &outs, gpu());
+}
+
+#[test]
+fn a_control_vector_acts_on_every_row_that_is_added() {
+    steered_on(|| Backend::cpu().unwrap());
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn a_control_vector_acts_the_same_on_a_gpu() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    steered_on(|| {
+        (device_by_kind(DeviceKind::Gpu))
+            .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+            .expect("no GPU device")
+            .init()
+            .unwrap()
+    });
+}
+
+/// Layers that do more to their row than add to it take no vector, and say why.
+#[test]
+fn a_control_vector_needs_rows_that_are_only_added_to() {
+    use crate::model::core::arch::Arch;
+    let layer = |ends: &dyn Fn(&mut Made, &Json, &Json) -> Json| {
+        let mut m = Made::default();
+        let ids = m.add("tokens", vec![], json!({}));
+        let table = m.weight(&[V, E]);
+        let mut x = m.add("embedding", vec![table, ids], json!({}));
+        x = m.add("mul", vec![x, json!(2.0)], json!({}));
+        for _ in 0..2 {
+            let w = m.weight(&[E, 1, 4]);
+            let y = m.add("short_conv", vec![x.clone(), w], json!({"n": 4}));
+            x = ends(&mut m, &x, &y);
+        }
+        let l = m.linear(&x, E, V);
+        let form = m.form(&l);
+        read(&m, &form).unwrap()
+    };
+    let f = layer(&|m, x, y| m.sum(x, y));
+    assert!(f.control_vectors() && f.known.writes.len() == 2);
+    // The norm of the sum is what goes on.
+    let f = layer(&|m, x, y| {
+        let y = m.sum(x, y);
+        m.add("rms_norm", vec![y], json!({"width": E, "eps": 1e-6}))
+    });
+    assert!(!f.control_vectors());
+    let why = f.no_control_vectors();
+    assert!(why.contains("layer 0 does more to its input"), "{why}");
+    // No sum with the row itself.
+    let f = layer(&|m, _, y| m.add("silu", vec![y.clone()], json!({})));
+    assert!(f.no_control_vectors().contains("was not found"));
+}

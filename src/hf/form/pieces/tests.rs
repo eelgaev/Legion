@@ -112,3 +112,30 @@ fn a_part_of_a_tensor() {
     }
     assert!(qkv.take(0, &[]).is_err());
 }
+
+#[test]
+fn another_shape_keeps_the_files_type() {
+    use crate::weights::{Fp16Load, WeightsFp16};
+    let dir = tempfile::tempdir().unwrap();
+    let head = r#"{"taps":{"dtype":"BF16","shape":[2,1,3],"data_offsets":[0,12]}}"#;
+    let mut file = (head.len() as u64).to_le_bytes().to_vec();
+    file.extend(head.as_bytes());
+    file.extend([0u8; 12]);
+    std::fs::write(dir.path().join("model.safetensors"), file).unwrap();
+    let mut b = Builder::new(Arc::new(Checkpoint::open(dir.path()).unwrap()));
+    let taps = whole("taps", &[2, 1, 3]);
+    assert_eq!(taps.load_shaped(&mut b, "conv", &[3, 2]), Ok(true));
+    let t = b.tensors.last().unwrap();
+    assert_eq!((t.ggml_type, &t.shape[..]), (types::BF16, &[3, 2][..]));
+    // Bytes of the file, not numbers computed at the load: `--weights-fp16` takes it.
+    assert!(b.recipes.is_empty());
+    let load = Fp16Load {
+        mode: WeightsFp16::Load,
+        ..Fp16Load::default()
+    };
+    assert!(load.wants(t));
+    // A part of a tensor is left to the caller.
+    let part = taps.take(0, &[[0, 1]]).unwrap();
+    assert_eq!(part.load_shaped(&mut b, "part", &[3]), Ok(false));
+    assert_eq!(b.tensors.len(), 1);
+}

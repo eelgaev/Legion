@@ -472,7 +472,12 @@ impl Form {
             None => s.rows,
             Some(_) => self.settled(m, pass, c.res, made),
         };
-        let more = Some((super::whole(pass.ctx, made[&c.out]), made[&c.inject]));
+        let mut out = super::whole(pass.ctx, made[&c.out]);
+        if let Some(il) = self.layer_of(at).filter(|&il| pass.steers(m, il)) {
+            let rows = pass.out_rows.filter(|_| made.n != pass.n);
+            out = pass.steered_rows(m, il, out, rows);
+        }
+        let more = Some((out, made[&c.inject]));
         let gpu = m.hc_on_gpu(&c.prefix)?;
         made.streams.insert(at, Stream { rows, more, gpu });
         if self.fused.flat.contains(&at) {

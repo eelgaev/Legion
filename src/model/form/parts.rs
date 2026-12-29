@@ -577,6 +577,9 @@ pub struct Known {
     pub leaves: Vec<Option<Val>>,
     /// See [`Form::starts_alone`].
     pub alone: Vec<bool>,
+    /// See [`Form::find_writes`]; the reason if they are not known.
+    pub writes: BTreeMap<Val, Val>,
+    pub no_writes: Option<String>,
 }
 
 /// What of the files' own formats the graph has to know, beside the types and scales of the
@@ -693,10 +696,16 @@ impl Form {
                 .map(|il| self.find_leaves(il))
                 .collect(),
             alone: Vec::new(),
+            writes: BTreeMap::new(),
+            no_writes: None,
         };
         self.known.alone = (0..self.layers.len())
             .map(|il| self.find_alone(il))
             .collect();
+        match self.find_writes() {
+            Ok(w) => self.known.writes = w,
+            Err(why) => self.known.no_writes = Some(why),
+        }
     }
 
     /// Rows of the token table, and logits.

@@ -1264,7 +1264,6 @@ fn check_form(cfg: &LmConfig) -> Result<(), String> {
         (cfg.node.is_some(), "a model split over machines"),
         (cfg.spec.draft.is_some(), "--spec-draft"),
         (drafts_with_mtp_head(&cfg.spec), "--spec mtp"),
-        (cfg.control_vector.is_some(), "--control-vector"),
         (cfg.mmproj.is_some(), "--mmproj"),
         (cfg.pair_tp, "--pair-tp"),
         (cfg.glm_parallel_decode, "--glm-parallel-decode"),
@@ -10321,6 +10320,11 @@ impl LmEngine {
             Prompt::Chat { .. } => self.tokenizer.encode_chat(&text),
             Prompt::Text(_) => self.tokenizer.encode_with(&text, true, true),
         };
+        if let Some(token) = self.tokenizer.beyond(&tokens) {
+            return Err(EngineError::InvalidRequest(format!(
+                "the prompt has the token {token:?}, which this model has no numbers for"
+            )));
+        }
         let images: Vec<&super::ImageInput> = match &req.prompt {
             Prompt::Chat { messages, .. } => messages.iter().flat_map(|m| &m.images).collect(),
             Prompt::Text(_) => Vec::new(),

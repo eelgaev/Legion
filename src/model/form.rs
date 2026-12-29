@@ -23,6 +23,7 @@ mod rows;
 pub mod rule;
 pub mod sparse;
 pub mod streams;
+pub mod writes;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -426,6 +427,24 @@ impl Arch for Form {
         false
     }
 
+    fn control_vectors(&self) -> bool {
+        self.known.no_writes.is_none()
+    }
+
+    fn weights_at(&self, il: usize) -> Vec<String> {
+        // Not the experts, which may lie in host memory.
+        let near = |o: &&Op| matches!(o, Op::Linear { .. } | Op::Fixed { .. });
+        (self.ops[self.layers[il].clone()].iter().filter(near))
+            .flat_map(Op::numbers)
+            .map(|n| self.name_in(n, il))
+            .collect()
+    }
+
+    fn no_control_vectors(&self) -> String {
+        let why = self.known.no_writes.as_deref().unwrap_or_default();
+        format!("not supported for this imported model: {why}")
+    }
+
     fn starts_at(&self, il: usize) -> Result<(), String> {
         if self.starts_alone(il) {
             return Ok(());
@@ -543,6 +562,7 @@ impl Arch for Form {
                 if let Some(&by) = self.fused.scaled.get(&at) {
                     t = pass.ctx.scale(t, by);
                 }
+                t = self.written(m, pass, il, at, t, &made);
                 made.insert(at, t);
                 // The part that names it follows its attention, maybe in a later layer.
                 if let Some(mass) = mass {

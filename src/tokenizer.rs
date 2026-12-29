@@ -417,6 +417,14 @@ impl Tokenizer {
         self.pieces.len()
     }
 
+    /// The text of `ids`' first token the model has no row for, if there is one: only a tokenizer
+    /// with its own steps finds such ids.
+    pub fn beyond(&self, ids: &[u32]) -> Option<&str> {
+        let id = ids.iter().find(|id| **id as usize >= self.vocab_size())?;
+        let text = self.steps.as_ref().and_then(|st| st.added(*id));
+        Some(text.unwrap_or("a token of an unknown text"))
+    }
+
     pub fn bos_id(&self) -> Option<u32> {
         self.bos
     }

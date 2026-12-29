@@ -169,6 +169,17 @@ pub trait Arch: Debug + Send + Sync + Any {
         false
     }
 
+    /// Why not, where [`Self::control_vectors`] says so.
+    fn no_control_vectors(&self) -> String {
+        format!("not supported for {} models yet", self.name())
+    }
+
+    /// Weights that lie where layer `il` runs, for an architecture without the usual names: a
+    /// control vector's directions go to the first of them.
+    fn weights_at(&self, _il: usize) -> Vec<String> {
+        vec![]
+    }
+
     /// The matrices (`<name>` of `blk.<il>.<name>.weight`) whose products sum to what layer
     /// `il`'s sub-layers write, with nothing but the sum after them: what
     /// `--control-vector-override` changes ([`super::cvec::weights`]). Or why it cannot.

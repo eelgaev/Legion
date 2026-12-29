@@ -262,6 +262,13 @@ pub(super) fn build(
                     ReadAs::Numbers => vec![shape.iter().product::<usize>().max(1) as u64],
                     _ => shape.iter().rev().map(|&d| d as u64).collect(),
                 };
+                // The taps in the files' type, as the hand-written model has them: what is done by
+                // a weight's type (`--weights-fp16`) then holds for them too.
+                if let (Num::Weight(w), Some(_)) = (n, taps)
+                    && all.weights[&w].load_shaped(b, &name, &shape)?
+                {
+                    continue;
+                }
                 for name in form.names(n) {
                     let from = all.clone();
                     let bytes = move || {

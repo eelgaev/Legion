@@ -330,6 +330,11 @@ impl Steps {
             .piece(self.added.written(id as u32).unwrap_or(t))
     }
 
+    /// The text of the added token `id`.
+    pub(super) fn added(&self, id: u32) -> Option<&str> {
+        self.added.text(id)
+    }
+
     /// Whether a text starts with `bos`, put there.
     pub(super) fn puts(&self, bos: Option<u32>) -> bool {
         self.first.first().is_some_and(|f| Some(*f) == bos)
@@ -506,7 +511,10 @@ impl Tokenizer {
                     want.get(at)
                 ));
             }
-            if let Some(back) = c.get("back").and_then(Json::as_str) {
+            // The model writes no token beyond its last row.
+            if let Some(back) = c.get("back").and_then(Json::as_str)
+                && self.beyond(&want).is_none()
+            {
                 let got = self.decode_with(&want, true);
                 if got != back {
                     return Err(format!(

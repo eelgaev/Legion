@@ -517,6 +517,22 @@ impl Pieces {
         Ok(())
     }
 
+    /// Adds it to the model as `name` in the files' own type under another shape of as many
+    /// numbers, if it is all of one plain F32 or BF16 tensor; else adds nothing: `false`.
+    pub fn load_shaped(&self, b: &mut Builder, name: &str, shape: &[u64]) -> Result<bool, String> {
+        let [r] = &self.runs[..] else {
+            return Ok(false);
+        };
+        if self.scaled(&b.ckpt)? || r.at != 0 || Stored::of(&b.ckpt, &r.src)?.numel() != r.n {
+            return Ok(false);
+        }
+        if !matches!(self.dtype(b, name)?, types::F32 | types::BF16) {
+            return Ok(false);
+        }
+        b.direct(name, &r.src, Some(shape.to_vec()))?;
+        Ok(true)
+    }
+
     /// Adds it to the model as `name`, whole numbers from 0 to below `below` each, no two of a row
     /// the same: ggml's CUDA kernel for stacks of matrices takes none twice.
     pub fn load_places(&self, b: &mut Builder, name: &str, below: usize) {

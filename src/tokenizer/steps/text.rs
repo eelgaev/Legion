@@ -4,12 +4,14 @@ use std::collections::HashMap;
 
 use serde_json::Value as Json;
 
-use super::{kind, list, refuse, text};
+use super::{compile, kind, list, onig, refuse, text};
 use crate::tokenizer::{byte_to_char_table, parse_byte_token};
 
 #[derive(Debug)]
 enum Op {
     Replace(String, String),
+    /// Every match of an expression in one token.
+    ReplaceAll(fancy_regex::Regex, String),
     /// `<0xXX>` is a byte.
     Fallback,
     /// GPT-2's letters are bytes, if all of the token's are such letters.
@@ -78,6 +80,12 @@ impl Decoder {
                         d.ops.push(Op::Strip(c, a, z));
                     }
                 }
+                "Replace" if fused && at_start(s).is_some() => {
+                    if d.start.is_some() || !text(s, "content")?.is_empty() {
+                        return late();
+                    }
+                    d.start = at_start(s).map(|c| (c, 1));
+                }
                 "Replace" if fused => {
                     let from = s.pointer("/pattern/String").and_then(Json::as_str);
                     let mut from = from.unwrap_or_default().chars();
@@ -92,7 +100,13 @@ impl Decoder {
                 _ if fused => return late(),
                 "Replace" => match s.pointer("/pattern/String").and_then(Json::as_str) {
                     Some(from) => d.ops.push(Op::Replace(from.into(), text(s, "content")?)),
-                    None => return refuse("a `Replace` decoder by an expression"),
+                    None => match s.pointer("/pattern/Regex").and_then(Json::as_str) {
+                        Some(re) => {
+                            let re = compile(&onig(re)?)?;
+                            d.ops.push(Op::ReplaceAll(re, text(s, "content")?));
+                        }
+                        None => return refuse("a `Replace` decoder without a pattern"),
+                    },
                 },
                 "ByteFallback" => d.ops.push(Op::Fallback),
                 "ByteLevel" => {
@@ -135,6 +149,9 @@ impl Decoder {
             match op {
                 Op::Replace(a, b) if a.is_empty() => t.push_str(b),
                 Op::Replace(a, b) => t = t.replace(a.as_str(), b),
+                Op::ReplaceAll(re, b) => {
+                    t = re.replace_all(&t, fancy_regex::NoExpand(b)).into_owned();
+                }
                 Op::Fallback => {
                     if let Some(b) = parse_byte_token(&t) {
                         return vec![b];
@@ -172,6 +189,18 @@ impl Decoder {
         }
         let words = self.ops.iter().any(|op| matches!(op, Op::Words(..)));
         words.then(|| self.run(t, true))
+    }
+}
+
+/// The character a `Replace` finds only as the whole text's first one, by an expression that says
+/// so: the start of a line that no line end is in front of, or the start of the text.
+fn at_start(s: &Json) -> Option<char> {
+    let re = s.pointer("/pattern/Regex")?.as_str()?;
+    let c = (re.strip_prefix(r"(?<!\n)^")).or_else(|| re.strip_prefix(r"\A"))?;
+    let mut c = c.chars();
+    match (c.next(), c.next()) {
+        (Some(x), None) if x == ' ' || x.is_alphanumeric() || x == '▁' => Some(x),
+        _ => None,
     }
 }
 

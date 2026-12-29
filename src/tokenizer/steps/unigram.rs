@@ -3,6 +3,7 @@
 use serde_json::Value as Json;
 
 use super::{Bytes, Vocab, on, refuse};
+use crate::tokenizer::parse_byte_token;
 
 #[derive(Debug)]
 pub(super) struct Unigram {
@@ -13,6 +14,8 @@ pub(super) struct Unigram {
     /// Of a character no token has.
     unknown_score: f64,
     fallback: Option<Bytes>,
+    /// A byte token's spelling in a text is not that token.
+    apart: bool,
 }
 
 /// How a character's end is reached best: the sum, the token and where it starts.
@@ -25,7 +28,12 @@ struct Best {
 
 impl Unigram {
     pub(super) fn read(model: &Json, vocab: &Vocab, scores: Vec<f64>) -> Result<Self, String> {
-        let mut sorted: Vec<(Box<str>, u32)> = vocab.iter().map(|(t, id)| (t.into(), id)).collect();
+        // sentencepiece never finds its byte tokens by their spelling in a text; the library does.
+        let apart = on(model, "bytes_apart", false);
+        let mut sorted: Vec<(Box<str>, u32)> = (vocab.iter())
+            .filter(|(t, _)| !apart || parse_byte_token(t).is_none())
+            .map(|(t, id)| (t.into(), id))
+            .collect();
         sorted.sort();
         let unknown = model.get("unk_id").and_then(Json::as_u64).map(|i| i as u32);
         let fallback = (on(model, "byte_fallback", false)).then(|| vocab.fallback());
@@ -38,6 +46,7 @@ impl Unigram {
             scores,
             unknown,
             fallback,
+            apart,
         })
     }
 
@@ -86,9 +95,10 @@ impl Unigram {
             }
             end = x.from;
         }
-        for (s, e, _) in pieces.into_iter().rev() {
+        for (s, e, unknown) in pieces.into_iter().rev() {
             let t = &text[s..e];
-            match (vocab.id(t), self.fallback.as_ref().and_then(|f| f.of(t))) {
+            let id = vocab.id(t).filter(|_| !(unknown && self.apart));
+            match (id, self.fallback.as_ref().and_then(|f| f.of(t))) {
                 (Some(id), _) => out.push(id),
                 (None, Some(ids)) => out.extend(ids),
                 (None, None) => out.extend(self.unknown),
