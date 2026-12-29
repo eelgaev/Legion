@@ -21,8 +21,6 @@
     --amber: light-dark(#b5650a, #ffb23f);
     --glow: light-dark(transparent, rgb(124 255 138 / 0.35));
     --amber-glow: light-dark(transparent, rgb(255 178 63 / 0.55));
-    --sweep: light-dark(rgb(47 160 88 / 0.45), rgb(124 255 138 / 0.4));
-    --sweep-core: light-dark(rgb(255 255 255 / 0.85), rgb(225 255 230 / 0.8));
     --ring: color-mix(in srgb, var(--accent) 35%, transparent);
     --user-bg: light-dark(#e2ecdf, #13211a);
     --user-border: light-dark(#cadbc6, #1f3527);
@@ -609,56 +607,10 @@
     display: flex;
     flex-wrap: wrap;
     justify-content: flex-end;
-    align-items: flex-end;
     gap: 6px;
 
-    & .picture { position: relative; overflow: hidden; border: 1px solid var(--border); border-radius: 10px; }
-    & img { display: block; max-width: 160px; max-height: 160px; }
+    & img { max-width: 160px; max-height: 160px; border: 1px solid var(--border); border-radius: 10px; }
   }
-
-  /* A reply before its first word (waiting.js): one line like the thinking label, green while the
-     request goes out, amber while the server works on it. It holds its height from the start. */
-  .message .waiting {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    min-height: 1.6rem;
-    font: 0.8rem var(--mono);
-    color: var(--muted);
-
-    &::before {
-      content: "";
-      width: 7px;
-      height: 7px;
-      border-radius: 50%;
-      background: var(--amber);
-      box-shadow: 0 0 6px var(--amber-glow);
-      animation: pulse 0.9s infinite;
-    }
-    &[data-phase="uploading"]::before { background: var(--accent); box-shadow: 0 0 6px var(--glow); }
-    &:not([data-phase])::before { visibility: hidden; }
-  }
-
-  /* Meanwhile a light band passes over the message's thumbnails: upwards while they are sent,
-     across while the server works. Transforms only, so the compositor does it alone. */
-  @media (prefers-reduced-motion: no-preference) {
-    .message[data-wait] .picture::after {
-      content: "";
-      position: absolute;
-      inset: 0;
-      pointer-events: none;
-      background: linear-gradient(var(--sweep-angle, to right), transparent 10%, var(--sweep) 48%, var(--sweep-core) 50%, var(--sweep) 52%, transparent 90%);
-      transform: translateX(-100%);
-      animation: sweep-across 1.6s ease-in-out infinite;
-    }
-    .message[data-wait="uploading"] .picture::after {
-      --sweep-angle: to top;
-      transform: translateY(100%);
-      animation-name: sweep-up;
-    }
-  }
-  @keyframes sweep-across { to { transform: translateX(100%); } }
-  @keyframes sweep-up { to { transform: translateY(-100%); } }
 
   /* ---------- Markdown inside assistant messages ----------
      The answer lives in .content; the thinking block and the stats line are its siblings. */

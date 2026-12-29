@@ -11,7 +11,6 @@
 // reply created when streaming starts and updated when it finishes or is stopped, so closing
 // the tab mid-reply loses nothing. User messages may carry images (attach.js): stored as
 // {mime, blob} on the message, sent as a content array of image_url + text parts.
-// From the click to the first token the reply's place says what it waits for (waiting.js).
 import { streamChat } from "./api.js";
 import { imagesRow, requestMessage, takeAttachments } from "./attach.js";
 import { emit, on } from "./bus.js";
@@ -23,7 +22,6 @@ import { getSettings } from "./settings.js";
 import { computeStats, formatStats, thinkingLabel } from "./stats.js";
 import { state } from "./state.js";
 import * as store from "./store.js";
-import { answeredMessage, carriesPictures, showWait } from "./waiting.js";
 
 const list = document.querySelector("#messages");
 const form = document.querySelector("#composer");
@@ -40,7 +38,6 @@ stopButton.hidden = true;
 form.insertBefore(stopButton, sendButton);
 
 let controller = null; // AbortController of the in-flight reply, or null
-let waiting = null; // what that reply shows until its first token (waiting.js), or null
 const elements = new Map(); // message object -> rendered element (for the actions)
 
 const scroll = () => {
@@ -169,42 +166,22 @@ function liveThinking(messageEl, contentEl) {
 
 // Stores a new message in the open conversation, creating the conversation (and the URL
 // hash) on the first one. Returns the stored message with its id.
-async function saveMessage(msg, parentId, convId = state.convId) {
-  if (!convId) {
+async function saveMessage(msg, parentId) {
+  if (!state.convId) {
     const conv = await store.createConversation(store.titleFrom(msg.content));
-    state.convId = convId = conv.id;
-    history.replaceState(null, "", `#/c/${convId}`);
+    state.convId = conv.id;
+    history.replaceState(null, "", `#/c/${state.convId}`);
   }
-  return store.addMessage({ ...msg, convId, parentId });
-}
-
-// A reply is under way from the click on, before anything is stored or read: Send is off (a second
-// click does nothing), Stop works and the wait shows in the reply's place, above `answer`.
-// `history`: the messages the reply answers.
-function beginReply(history, answer) {
-  controller = new AbortController();
-  state.busy = true;
-  emit("busy", { busy: true });
-  const asked = answeredMessage(history);
-  const withBand = asked?.images?.length ? elements.get(asked) : null;
-  waiting = showWait(answer, withBand, carriesPictures(history), controller.signal);
-}
-
-function endReply() {
-  waiting?.stop();
-  waiting = null;
-  controller = null;
-  state.busy = false;
-  emit("busy", { busy: false });
+  return store.addMessage({ ...msg, convId: state.convId, parentId });
 }
 
 // Streams the reply to the conversation so far into an assistant message (already in
-// `messages` and stored) and its bubble, after beginReply. Whatever arrived is kept: Stop
-// (AbortError), an error (sent by the server in the stream, or the connection dropping) or the
-// token limit (finish_reason "length") keep the partial answer and the thinking, with a notice
-// saying why the reply ended (finish.js), stored with the message. Only a reply that stayed empty
-// (no answer, no thinking) is dropped again; its error, if any, shows in an error bubble.
-async function streamReply(messages, reply, el, answer) {
+// state.messages and stored) and its bubble. Whatever arrived is kept: Stop (AbortError), an
+// error (sent by the server in the stream, or the connection dropping) or the token limit
+// (finish_reason "length") keep the partial answer and the thinking, with a notice saying why
+// the reply ended (finish.js), stored with the message. Only a reply that stayed empty (no
+// answer, no thinking) is dropped again; its error, if any, shows in an error bubble.
+async function streamReply(reply, el, answer) {
   const live = streamInto(answer, scroll);
   let thinking = null;
   let usage = null;
@@ -216,13 +193,11 @@ async function streamReply(messages, reply, el, answer) {
   let vectorStrength = 0; // the control vector strength this reply is written with, 0: off
   const startMs = performance.now();
   let firstTokenMs = null;
-  const { signal } = controller;
-  const firstToken = () => {
-    firstTokenMs ??= performance.now();
-    waiting?.stop();
-  };
+  controller = new AbortController();
+  state.busy = true;
+  emit("busy", { busy: true });
   try {
-    const history = messages.slice(0, messages.indexOf(reply));
+    const index = state.messages.indexOf(reply);
     const vector = useControlVector();
     const body = requestBody({
       model: state.model,
@@ -230,17 +205,12 @@ async function streamReply(messages, reply, el, answer) {
       vector,
       settings: getSettings(),
       // requestMessage rebuilds the content array for messages with stored images (attach.js)
-      messages: await Promise.all(history.map(requestMessage)),
+      messages: await Promise.all(state.messages.slice(0, index).map(requestMessage)),
     });
-    signal.throwIfAborted(); // stopped while the pictures were read
     vectorStrength = strengthOf(body.control_vector, vector?.cap); // custom JSON may have set it
     maxTokens = body.max_completion_tokens ?? body.max_tokens ?? null;
-    const upload = carriesPictures(history)
-      ? { onProgress: (sent) => waiting?.progress(sent), onSent: () => waiting?.sent() }
-      : null;
-    for await (const chunk of streamChat(body, signal, upload)) {
+    for await (const chunk of streamChat(body, controller.signal)) {
       if (chunk.error) {
-        waiting?.stop();
         error = chunk.error.message || "The server failed the request.";
         continue; // read on to [DONE], so the request ends cleanly
       }
@@ -254,13 +224,13 @@ async function streamReply(messages, reply, el, answer) {
       const delta = choice?.delta;
       if (!delta) continue;
       if (delta.reasoning_content) {
-        firstToken();
+        if (firstTokenMs === null) firstTokenMs = performance.now();
         thinking ??= liveThinking(el, answer);
         thinking.append(delta.reasoning_content);
         reply.reasoning += delta.reasoning_content;
       }
       if (delta.content) {
-        firstToken();
+        if (firstTokenMs === null) firstTokenMs = performance.now();
         thinking?.collapse(); // the answer starts: fold the thinking block away
         reply.content += delta.content;
         live.update(reply.content);
@@ -270,7 +240,7 @@ async function streamReply(messages, reply, el, answer) {
     if (err.name === "AbortError") stopped = true; // Stop is not an error
     else error = err.message;
   } finally {
-    waiting?.stop();
+    controller = null;
     live.flush();
     thinking?.collapse(!reply.content); // a reply without an answer keeps its thinking open
     const kept = Boolean(reply.content || reply.reasoning);
@@ -290,7 +260,8 @@ async function streamReply(messages, reply, el, answer) {
       el.remove();
       if (reply.notice && !stopped) bubble("error", reply.notice.text); // never a silent drop
     }
-    endReply();
+    state.busy = false;
+    emit("busy", { busy: false });
     emit("messages", { messages: state.messages });
     // Persist the finished, stopped or failed reply; drop the placeholder when there is nothing to keep.
     if (kept) {
@@ -306,27 +277,13 @@ async function streamReply(messages, reply, el, answer) {
   }
 }
 
-// Appends a fresh assistant placeholder after the user message `asked` and shows it waiting, runs
-// `prepare` (what has to be stored first), stores the placeholder and streams its reply.
-async function newReply(asked, prepare) {
-  const messages = state.messages; // stays this conversation's, whatever is opened meanwhile
+// Appends a fresh assistant placeholder after `parentId`, stores it, and streams its reply.
+async function newReply(parentId) {
   const reply = { role: "assistant", content: "", reasoning: "" };
+  state.messages.push(reply);
   const { el, content } = assistantBubble(reply);
-  beginReply(messages, content);
-  scroll();
-  try {
-    await prepare();
-    messages.push(reply);
-    Object.assign(reply, await saveMessage(reply, asked.id, asked.convId));
-  } catch (err) {
-    if (messages.includes(reply)) messages.splice(messages.indexOf(reply), 1);
-    elements.delete(reply);
-    el.remove();
-    endReply();
-    bubble("error", `The message could not be saved (${err.message}).`);
-    return;
-  }
-  await streamReply(messages, reply, el, content);
+  Object.assign(reply, await saveMessage(reply, parentId));
+  await streamReply(reply, el, content);
 }
 
 async function send(text, images = []) {
@@ -334,13 +291,10 @@ async function send(text, images = []) {
   if (images.length) user.images = images.map(({ mime, blob }) => ({ mime, blob }));
   const prev = state.messages.at(-1);
   state.messages.push(user);
-  const el = bubble("user", text, user);
-  // Thumbnails get their height once decoded: keep the line below them in view.
-  for (const img of el.querySelectorAll("img")) img.addEventListener("load", scroll, { once: true });
-  await newReply(user, async () => {
-    Object.assign(user, await saveMessage(user, prev?.id ?? null));
-    emit("messages", { messages: state.messages }); // sidebar: show the new conversation now
-  });
+  bubble("user", text, user);
+  Object.assign(user, await saveMessage(user, prev?.id ?? null));
+  emit("messages", { messages: state.messages }); // sidebar: show the new conversation now
+  await newReply(user.id);
 }
 
 // Inline editor for a user message: Save & resend replaces the message and drops everything
@@ -360,7 +314,7 @@ function startEdit(m) {
   editor.append(textarea, row);
   let done = false;
   const finish = async (submit) => {
-    if (done || (submit && state.busy)) return; // another reply is under way: keep the editor
+    if (done) return;
     done = true;
     const text = textarea.value.trim();
     el.classList.remove("editing");
@@ -389,16 +343,15 @@ function startEdit(m) {
 // conversation and the store, and a fresh reply is streamed.
 async function resendAfter(m, text) {
   m.content = text;
+  await store.updateMessage(m.id, { content: text });
   const dropped = store.messagesAfter(state.messages, m.id);
   state.messages.splice(state.messages.indexOf(m) + 1);
   for (const d of dropped) {
     elements.get(d)?.remove();
     elements.delete(d);
   }
-  await newReply(m, async () => {
-    await store.updateMessage(m.id, { content: text });
-    await store.deleteMessages(dropped.map((d) => d.id).filter(Boolean));
-  });
+  await store.deleteMessages(dropped.map((d) => d.id).filter(Boolean));
+  await newReply(m.id);
 }
 
 // Re-runs an assistant reply in place: the message keeps its id and position, the rest of
@@ -414,9 +367,7 @@ async function regenerate(m) {
   const content = document.createElement("div");
   content.className = "content";
   el.replaceChildren(content, actionsBar(m));
-  const messages = state.messages;
-  beginReply(messages.slice(0, messages.indexOf(m)), content);
-  await streamReply(messages, m, el, content);
+  await streamReply(m, el, content);
 }
 
 async function copyMessage(m, button) {
@@ -464,7 +415,6 @@ function renderMessage(m) {
 export function initChat() {
   initMarkdown(list);
   on("conversation", async ({ messages }) => {
-    waiting?.stop(); // its reply is no longer on screen
     // A reply interrupted by closing the tab was stored empty when streaming started: drop it.
     const stale = messages.filter(store.isInterruptedReply);
     if (stale.length) {
@@ -483,11 +433,11 @@ export function initChat() {
     if (!busy) input.focus();
   });
   stopButton.addEventListener("click", () => controller?.abort());
-  form.addEventListener("submit", (e) => {
+  form.addEventListener("submit", async (e) => {
     e.preventDefault();
     if (state.busy) return;
     const text = input.value.trim();
-    const images = takeAttachments(); // clears the pending strip (attach.js)
+    const images = await takeAttachments(); // clears the pending strip (attach.js)
     if (!text && images.length === 0) return;
     input.value = "";
     send(text, images);

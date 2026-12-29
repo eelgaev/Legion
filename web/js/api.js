@@ -1,7 +1,6 @@
 // The only file that talks to the server. Only our own API: /v1/models and /v1/chat/completions.
 import { parseSse } from "./sse.js";
 import { getSettings } from "./settings.js";
-import { postWithUpload } from "./upload.js";
 
 // How long to wait for the end of the body after `data: [DONE]` before cancelling it.
 const DRAIN_MS = 2000;
@@ -22,18 +21,15 @@ export async function listModels() {
 // generator then throws an AbortError). An error the server sends inside the stream
 // ({"error": {...}}) is yielded like a chunk; a connection that drops mid-reply throws an Error
 // that says so, with the browser's own message ("network error", "Error in input stream").
-// `upload` ({onProgress, onSent}, see upload.js) follows the request body on its way out.
-export async function* streamChat(body, signal, upload = null) {
+export async function* streamChat(body, signal) {
   let res;
   try {
-    const url = "/v1/chat/completions";
-    const init = {
+    res = await fetch("/v1/chat/completions", {
       method: "POST",
       headers: { "content-type": "application/json", ...authHeader() },
       body: JSON.stringify({ ...body, stream: true, stream_options: { include_usage: true } }),
       signal,
-    };
-    res = await (upload ? postWithUpload(url, { ...init, ...upload }) : fetch(url, init));
+    });
   } catch (err) {
     if (err.name === "AbortError") throw err;
     throw new Error(`Cannot reach the server (${err.message}).`);
