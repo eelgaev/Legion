@@ -34,6 +34,7 @@ mod chat_format;
 pub mod conv_tier;
 mod dead_thread;
 mod draft_defer;
+mod draft_repeat;
 mod draft_tree;
 mod early_commit;
 mod even;
@@ -7572,6 +7573,20 @@ impl LmEngine {
                  sequences and under a grammar"
             );
         }
+        // `--spec-draft-repeat`: as above.
+        if cfg.spec.draft_repeat > 0 {
+            let (arch, rows) = (hp.arch.name(), cfg.spec.draft_repeat);
+            let why = draft_repeat::unsupported(arch, &drafting, one_gpu, rows, cfg.spec.k);
+            if let Some(why) = why {
+                return Err(LoadError::Device(why));
+            }
+            tracing::info!(
+                max_rows = rows,
+                min_match = crate::spec::repeat::MIN_MATCH,
+                "a sequence decoding alone drafts on behind its block from repeated text, up to \
+                 max_rows rows"
+            );
+        }
         let spec_k = if drafting.is_on() {
             cfg.spec.verify_k()
         } else {
@@ -10101,6 +10116,13 @@ impl LmEngine {
             trees: (cfg.spec.draft_tree > 1).then(|| {
                 crate::spec::tree::TreePolicy::new(cfg.spec.draft_tree).within(cfg.spec.max_rows)
             }),
+            repeat: (cfg.spec.draft_repeat > 0).then(|| {
+                let most = match cfg.spec.max_rows {
+                    0 => cfg.spec.draft_repeat,
+                    all => cfg.spec.draft_repeat.min(all),
+                };
+                crate::spec::repeat::Repeat::new(most, cfg.spec.fixed)
+            }),
             depth,
             mtp_k: spec_k.min(cfg.spec.k),
             drafting,
@@ -10896,6 +10918,8 @@ struct Worker {
     seq_prior: Option<crate::spec::adaptive::AdaptiveState>,
     /// `--spec-draft-tree`: what trees and lines are worth, and what their steps took.
     trees: Option<crate::spec::tree::TreePolicy>,
+    /// `--spec-draft-repeat`: when repeated text is drafted behind a block.
+    repeat: Option<crate::spec::repeat::Repeat>,
     /// The depth the drafts in flight were made for: verify steps take `1 +` this many rows per
     /// sequence (with `depth`; otherwise `1 + spec_k`).
     mtp_k: usize,
@@ -14484,6 +14508,11 @@ impl Worker {
                 n_tok = n_tok.max(1 + seq.draft.tokens.len());
             }
         }
+        // What a step that failed had added is not this one's.
+        if let Some(r) = &mut self.repeat {
+            r.now = None;
+        }
+        let block = self.whole_block(decoding, batch);
         // `--spec-draft-tree`: trees or lines, of as many rows as their chances pay for.
         let tree_rows =
             if self.trees_at(batch) && self.warm_depths.as_ref().is_none_or(|w| w.now.is_none()) {
@@ -14501,7 +14530,12 @@ impl Worker {
                 // The gate count the drafts were capped by: with the prompts and requests
                 // still queued (`--spec-gate-queued`).
                 gated_pad_k(
-                    self.spec_k,
+                    // Not to the rows only `--spec-draft-repeat` takes.
+                    if self.repeat.is_some() {
+                        self.spec_config.k
+                    } else {
+                        self.spec_k
+                    },
                     gate_batch,
                     &self.spec_config,
                     self.depth.is_some(),
@@ -14511,6 +14545,12 @@ impl Worker {
                 // The block window picks the rows itself.
                 self.spec_config.pad_longest || block_window,
             );
+        }
+        // `--spec-draft-repeat`: more drafts behind a whole block, where they pay.
+        if let (Some(block), [seq]) = (block, &mut *decoding)
+            && let Some(rows) = self.draft_on(seq, block, n_tok)
+        {
+            n_tok = rows;
         }
         for seq in decoding.iter_mut() {
             self.grow(seq, seq.n_past + n_tok)?;
@@ -15014,6 +15054,9 @@ impl Worker {
         // And the rows they are, for a tree's kept path with gaps between its rows (else empty).
         let mut paths = Vec::with_capacity(decoding.len());
         let mut step_trees = crate::spec::tree::TreeCounters::default();
+        // The drafts `--spec-draft-repeat` added to the step.
+        let mut added = 0;
+        let mut step_repeat = crate::spec::repeat::RepeatCounters::default();
         // Tokens sampled this step, a sequence's last (its stop, or the length cap) included,
         // as for the prompts that end on their first token below.
         let mut sampled = 0u64;
@@ -15075,7 +15118,7 @@ impl Worker {
                     self.trim(seq, seq.n_past);
                 }
             } else {
-                let v = match verified_early.next() {
+                let mut v = match verified_early.next() {
                     Some(v) => v,
                     None => verify_drafts(seq, &mut rows, n_tok, exact, &self.stop_tokens),
                 };
@@ -15087,7 +15130,12 @@ impl Worker {
                 } else {
                     v.drafts.tokens.len()
                 };
-                self.learn_trees(&v, verified, n_tok, &mut step_trees);
+                // What the depth and tree policies learn from: the drafter's own drafts.
+                let more = self.learn_repeat(&mut v, &mut step_repeat);
+                added += more;
+                let own = v.drafts.tokens.len() - more;
+                let (own_judged, own_right) = (verified.min(own), v.o.accepted.min(own));
+                self.learn_trees(&v, own_judged, n_tok, &mut step_trees);
                 let Verified {
                     drafts,
                     o,
@@ -15104,23 +15152,16 @@ impl Worker {
                 // A tree's teach only its own policy: they are no chain of one depth.
                 let head = !seq.ngram_verified(drafts.tokens.len(), o.accepted) && !tree;
                 if head {
-                    seq.adaptive.record(drafts.tokens.len(), o.accepted);
-                    seq.adaptive
-                        .record_chain(seq.draft_cap, drafts.tokens.len(), o.accepted);
+                    seq.adaptive.record(own, own_right);
+                    seq.adaptive.record_chain(seq.draft_cap, own, own_right);
                     if let Some(p) = &mut self.seq_prior {
-                        p.record_chain(seq.draft_cap, drafts.tokens.len(), o.accepted);
+                        p.record_chain(seq.draft_cap, own, own_right);
                     }
                 }
                 if let (Some(d), false) = (&mut self.depth, tree) {
                     // How far the head drafts: its own drafts only (cap 0 records none).
                     let cap = if head { seq.draft_cap } else { 0 };
-                    d.record_drafts_judged(
-                        cap,
-                        drafts.tokens.len(),
-                        verified,
-                        &drafts.confidence,
-                        o.accepted,
-                    );
+                    d.record_drafts_judged(cap, own, own_judged, &drafts.confidence, own_right);
                     draft_log(|| {
                         format!(
                             "W {} {} {n_tok} {step_ms:.3}",
@@ -15454,6 +15495,7 @@ impl Worker {
             if verify {
                 s.spec.add(&step_spec);
                 s.spec_tree.add(&step_trees);
+                s.spec_repeat.add(&step_repeat);
             }
         }
         if verify {
@@ -15485,14 +15527,18 @@ impl Worker {
                 d.set_batch(batch);
                 d.set_context(span);
                 let ms = step_ms + commit_ms + sample_ms;
+                if let (Some(r), 1) = (&mut self.repeat, batch) {
+                    r.record_step(span, n_tok, ms);
+                }
                 if let Some(t) = &mut self.trees {
                     t.record_step(span, decoding.len(), n_tok, ms);
                 }
                 let built = crate::ggml::stage_graph::stats::step_work() != self.work_before;
-                let priced = d.record_step_timed(rows, ms, built);
+                // Not a step wider than its drafter's own drafts made it.
+                let priced = added == 0 && d.record_step_timed(rows, ms, built);
                 // One sequence decoding in the whole batch (with groups in flight, of every
                 // group), as `--spec-block-window` picks its window.
-                if self.spec_config.block_window && batch == 1 {
+                if self.spec_config.block_window && added == 0 && batch == 1 {
                     d.record_lone_step(rows, ms);
                 }
                 if self.spec_config.row_cost && priced {

@@ -91,6 +91,7 @@ pub mod mtp_draw;
 pub mod mtp_ngram;
 pub mod ngram;
 pub(crate) mod q4_head;
+pub mod repeat;
 pub mod suffix;
 pub mod tree;
 
@@ -531,6 +532,9 @@ pub struct SpecConfig {
     /// DFlash 2: the most rows of a draft tree a sequence verifies (`--spec-draft-tree`,
     /// [`tree`]; 0: lines only).
     pub draft_tree: usize,
+    /// DFlash 2: the most rows a round of one sequence verifies where repeated text goes on
+    /// behind its block (`--spec-draft-repeat`, [`repeat`]; 0: off).
+    pub draft_repeat: usize,
     /// DSpark confidence threshold (`--spec-min-confidence`; None: never cut a block).
     pub min_confidence: Option<f32>,
     /// DFlash/DSpark: positions of context a sequence keeps for drafting
@@ -600,6 +604,7 @@ impl std::fmt::Debug for SpecConfig {
             .field("p_min", &self.p_min)
             .field("draft_temperature", &self.draft_temperature)
             .field("draft_tree", &self.draft_tree)
+            .field("draft_repeat", &self.draft_repeat)
             .field("min_confidence", &self.min_confidence)
             .field("draft_window", &self.draft_window)
             .field("draft_weights", &self.draft_weights)
@@ -634,15 +639,15 @@ impl SpecConfig {
         }
     }
 
-    /// The most drafts a verify step takes: `k`, or the n-gram's ceiling if that is deeper, or a
-    /// draft tree's nodes.
+    /// The most drafts a verify step takes: `k`, or the n-gram's ceiling if that is deeper, a
+    /// draft tree's nodes, or a block with repeated text behind it.
     pub fn verify_k(&self) -> usize {
         let k = if self.mtp_ngram > 0 {
             self.k.max(self.ngram_k())
         } else {
             self.k
         };
-        k.max(self.draft_tree.saturating_sub(1))
+        k.max(self.draft_tree.max(self.draft_repeat).saturating_sub(1))
     }
 }
 

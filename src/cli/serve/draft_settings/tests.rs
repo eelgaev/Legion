@@ -126,3 +126,44 @@ fn draft_trees_are_off_until_asked_for_and_refuse_what_they_cannot_do() {
         );
     }
 }
+
+#[test]
+fn drafting_on_from_repeats_is_off_until_asked_for() {
+    fn args<'a>(extra: &[&'a str]) -> Vec<&'a str> {
+        [&["--spec", "dflash", "--spec-draft", "draft.gguf"], extra].concat()
+    }
+    assert_eq!(parse(&args(&[])).unwrap().draft_repeat, 0);
+    let on = parse(&args(&["--spec-draft-repeat", "48"])).unwrap();
+    assert_eq!((on.draft_repeat, on.draft_tree), (48, 0));
+    // Its rows make room in the caches and buffers, like a tree's.
+    let k = |extra: &[&str]| parse(&args(&[&["--spec-k", "15"], extra].concat())).unwrap();
+    assert_eq!(k(&[]).verify_k(), 15);
+    assert_eq!(k(&["--spec-draft-repeat", "48"]).verify_k(), 47);
+    // With trees, and with a fixed depth.
+    let both = &["--spec-draft-repeat", "48", "--spec-draft-tree", "32"];
+    assert_eq!(k(both).verify_k(), 47);
+    assert!(parse(&args(&["--spec-draft-repeat", "48", "--deterministic"])).is_ok());
+    for rows in ["65", "1"] {
+        assert!(parse(&args(&["--spec-draft-repeat", rows])).is_err());
+    }
+    let refused = |extra: &[&str]| {
+        let args = ["legion", "serve"].into_iter().chain(extra.iter().copied());
+        let args = [
+            &args.collect::<Vec<_>>()[..],
+            &["--spec-draft-repeat", "48"],
+        ]
+        .concat();
+        let Command::Serve(args) = crate::cli::try_parse(args).unwrap().command else {
+            unreachable!()
+        };
+        args.engine.spec().unwrap_err().to_string()
+    };
+    for why in [
+        refused(&args(&["--spec-draft-temperature=0.8"])),
+        refused(&args(&["--spec-block-window=on"])),
+        refused(&["--spec", "none"]),
+        refused(&["--spec", "mtp"]),
+    ] {
+        assert!(why.contains("--spec-draft-repeat"), "{why}");
+    }
+}

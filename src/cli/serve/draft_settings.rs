@@ -31,6 +31,16 @@ pub(super) struct DraftSettings {
     /// head. The idea is Sneo's (github.com/oscarsantanaarias/Sneo, MIT).
     #[arg(long, value_name = "ROWS", value_parser = clap::value_parser!(u8).range(2..=32))]
     pub spec_draft_tree: Option<u8>,
+    /// DFlash 2 on Muse Glimmer 1.5, one GPU, one chat at a time: where the drafter's block ends
+    /// inside text that came earlier in the chat (the last 8 tokens or more are the same), draft
+    /// on from that earlier place, up to this many rows a round (17 to 64 for a block of 15
+    /// drafts). Edits and quotes write faster. Taken where it promises more tokens for the step
+    /// times measured; with --spec-fixed or --deterministic at every match. Without a match, or
+    /// with more sequences decoding, the round is the one without the option. Works with
+    /// --spec-draft-tree. Sampling keeps the model's distribution; greedy text can differ at
+    /// close calls, as a step's rounding depends on its rows. Not given: off.
+    #[arg(long, value_name = "ROWS", value_parser = clap::value_parser!(u8).range(2..=64))]
+    pub spec_draft_repeat: Option<u8>,
     /// DSpark confidence threshold in [0, 1]; stop before a draft below it (unset: no cut).
     #[arg(
         long,

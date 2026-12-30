@@ -24,7 +24,7 @@ pub const MAX_SEQS: usize = 8;
 const WIDTHS: [usize; 9] = [2, 4, 6, 8, 12, 16, 20, 24, 32];
 /// What a tree must promise over the line at the same rows to be taken: its masked attention and
 /// the keys' move cost a little (up to 1 ms a round on a GB10).
-const TREE_MARGIN: f64 = 1.03;
+pub(super) const TREE_MARGIN: f64 = 1.03;
 /// Every this many rounds a width next to the best one is run if it was not timed yet...
 const PROBE_NEW: u32 = 4;
 /// ... and every this many one that was, as step times drift.
@@ -62,6 +62,30 @@ impl DraftTree {
         self.tokens.truncate(n);
         self.parents.truncate(n);
         self.chance.truncate(n);
+    }
+
+    /// The first (likeliest) node `depth` deep: its row, and the tokens from the root to it.
+    pub fn at_depth(&self, depth: usize) -> Option<(usize, Vec<u32>)> {
+        // Per row, how deep it is.
+        let mut deep = vec![0];
+        for &p in &self.parents {
+            deep.push(deep[p] + 1);
+        }
+        let leaf = (1..deep.len()).find(|&row| deep[row] == depth)?;
+        let up = |&row: &usize| Some(self.parents[row - 1]).filter(|&p| p > 0);
+        let mut path: Vec<u32> = std::iter::successors(Some(leaf), up)
+            .map(|row| self.tokens[row - 1])
+            .collect();
+        path.reverse();
+        Some((leaf, path))
+    }
+
+    /// Adds `tokens` in a row behind row `row`.
+    pub fn extend(&mut self, mut row: usize, tokens: &[u32]) {
+        for &t in tokens {
+            self.push(t, row, 1.0);
+            row = self.len();
+        }
     }
 
     /// Keeps the nodes at most `depth` deep whose tokens from the root down pass `keep`, and
@@ -281,8 +305,13 @@ impl TreePolicy {
         (0..=last.min(WIDTHS.len() - 1)).map(move |i| (i, WIDTHS[i].min(most)))
     }
 
+    /// How often a line's draft was right by its stated chance.
+    pub(super) fn first(&self) -> &Chances {
+        &self.first
+    }
+
     /// Per node of `tree`, the chance that it is accepted.
-    fn reach(&self, tree: &DraftTree) -> Vec<f64> {
+    pub(super) fn reach(&self, tree: &DraftTree) -> Vec<f64> {
         // By row: its chance, and what its children so far leave of it.
         let mut reach = vec![1.0f64];
         let mut left = vec![1.0f64];
@@ -452,9 +481,7 @@ impl TreePolicy {
 
     /// What became of a verified line: `accepted` of its first `judged` drafts.
     pub fn learn_line(&mut self, chance: &[f32], judged: usize, accepted: usize) {
-        for (i, &c) in chance.iter().enumerate().take(judged.min(accepted + 1)) {
-            self.first.record(c, i < accepted);
-        }
+        self.first.record_line(chance, judged, accepted);
     }
 
     /// The timed widths and their steps (`LEGION_DEBUG_DRAFT_LOG`).

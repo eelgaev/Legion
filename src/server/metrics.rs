@@ -82,6 +82,9 @@ pub struct Metrics {
     spec_tree_rounds: Gauge,
     spec_tree_rows: Gauge,
     spec_tree_kept_tokens: Gauge,
+    spec_repeat_rounds: Gauge,
+    spec_repeat_drafted_tokens: Gauge,
+    spec_repeat_accepted_tokens: Gauge,
     spec_acceptance_rate: Gauge<f64, AtomicU64>,
     spec_mean_accepted_length: Gauge<f64, AtomicU64>,
     spec_mean_k: Gauge<f64, AtomicU64>,
@@ -231,6 +234,21 @@ impl Metrics {
             "legion_engine_spec_tree_kept_tokens",
             "Tokens appended by steps that verified a draft tree, since start",
         );
+        let spec_repeat_rounds = gauge(
+            &mut registry,
+            "legion_engine_spec_repeat_rounds",
+            "Steps that drafted on from repeated text, since start (--spec-draft-repeat)",
+        );
+        let spec_repeat_drafted_tokens = gauge(
+            &mut registry,
+            "legion_engine_spec_repeat_drafted_tokens",
+            "Draft tokens taken from repeated text, since start",
+        );
+        let spec_repeat_accepted_tokens = gauge(
+            &mut registry,
+            "legion_engine_spec_repeat_accepted_tokens",
+            "Draft tokens taken from repeated text and accepted, since start",
+        );
         let spec_acceptance_rate = Gauge::<f64, AtomicU64>::default();
         registry.register(
             "legion_engine_spec_acceptance_rate",
@@ -361,6 +379,9 @@ impl Metrics {
             spec_tree_rounds,
             spec_tree_rows,
             spec_tree_kept_tokens,
+            spec_repeat_rounds,
+            spec_repeat_drafted_tokens,
+            spec_repeat_accepted_tokens,
             spec_acceptance_rate,
             spec_mean_accepted_length,
             ngram_rows,
@@ -449,6 +470,10 @@ impl Metrics {
         self.spec_tree_rounds.set(tree.rounds as i64);
         self.spec_tree_rows.set(tree.rows as i64);
         self.spec_tree_kept_tokens.set(tree.kept as i64);
+        let repeat = stats.spec_repeat;
+        self.spec_repeat_rounds.set(repeat.rounds as i64);
+        self.spec_repeat_drafted_tokens.set(repeat.drafted as i64);
+        self.spec_repeat_accepted_tokens.set(repeat.accepted as i64);
         self.spec_acceptance_rate
             .set(spec.acceptance_rate().unwrap_or(0.0));
         self.spec_mean_accepted_length

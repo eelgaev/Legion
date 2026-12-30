@@ -395,6 +395,8 @@ pub struct EngineStats {
     pub spec: crate::spec::SpecCounters,
     /// Draft trees verified (`--spec-draft-tree`).
     pub spec_tree: crate::spec::tree::TreeCounters,
+    /// Blocks drafted on from repeated text (`--spec-draft-repeat`).
+    pub spec_repeat: crate::spec::repeat::RepeatCounters,
     /// Mean policy-selected depth over decoding sequences in the last drafting step.
     pub spec_mean_k: f64,
     /// The conversation cold tier's row (`--conv-disk`): its counters and quota gauges, read

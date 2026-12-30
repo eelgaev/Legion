@@ -276,6 +276,7 @@ impl Default for SpecConfig {
             p_min: 0.0,
             draft_temperature: 0.0,
             draft_tree: 0,
+            draft_repeat: 0,
             min_confidence: None,
             draft_window: 0,
             draft_weights: Default::default(),

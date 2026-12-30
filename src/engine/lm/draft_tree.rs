@@ -151,6 +151,9 @@ impl Worker {
         counts: &mut TreeCounters,
     ) {
         let Some(policy) = &mut self.trees else {
+            if let Some(r) = &mut self.repeat {
+                r.learn_line(&v.drafts.confidence, judged, v.o.accepted);
+            }
             return;
         };
         match &v.drafts.tree {

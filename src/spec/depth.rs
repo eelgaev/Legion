@@ -313,6 +313,13 @@ impl Chances {
         self.judged[b] = CHANCE_DECAY * self.judged[b] + 1.0;
     }
 
+    /// A line of drafts stated at `chance`, `accepted` of whose first `judged` were.
+    pub(super) fn record_line(&mut self, chance: &[f32], judged: usize, accepted: usize) {
+        for (i, &c) in chance.iter().enumerate().take(judged.min(accepted + 1)) {
+            self.record(c, i < accepted);
+        }
+    }
+
     /// The acceptance of a draft stated at `chance`.
     pub(super) fn rate(&self, chance: f32) -> f32 {
         let b = Self::bin(chance);

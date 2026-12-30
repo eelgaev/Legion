@@ -2303,6 +2303,10 @@ impl EngineArgs {
             self.draft_settings.spec_draft_tree.is_none() || kind == SpecKind::Dflash,
             "--spec-draft-tree needs --spec dflash with a DFlash 2 drafter"
         );
+        anyhow::ensure!(
+            self.draft_settings.spec_draft_repeat.is_none() || kind == SpecKind::Dflash,
+            "--spec-draft-repeat needs --spec dflash with a DFlash 2 drafter"
+        );
         if kind == SpecKind::None {
             anyhow::ensure!(
                 self.spec_draft.is_none(),
@@ -2311,6 +2315,17 @@ impl EngineArgs {
             return Ok(SpecConfig::default());
         }
         anyhow::ensure!(self.spec_k != Some(0), "--spec-k must be at least 1");
+        if self.draft_settings.spec_draft_repeat.is_some() {
+            anyhow::ensure!(
+                self.draft_settings.spec_draft_temperature <= 0.0,
+                "--spec-draft-repeat needs --spec-draft-temperature 0: what follows a block may \
+                 not depend on a draw"
+            );
+            anyhow::ensure!(
+                !self.adaptive_settings.spec_block_window,
+                "--spec-draft-repeat goes on behind a whole block: not with --spec-block-window"
+            );
+        }
         if self.draft_settings.spec_draft_tree.is_some() {
             let fixed = self.adaptive_settings.spec_fixed || self.deterministic;
             anyhow::ensure!(
@@ -2367,6 +2382,7 @@ impl EngineArgs {
             draft: spec_draft,
             draft_temperature: self.draft_settings.spec_draft_temperature,
             draft_tree: self.draft_settings.spec_draft_tree.map_or(0, usize::from),
+            draft_repeat: (self.draft_settings.spec_draft_repeat).map_or(0, usize::from),
             min_confidence: self.draft_settings.spec_min_confidence,
             // 0: the drafter's default
             draft_window: self

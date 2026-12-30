@@ -301,6 +301,7 @@ pub const FREE: &[(&str, &str)] = &[
     ("--spec-draft-one-pass", DRAFTS),
     ("--spec-draft-shared-prior", DRAFTS),
     ("--spec-draft-short-block", DRAFTS),
+    ("--spec-draft-repeat", "refused with more than one GPU"),
     ("--spec-draft-tree", "refused with more than one GPU"),
     ("--spec-draft-vocab-conv", DRAFTS),
     ("--spec-draft-vocab-list", DRAFTS),

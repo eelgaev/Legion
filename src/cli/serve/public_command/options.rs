@@ -681,6 +681,7 @@ pub const PLAIN: &[&str] = &[
     "load-page-cache",
     "spec-draft-temperature",
     "spec-draft-tree",
+    "spec-draft-repeat",
     "spec-min-confidence",
     "spec-draft-window",
     "spec-draft-weights",
