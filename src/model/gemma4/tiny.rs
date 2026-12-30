@@ -22,7 +22,7 @@ pub const MOE_LAYERS: [usize; 2] = [1, 4];
 /// The global layer without a value projection.
 pub const K_EQ_V_LAYER: usize = 3;
 pub const WINDOW: u32 = 8;
-const E: i64 = 64;
+pub const E: i64 = 64;
 const N_HEAD: i64 = 4;
 /// Head sizes the paged CUDA kernels have, so a GPU run takes them.
 const HEAD_SWA: i64 = 128;
@@ -35,11 +35,30 @@ const N_EXPERT_USED: i64 = 2;
 const N_FF_EXP: i64 = 32;
 const PER_LAYER: i64 = 8;
 
+/// Head sizes and counts.
+#[derive(Clone, Copy)]
+struct Heads {
+    n: i64,
+    /// Sliding-window and global layers': `(head size, kv heads)`.
+    swa: (i64, i64),
+    full: (i64, i64),
+}
+
+impl Heads {
+    /// The tiny model's, with `kv_full` kv heads on the global layers.
+    fn tiny(kv_full: i64) -> Self {
+        Self {
+            n: N_HEAD,
+            swa: (HEAD_SWA, KV_SWA),
+            full: (HEAD_FULL, kv_full),
+        }
+    }
+}
+
 struct Builder {
     g: GgufWriter,
     rng: Rng,
-    /// The global layers' kv heads.
-    kv_full: i64,
+    heads: Heads,
     /// [`MOE_LAYERS`] have routed experts (else every layer is dense).
     moe: bool,
 }
@@ -84,11 +103,8 @@ impl Builder {
 
     fn layer(&mut self, il: usize, swa: bool, ple: bool) -> Result<(), GgufError> {
         let t = |s: &str| format!("blk.{il}.{s}");
-        let (d, kv) = if swa {
-            (HEAD_SWA, KV_SWA)
-        } else {
-            (HEAD_FULL, self.kv_full)
-        };
+        let n_head = self.heads.n;
+        let (d, kv) = if swa { self.heads.swa } else { self.heads.full };
         for n in [
             "attn_norm",
             "post_attention_norm",
@@ -98,7 +114,7 @@ impl Builder {
         ] {
             self.norm(&t(&format!("{n}.weight")), &[E])?;
         }
-        self.weight(&t("attn_q.weight"), &[E, N_HEAD * d])?;
+        self.weight(&t("attn_q.weight"), &[E, n_head * d])?;
         // Small Q/K norm weights keep the unscaled attention logits moderate (unit ones over
         // 128-256-wide heads make the softmax pick one key, and every rounding a different one).
         self.tensor(&t("attn_q_norm.weight"), types::F32, &[d], 0.05, 0.3)?;
@@ -107,7 +123,7 @@ impl Builder {
             self.weight(&t("attn_v.weight"), &[E, kv * d])?;
         }
         self.tensor(&t("attn_k_norm.weight"), types::F32, &[d], 0.05, 0.3)?;
-        self.weight(&t("attn_output.weight"), &[N_HEAD * d, E])?;
+        self.weight(&t("attn_output.weight"), &[n_head * d, E])?;
         self.weight(&t("ffn_gate.weight"), &[E, N_FF])?;
         self.weight(&t("ffn_up.weight"), &[E, N_FF])?;
         self.weight(&t("ffn_down.weight"), &[N_FF, E])?;
@@ -164,7 +180,18 @@ pub fn write_without_ple(path: impl AsRef<Path>, seed: u64) -> Result<(), GgufEr
 /// The tiny model as Gemma 4 31B: no per-layer embeddings, no experts, and two kv heads on
 /// every layer, so tensor parallelism over two machines ([`crate::tp_net`]) can split it.
 pub fn write_dense(path: impl AsRef<Path>, seed: u64) -> Result<(), GgufError> {
-    write_model(path, seed, false, false, 2, false)
+    write_model(path, seed, false, false, Heads::tiny(2), false)
+}
+
+/// The tiny model with Gemma 4 31B's own heads (32 of 256 over 16 kv heads on sliding-window
+/// layers, of 512 over 4 on global ones), and like it without per-layer embeddings and experts.
+pub fn write_31b_heads(path: impl AsRef<Path>, seed: u64) -> Result<(), GgufError> {
+    let heads = Heads {
+        n: 32,
+        swa: (256, 16),
+        full: (512, 4),
+    };
+    write_model(path, seed, false, false, heads, false)
 }
 
 fn write_with(
@@ -174,7 +201,7 @@ fn write_with(
     partial_rope: bool,
     kv_full: i64,
 ) -> Result<(), GgufError> {
-    write_model(path, seed, ple, partial_rope, kv_full, true)
+    write_model(path, seed, ple, partial_rope, Heads::tiny(kv_full), true)
 }
 
 fn write_model(
@@ -182,15 +209,16 @@ fn write_model(
     seed: u64,
     ple: bool,
     partial_rope: bool,
-    kv_full: i64,
+    heads: Heads,
     moe: bool,
 ) -> Result<(), GgufError> {
     let mut b = Builder {
         g: GgufWriter::new(),
         rng: Rng::new(seed),
-        kv_full,
+        heads,
         moe,
     };
+    let (head_swa, head_full) = (heads.swa.0, heads.full.0);
     let n_layer = PATTERN.len();
     let swa: Vec<bool> = PATTERN.chars().map(|c| c == 's').collect();
     b.g.set("general.architecture", &Value::String(ARCH.into()))?;
@@ -204,21 +232,21 @@ fn write_model(
         "feed_forward_length",
         Value::Array(swa.iter().map(|_| Value::I32(N_FF as i32)).collect()),
     )?;
-    b.key("attention.head_count", u(N_HEAD as u32))?;
+    b.key("attention.head_count", u(heads.n as u32))?;
     b.key(
         "attention.head_count_kv",
         Value::Array(
             swa.iter()
-                .map(|&s| Value::I32(if s { KV_SWA } else { kv_full } as i32))
+                .map(|&s| Value::I32(if s { heads.swa.1 } else { heads.full.1 } as i32))
                 .collect(),
         ),
     )?;
-    b.key("attention.key_length", u(HEAD_FULL as u32))?;
-    b.key("attention.value_length", u(HEAD_FULL as u32))?;
-    b.key("attention.key_length_swa", u(HEAD_SWA as u32))?;
-    b.key("attention.value_length_swa", u(HEAD_SWA as u32))?;
-    b.key("rope.dimension_count", u(HEAD_FULL as u32))?;
-    b.key("rope.dimension_count_swa", u(HEAD_SWA as u32))?;
+    b.key("attention.key_length", u(head_full as u32))?;
+    b.key("attention.value_length", u(head_full as u32))?;
+    b.key("attention.key_length_swa", u(head_swa as u32))?;
+    b.key("attention.value_length_swa", u(head_swa as u32))?;
+    b.key("rope.dimension_count", u(head_full as u32))?;
+    b.key("rope.dimension_count_swa", u(head_swa as u32))?;
     b.key("rope.freq_base", Value::F32(1_000_000.0))?;
     b.key("rope.freq_base_swa", Value::F32(10_000.0))?;
     b.key("attention.layer_norm_rms_epsilon", Value::F32(1e-6))?;
@@ -244,16 +272,16 @@ fn write_model(
     // Proportional RoPE: some dimension pairs barely rotate.
     if partial_rope {
         // Drawn all the same (unused), so the other weights stay those of the plain model.
-        for _ in 0..HEAD_FULL / 2 {
+        for _ in 0..head_full / 2 {
             b.rng.next_f64();
         }
-        let f: Vec<u8> = (0..HEAD_FULL as usize / 2)
+        let f: Vec<u8> = (0..head_full as usize / 2)
             .map(|i| if i < ROTATED_PAIRS { 1.0f32 } else { 1e30 })
             .flat_map(|x| x.to_ne_bytes())
             .collect();
-        b.g.add_tensor("rope_freqs.weight", types::F32, &[HEAD_FULL / 2], &f)?;
+        b.g.add_tensor("rope_freqs.weight", types::F32, &[head_full / 2], &f)?;
     } else {
-        b.tensor("rope_freqs.weight", types::F32, &[HEAD_FULL / 2], 0.5, 1.0)?;
+        b.tensor("rope_freqs.weight", types::F32, &[head_full / 2], 0.5, 1.0)?;
     }
     if ple {
         let per_layer = PER_LAYER * n_layer as i64;
@@ -284,7 +312,7 @@ pub fn write_assistant(path: impl AsRef<Path>, seed: u64) -> Result<(), GgufErro
     let mut b = Builder {
         g: GgufWriter::new(),
         rng: Rng::new(seed),
-        kv_full: KV_FULL,
+        heads: Heads::tiny(KV_FULL),
         moe: true,
     };
     let swa = [true, false];

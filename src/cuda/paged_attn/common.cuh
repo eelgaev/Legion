@@ -1712,11 +1712,15 @@ int launch_decode_filled(legion_paged_attn p, cudaStream_t st) {
     return cudaGetLastError() == cudaSuccess ? 0 : 2;
 }
 
+// The shapes of the models that draft trees (paged::tree_supported): Muse Glimmer's (#1494), and
+// Gemma 4 26B's and 31B's sliding-window and global layers' (#1513).
+template <int D, int G>
+constexpr bool TREE_SHAPE = (D == 128 && G == 16) || (D == 256 && G == 2) || (D == 512 && G == 8);
+
 template <int D, int G, bool C = false>
 int launch(const legion_paged_attn & p, cudaStream_t st) {
     if (p.tree) {
-        // Draft trees (#1494): the one shape that drafts them, Muse Glimmer's.
-        if constexpr (D == 128 && G == 16 && !C) {
+        if constexpr (TREE_SHAPE<D, G> && !C) {
             if (p.n_tok > 1 && !p.piece_blk && !p.ml && fa::available()) {
                 return fa::launch_tree<D, G>(p, st);
             }

@@ -548,4 +548,4 @@ impl Model {
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-mod tree_tests;
+pub(crate) mod tree_tests;

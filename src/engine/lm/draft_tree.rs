@@ -5,16 +5,23 @@ use super::*;
 use crate::model::core::tree::TreeKeep;
 use crate::spec::tree::{MAX_SEQS, Offer, TreeCounters};
 
-/// Why `--spec-draft-tree` cannot run here, if so. `one_gpu`: no split of any kind.
+/// The models draft trees were built and checked for.
+const ARCHS: [&str; 2] = [crate::model::muse::ARCH, crate::model::gemma4::ARCH];
+
+/// Why `--spec-draft-tree` cannot run here, if so. `one_gpu`: no split of any kind;
+/// `paged_old_gpu`: paged attention on a GPU below compute capability 8.0; `kernels`:
+/// the attention that will run has trees for every layer's heads
+/// ([`crate::model::core::paged::tree_supported`]).
 pub(super) fn unsupported(
     arch: &str,
     cfg: &LmConfig,
     drafting: &Drafting,
     one_gpu: bool,
-    paged_volta: bool,
+    paged_old_gpu: bool,
+    kernels: bool,
 ) -> Option<String> {
-    let why = if arch != crate::model::muse::ARCH {
-        format!("it is built for Muse Glimmer models, not {arch}")
+    let why = if !ARCHS.contains(&arch) {
+        format!("it is built for Muse Glimmer and Gemma 4 models, not {arch}")
     } else if drafting.block_drafts().is_none() {
         "it needs a DFlash 2 drafter (--spec dflash with a --spec-draft of that kind), whose \
          candidates it reads"
@@ -23,8 +30,13 @@ pub(super) fn unsupported(
         "it runs on one GPU, not with --tp, a layer split or several machines".into()
     } else if !cfg.cache_types.is_f16() {
         "it needs the F16 KV cache (--cache-type-k and --cache-type-v)".into()
-    } else if paged_volta {
+    } else if cfg.gemma4_compact_global_kv {
+        "it needs whole keys in the KV cache, not --gemma4-compact-global-kv".into()
+    } else if paged_old_gpu {
         "its attention kernel needs a GPU of compute capability 8.0 or newer".into()
+    } else if !kernels {
+        "its attention kernel does not have this model's head sizes (Gemma 4: 26B and 31B do)"
+            .into()
     } else {
         return None;
     };

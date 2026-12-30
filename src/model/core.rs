@@ -2587,6 +2587,15 @@ impl Model {
         })
     }
 
+    /// Whether the CUDA paged kernels take draft trees in every attention layer's head shape.
+    pub(crate) fn tree_kernels_fit(&self) -> bool {
+        let hp = &self.hp;
+        (0..hp.n_layer).filter(|&il| hp.is_attention(il)).all(|il| {
+            let (d, n_kv) = hp.kv_dims(il);
+            paged::tree_supported(d, hp.n_head, n_kv)
+        })
+    }
+
     pub(crate) fn paged_default(&self, kv: &KvPool) -> bool {
         let hp = &self.hp;
         match self.attention {

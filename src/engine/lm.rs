@@ -7550,10 +7550,19 @@ impl LmEngine {
         }
         // `--spec-draft-tree`: refused where a tree would not run, never a silent line.
         if cfg.spec.draft_tree > 1 {
-            let volta = device.is_some() && any_volta(&crate::ggml::devices());
-            let volta = volta && cfg.attention != crate::model::core::Attention::Gather;
+            // The paged kernel is built for compute capability 8.0 and newer; gather runs anywhere.
+            let old_gpu = cfg.attention != crate::model::core::Attention::Gather
+                && (device
+                    .and_then(cuda_index)
+                    .and_then(crate::hw::per_device::cc))
+                .is_some_and(|cc| cc < (8, 0));
             let arch = hp.arch.name();
-            if let Some(why) = draft_tree::unsupported(arch, &cfg, &drafting, one_gpu, volta) {
+            let kernels = device.is_none()
+                || cfg.attention == crate::model::core::Attention::Gather
+                || model.tree_kernels_fit();
+            if let Some(why) =
+                draft_tree::unsupported(arch, &cfg, &drafting, one_gpu, old_gpu, kernels)
+            {
                 return Err(LoadError::Device(why));
             }
             tracing::info!(

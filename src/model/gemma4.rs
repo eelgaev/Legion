@@ -45,6 +45,9 @@ use crate::model::core::{
 };
 use crate::model::core::{Group, SeqInput, stable_fusions};
 
+/// The architecture's name in GGUF.
+pub const ARCH: &str = "gemma4";
+
 /// Whether graphs built from now on share one positions view across the layers' RoPEs.
 static HEAD_ROPE_FUSED: AtomicBool = AtomicBool::new(false);
 
@@ -335,7 +338,7 @@ impl Arch for Gemma4Params {
     }
 
     fn name(&self) -> &'static str {
-        "gemma4"
+        ARCH
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -1449,3 +1452,6 @@ mod tests;
 
 #[cfg(test)]
 mod compact_tests;
+
+#[cfg(test)]
+mod tree_tests;

@@ -80,14 +80,43 @@ fn branch(tree: &TreeRows, tokens: &[u32], i: usize) -> Vec<u32> {
     tree.path(i).iter().map(|&j| tokens[j]).collect()
 }
 
-/// The tiny model: every row of a tree against its branch as a line, then the step after a kept
-/// path against the step after the line; over blocks and rings, paged and gathered.
 #[test]
 fn tree_rows_are_their_branches() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("tiny.gguf");
     tiny::write(&path, 3).unwrap();
     let gguf = GgufFile::open(&path).unwrap();
+    let cpu = || {
+        let mut b = Backend::cpu().unwrap();
+        b.set_threads(1);
+        b
+    };
+    // One ends just before a block edge, so its tree crosses it.
+    let limits = Limits {
+        paged: 1e-5,
+        gather: 1e-4,
+    };
+    rows_are_their_branches(&gguf, tiny::WINDOW as usize, [61, 130], &cpu, limits);
+}
+
+/// How far a tree's row may be from its branch, by the attention path. Without a tree too, the
+/// gathered path's matmuls round by where a row stands in the step, and a GPU's all do.
+#[derive(Clone, Copy)]
+pub(crate) struct Limits {
+    pub(crate) paged: f32,
+    pub(crate) gather: f32,
+}
+
+/// A tiny model (`gguf`, its sliding window `window`), two sequences of `at` tokens: every row of
+/// a tree of the first against its branch as a line, then the step after a kept path against the
+/// step after the line; over blocks and rings, paged and gathered.
+pub(crate) fn rows_are_their_branches(
+    gguf: &GgufFile,
+    window: usize,
+    at: [usize; 2],
+    backend: &dyn Fn() -> Backend,
+    limits: Limits,
+) {
     // 0 - 1 - 3 - 6    and off them 5 under 1, 7 under 4.
     //   \ 2 - 4 - 7
     let tree = TreeRows::new(&[0, 0, 1, 2, 1, 3, 4]).unwrap();
@@ -103,28 +132,25 @@ fn tree_rows_are_their_branches() {
     ] {
         let label = format!("{attention:?}, ring {ring}, cells {cells}");
         let new = || {
-            let mut b = Backend::cpu().unwrap();
-            b.set_threads(1);
-            let mut m = Model::load(&gguf, |_| b.buffer_type()).unwrap();
+            let b = backend();
+            let mut m = Model::load(gguf, |_| b.buffer_type()).unwrap();
             m.set_cell_gather(cells);
             let n = m.hp.n_layer;
-            let ring = ring.then(|| KvRing::for_window(tiny::WINDOW as usize, 64, 2));
+            let ring = ring.then(|| KvRing::for_window(window, 64, 2));
             let types = Default::default();
             let mut e =
                 Executor::new_staged_ring(m, vec![(b, 0..n)], 8, 2, 0, ring, types).unwrap();
             e.set_attention(attention);
             e.enable_spec(tokens.len()).unwrap();
             let mut s = seqs(2, 256);
-            // One ends just before a block edge, so its tree crosses it.
             let prompt = |n: usize, k: u32| (0..n as u32).map(|i| (i * k + 3) % 50).collect();
-            prefill(&mut e, &mut s, &[prompt(61, 7), prompt(130, 11)], 32);
+            prefill(&mut e, &mut s, &[prompt(at[0], 7), prompt(at[1], 11)], 32);
             (e, s)
         };
         let (mut e, s) = new();
-        // The gathered path's matmuls round by where a row stands in the step.
         let limit = match attention {
-            Attention::Gather => 1e-4,
-            _ => 1e-5,
+            Attention::Gather => limits.gather,
+            _ => limits.paged,
         };
         let near = |a: &[f32], b: &[f32], what: &str| {
             let (diff, scale) = super::tests::max_diff(a, b);
@@ -145,11 +171,11 @@ fn tree_rows_are_their_branches() {
             );
         }
         for i in 0..tokens.len() {
-            // As long a line as the tree has rows: the CPU's matmuls round by their shape.
+            // As long a line as the tree has rows, and as many logits: matmuls round by their shape.
             let mut b = branch(&tree, &tokens, i);
             let n = b.len();
             b.resize(tokens.len(), 1);
-            let out = step(&mut e, &s[..1], &[(&b, None)], Logits::First(n));
+            let out = step(&mut e, &s[..1], &[(&b, None)], Logits::All);
             near(&both.rows[i], &out.rows[n - 1], &format!("row {i}"));
         }
         // Rows that see their whole step, as without the mask, are far outside that limit.
@@ -195,7 +221,7 @@ fn tree_rows_are_their_branches() {
         // cache can make a whole step of its last bit: 1.2e-4 on POWER9, where the paged path
         // is equal to the bit after the same moves and a wrong row is 0.56 off.
         let limit = match attention {
-            Attention::Gather => 1e-3,
+            Attention::Gather => limit.max(1e-3),
             _ => limit,
         };
         // Rows 0 and 1 stand where they belong: no key moves. The last keep takes a row of

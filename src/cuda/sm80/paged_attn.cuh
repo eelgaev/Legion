@@ -196,11 +196,21 @@ __global__ void __launch_bounds__(Shape<D>::NW * 32, Shape<D>::MINB) paged_prefi
     // the S^T / O^T fragments, 2 tq + {0, 1}.
     // (The limits rise with the column, as the positions do: an image's tokens see up to its
     // last one, the text after it is past that.)
-    // TREE: 8 columns are heads of one row (launch_tree: G a multiple of 8), so both ends of the
-    // warp have its depth.
+    // TREE: a warp's rows (one, or 8 / G of them) rise in key, not in depth: the windows' ends are
+    // taken over all of them.
     const int w_pos_lo = TREE ? n_past - 1 : lim_of(warp * 8), w_pos_hi = lim_of(warp * 8 + 7);
-    const int w_first_lo = first_key(pos_of(warp * 8), p.window), w_first_hi = first_key(pos_of(warp * 8 + 7), p.window);
-    const uint32_t w_mask = TREE ? (uint32_t) tree[p.n_tok + tok_of(warp * 8)] : 0;
+    int w_first_lo = first_key(pos_of(warp * 8), p.window), w_first_hi = first_key(pos_of(warp * 8 + 7), p.window);
+    if constexpr (TREE && G < 8) {
+#pragma unroll
+        for (int c = 0; c < 8; c += G) {
+            const int first = first_key(pos_of(warp * 8 + c), p.window);
+            w_first_lo = min(w_first_lo, first);
+            w_first_hi = max(w_first_hi, first);
+        }
+    }
+    // The mask of the row of this thread's two columns (launch_tree: G even), the whole warp's where G
+    // is a multiple of 8.
+    const uint32_t c_mask = TREE ? (uint32_t) tree[p.n_tok + tok_of(warp * 8 + (G % 8 ? 2 * tq : 0))] : 0;
     int c_pos[2], c_first[2];
 #pragma unroll
     for (int j = 0; j < 2; j++) {
@@ -334,7 +344,7 @@ __global__ void __launch_bounds__(Shape<D>::NW * 32, Shape<D>::MINB) paged_prefi
                                 bool seen = key <= c_pos[e % 2] && key >= c_first[e % 2];
                                 if constexpr (TREE) {
                                     // key - n_past <= the row's index < 32 where `seen`.
-                                    seen = seen && (key < n_past || (w_mask >> ((key - n_past) & 31) & 1));
+                                    seen = seen && (key < n_past || (c_mask >> ((key - n_past) & 31) & 1));
                                 }
                                 x = seen ? x : -INFINITY;
                             }
@@ -514,7 +524,7 @@ int launch(const legion_paged_attn & p, cudaStream_t st) {
 // A group of draft trees (TREE above), up to 32 rows a sequence.
 template <int D, int G>
 int launch_tree(const legion_paged_attn & p, cudaStream_t st) {
-    static_assert(G % 8 == 0 && Shape<D>::COLS % G == 0, "a warp's columns are one row's heads");
+    static_assert(G % 2 == 0 && Shape<D>::COLS % G == 0, "a thread's two columns are one row's heads");
     if (p.n_tok > 32) {
         return 1;
     }

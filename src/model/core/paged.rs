@@ -687,8 +687,8 @@ pub fn attention_spans<'a>(
 /// `tree` (I32 `[2 × n_tok × n_seqs]`) gives per sequence its rows' depths, then their ancestor
 /// masks. Row `t` is at position `n_past + depth`, from which its window counts; it sees the
 /// keys before `n_past` in its window and those at `n_past + j` for the bits `j` of its mask.
-/// The window is at least as long as the tree is deep. On CUDA: sm_80+, heads of 128 at 16 query
-/// heads a kv head (Muse Glimmer), no host tier; the plain prefill kernel with that mask.
+/// The window is at least as long as the tree is deep. On CUDA: sm_80+, the head shapes of
+/// [`tree_supported`], no host tier; the plain prefill kernel with that mask.
 #[allow(clippy::too_many_arguments)]
 pub fn attention_tree<'a>(
     ctx: &'a Context,
@@ -2007,6 +2007,17 @@ pub fn supported(head_dim: i64, n_head: i64, n_head_kv: i64) -> bool {
         && n_head_kv > 0
         && n_head % n_head_kv == 0
         && matches!(n_head / n_head_kv, 1 | 2 | 4 | 6 | 8 | 12 | 16)
+}
+
+/// Whether the CUDA kernels take draft trees ([`attention_tree`]) of an attention shape
+/// [`supported`] has: Muse Glimmer's, and those of Gemma 4 26B and 31B (`TREE_SHAPE` in
+/// `src/cuda/paged_attn/common.cuh`).
+pub fn tree_supported(head_dim: i64, n_head: i64, n_head_kv: i64) -> bool {
+    supported(head_dim, n_head, n_head_kv)
+        && matches!(
+            (head_dim, n_head / n_head_kv),
+            (128, 16) | (256, 2) | (512, 8)
+        )
 }
 
 pub mod cold_bench;

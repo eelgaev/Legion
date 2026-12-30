@@ -1,6 +1,7 @@
-//! Draft trees through the engine on a tiny random Muse, with a drafter that knows the plain
+//! Draft trees through the engine on tiny random models, with a drafter that knows the plain
 //! run's text and hides it behind wrong first choices: every round walks a path with gaps.
 
+use crate::model::core::Attention;
 use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;
@@ -87,7 +88,8 @@ fn engine(
     seen: &Seen,
     worst: &Arc<Mutex<(usize, f32)>>,
     tree: usize,
-    vector: bool,
+    vector: Option<(i64, usize)>,
+    attention: Attention,
 ) -> LmEngine {
     let (seen, worst) = (seen.clone(), worst.clone());
     let spec = SpecConfig {
@@ -104,15 +106,10 @@ fn engine(
         })),
         ..Default::default()
     };
-    let control_vector = vector.then(|| {
-        let (dir, tiny) = (path.parent().unwrap(), crate::model::muse::tiny::N_LAYER);
+    let control_vector = vector.map(|(width, layers)| {
+        let dir = path.parent().unwrap();
         crate::model::core::cvec::Options {
-            path: crate::model::nemochonk::tiny::control_vector_for(
-                dir,
-                1,
-                crate::model::muse::tiny::E,
-                tiny,
-            ),
+            path: crate::model::nemochonk::tiny::control_vector_for(dir, 1, width, layers),
             scale: 0.2,
             layers: None,
             mode: None,
@@ -120,14 +117,24 @@ fn engine(
             override_weights: false,
         }
     });
+    // Loading a Gemma 4 turns these on for the whole process where they are not given, and other
+    // tests check that they start off.
+    let switches = crate::engine::switches::Switches {
+        meta_argmax: Some(false),
+        meta_norm_add: Some(false),
+        meta_group_mv: Some(false),
+        ..Default::default()
+    };
     LmEngine::load(LmConfig {
         model_name: Some("tiny".into()),
+        switches,
         ctx_size: 512,
         threads: 1,
         max_seqs: 3,
         max_batch_tokens: 40,
         spec,
         control_vector,
+        attention,
         use_ref: true,
         ..LmConfig::new(path, DeviceChoice::Cpu)
     })
@@ -180,27 +187,51 @@ async fn run(e: &LmEngine, sampling: &SamplingParams, min_tokens: u32) -> Vec<(S
 
 #[tokio::test(flavor = "multi_thread")]
 async fn trees_give_the_plain_text_and_the_drafter_its_rows() {
-    let plain = check(false).await;
+    use crate::model::muse::tiny;
+    check_model(
+        |p| tiny::write(p, 3).unwrap(),
+        (tiny::E, tiny::N_LAYER),
+        Attention::Auto,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gemma_trees_give_the_plain_text_and_the_drafter_its_rows() {
+    use crate::model::gemma4::tiny;
+    // The paged path, where a tree's rows are its branches' to the bit (gemma4::tree_tests): the
+    // gathered one's rounding is enough to turn a near tie of this model's.
+    let size = (tiny::E, tiny::PATTERN.len());
+    check_model(|p| tiny::write_dense(p, 3).unwrap(), size, Attention::Paged).await;
+}
+
+/// [`check`] of the model `write` makes, of `(width, layers)`.
+async fn check_model(write: impl Fn(&std::path::Path), size: (i64, usize), attention: Attention) {
+    let plain = check(&write, None, attention).await;
     // With a control vector too, which changes the text.
-    assert_ne!(check(true).await, plain);
+    assert_ne!(check(&write, Some(size), attention).await, plain);
 }
 
 /// The plain run's replies, after checking that trees give the same.
-async fn check(vector: bool) -> Vec<(String, u32)> {
+async fn check(
+    write: &impl Fn(&std::path::Path),
+    vector: Option<(i64, usize)>,
+    attention: Attention,
+) -> Vec<(String, u32)> {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("muse.gguf");
-    crate::model::muse::tiny::write(&path, 3).unwrap();
+    let path = dir.path().join("tiny.gguf");
+    write(&path);
     let (seen, worst) = (Seen::default(), Arc::default());
     let greedy = SamplingParams {
         temperature: 0.0,
         ..Default::default()
     };
-    let lines = engine(&path, &seen, &worst, 0, vector);
+    let lines = engine(&path, &seen, &worst, 0, vector, attention);
     let plain = run(&lines, &greedy, 0).await;
     let at_least = run(&lines, &greedy, 48).await;
     drop(lines);
     assert!(plain.iter().all(|r| r.1 == 48), "{plain:?}");
-    let e = engine(&path, &seen, &worst, 16, vector);
+    let e = engine(&path, &seen, &worst, 16, vector, attention);
     // Twice: the second time the prompts, and the replies written by trees, are resumed.
     for round in 0..2 {
         assert_eq!(run(&e, &greedy, 0).await, plain, "round {round}");
@@ -211,7 +242,11 @@ async fn check(vector: bool) -> Vec<(String, u32)> {
     assert!(e.stats().prefix_cache_hit_tokens > 0, "no prefix reuse");
     // The rows a drafter gets after a tree are the plain run's of the same positions.
     let (rows, off) = *worst.lock().unwrap();
-    assert!(rows > 300 && off < 1e-3, "{rows} rows, {off:.1e} off");
+    let limit = match attention {
+        Attention::Paged => 1e-6,
+        _ => 1e-3,
+    };
+    assert!(rows > 300 && off < limit, "{rows} rows, {off:.1e} off");
     // Below `min_tokens`, which bans stop tokens, the line.
     // Twice: a reply ends before its last step is counted, so the count of the tree rounds above
     // is whole only after another run.
@@ -227,15 +262,22 @@ fn a_setup_without_trees_is_refused_with_its_reason() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("m.gguf");
     crate::model::qwen35::tiny::write(&path, &Default::default()).unwrap();
-    let cfg = LmConfig::new(&path, DeviceChoice::Cpu);
-    let why = |arch: &str, one_gpu, volta| {
-        unsupported(arch, &cfg, &Drafting::Rank0(Some(15)), one_gpu, volta)
-    };
-    let muse = crate::model::muse::ARCH;
+    let mut cfg = LmConfig::new(&path, DeviceChoice::Cpu);
+    let drafting = Drafting::Rank0(Some(15));
+    let why = |arch: &str, one_gpu, volta| unsupported(arch, &cfg, &drafting, one_gpu, volta, true);
+    let (muse, gemma) = (crate::model::muse::ARCH, crate::model::gemma4::ARCH);
     assert_eq!(why(muse, true, false), None);
+    assert_eq!(why(gemma, true, false), None);
+    assert!(why(gemma, false, false).unwrap().contains("--tp"));
     assert!(why("qwen35", true, false).unwrap().contains("Muse"));
     assert!(why(muse, false, false).unwrap().contains("--tp"));
     assert!(why(muse, true, true).unwrap().contains("8.0"));
-    let off = unsupported(muse, &cfg, &Drafting::Off, true, false);
+    let off = unsupported(muse, &cfg, &Drafting::Off, true, false, true);
     assert!(off.unwrap().contains("DFlash 2"));
+    // The heads of Gemma 4 E2B and E4B.
+    let heads = unsupported(gemma, &cfg, &drafting, true, false, false);
+    assert!(heads.unwrap().contains("head sizes"));
+    cfg.gemma4_compact_global_kv = true;
+    let compact = unsupported(gemma, &cfg, &drafting, true, false, true);
+    assert!(compact.unwrap().contains("--gemma4-compact-global-kv"));
 }

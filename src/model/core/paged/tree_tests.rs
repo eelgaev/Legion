@@ -195,8 +195,11 @@ fn tree_cases(backend: &mut Backend, shape: [usize; 3], tol: f32) {
 fn trees_see_their_path_only() {
     let mut cpu = Backend::cpu().unwrap();
     cpu.set_threads(4);
-    // The CPU op rounds the query and the weights to F16.
-    tree_cases(&mut cpu, [16, 4, 2], 2e-3);
+    // The CPU op rounds the query and the weights to F16. Gemma 4's sliding-window and global
+    // layers have 2 and 8 query heads a kv head.
+    for shape in [[16, 4, 2], [16, 16, 2]] {
+        tree_cases(&mut cpu, shape, 2e-3);
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -209,13 +212,21 @@ fn cuda_trees_see_their_path_only() {
         .expect("no GPU device")
         .init()
         .unwrap();
-    tree_cases(&mut gpu, [128, 32, 2], 1e-3);
+    // Muse Glimmer's heads, then Gemma 4 31B's sliding-window and global layers'.
+    let shapes = [[128, 32, 2], [256, 32, 16], [512, 32, 4]];
+    for shape in shapes {
+        let [d, heads, kv] = shape.map(|x| x as i64);
+        assert!(tree_supported(d, heads, kv));
+        tree_cases(&mut gpu, shape, 1e-3);
+    }
     // Long contexts, as a chat's.
     let trees: Vec<_> = (0..4)
         .map(|s| TreeRows::new(&parents(32, s + 40)).unwrap())
         .collect();
     let at = [5000, 2047, 2048, 63];
-    for (window, ringed) in [(0, false), (2048, false), (2048, true)] {
-        tree_case(&mut gpu, [128, 32, 2], window, ringed, &at, &trees, 1e-3);
+    for shape in shapes {
+        for (window, ringed) in [(0, false), (1024, true), (2048, false), (2048, true)] {
+            tree_case(&mut gpu, shape, window, ringed, &at, &trees, 1e-3);
+        }
     }
 }
