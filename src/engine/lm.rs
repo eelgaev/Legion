@@ -7576,7 +7576,8 @@ impl LmEngine {
         // `--spec-draft-repeat`: as above.
         if cfg.spec.draft_repeat > 0 {
             let (arch, rows) = (hp.arch.name(), cfg.spec.draft_repeat);
-            let why = draft_repeat::unsupported(arch, &drafting, one_gpu, rows, cfg.spec.k);
+            let k = draft_repeat::whole(cfg.spec.k, &drafting);
+            let why = draft_repeat::unsupported(arch, &drafting, one_gpu, rows, k);
             if let Some(why) = why {
                 return Err(LoadError::Device(why));
             }
@@ -10117,11 +10118,7 @@ impl LmEngine {
                 crate::spec::tree::TreePolicy::new(cfg.spec.draft_tree).within(cfg.spec.max_rows)
             }),
             repeat: (cfg.spec.draft_repeat > 0).then(|| {
-                let most = match cfg.spec.max_rows {
-                    0 => cfg.spec.draft_repeat,
-                    all => cfg.spec.draft_repeat.min(all),
-                };
-                crate::spec::repeat::Repeat::new(most, cfg.spec.fixed)
+                crate::spec::repeat::Repeat::new(draft_repeat::most_rows(&cfg.spec), cfg.spec.fixed)
             }),
             depth,
             mtp_k: spec_k.min(cfg.spec.k),

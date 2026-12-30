@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use futures::StreamExt;
 
 use super::super::*;
-use super::unsupported;
+use super::{added_right, most_rows, unsupported, whole};
 use crate::engine::{Engine, GenerateRequest, Prompt, SamplingParams, TokenEvent};
 use crate::spec::tree::grow;
 use crate::spec::{DraftRequest, ModelDrafter, SpecConfig};
@@ -185,6 +185,15 @@ async fn repeated_text_gives_the_plain_text_in_fewer_steps() {
         draft_repeat,
         ..Default::default()
     };
+    // More drafts asked than a block has, and a row limit that fixed drafting ignores.
+    let wide = SpecConfig {
+        k: BLOCK + 1,
+        max_rows: BLOCK + 1,
+        ..spec(true, 0, 40)
+    };
+    let e = engine(&path, &seen, Drafts::Line, wide);
+    assert_eq!(run(&e, false).await, plain);
+    assert!(e.stats().spec_repeat.rounds > 0);
     let off = engine(&path, &seen, Drafts::Line, spec(true, 0, 0));
     assert_eq!(run(&off, false).await, plain);
     for (fixed, tree) in [(true, 0), (false, 0), (false, 16)] {
@@ -249,4 +258,35 @@ fn a_setup_where_it_cannot_run_is_refused_with_its_reason() {
     assert!(why(muse, true, 16).unwrap().contains("at least 17"));
     let off = unsupported(muse, &Drafting::Off, true, 32, 15);
     assert!(off.unwrap().contains("DFlash 2"));
+}
+
+#[test]
+fn a_block_is_whole_at_the_drafters_length_and_fixed_drafting_has_no_row_limit() {
+    let block = Drafting::Rank0(Some(15));
+    assert_eq!([8, 15, 16].map(|k| whole(k, &block)), [8, 15, 15]);
+    let most = |fixed, max_rows| {
+        most_rows(&SpecConfig {
+            fixed,
+            max_rows,
+            draft_repeat: 64,
+            ..Default::default()
+        })
+    };
+    assert_eq!([most(false, 0), most(false, 16)], [64, 16]);
+    assert_eq!([most(true, 0), most(true, 16)], [64, 64]);
+}
+
+/// A tree of two own nodes (rows 1 and 2, a line) and two added behind row 2 (rows 3 and 4).
+#[test]
+fn an_added_draft_that_ends_the_reply_counts_as_accepted() {
+    let right = |path: &[usize], accepted| added_right(path, accepted, 2, 2);
+    // Missed in the block, at its end, after one, and all right.
+    assert_eq!(right(&[0, 1], 1), 0);
+    assert_eq!(right(&[0, 1, 2], 2), 0);
+    assert_eq!(right(&[0, 1, 2, 3], 3), 1);
+    assert_eq!(right(&[0, 1, 2, 3, 4], 4), 2);
+    // The reply ends at the block's last draft, at the first added one, at the second.
+    assert_eq!(right(&[0, 1], 2), 0);
+    assert_eq!(right(&[0, 1, 2], 3), 1);
+    assert_eq!(right(&[0, 1, 2, 3], 4), 2);
 }
