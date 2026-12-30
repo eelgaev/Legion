@@ -476,6 +476,12 @@ impl Weights {
             .map(|(name, &g)| (name.as_str(), self.at(g).nbytes() as u64))
     }
 
+    /// Every tensor's ggml type, as loaded.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) fn types(&self) -> impl Iterator<Item = u32> + '_ {
+        (self.by_name.values()).map(|&g| self.at(g).ty() as u32)
+    }
+
     /// Bytes placed in each buffer type.
     pub fn placement(&self) -> Vec<(BufferType, u64)> {
         self.groups.iter().map(|g| (g.buft, g.bytes)).collect()

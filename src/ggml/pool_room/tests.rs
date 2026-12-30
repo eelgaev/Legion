@@ -30,6 +30,14 @@ fn the_pools_mapped_granules_count() {
 }
 
 #[test]
+fn a_pool_grows_by_whole_granules_past_what_it_holds() {
+    assert_eq!(growth(496 * MIB, 480 * MIB), 16 * MIB);
+    assert_eq!(growth(3 * MIB, MIB), 2 * MIB);
+    assert_eq!(growth(1, 0), GRANULE);
+    assert_eq!(growth(MIB, 2 * MIB), 0);
+}
+
+#[test]
 fn a_graph_past_the_pool_and_the_free_memory_is_refused() {
     // The #1400 case: a 32K-token prompt's chunk on the last GPU, its compute buffers having
     // left 13 MiB free.

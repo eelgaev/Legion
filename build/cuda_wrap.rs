@@ -20,9 +20,33 @@ pub const GRAPH_SYMBOLS: [&str; 4] = [
     "cudaGraphExecDestroy",
 ];
 
+/// The driver call ggml-cuda's memory pool grows with (#1523): on a full GPU
+/// `src/ggml/gpu_full/cuda.rs` gives it host memory, where ggml aborts.
+pub const POOL_SYMBOLS: [&str; 1] = ["cuMemCreate"];
+
+/// ggml's buffer allocations (#1523), on Linux with or without CUDA: through
+/// `src/ggml/gpu_full/buffers.rs` a meta device's buffer fails as any other does, where ggml
+/// aborts.
+pub const BUFFER_SYMBOLS: [&str; 2] = [
+    "ggml_backend_buft_alloc_buffer",
+    "ggml_backend_alloc_ctx_tensors_from_buft",
+];
+
+/// The registration of every kernel with the CUDA runtime, before `main` (#1523):
+/// `src/ggml/gpu_full/kernels.rs` keeps the list, to load the ones a model needs with it.
+pub const KERNEL_SYMBOLS: [&str; 1] = ["__cudaRegisterFunction"];
+
+pub fn buffer_link_args() -> impl Iterator<Item = String> {
+    BUFFER_SYMBOLS
+        .into_iter()
+        .map(|symbol| format!("-Wl,--wrap={symbol}"))
+}
+
 pub fn link_args() -> impl Iterator<Item = String> {
     DEQUANT_SYMBOLS
         .into_iter()
         .chain(GRAPH_SYMBOLS)
+        .chain(POOL_SYMBOLS)
+        .chain(KERNEL_SYMBOLS)
         .map(|symbol| format!("-Wl,--wrap={symbol}"))
 }

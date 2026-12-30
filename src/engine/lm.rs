@@ -488,7 +488,9 @@ fn tp_step_spill(
         .map(|(i, j)| (idx[i], idx[j]))
         .collect();
     crate::residency::cuda::share_lent_steps(&pairs);
-    match spill_buft(layout, hp, &gpus, 0) {
+    // A step comes here with the GPUs full: what ggml's pool and cuBLAS take while it runs must
+    // still fit (cuBLAS ends the process where it does not).
+    match spill_buft(layout, hp, &gpus, crate::ggml::pool_room::GROWTH_ROOM_MIN) {
         Ok(buft) => Some(crate::model::core::TpSpill {
             buft,
             gpus,
@@ -2974,6 +2976,22 @@ pub enum LoadError {
     NoRoom(String),
 }
 
+impl LoadError {
+    /// Whether a buffer (the weights', the KV cache's, a graph's) found no memory.
+    fn is_alloc(&self) -> bool {
+        use crate::ggml::GgmlError::Alloc;
+        use crate::model::core::ModelError;
+        matches!(
+            self,
+            Self::Ggml(Alloc { .. })
+                | Self::Model(ModelError::Ggml(Alloc { .. }))
+                | Self::Model(ModelError::Load(crate::weights::LoadError::Ggml(
+                    Alloc { .. }
+                )))
+        )
+    }
+}
+
 pub struct LmEngine {
     /// Build full ordering keys only for `--deterministic` waves.
     deterministic_waves: bool,
@@ -3769,6 +3787,15 @@ fn fit_tp_slots(
     let (hbm_slot, lend) =
         image_room::slot_share(device, n_seqs, slot_blocks, ROUND, spilled, shares);
     exec.set_kv_slot_lend(lend, compute + margin);
+    // #1523: with file cache in the GPUs' memory the slots may share VRAM later, when it is gone
+    // ([`Worker::image_chunks_back`]): backed as they fill, as slots that share are.
+    let cache = if lend == 0 && hbm_slot == 0 && shares {
+        gpu_page_cache(&layout.tp_devices)
+    } else {
+        0
+    };
+    exec.set_kv_slot_cache(cache);
+    let waits = cache > 0;
     if lend == 0 {
         // The image's room is free already, or its step takes host memory.
         steps.image = None;
@@ -3801,8 +3828,10 @@ fn fit_tp_slots(
     if hbm_slot == 0 && lend == 0 && !image_room::host_only(auto, was_spilled, image_step) {
         return Err(LoadError::NoRoom(format!(
             "--kv-slots: no room for {ROUND} blocks of KV cache per sequence on the GPUs next to \
-             {:.1} GiB of compute buffers per GPU; lower --max-seqs",
-            gib(compute)
+             {:.1} GiB of compute buffers per GPU; lower --max-seqs{}",
+            gib(compute),
+            (crate::hw::numa::page_cache_note(&gpu_page_caches(&layout.tp_devices)))
+                .map_or(String::new(), |n| format!(". Now {n}"))
         )));
     }
     if host > 0 {
@@ -3822,7 +3851,7 @@ fn fit_tp_slots(
                 // One slot's context on the host at least; past what the budgets for a tier
                 // pinned at load hold, or with shared VRAM chunks, the slots' host blocks are
                 // backed as they fill (#1131), from the looser budgets of such tiers (#1163).
-                let lazy = lend > 0 || host_tier::budget_blocks(nodes) < host;
+                let lazy = lend > 0 || waits || host_tier::budget_blocks(nodes) < host;
                 let lazy_nodes: Vec<host_tier::Node>;
                 let nodes = if lazy {
                     lazy_nodes = nodes.iter().map(|n| n.backed_as_filled()).collect();
@@ -3885,6 +3914,40 @@ fn fit_tp_slots(
         "tensor-parallel cache fitted in per-sequence slots"
     );
     Ok((dev, host))
+}
+
+/// The page cache in the memory of `gpus`, as `(node, bytes)`, of nodes with 64 MiB or more:
+/// asked only at a load and when memory ran short (#1523). Empty where GPU memory is no NUMA
+/// node.
+fn gpu_page_caches(gpus: &[crate::ggml::Device]) -> Vec<(u32, u64)> {
+    let nodes: Vec<u32> = (gpus.iter())
+        .filter_map(|d| crate::hw::numa::gpu_memory_node(&gpu_bus_id(*d)?))
+        .collect();
+    if nodes.is_empty() {
+        return Vec::new();
+    }
+    let mut cache = crate::hw::numa::Topology::detect()
+        .map(|t| crate::hw::numa::memory_only_page_cache(&t, 64 << 20))
+        .unwrap_or_default();
+    cache.retain(|(n, _)| nodes.contains(n));
+    cache
+}
+
+/// The PCI address of `dev`; `None` for no CUDA device.
+fn gpu_bus_id(dev: crate::ggml::Device) -> Option<String> {
+    #[cfg(feature = "cuda")]
+    return crate::residency::cuda::bus_id(cuda_index(dev)?);
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = dev;
+        None
+    }
+}
+
+/// The most page cache on one of `gpus` ([`gpu_page_caches`]).
+fn gpu_page_cache(gpus: &[crate::ggml::Device]) -> usize {
+    let most = gpu_page_caches(gpus).into_iter().map(|(_, b)| b).max();
+    most.map_or(0, |b| usize::try_from(b).unwrap_or(usize::MAX))
 }
 
 /// Whether the sequence slots of a tensor-parallel cache can share VRAM in chunks (#1159):
@@ -6268,6 +6331,13 @@ impl LmEngine {
                 cfg.mmproj_mode = MmprojMode::Cpu;
                 Self::load_once(cfg)
             }
+            // #1523: a buffer that did not fit where file cache holds the GPUs' memory.
+            Err(e) if e.is_alloc() => {
+                match crate::hw::numa::page_cache_note(&gpu_page_caches(&crate::ggml::devices())) {
+                    Some(note) => Err(LoadError::Device(format!("{e}. Now {note}"))),
+                    None => Err(e),
+                }
+            }
             r => r,
         }
     }
@@ -7359,6 +7429,24 @@ impl LmEngine {
         // (#1488).
         let local_tp =
             !layout.tp_devices.is_empty() && cfg.tp_net.is_none() && cfg.tp_pair.is_none();
+        #[cfg(feature = "cuda")]
+        if local_tp {
+            // Before the fit, which counts what is free then (#1523).
+            let mut heads: Vec<i64> = (0..hp.n_layer).map(|il| hp.kv_dims(il).0).collect();
+            heads.sort_unstable();
+            heads.dedup();
+            let cache = [cfg.cache_types.k, cfg.cache_types.v].map(|t| t.ggml() as u32);
+            let weights = (std::iter::once(model.weights()).chain(model.mtp_weights()))
+                .flat_map(|w| w.types())
+                .collect::<std::collections::BTreeSet<u32>>();
+            let weights: Vec<u32> = weights.into_iter().collect();
+            let gpus: Vec<usize> = (layout.tp_devices.iter())
+                .filter_map(|d| cuda_index(*d))
+                .collect();
+            crate::ggml::gpu_full::kernels::load(&gpus, |name| {
+                crate::ggml::gpu_full::names::wanted(name, &heads, &cache, &weights)
+            });
+        }
         // The mode the tower runs in: one without a host copy keeps its weights in VRAM.
         let vision_mode = vision.as_ref().map_or(cfg.mmproj_mode, |v| v.mode());
         let vision_lean = image_room::lean(local_tp, vision_early, image_step, vision_mode);
@@ -9474,6 +9562,37 @@ impl LmEngine {
                 );
             }
         }
+        // #1523: what file cache in the GPUs' memory took from the shared VRAM is owed to it.
+        let mut owed_chunks = 0;
+        if tp_fit
+            && exec.kv_slot_blocks() > 0
+            && hbm_blocks < max_seqs * exec.kv_slot_blocks()
+            && (exec.kv_slot_lend() > 0 || exec.kv_slot_host_budget().is_some())
+            && lend_fits(&exec, &layout)
+        {
+            let n_dev = layout.tp_devices.len().max(1);
+            let chunk = (LAZY_CHUNK_BLOCKS * exec.kv_block_bytes() / n_dev).max(1);
+            let all = max_seqs * exec.kv_slot_blocks();
+            let more = all.saturating_sub(hbm_blocks + exec.kv_slot_lend()) / LAZY_CHUNK_BLOCKS;
+            let cache = image_room::cache_owed(
+                exec.kv_slot_cache(),
+                gpu_page_cache(&layout.tp_devices),
+                exec.kv_slot_lend(),
+            );
+            owed_chunks = (cache / chunk).min(more);
+            if owed_chunks > 0
+                && let Some(note) =
+                    crate::hw::numa::page_cache_note(&gpu_page_caches(&layout.tp_devices))
+            {
+                tracing::warn!(
+                    shared_device_tokens = exec.kv_slot_lend() * KV_BLOCK,
+                    "the chats' history starts with less GPU memory than it could have \
+                     (slower long chats): {note}. It takes up to {} tokens more once that memory \
+                     is free, without a restart",
+                    owed_chunks * LAZY_CHUNK_BLOCKS * KV_BLOCK
+                );
+            }
+        }
         // Prefix caching where the radix tree cannot serve (rings, slots): warm sequences,
         // each ring saved at the end of its prompt in pinned host memory.
         let warm_on = saved_slots > 0
@@ -9665,12 +9784,11 @@ impl LmEngine {
                 Arc::new(Mutex::new(pipe_split::Probe::new(layers)))
             });
         // After every measurement: from now on a step runs, in VRAM or not.
-        if local_tp
-            && image_step > 0
-            && let Some(spill) = tp_step_spill(&layout, &hp, cfg.max_batch_tokens)
-        {
+        // Any step may need it once something else takes the GPUs' memory (#1523).
+        if local_tp && let Some(spill) = tp_step_spill(&layout, &hp, cfg.max_batch_tokens) {
             exec.set_tp_spill(spill);
         }
+        crate::ggml::gpu_full::arm();
         let slot_host_budget = exec.kv_slot_host_budget();
         let slot_lend = exec.kv_slot_lend();
         let tower_leaves = (vision.as_ref())
@@ -10094,7 +10212,9 @@ impl LmEngine {
             step_gpus: layout.tp_devices.clone(),
             tower_leaves,
             image_desk,
-            image_chunks: 0,
+            image_chunks: owed_chunks,
+            owed_at_load: owed_chunks > 0,
+            short_said: None,
             image_retry: None,
             settle_retry: None,
             max_ctx: cfg.ctx_size,
@@ -10853,6 +10973,11 @@ struct Worker {
     /// Where images ask for the slots' shared VRAM, and the chunks of it they have now.
     image_desk: Option<Arc<image_room::Desk>>,
     image_chunks: usize,
+    /// Some of them are owed since the load ([`gpu_page_cache`], #1523): they leave free what
+    /// the load would have.
+    owed_at_load: bool,
+    /// When a full GPU was last explained ([`Self::after_full_gpu`]).
+    short_said: Option<Instant>,
     /// When they were last tried.
     image_retry: Option<Instant>,
     /// When a slot left in two places was last put right ([`Self::settle_slots`]).
@@ -11587,6 +11712,7 @@ impl Worker {
             if self.auto_recover.is_some() {
                 self.note_retake(t_step.elapsed(), stepped.is_ok());
             }
+            self.after_full_gpu();
             if let Err(e) = stepped {
                 // `--auto-recover-memory`: a prompt step that did not fit runs again smaller.
                 match self.smaller_steps(&e, !prefilling.is_empty()) {
@@ -12777,6 +12903,7 @@ impl Worker {
     /// ([`slot_backing`]), idle slots giving back their room first if needed; where the slots
     /// share VRAM, as many of them in it as it has, warm slots' moved out if needed.
     fn back_slot(&mut self, slot: u32, blocks: usize) -> Result<(), String> {
+        self.note_unlent();
         let Some(b) = &self.slot_backing else {
             return Ok(());
         };
@@ -12989,6 +13116,7 @@ impl Worker {
     /// The slots' shared VRAM gives up to `less` blocks back to the GPUs, `first`'s and warm
     /// slots' first; their rows go on in the host tier. The blocks given up.
     fn give_up_shared(&mut self, less: usize, first: &[u32]) -> Result<usize, String> {
+        self.note_unlent();
         if self.slot_backing.is_none() {
             return Ok(0);
         }
@@ -13074,21 +13202,83 @@ impl Worker {
 
     /// Gives the history back what fits now of the chunks images took: the blocks given back.
     fn image_chunks_back(&mut self) -> usize {
+        self.note_unlent();
         self.image_retry = Some(Instant::now());
         let chunk = self.shared_chunk_bytes();
         let free = (self.step_gpus.iter()).map(|d| d.memory().0).min();
-        let back = image_room::chunks_back(
-            self.image_chunks,
-            free.unwrap_or(0),
-            self.steps_kept(),
-            chunk,
-        );
+        let keeps = image_room::Keeps {
+            steps: self.steps_kept(),
+            load: (self.owed_at_load)
+                .then(|| self.exec.kv_slot_lend_keep() + LEND_SAFETY)
+                .map_or(0, |k| k.saturating_sub(self.exec.compute_bytes(0))),
+            spilled: self.exec.tp_spilled(),
+        };
+        let back =
+            image_room::chunks_back(self.image_chunks, free.unwrap_or(0), keeps.most(), chunk);
         let added = self.exec.lend_kv_slots_more(back * LAZY_CHUNK_BLOCKS);
         if let Some(b) = &mut self.slot_backing {
             b.grown(added);
         }
         self.image_chunks -= added / LAZY_CHUNK_BLOCKS;
+        self.owed_at_load &= self.image_chunks > 0;
         added
+    }
+
+    /// Books the shared VRAM a step on a full GPU took itself ([`Executor::take_unlent`]):
+    /// owed to the history until it is free again.
+    fn note_unlent(&mut self) -> usize {
+        let gone = self.exec.take_unlent();
+        if let Some(b) = self.slot_backing.as_mut().filter(|_| gone > 0) {
+            b.shrunk(gone);
+            self.image_chunks += gone / LAZY_CHUNK_BLOCKS;
+            self.image_retry = Some(Instant::now());
+        }
+        gone
+    }
+
+    /// After a step (#1523): where the GPUs were too full for it, the chats give up shared VRAM
+    /// so that the next steps run in VRAM again; they get it back once it is free. Says what
+    /// file cache takes of the GPUs' memory, if any.
+    fn after_full_gpu(&mut self) {
+        let gone = self.note_unlent();
+        let mut want = self.exec.take_gpu_short();
+        if crate::ggml::gpu_full::take_pool_full() {
+            want = want.max(crate::ggml::pool_room::GROWTH_ROOM_MIN);
+        }
+        if want == 0 && gone == 0 {
+            return;
+        }
+        if crate::ggml::gpu_full::due(&mut self.short_said)
+            && let Some(note) = crate::hw::numa::page_cache_note(&gpu_page_caches(&self.step_gpus))
+        {
+            tracing::warn!("a GPU is full: {note}");
+        }
+        if want == 0 || self.step_gpus.is_empty() || self.slot_backing.is_none() {
+            return;
+        }
+        let free = (self.step_gpus.iter()).map(|d| d.memory().0).min();
+        let chunks = image_room::chunks_for(want, free.unwrap_or(0), self.shared_chunk_bytes());
+        if chunks == 0 {
+            return;
+        }
+        match self.give_up_shared(chunks * LAZY_CHUNK_BLOCKS, &[]) {
+            Ok(0) => {}
+            Ok(gone) => {
+                self.image_chunks += gone / LAZY_CHUNK_BLOCKS;
+                self.image_retry = Some(Instant::now());
+                tracing::warn!(
+                    given_tokens = gone * KV_BLOCK,
+                    shared_device_tokens = self.exec.kv_slot_lend() * KV_BLOCK,
+                    want_mib = want >> 20,
+                    free_mib = free.unwrap_or(0) >> 20,
+                    "a GPU is full: the chats' history gave up GPU memory for the steps (its \
+                     rows go on in host memory); it has it back once memory is free"
+                );
+            }
+            Err(e) => {
+                tracing::warn!("a GPU is full and the chats' history could not give way: {e}")
+            }
+        }
     }
 
     /// Between steps: an image about to be read gets the free VRAM it asked for from the slots'

@@ -295,3 +295,52 @@ fn an_image_leaves_the_steps_beside_the_expert_cache_their_room() {
     let small = CacheSteps { lent: 0, ..steps };
     assert_eq!(small.left(true, 4), 6);
 }
+
+/// #1523: chunks owed to the history wait for what the steps, the load's margins and spilled
+/// step buffers need first.
+#[test]
+fn owed_chunks_come_after_the_steps() {
+    let k = Keeps {
+        steps: 300 * MIB,
+        load: 0,
+        spilled: (0, 0),
+    };
+    assert_eq!(k.most(), 300 * MIB);
+    assert_eq!(
+        Keeps {
+            load: 800 * MIB,
+            ..k
+        }
+        .most(),
+        800 * MIB
+    );
+    // A spilled 100 MiB buffer goes back to VRAM first, with the room it asks beside it.
+    let spilled = Keeps {
+        spilled: (100 * MIB, 16),
+        ..k
+    };
+    assert_eq!(spilled.most(), 100 * MIB + BACK_TO_VRAM_ROOM);
+    // Whatever the chunks leave brings it back, a step past 4,096 tokens too.
+    for tokens in [16, 4096, 8192, 1 << 20] {
+        let k = Keeps {
+            spilled: (500 * MIB, tokens),
+            ..k
+        };
+        let (free, chunk) = (2048 * MIB, 2 * MIB);
+        let left = free - chunks_back(usize::MAX, free, k.most(), chunk) * chunk;
+        assert!(
+            crate::ggml::pool_room::goes_back(left, 500 * MIB, tokens),
+            "{tokens}"
+        );
+    }
+}
+
+/// #1523: file cache that goes while the model loads leaves its memory to the chats too.
+#[test]
+fn slots_that_share_nothing_are_owed_the_cache_the_fit_saw() {
+    assert_eq!(cache_owed(1800 * MIB, 0, 0), 1800 * MIB);
+    assert_eq!(cache_owed(1800 * MIB, 1900 * MIB, 0), 1900 * MIB);
+    // Slots that share took what went at the end of the load.
+    assert_eq!(cache_owed(1800 * MIB, 300 * MIB, 64), 300 * MIB);
+    assert_eq!(cache_owed(0, 0, 0), 0);
+}

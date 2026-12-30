@@ -175,3 +175,23 @@ fn only_take_ins_of_several_sequences_wait_for_reuse() {
     two[0].n_seqs = 2;
     assert!(take_in_waits_for_reuse(&two));
 }
+
+/// #1523: a pass whose buffer cannot grow frees the old one: the graphs kept in it are gone, not
+/// run again on freed memory, and the next pass builds its own.
+#[test]
+fn a_buffer_that_cannot_grow_takes_its_graphs_with_it() {
+    let mut backend = Backend::cpu().unwrap();
+    let mut graphs = MtpGraphs::new(MTP_KEPT);
+    build(&mut graphs, &backend, 4);
+    run(&mut graphs, &mut backend, 4, 1.0);
+    let ctx = Context::new(8, 8);
+    // More than any address space has.
+    let x = ctx.new_tensor(types::F32, &[1 << 54]).as_input();
+    let mut graph = ctx.new_graph(8);
+    graph.expand(ctx.scale_bias(x, 2.0, 1.0).as_output());
+    let r = graphs.alloc(&ctx, &graph, backend.buffer_type());
+    assert!(matches!(r, Err(GgmlError::Alloc { .. })), "{r:?}");
+    assert!(!graphs.touch(&shape(4)), "a graph kept in the freed buffer");
+    build(&mut graphs, &backend, 4);
+    run(&mut graphs, &mut backend, 4, 3.0);
+}

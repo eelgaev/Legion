@@ -689,6 +689,8 @@ impl Backend {
         if cfg!(feature = "cuda") && gpu {
             let n = self.n_devices();
             let (need_dev, held_dev) = (need / n, held / n);
+            #[cfg(feature = "cuda")]
+            let mut host = std::collections::HashMap::<u32, usize>::new();
             for (j, free) in self.free_per_gpu().into_iter().enumerate() {
                 tracing::debug!(
                     device = %self.name(),
@@ -699,6 +701,22 @@ impl Backend {
                     "kept graph's pool scratch checked"
                 );
                 if !super::pool_room::fits(need_dev, held_dev, free) {
+                    // A meta backend's pools grow into host memory (`super::gpu_full`, #1523),
+                    // as long as each host node has room for all of its GPUs' pools: ggml aborts
+                    // where neither has.
+                    #[cfg(feature = "cuda")]
+                    if self.is_meta() {
+                        let node = (self.devices().get(j))
+                            .and_then(|d| d.name().strip_prefix("CUDA")?.parse().ok())
+                            .and_then(crate::residency::cuda::alloc_node);
+                        if node.is_some_and(|node| {
+                            let bytes = host.entry(node).or_default();
+                            *bytes += super::pool_room::growth(need_dev, held_dev);
+                            crate::residency::cuda::pool_spills(node, *bytes)
+                        }) {
+                            continue;
+                        }
+                    }
                     let device = if n > 1 {
                         format!("{} (GPU {j} of {n})", self.name())
                     } else {

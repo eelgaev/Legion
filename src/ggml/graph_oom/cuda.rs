@@ -33,6 +33,7 @@ unsafe extern "C" {
     fn __real_cudaGraphExecDestroy(exec: Exec) -> c_int;
     fn cudaGetLastError() -> c_int;
     fn cudaGetDevice(device: *mut c_int) -> c_int;
+    fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> c_int;
 }
 
 /// A graph ggml holds a stand-in handle for: the captured graph its launches replay (0 once the
@@ -65,6 +66,14 @@ fn standin(exec: Exec) -> Option<Arc<Mutex<Standin>>> {
     found.map(|(_, s)| s.clone())
 }
 
+/// Whether the current device has room for a graph ([`super::has_room`]); true if it cannot tell.
+fn has_room() -> bool {
+    let (mut free, mut total) = (0usize, 0usize);
+    // SAFETY: a plain query.
+    let known = unsafe { cudaMemGetInfo(&mut free, &mut total) } == SUCCESS;
+    !known || super::has_room(free)
+}
+
 /// `cudaGraphInstantiate`; the tests can have it find no memory.
 ///
 /// # Safety
@@ -91,13 +100,18 @@ pub unsafe extern "C" fn __wrap_cudaGraphInstantiate(
     graph: Graph,
     flags: u64,
 ) -> c_int {
-    // SAFETY: the caller's arguments, passed on.
-    let r = unsafe { instantiate(exec, graph, flags) };
-    if r != OUT_OF_MEMORY {
-        return r;
+    // On a nearly full GPU the driver is asked only for a graph no launch can replay.
+    // SAFETY: a captured graph ggml holds.
+    let replays = || driver().is_some_and(|d| unsafe { replayable(d, graph) }.is_ok());
+    if has_room() || !replays() {
+        // SAFETY: the caller's arguments, passed on.
+        let r = unsafe { instantiate(exec, graph, flags) };
+        if r != OUT_OF_MEMORY {
+            return r;
+        }
+        // SAFETY: clears the error just returned, so no later check of the last error sees it.
+        unsafe { cudaGetLastError() };
     }
-    // SAFETY: clears the error just returned, so no later check of the last error sees it.
-    unsafe { cudaGetLastError() };
     let mut device: c_int = -1;
     // SAFETY: a plain query.
     unsafe { cudaGetDevice(&mut device) };
@@ -125,13 +139,18 @@ pub unsafe extern "C" fn __wrap_cudaGraphInstantiate(
     };
     lock(&STANDINS).push((handle, Arc::new(Mutex::new(new))));
     LIVE.fetch_add(1, Ordering::Relaxed);
-    tracing::warn!(
-        device,
-        kernels = kernels.all,
-        cooperative = kernels.cooperative,
-        "CUDA graph instantiation out of memory: this step shape runs without a CUDA graph \
-         (slower) until an instantiation works"
-    );
+    // Every shape of every step while the GPU stays full (thousands of lines, #1523).
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    let said = crate::ggml::gpu_full::due(&mut lock(&LAST));
+    if said {
+        tracing::warn!(
+            device,
+            kernels = kernels.all,
+            cooperative = kernels.cooperative,
+            "CUDA graph instantiation out of memory: this step shape runs without a CUDA graph \
+         (slower) until an instantiation works (said at most every 10 s)"
+        );
+    }
     // SAFETY: the caller's out pointer.
     unsafe { *exec = handle as Exec };
     SUCCESS
@@ -155,7 +174,7 @@ pub unsafe extern "C" fn __wrap_cudaGraphLaunch(exec: Exec, stream: Stream) -> c
         return INVALID_HANDLE;
     }
     s.launches += 1;
-    if s.exec == 0 && retry_now(s.launches) {
+    if s.exec == 0 && retry_now(s.launches) && has_room() {
         let mut e: Exec = std::ptr::null_mut();
         // SAFETY: the graph ggml holds; a new executable graph of it, ours.
         if unsafe { instantiate(&mut e, s.graph as Graph, 0) } == SUCCESS {

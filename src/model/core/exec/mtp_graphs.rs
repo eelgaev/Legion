@@ -130,7 +130,7 @@ impl MtpGraphs {
 
     /// Allocates `graph` (built in `ctx`) from the kind's shared buffer, created on `buft` at
     /// first use. Should the buffer have to grow (it moves), the graphs kept so far point into
-    /// the old one: they are dropped.
+    /// the old one: they are dropped, also where it could not grow (the old one is freed then).
     pub(super) fn alloc(
         &mut self,
         ctx: &Context,
@@ -143,10 +143,11 @@ impl MtpGraphs {
                 std::sync::Arc::new(std::sync::Mutex::new(ComputeAllocator::new(buft)))
             })
             .clone();
-        if ctx.alloc_graph_shared(graph, &shared)? {
+        let moved = ctx.alloc_graph_shared(graph, &shared);
+        if !matches!(moved, Ok(false)) {
             self.kept.clear();
         }
-        Ok(())
+        moved.map(|_| ())
     }
 
     /// Keeps `kept` as the graph of `shape` (built and allocated by [`Self::alloc`] after

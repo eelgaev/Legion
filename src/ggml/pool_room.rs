@@ -34,6 +34,13 @@ pub(crate) fn fits(need: usize, held: usize, free: usize) -> bool {
     need <= held.next_multiple_of(GRANULE).saturating_add(free)
 }
 
+/// The bytes the pool that held `held` for a graph before grows by for one that takes `need`:
+/// one part, wholly in host memory where the device has no room for it (#1523).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn growth(need: usize, held: usize) -> usize {
+    (need.next_multiple_of(GRANULE)).saturating_sub(held.next_multiple_of(GRANULE))
+}
+
 /// The least VRAM a step graph's new compute buffer leaves free for ggml-cuda's pool to grow
 /// in (#1194): [`GROWTH_ROOM_PER_TOKEN`] per token of the step, at least [`GROWTH_ROOM_MIN`],
 /// at most [`GROWTH_ROOM_MAX`]. The pool grows as a new graph runs and aborts the process when

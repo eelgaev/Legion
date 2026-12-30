@@ -12,6 +12,8 @@
 //! arguments: outputs do not change, only the launch cost does). Now and then a launch tries
 //! the instantiation again.
 //!
+//! The driver is not asked at all while the GPU is nearly full ([`has_room`], #1523).
+//!
 //! Without such a failure the wrappers only pass the calls on (one relaxed atomic load per
 //! graph launch). Stage graphs (`stage_graph`) instantiate with
 //! `cudaGraphInstantiateWithFlags`, which is not wrapped: they handle a refusal themselves.
@@ -50,6 +52,22 @@ pub(crate) fn topo_order(n: usize, edges: &[(usize, usize)]) -> Option<Vec<usize
         }
     }
     (out.len() == n).then_some(out)
+}
+
+/// Free VRAM below which a graph is not instantiated: as much as a step's compute buffer leaves
+/// free ([`super::pool_room::GROWTH_ROOM_MIN`]).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+const ROOM: usize = super::pool_room::GROWTH_ROOM_MIN;
+
+/// Whether the driver is asked for an executable graph on a GPU with `free` bytes free.
+///
+/// A refusal is not harmless: a full GPU refuses thousands of them, one per step shape and
+/// retry, and of 34 fresh Gemma 4 31B servers (`--tp 2`, two V100s, driver 550.54.15) kept full,
+/// one hung in a graph launch, one computed NaN and one crashed inside libcuda right after a
+/// refusal. The largest instantiation seen took 4 MiB.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn has_room(free: usize) -> bool {
+    free >= ROOM
 }
 
 /// How often a step running without its CUDA graph tries the instantiation again: every this

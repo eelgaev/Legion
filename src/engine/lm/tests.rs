@@ -11,6 +11,23 @@ fn qwen4exp_drafts_two_tokens_by_default() {
     assert_eq!(hp.arch.default_spec_k(), Some(2));
 }
 
+/// The error a file cache note goes on (#1523), wherever in the load the buffer was.
+#[test]
+fn a_buffer_without_memory_is_an_alloc_error_of_the_load() {
+    use crate::ggml::GgmlError;
+    use crate::model::core::ModelError;
+    let alloc = || GgmlError::Alloc {
+        bytes: 1,
+        buffer: "CUDA0".into(),
+    };
+    assert!(LoadError::Ggml(alloc()).is_alloc());
+    assert!(LoadError::Model(ModelError::Ggml(alloc())).is_alloc());
+    let weights = crate::weights::LoadError::Ggml(alloc());
+    assert!(LoadError::Model(ModelError::Load(weights)).is_alloc());
+    assert!(!LoadError::Ggml(GgmlError::Init("CUDA0".into())).is_alloc());
+    assert!(!LoadError::NoRoom("no room".into()).is_alloc());
+}
+
 #[test]
 fn the_load_drops_its_page_cache_on_integrated_gpus_only() {
     use crate::ggml::DeviceKind;

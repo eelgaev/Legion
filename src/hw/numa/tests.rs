@@ -80,6 +80,25 @@ fn page_cache_on_memory_only_nodes_from_fixture() {
 }
 
 #[test]
+fn the_driver_names_a_gpus_memory_node() {
+    let status = "Node:      253\nStatus:    online\nAddress:   23e000000000\n";
+    assert_eq!(parse_numa_status(status), Some(253));
+    assert_eq!(
+        parse_numa_status("Node:      -1\nStatus:    disabled\n"),
+        None
+    );
+    assert_eq!(parse_numa_status(""), None);
+}
+
+#[test]
+fn page_cache_on_gpu_nodes_is_named_with_what_to_do() {
+    assert_eq!(page_cache_note(&[]), None);
+    let note = page_cache_note(&[(252, 1741 << 20), (253, 64 << 20)]).unwrap();
+    assert!(note.contains("1741 MiB on NUMA node 252, 64 MiB on NUMA node 253"));
+    assert!(note.contains("numactl --membind") && note.contains("vm.drop_caches"));
+}
+
+#[test]
 fn distances_parse_until_garbage() {
     assert_eq!(parse_distances("10 20 40 80\n"), [10, 20, 40, 80]);
     assert_eq!(parse_distances(" 10  20 x 30"), [10, 20]);

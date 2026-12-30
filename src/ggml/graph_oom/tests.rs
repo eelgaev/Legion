@@ -25,3 +25,10 @@ fn retries_the_instantiation_every_few_hundred_launches() {
     assert!(retry_now(RETRY_EVERY));
     assert!(retry_now(3 * RETRY_EVERY));
 }
+
+#[test]
+fn a_nearly_full_gpu_is_not_asked_for_a_graph() {
+    assert!(!has_room(0));
+    assert!(!has_room(ROOM - 1));
+    assert!(has_room(ROOM));
+}

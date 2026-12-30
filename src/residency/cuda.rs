@@ -127,6 +127,9 @@ mod sys {
             prop: *const CUmemAllocationProp,
             option: c_uint,
         ) -> CUresult;
+        // Past the wrapper ggml-cuda's pool goes through (`crate::ggml::gpu_full`): Legion's own
+        // allocations see a full GPU.
+        #[link_name = "__real_cuMemCreate"]
         pub fn cuMemCreate(
             h: *mut CUmemGenericAllocationHandle,
             size: usize,
@@ -171,6 +174,7 @@ mod sys {
         pub fn cudaSetDevice(d: c_int) -> cudaError_t;
         pub fn cudaGetDevice(d: *mut c_int) -> cudaError_t;
         pub fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> cudaError_t;
+        pub fn cudaDeviceGetPCIBusId(id: *mut c_char, len: c_int, d: c_int) -> cudaError_t;
         pub fn cudaFree(p: *mut c_void) -> cudaError_t;
         pub fn cudaHostAlloc(p: *mut *mut c_void, size: usize, flags: c_uint) -> cudaError_t;
         pub fn cudaDeviceSynchronize() -> cudaError_t;
@@ -288,6 +292,19 @@ pub fn sync_device(device: usize) -> Result<(), String> {
     // SAFETY: a plain runtime call.
     let e = unsafe { cudaDeviceSynchronize() };
     rt(e, "cudaDeviceSynchronize")
+}
+
+/// The PCI address of CUDA device `device` (`0004:04:00.0`).
+pub(crate) fn bus_id(device: usize) -> Option<String> {
+    let mut id = [0 as c_char; 32];
+    // SAFETY: a plain query that writes at most the 32 bytes, with their final zero.
+    let e = unsafe { cudaDeviceGetPCIBusId(id.as_mut_ptr(), 32, device as c_int) };
+    // SAFETY: zero-terminated (above; all zeros before).
+    (e == 0).then(|| {
+        unsafe { std::ffi::CStr::from_ptr(id.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
+    })
 }
 
 /// Makes `device` current on this thread, with its primary context (driver calls need one).
@@ -412,6 +429,61 @@ fn host_access(node: u32) -> CUmemAccessDesc {
     access(ty, id)
 }
 
+/// Whether [`pool_host_part`] has `bytes` of host memory now on allocator node `node` (parts of
+/// whole 2 MiB): allocated for real and released, as nothing else tells what the driver will pin.
+pub(crate) fn pool_spills(node: u32, bytes: usize) -> bool {
+    let g = host_granularity(node);
+    if g == 0 || !crate::ggml::pool_room::GRANULE.is_multiple_of(g) {
+        return false;
+    }
+    let mut h: CUmemGenericAllocationHandle = 0;
+    // SAFETY: an allocation of whole host granules, never mapped, released at once.
+    unsafe {
+        cuMemCreate(&mut h, bytes, &host_prop(node), 0) == 0 && {
+            cuMemRelease(h);
+            true
+        }
+    }
+}
+
+/// Pinned host memory near the GPU for a `size`-byte part of ggml-cuda's memory pool that `prop`
+/// asked for in VRAM and the GPU had no room for (#1523): the same handle to ggml, which maps it
+/// for the GPU like any other. False where the driver has none to give.
+///
+/// # Safety
+/// The arguments of a `cuMemCreate` that failed.
+pub(crate) unsafe fn pool_host_part(
+    handle: *mut CUmemGenericAllocationHandle,
+    size: usize,
+    prop: *const c_void,
+) -> bool {
+    // SAFETY: the caller's: a live allocation description.
+    let at = unsafe { (*prop.cast::<CUmemAllocationProp>()).location };
+    if at.type_ != CU_MEM_LOCATION_TYPE_DEVICE || at.id < 0 {
+        return false;
+    }
+    let Some(node) = alloc_node(at.id as usize) else {
+        return false;
+    };
+    let g = host_granularity(node);
+    if g == 0 || !size.is_multiple_of(g) {
+        return false;
+    }
+    let host = host_prop(node);
+    // SAFETY: the caller's handle to write; a whole number of the host's granules.
+    let ok = unsafe { cuMemCreate(handle, size, &host, 0) } == 0;
+    if ok {
+        tracing::warn!(
+            device = at.id,
+            node,
+            mib = size.div_ceil(1 << 20),
+            "a full GPU: ggml's scratch memory grew into host memory (slower steps, the same \
+             output); it stays there until the server is started again"
+        );
+    }
+    ok
+}
+
 /// Whether the driver allocates, maps and lets `device` and the CPU access pinned host memory
 /// of location type `HOST` (no NUMA node; CUDA 12.2+ drivers): one granule tried for real, as
 /// the granularity query alone can pass where `cuMemCreate` then refuses. `device` is current.
@@ -498,7 +570,7 @@ fn no_node_host(device: usize) -> Option<u32> {
 /// The allocator node for pinned host memory of CUDA device `device`: its host NUMA node
 /// ([`device_numa_node`]), as always; with no node known, [`no_node_host`]'s choice. `None`:
 /// no node and no pinned host memory through VMM for it.
-fn alloc_node(device: usize) -> Option<u32> {
+pub(crate) fn alloc_node(device: usize) -> Option<u32> {
     device_numa_node(device).or_else(|| no_node_host(device))
 }
 

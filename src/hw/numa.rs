@@ -165,6 +165,36 @@ pub fn memory_only_page_cache_in(root: &Path, topo: &Topology, min: u64) -> Vec<
         .collect()
 }
 
+/// The NUMA node a GPU's own memory is (an AC922's), from the NVIDIA driver's `numa_status` of
+/// the GPU at PCI address `bdf`; `None` where GPU memory is no node.
+pub fn gpu_memory_node(bdf: &str) -> Option<u32> {
+    let path = Path::new("/proc/driver/nvidia/gpus").join(super::gpu::normalize_bdf(bdf));
+    parse_numa_status(&fs::read_to_string(path.join("numa_status")).ok()?)
+}
+
+/// The node of a `numa_status` file (`Node:      253`); -1 there is none.
+fn parse_numa_status(text: &str) -> Option<u32> {
+    let node = text.lines().find_map(|l| l.strip_prefix("Node:"))?;
+    node.trim().parse().ok()
+}
+
+/// What a full GPU's error should say of the page cache on GPU memory nodes (`cache` as
+/// [`memory_only_page_cache`] gives it) and what to do (#1523); `None` without any.
+pub fn page_cache_note(cache: &[(u32, u64)]) -> Option<String> {
+    if cache.is_empty() {
+        return None;
+    }
+    let nodes: Vec<String> = (cache.iter())
+        .map(|(n, b)| format!("{} MiB on NUMA node {n}", b >> 20))
+        .collect();
+    Some(format!(
+        "files other programs read or copy take GPU memory: {} of page cache. Bind such a program \
+         to the CPU nodes (numactl --membind) or give it a cgroup memory limit; what is there \
+         already goes with vm.drop_caches=1",
+        nodes.join(", ")
+    ))
+}
+
 /// The node a GPU's host-side work should use for `node` (a GPU's host NUMA node as the driver
 /// or sysfs gives it): `node` itself unless sysfs lists it with no CPUs, then the nearest node
 /// with CPUs ([`nearest_cpu_node`]). A GH200's HBM is a CPU-less node: pinned host memory and

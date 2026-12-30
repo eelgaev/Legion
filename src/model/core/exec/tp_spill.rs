@@ -4,11 +4,16 @@
 //! a meta device's buffers are one per kind, shared by the kept graphs, and a step that did
 //! not fit failed its requests. The step needs no more than an image deep in a chat with
 //! nothing left of the chats' history in VRAM to give up. Slower, the same rows.
+//!
+//! Any other step comes here too when something else took the GPUs' memory (#1523): the slots'
+//! shared VRAM that no chat holds goes to it first ([`spare`]), then it spills, and the engine
+//! has the chats give up theirs before the next one ([`super::Executor::take_gpu_short`]).
 
-use super::{Stage, step_tokens};
-use crate::ggml::pool_room::{goes_back, growth_room};
-use crate::ggml::{BufferType, Device};
-use crate::model::core::GroupShape;
+use super::{Stage, step_tokens, tier_unlend};
+use crate::engine::lm::LAZY_CHUNK_BLOCKS;
+use crate::ggml::pool_room::{BACK_TO_VRAM_ROOM, goes_back, growth_room};
+use crate::ggml::{Backend, BufferType, Device};
+use crate::model::core::{GroupShape, ModelError};
 
 #[cfg(test)]
 mod tests;
@@ -70,6 +75,63 @@ pub(super) fn fits(need: usize, held: usize, free: usize, tokens: usize) -> bool
     free.saturating_add(held) >= need.max(held).saturating_add(growth_room(tokens))
 }
 
+/// Free bytes per GPU at which a step's buffer of `need` bytes that spilled is built in VRAM
+/// again ([`goes_back`]).
+pub(super) fn wanted(need: usize, tokens: usize) -> usize {
+    need.saturating_add(growth_room(tokens).max(BACK_TO_VRAM_ROOM))
+}
+
+/// The chunks of `chunk` bytes the slots give up for a buffer of `need` bytes for `tokens`
+/// tokens where `free` bytes are free: none where that was not what it failed for.
+pub(super) fn chunks_short(need: usize, tokens: usize, free: usize, chunk: usize) -> usize {
+    if chunk == 0 {
+        return 0;
+    }
+    let want = need.saturating_add(growth_room(tokens));
+    want.saturating_sub(free).div_ceil(chunk)
+}
+
+/// After a step's shared buffer of `step.0` bytes per GPU, for `step.1` tokens, found no memory:
+/// gives the GPUs what is short of it from the slots' shared VRAM that no slot holds, `lend`
+/// blocks shared, `chunk` bytes per GPU a chunk of them. The blocks given.
+pub(super) fn spare(
+    backend: &Backend,
+    lend: &mut usize,
+    chunk: usize,
+    (need, tokens): (usize, usize),
+) -> usize {
+    let free = backend.free_per_gpu().into_iter().min().unwrap_or(0);
+    let chunks = chunks_short(need, tokens, free, chunk);
+    if chunks == 0 {
+        return 0;
+    }
+    let gone = tier_unlend(chunks) * LAZY_CHUNK_BLOCKS;
+    *lend = lend.saturating_sub(gone);
+    if gone > 0 {
+        tracing::info!(
+            tokens,
+            need_mib = need >> 20,
+            free_mib = free >> 20,
+            given_blocks = gone,
+            "out of VRAM for a step's compute buffer: the chats' shared GPU memory that none of \
+             them holds goes to it"
+        );
+    }
+    gone
+}
+
+/// The error of a step whose buffer of `need` bytes per GPU fits neither the GPUs nor host
+/// memory: its requests fail, the server goes on.
+pub(super) fn no_room(backend: &Backend, need: usize, tokens: usize) -> ModelError {
+    let free = backend.free_per_gpu().into_iter().min().unwrap_or(0);
+    ModelError::StepOutOfMemory {
+        device: backend.name(),
+        tokens,
+        need_mib: need.div_ceil(1 << 20),
+        free_mib: free >> 20,
+    }
+}
+
 /// Whether a check last made at `last` is made again at `now`.
 fn due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
     last.is_none_or(|t| now.duration_since(t) >= LOOK_EVERY)
@@ -86,6 +148,13 @@ impl Stage {
             .filter(|(_, g)| g.allocator_type().is_some())
             .map(|(_, g)| g.allocator_size())
             .sum()
+    }
+
+    /// The bytes and the step's tokens of every kept graph whose buffer is of type `spill`.
+    pub(super) fn spilled_all(&self, spill: BufferType) -> impl Iterator<Item = (usize, usize)> {
+        (self.decode.iter().chain(&self.mixed))
+            .filter(move |(_, g)| g.allocator_type() == Some(spill))
+            .map(|(x, g)| (g.allocator_size(), step_tokens(x)))
     }
 
     /// The bytes of the kept graph for `shape` where its buffer is of type `spill`.

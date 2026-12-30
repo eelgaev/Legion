@@ -10,7 +10,7 @@
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
-use crate::ggml::pool_room::{GROWTH_ROOM_MIN, growth_room};
+use crate::ggml::pool_room::{BACK_TO_VRAM_ROOM, GROWTH_ROOM_MIN, growth_room};
 use crate::vision::Projector;
 use crate::vision::hold::MmprojMode;
 
@@ -110,6 +110,36 @@ pub(crate) fn chunks_for(want: usize, free: usize, chunk: usize) -> usize {
 /// `steps` of them the step buffers' ([`StepRoom::kept`]).
 pub(crate) fn chunks_back(given: usize, free: usize, steps: usize, chunk: usize) -> usize {
     given.min(free.saturating_sub(steps + GROWTH_ROOM_MIN) / chunk.max(1))
+}
+
+/// What stays free per GPU, past [`GROWTH_ROOM_MIN`], when the history takes owed chunks back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Keeps {
+    /// What the step buffers may still take ([`StepRoom::kept`]).
+    pub steps: usize,
+    /// What the load would have left them (0: nothing is owed since the load).
+    pub load: usize,
+    /// Bytes of step buffers that spilled and the tokens of their largest step (#1523): they
+    /// come first.
+    pub spilled: (usize, usize),
+}
+
+impl Keeps {
+    pub fn most(self) -> usize {
+        let spilled = match self.spilled {
+            (0, _) => 0,
+            // What `pool_room::goes_back` asks for.
+            (b, tokens) => b + growth_room(tokens).max(BACK_TO_VRAM_ROOM),
+        };
+        self.steps.max(self.load).max(spilled)
+    }
+}
+
+/// The bytes per GPU that file cache keeps from the slots' shared VRAM: what it has `now`, after
+/// the load, or, where they share none (`lend` blocks), what it had `at_fit` if that was more.
+/// Cache that went in between is free memory already, which only slots that share some took.
+pub(crate) fn cache_owed(at_fit: usize, now: usize, lend: usize) -> usize {
+    if lend == 0 { now.max(at_fit) } else { now }
 }
 
 /// Whether the history's `owed` chunks are tried again: no image needs them (`idle`), and the
