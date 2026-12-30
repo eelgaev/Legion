@@ -235,14 +235,25 @@ pub fn takes(w: Tensor<'_>, x: Tensor<'_>) -> bool {
     block_bytes(w.ty()).is_some() && input_fits(x) && takes_shape(w, x.ne()[1])
 }
 
+/// The fewest columns the op takes for a weight of the type `ty`: only Q4_K has kernels below
+/// [`MIN_TOKENS`].
+pub fn min_cols(ty: ffi::ggml_type) -> i64 {
+    if ty == types::Q4_K {
+        MIN_FEW
+    } else {
+        MIN_TOKENS
+    }
+}
+
 /// [`takes_shape`]'s shapes: a Q4_K or Q5_K weight `[k, rows]` with rows 16 bytes aligned,
-/// `rows` a multiple of 128, and `n` columns.
+/// `rows` a multiple of 128, and `n` columns, [`min_cols`] or more.
 pub fn fits(ty: ffi::ggml_type, ne: [i64; 4], nb: [usize; 4], n: i64) -> bool {
     let [k, rows, w2, w3] = ne;
     let Some(block) = block_bytes(ty) else {
         return false;
     };
     dims_fit(k, rows, n)
+        && n >= min_cols(ty)
         && (w2, w3) == (1, 1)
         && nb[0] == block
         && nb[1].is_multiple_of(16)

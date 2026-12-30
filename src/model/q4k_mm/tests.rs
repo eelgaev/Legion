@@ -28,11 +28,11 @@ fn takes(ty: ffi::ggml_type, k: i64, rows: i64, n: i64) -> bool {
 }
 
 #[test]
-fn fits_weights_from_33_columns() {
+fn fits_weights_from_their_fewest_columns() {
     for (k, rows) in MUSE.into_iter().chain(QWEN) {
-        for ty in TYPES {
-            assert!(takes(ty, k, rows, 33) && takes(ty, k, rows, 4096));
-            assert!(!takes(ty, k, rows, 32));
+        for (ty, min) in [(types::Q4_K, 33), (types::Q5_K, 512)] {
+            assert!(takes(ty, k, rows, min) && takes(ty, k, rows, 4096));
+            assert!(!takes(ty, k, rows, min - 1));
         }
         assert!(!takes(types::Q4_0, k, rows, 4096));
     }
@@ -244,7 +244,6 @@ fn the_check_refuses_sizes_past_the_limits() {
         (1000, 128, 512),
         (1024, 100, 512),
         (1024, 1 << 24, 512),
-        (1024, 128, 32),
         // Past 256 MiB of quantized input.
         (1 << 23, 128, 512),
         (i64::MAX - 255, 128, 512),
@@ -254,6 +253,9 @@ fn the_check_refuses_sizes_past_the_limits() {
     assert!(refused(&[], Some((6656, 19900)), &[512], &[0]).contains("past the op's limits"));
     assert!(refused(&[], Some((512, 1024)), &[512], &[0]).contains("norm"));
     assert!(refused(&[], None, &[512], &[-1]).contains("group"));
+    assert!(refused(&[(1024, 128)], None, &[32], &[0]).contains("33 or more"));
+    let q5 = check::check(&mut cpu, types::Q5_K, &[(1024, 128)], None, &[511], &[0], 1);
+    assert!(q5.unwrap_err().contains("512 or more"));
 }
 
 #[cfg(feature = "cuda")]
@@ -274,6 +276,9 @@ fn cuda_q4k_mm_is_ggml_bit_for_bit() {
         let ffn = Some(shapes[0]);
         cases
             .extend(check::check(&mut gpu, ty, shapes, ffn, &[1024, 4095, 4096], &[0], 0).unwrap());
+        if ty != types::Q4_K {
+            continue;
+        }
         // Every tile width, one and more column tiles (#1514).
         let few = [
             33, 41, 64, 65, 96, 97, 128, 129, 161, 193, 225, 256, 257, 400, 511,

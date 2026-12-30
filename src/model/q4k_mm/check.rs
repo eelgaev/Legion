@@ -121,6 +121,12 @@ pub fn check(
 ) -> Result<Vec<Check>, String> {
     let block = block_bytes(ty).ok_or("not a weight type of the op")?;
     // Before a weight is allocated.
+    let min = min_cols(ty);
+    if let Some(n) = cols.iter().find(|&&n| n < min) {
+        return Err(format!(
+            "{n} columns: the op takes {min} or more of this type"
+        ));
+    }
     let ffn_shapes = ffn.map_or(vec![], |(embd, ff)| vec![(embd, ff), (ff, embd)]);
     for &(k, rows) in shapes.iter().chain(&ffn_shapes) {
         if let Some(n) = cols.iter().find(|&&n| !dims_fit(k, rows, n)) {
