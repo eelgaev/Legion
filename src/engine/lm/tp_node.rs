@@ -260,7 +260,9 @@ pub(super) fn check_config(cfg: &LmConfig) -> Result<(), LoadError> {
     {
         return Err(device("--tp-draft-split needs --spec dflash"));
     }
-    if cfg.kv_host_tokens.is_some_and(|n| n > 0) {
+    // The ranks of one process keep host tiers of their own (#1131), given by hand as well as sized
+    // automatically; a rank on another machine has none.
+    if cfg.tp_net.is_some() && cfg.kv_host_tokens.is_some_and(|n| n > 0) {
         return no("--kv-host-tokens");
     }
     if cfg.pipeline_groups > 1 {

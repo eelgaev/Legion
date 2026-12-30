@@ -77,6 +77,19 @@ fn a_ranks_prompts_borrow_the_cache_earlier_unless_told_otherwise() {
     }
 }
 
+/// A host tier given by hand passes on a pair, as an automatic one does.
+#[test]
+fn each_rank_may_have_a_host_tier() {
+    let asked = LmConfig {
+        kv_host_tokens: Some(1 << 20),
+        ..cfg(2)
+    };
+    for r in rank_configs(&asked, cpu_sum(), 0) {
+        assert_eq!(r.kv_host_tokens, Some(1 << 20));
+        super::super::tp_node::check_config(&r).unwrap();
+    }
+}
+
 #[test]
 fn each_rank_takes_its_own_end_once() {
     let [r0, r1] = rank_configs(&cfg(2), cpu_sum(), 0);
