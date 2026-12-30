@@ -999,6 +999,179 @@ fn cuda_lend_and_restore_the_cache() {
     }
 }
 
+/// On CUDA: the cache gives the steps the slots past its kept part, one layer after the other,
+/// and has them back with the experts it held (#1528), also with a lend in between: no lookup
+/// names a slot without VRAM, and every cached expert's bytes are the host's.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_give_and_take_back_the_slots() {
+    use legion::ggml::types;
+    use legion::ggml::{Context, DeviceKind, Tensor, device_by_kind};
+    use legion::residency::cuda::{caps, host_arena};
+    use legion::residency::experts::KINDS;
+    let (n_embd, n_expert, n_layers, slots) = (1024i64, 24usize, 2usize, 12usize);
+    let dev = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU");
+    let node = caps(0).map_or(0, |c| c.host_numa_id.max(0) as u32);
+    let arena = host_arena(node, &[0]).expect("host arena");
+    let ctx = Context::new(3 * n_layers, 0);
+    let mut made = Vec::new();
+    for il in 0..n_layers {
+        for kind in KINDS {
+            let t = ctx
+                .new_tensor(types::Q8_0, &[n_embd, n_embd, n_expert as i64])
+                .named(&format!("blk.{il}.{kind}.weight"));
+            // Any bytes do: nothing computes with them.
+            let mut x = made.len() as u64 + 1;
+            let bytes: Vec<u8> = (0..t.nb()[2] * n_expert)
+                .map(|_| {
+                    x = x
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    (x >> 56) as u8
+                })
+                .collect();
+            made.push((t, bytes));
+        }
+    }
+    ctx.alloc_tensors(arena).unwrap();
+    for (t, bytes) in &made {
+        t.set_bytes(bytes);
+    }
+    let find = |name: &str| -> Option<Tensor<'_>> { ctx.tensor(name) };
+    let place = |il: usize| {
+        (il < n_layers).then_some(LayerPlace {
+            cuda: Some(0),
+            buft: dev.buffer_type(),
+        })
+    };
+    let expert: u64 = made.iter().map(|(t, _)| t.nb()[2] as u64).sum::<u64>() / n_layers as u64;
+    // The experts' use, which a refill goes by.
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("profile.bin");
+    Profile {
+        n_layers,
+        n_expert,
+        ranked: (0..n_expert as u32)
+            .flat_map(|e| [(0, e), (1, e)])
+            .collect(),
+    }
+    .write(&profile)
+    .unwrap();
+    let cfg = ResidencyConfig {
+        mode: ExpertMode::Cache,
+        staging: true,
+        profile: Some(profile),
+        // A third of the slots stay while lent.
+        lend_keep: vec![4 * expert * n_layers as u64],
+        lend_spread: true,
+        ..Default::default()
+    };
+    let budget = |_: Option<usize>| (slots as u64 * expert + 3 * (2u64 << 20)) * n_layers as u64;
+    let mut r =
+        ExpertResidency::new(n_layers, n_expert, 8, find, |_| None, place, budget, &cfg).unwrap();
+    // The cached experts per layer; each one's slot holds its bytes.
+    let cached = |r: &ExpertResidency| -> Vec<Vec<usize>> {
+        (0..n_layers)
+            .map(|il| {
+                let (table, l) = (r.table(il).unwrap(), r.layer(il).unwrap());
+                let held: Vec<usize> = (0..n_expert)
+                    .filter(|&e| (table[e] as usize) < l.n_slots())
+                    .collect();
+                for (&e, k) in held.iter().flat_map(|e| (0..3).map(move |k| (e, k))) {
+                    let (w, id) = (l.weight(k), table[e] as usize);
+                    let per = w.nb()[2];
+                    let got = w.bytes_at(id * per, per);
+                    let host = &made[il * 3 + k].1[e * per..(e + 1) * per];
+                    assert!(got == host, "layer {il} expert {e} kind {k}");
+                }
+                held
+            })
+            .collect()
+    };
+    let refilled = |r: &mut ExpertResidency, want: &[usize], when: &str| {
+        let t0 = std::time::Instant::now();
+        loop {
+            let n: Vec<usize> = cached(r).iter().map(Vec::len).collect();
+            if n == want {
+                return;
+            }
+            assert!(
+                t0.elapsed().as_secs() < 30,
+                "{when}: {n:?} cached, not {want:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            r.after_step(0, |_| true).unwrap();
+        }
+    };
+    let all = cached(&r);
+    let full: Vec<usize> = all.iter().map(Vec::len).collect();
+
+    // One layer is enough for a byte.
+    assert!(r.give_tails(0, 1).unwrap() > 0, "nothing given");
+    let one = r.given_slots();
+    assert!(one > 0 && one < full[0]);
+    let after: Vec<usize> = cached(&r).iter().map(Vec::len).collect();
+    assert_eq!(
+        after.iter().sum::<usize>(),
+        full.iter().sum::<usize>() - one
+    );
+    assert!(after.contains(&full[0]), "both layers gave: {after:?}");
+    // The other one too, then there is no more.
+    assert!(r.give_tails(0, u64::MAX).unwrap() > 0);
+    assert_eq!(r.given_slots(), 2 * one);
+    assert_eq!(r.give_tails(0, 1).unwrap(), 0);
+    let kept: Vec<usize> = cached(&r).iter().map(Vec::len).collect();
+    assert_eq!(kept, vec![full[0] - one; n_layers]);
+
+    // A lend and its restore leave them given.
+    r.lend().unwrap();
+    r.restore().unwrap();
+    refilled(&mut r, &kept, "lent while given");
+    assert_eq!(r.given_slots(), 2 * one);
+
+    // Back: the same number of experts, in slots with VRAM.
+    r.take_tails().unwrap();
+    assert_eq!(r.given_slots(), 0);
+    refilled(&mut r, &full, "taken back");
+    r.lend().unwrap();
+    r.restore().unwrap();
+    refilled(&mut r, &full, "lent again");
+
+    // A restore that finds no room leaves the slots out, and has them back the same way.
+    r.set_refill_room(Some(usize::MAX / 2));
+    r.lend().unwrap();
+    r.restore().unwrap();
+    r.refill_unbacked().unwrap(); // waits for the refill
+    refilled(&mut r, &kept, "no room");
+    assert_eq!(r.given_slots(), 2 * one);
+    r.set_refill_room(Some(0));
+    r.take_tails().unwrap();
+    refilled(&mut r, &full, "room again");
+
+    // Layers lent whole that a refill has no room for at all count the same, and come back.
+    drop(r);
+    let cfg = ResidencyConfig {
+        lend_keep: Vec::new(),
+        ..cfg
+    };
+    let mut r =
+        ExpertResidency::new(n_layers, n_expert, 8, find, |_| None, place, budget, &cfg).unwrap();
+    let full: Vec<usize> = cached(&r).iter().map(Vec::len).collect();
+    r.set_refill_room(Some(usize::MAX / 2));
+    r.lend().unwrap();
+    r.restore().unwrap();
+    r.refill_unbacked().unwrap(); // waits for the refill
+    refilled(&mut r, &vec![0; n_layers], "no room for a layer");
+    assert_eq!(r.given_slots(), full.iter().sum::<usize>());
+    r.set_refill_room(Some(0));
+    r.take_tails().unwrap();
+    refilled(&mut r, &full, "room for the layers again");
+    assert_eq!(r.given_slots(), 0);
+}
+
 /// A prompt, then six verify steps of three tokens each with commits of one or two: every
 /// output row.
 fn verify_run(e: &mut Executor) -> Vec<Vec<f32>> {

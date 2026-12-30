@@ -420,6 +420,16 @@ impl LayerSlots {
         &self.heat
     }
 
+    /// The heat of the experts in the slots from `first` on.
+    pub fn heat_from(&self, first: usize) -> f32 {
+        (self.slots.iter().skip(first))
+            .filter_map(|s| match s {
+                Slot::Ready(e) | Slot::Filling(e) => Some(self.heat[*e as usize]),
+                Slot::Empty => None,
+            })
+            .sum()
+    }
+
     /// Multiplies every expert's heat by `f` (in 0..=1): older routing counts less.
     pub fn decay(&mut self, f: f32) {
         for h in &mut self.heat {

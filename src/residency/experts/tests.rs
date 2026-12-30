@@ -2,9 +2,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Barrier, Mutex};
 
 use super::{
-    TailGate, by_device, move_runs, names_slots, per_device_thread, pick_cover, pick_parts,
-    piece_groups, plan_staging, refill_gated, refill_per_device, refill_until, run_rows, runs_of,
-    stage_width, stages_all, stages_entry, take_device,
+    Refilled, TailGate, by_device, move_runs, names_slots, per_device_thread, pick_cover,
+    pick_parts, piece_groups, plan_staging, refill_fits, refill_gated, refill_per_device,
+    refill_until, run_rows, runs_of, stage_width, stages_all, stages_entry, take_device,
 };
 
 /// #37 round 27: the layers lent whole are refilled at once; the lent tails wait for the
@@ -40,6 +40,19 @@ fn a_gated_refill_does_the_tails_once_the_gate_opens() {
     assert_eq!(*seen.lock().unwrap(), ['a', 'b', 'c', 'd']);
     let layers: Vec<usize> = done.iter().map(|d| d.0).collect();
     assert_eq!(layers, [0, 2, 1, 3]);
+}
+
+/// #1528: a refill beside a long chat takes only what leaves its steps their room.
+#[test]
+fn a_refill_leaves_slots_out_where_the_vram_is_short() {
+    let gets = |head, tail, splits, free| refill_fits(head, tail, splits, free, 64);
+    assert_eq!(gets(100, 200, true, 364), Refilled::All);
+    assert_eq!(gets(100, 200, true, 363), Refilled::Kept);
+    assert_eq!(gets(100, 200, false, 363), Refilled::None);
+    assert_eq!(gets(100, 200, true, 163), Refilled::None);
+    // Its kept slots are mapped, or all its memory waits in kept staging.
+    assert_eq!(gets(0, 200, true, 10), Refilled::Kept);
+    assert_eq!(gets(0, 0, true, 0), Refilled::All);
 }
 
 /// A lend while the tails wait (back-to-back prompts, or an idle gap): it sets the stop, then

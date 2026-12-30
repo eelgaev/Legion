@@ -1590,10 +1590,16 @@ unsafe fn node_pool_most(node: *const ffi::ggml_tensor, cc: Option<i32>) -> usiz
             ffi::ggml_op_GGML_OP_MUL_MAT_ID if !b.is_null() && !ids.is_null() => {
                 let rows = n(ids);
                 let wide = (*b).ne[0] as usize;
-                let sorted = if quantized {
+                // From 64 tokens on Volta's product is cuBLAS', of F32 rows (`mmq.cu`:
+                // `ggml_cuda_should_use_mmq`).
+                let blas = cc == Some(70) && (*b).ne[2] >= super::stage_graph::MMQ_IDS_MAX_TOKENS;
+                let sorted = if quantized && !blas {
                     rows * q8(wide)
                 } else {
-                    let size = ffi::ggml_type_size((*a).type_).max(4);
+                    let size = match quantized {
+                        true => 4,
+                        false => ffi::ggml_type_size((*a).type_).max(4),
+                    };
                     rows * (wide * size + 4 * (*node).ne[0] as usize)
                 };
                 sorted + 8 * rows
@@ -1614,7 +1620,11 @@ unsafe fn node_cc(node: *const ffi::ggml_tensor) -> Option<i32> {
     // SAFETY: the caller's; src0 null-checked.
     unsafe {
         let a = (*node).src[0];
-        if (*node).op != ffi::ggml_op_GGML_OP_MUL_MAT || a.is_null() {
+        let product = matches!(
+            (*node).op,
+            ffi::ggml_op_GGML_OP_MUL_MAT | ffi::ggml_op_GGML_OP_MUL_MAT_ID
+        );
+        if !product || a.is_null() {
             return None;
         }
         (cuda_device_of(a).or_else(crate::hw::per_device::current))

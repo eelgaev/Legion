@@ -82,11 +82,16 @@ pub(super) fn parts(
     parts
 }
 
+/// The most tokens a sequence of a step's `parts` has after it.
+pub(super) fn reach(parts: &[StepPart]) -> usize {
+    parts.iter().map(|p| p.n_past + p.n_tok).max().unwrap_or(0)
+}
+
 /// The big steps of the prompts reading over a lent expert cache on one GPU.
 #[derive(Debug, Default)]
 pub(super) struct BigSteps {
-    /// The step planned last: its tokens and the bytes it needs.
-    planned: Option<(usize, usize)>,
+    /// The step planned last: its tokens, its [`reach`] and the bytes it needs.
+    planned: Option<(usize, usize, usize)>,
     /// The most tokens a step takes after one did not get its buffer (0: no cap), until the cache
     /// is restored.
     cap: usize,
@@ -97,17 +102,18 @@ pub(super) struct BigSteps {
 impl BigSteps {
     /// Whether a step of `tokens` tokens surely fits `room` bytes: by the last plan it needs at
     /// most half of them. Then it is not planned again, so that prompts of a few thousand tokens
-    /// do not pay for it.
-    pub(super) fn surely_fits(&self, tokens: usize, room: usize) -> bool {
-        self.planned.is_some_and(|(t, need)| {
+    /// do not pay for it. A step grows with the chat too, so the plan does not speak for one of
+    /// more than a quarter more `reach` (#1528).
+    pub(super) fn surely_fits(&self, tokens: usize, reach: usize, room: usize) -> bool {
+        self.planned.is_some_and(|(t, r, need)| {
             let need = need as u128 * tokens.max(t) as u128 / t.max(1) as u128;
-            2 * need <= room as u128
+            reach <= r + r / 4 && 2 * need <= room as u128
         })
     }
 
-    /// A step of `tokens` tokens was planned to need `need` bytes.
-    pub(super) fn note_plan(&mut self, tokens: usize, need: usize) {
-        self.planned = Some((tokens, need));
+    /// A step of `tokens` tokens and of `reach` was planned to need `need` bytes.
+    pub(super) fn note_plan(&mut self, tokens: usize, reach: usize, need: usize) {
+        self.planned = Some((tokens, reach, need));
     }
 
     pub(super) fn cap(&self) -> usize {

@@ -64,6 +64,7 @@ mod rows_out;
 mod spare;
 mod step_fill;
 mod step_front;
+mod step_room;
 mod tail_head;
 mod take_in_stash;
 mod taper;
@@ -1198,6 +1199,8 @@ pub struct Executor {
     pool_ran: [usize; MAX_STAGES],
     /// What the MTP head allocates to take in the step planned last ([`Self::prompt_step_room`]).
     take_in_after: usize,
+    /// What the steps took of the expert cache, and the buffers planned so far ([`step_room`]).
+    room: step_room::StepRoom,
     /// See [`Self::set_tp_spill`].
     tp_spill: Option<TpSpill>,
     /// The step running ([`Self::step_here`]) ran some of its micro-chunks already: see
@@ -1482,6 +1485,7 @@ impl Executor {
             spill_max_tokens: usize::MAX,
             pool_ran: [0; MAX_STAGES],
             take_in_after: 0,
+            room: Default::default(),
             tp_spill: None,
             step_partial: false,
             remote: None,
@@ -2352,14 +2356,19 @@ impl Executor {
     fn plan_step_graph(&mut self, parts: &[StepPart]) -> Result<(usize, usize), ModelError> {
         self.wait_commit();
         let shape = self.fake_shape(parts);
-        let stage = &self.stages[0];
-        let captured = self.captured(0);
+        self.plan_shape(0, &shape)
+    }
+
+    /// [`Self::plan_step_graph`] of stage `s`'s step of `shape`.
+    fn plan_shape(&self, s: usize, shape: &[GroupShape]) -> Result<(usize, usize), ModelError> {
+        let stage = &self.stages[s];
+        let captured = self.captured(s);
         let opts = StepOpts {
             spec: stage.spec.as_ref(),
             saved: Some(&stage.saved),
             hidden: &captured,
             mtp: self.mtp_enabled,
-            par_rank: 0,
+            par_rank: s,
         };
         let size = graph_size(shape.len());
         let ctx = Context::new(size, size);
@@ -2368,7 +2377,7 @@ impl Executor {
             &stage.kv,
             &stage.rec,
             opts,
-            &shape,
+            shape,
             Traced::Nothing,
             stage.layers.clone(),
         )?;
@@ -2415,6 +2424,16 @@ impl Executor {
             .map(|(_, g)| stage.graph_bytes(g))
             .sum::<usize>();
         Ok((need, stage.backend.device().memory().0 + mixed))
+    }
+
+    /// What a lent step of `shape` leaves for the MTP head's take-in after it: only where the step
+    /// can run again smaller, one that may spill keeps the VRAM for its own buffer.
+    fn take_in_room(&self, shape: &[GroupShape]) -> usize {
+        if prompt_chunk(shape) > self.spill_max_tokens {
+            self.take_in_after
+        } else {
+            0
+        }
     }
 
     /// Bytes the MTP head's take-in buffer has yet to get after a step of `parts`: that of its
@@ -3423,6 +3442,9 @@ impl Executor {
         let t_pass = std::time::Instant::now();
         let shares = self.model.hp.arch.mtp_shares_kv();
         let shape = self.mtp_shape(groups);
+        if !ahead.spec {
+            self.make_mtp_room(&shape, dev_rows.as_ref())?;
+        }
         // A draft pass's new graphs are captured behind their first run (#827), a prompt's
         // take-in's not.
         let _early = crate::ggml::stage_graph::EarlyScope::enter(
@@ -5459,6 +5481,7 @@ impl Executor {
             }
             return Ok(());
         }
+        self.make_step_room(s, shape)?;
         let captured = self.captured(s);
         let lent = self.cache_lent;
         // New buffers: padded while lent (as staged passes under the bounded host tier),
@@ -5469,13 +5492,7 @@ impl Executor {
         let pool_ran = (lent && !passes && self.one_plain_gpu()).then(|| self.pool_ran[0]);
         let verify_budget = self.verify_budget.get(s).copied().unwrap_or(0);
         let (spill_max_tokens, step_partial) = (self.spill_max_tokens, self.step_partial);
-        // Room for the take-in after it only where the step can run again smaller: one that
-        // may spill keeps the VRAM for its own buffer.
-        let after = if prompt_chunk(shape) > spill_max_tokens {
-            self.take_in_after
-        } else {
-            0
-        };
+        let after = self.take_in_room(shape);
         // A verify graph in the buffer its kind shares ([`verify_lane`]).
         let share = self.verify_shared
             && self.stages.len() == 1
@@ -6708,9 +6725,10 @@ impl Executor {
         self.freeing = freeing;
         self.mixed_kept = self.prompt_kept;
         self.cache_lent = false;
-        self.model
-            .experts_mut()
-            .expect("checked above")
+        let room = self.refill_room().filter(|_| leave.is_empty());
+        let experts = self.model.experts_mut().expect("checked above");
+        experts.set_refill_room(room);
+        experts
             .restore_leaving(move || drop(doomed), leave)
             .map_err(|e| ModelError::Ggml(GgmlError::External(format!("expert cache: {e}"))))
     }

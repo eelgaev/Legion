@@ -1,4 +1,4 @@
-use super::{BigSteps, MIN_FIT, MOST_CUT, fit_step, parts};
+use super::{BigSteps, MIN_FIT, MOST_CUT, fit_step, parts, reach};
 use crate::model::core::KV_BLOCK;
 use crate::model::core::grid_y::MAX_GRID_Y;
 
@@ -69,13 +69,28 @@ fn nothing_fits_or_nothing_is_known() {
 #[test]
 fn a_small_step_is_not_planned_again() {
     let mut b = BigSteps::default();
-    assert!(!b.surely_fits(4_096, usize::MAX));
-    b.note_plan(4_096, 1_800 * MIB);
-    assert!(b.surely_fits(4_096, 3_600 * MIB));
-    assert!(b.surely_fits(2_048, 3_600 * MIB));
-    assert!(!b.surely_fits(2_048, 3_599 * MIB));
-    assert!(b.surely_fits(32_768, 35_860 * MIB));
-    assert!(!b.surely_fits(65_536, 35_860 * MIB));
+    assert!(!b.surely_fits(4_096, 4_096, usize::MAX));
+    b.note_plan(4_096, 32_768, 1_800 * MIB);
+    assert!(b.surely_fits(4_096, 4_096, 3_600 * MIB));
+    assert!(b.surely_fits(2_048, 2_048, 3_600 * MIB));
+    assert!(!b.surely_fits(2_048, 2_048, 3_599 * MIB));
+    assert!(b.surely_fits(32_768, 32_768, 35_860 * MIB));
+    assert!(!b.surely_fits(65_536, 32_768, 35_860 * MIB));
+}
+
+/// The same few thousand tokens read further into a chat take a bigger buffer.
+#[test]
+fn a_step_further_into_a_chat_is_planned_again() {
+    let reach_at = |n_past| reach(&parts(4_096, Some((1, 9_000)), &[(n_past, 4_095)]));
+    // The longest of the prompt and the chat writing beside it.
+    assert_eq!((reach_at(0), reach_at(100_000)), (9_001, 104_095));
+    let mut b = BigSteps::default();
+    b.note_plan(4_096, reach_at(100_000), 1_800 * MIB);
+    let fits = |b: &BigSteps, n_past| b.surely_fits(4_096, reach_at(n_past), 35_860 * MIB);
+    assert!(fits(&b, 0) && fits(&b, 100_000) && fits(&b, 120_000));
+    assert!(!fits(&b, 130_000) && !fits(&b, 500_000));
+    b.note_plan(4_096, reach_at(500_000), 9_000 * MIB);
+    assert!(fits(&b, 500_000));
 }
 
 #[test]

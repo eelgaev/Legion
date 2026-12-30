@@ -11809,7 +11809,8 @@ impl Worker {
         let writing = decoding.iter().map(|s| s.n_past).max();
         let writing = writing.map(|n_past| (decoding.len(), n_past));
         let free = self.exec.stage_free(0);
-        if want <= long_fit::MIN_FIT || self.big_steps.surely_fits(want, free) {
+        let reach = long_fit::reach(&long_fit::parts(want, writing, &prompts));
+        if want <= long_fit::MIN_FIT || self.big_steps.surely_fits(want, reach, free) {
             return max_batch;
         }
         let t = Instant::now();
@@ -11825,7 +11826,7 @@ impl Worker {
             let parts = long_fit::parts(tokens, writing, &prompts);
             match exec.prompt_step_room(&parts, piece) {
                 Ok((need, room)) => {
-                    steps.note_plan(tokens, need);
+                    steps.note_plan(tokens, long_fit::reach(&parts), need);
                     asked.get_or_insert((need, room));
                     Some((need, room))
                 }
@@ -14291,6 +14292,8 @@ impl Worker {
         let mut at = Instant::now();
         // Set below once the target's forward pass ran (an error before it never retries).
         self.last_prompt_step = 0;
+        let longest = longest_chat(decoding.iter().chain(prefilling.iter()));
+        (self.exec.chats_reach(longest)).map_err(|e| e.to_string())?;
         let Some(mut plan) = self.plan_step(decoding, prefilling, batch)? else {
             return Ok(());
         };
@@ -16420,6 +16423,12 @@ fn fed_tokens(decoding: &[Seq<'_>], plan: &StepPlan) -> Vec<Vec<u32>> {
     } else {
         Vec::new()
     }
+}
+
+/// The tokens of the longest chat of `running`, its whole prompt's while it is read.
+fn longest_chat<'s, 't: 's>(running: impl Iterator<Item = &'s Seq<'t>>) -> usize {
+    let tokens = running.map(|s| s.prompt.len().max(s.n_past));
+    tokens.max().unwrap_or(0)
 }
 
 /// The decode or verify group of `decoding` (state slots `slot..`), fed `fed`

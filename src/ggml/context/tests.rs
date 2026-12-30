@@ -1032,3 +1032,28 @@ fn a_products_scratch_at_most_follows_the_gpu() {
     assert_eq!(most(75, f16), 2 * (4096 + 64) * 1000);
     assert_eq!(most(80, f16), 2 * (4096 + 64) * 1000);
 }
+
+/// Volta runs quantized experts through cuBLAS from 64 tokens on: their rows in F32 and the
+/// products' sorted by expert, not eight-bit blocks (#1528).
+#[test]
+fn an_expert_products_scratch_at_most_follows_the_gpu() {
+    let (wide, out, used) = (2048, 512, 8);
+    let most = |cc, tokens: i64| {
+        let ctx = Context::new(8, 8);
+        let a = ctx.new_tensor(ffi::ggml_type_GGML_TYPE_Q4_K, &[wide, out, 16]);
+        let b = ctx.new_tensor(ffi::ggml_type_GGML_TYPE_F32, &[wide, 1, tokens]);
+        let ids = ctx.new_tensor(ffi::ggml_type_GGML_TYPE_I32, &[used, tokens]);
+        let y = ctx.mul_mat_id(a, b, ids);
+        // SAFETY: a tensor of the live context.
+        unsafe { super::node_pool_most(y.raw.as_ptr(), cc) }
+    };
+    let rows = |tokens: i64| (used * tokens) as usize;
+    let q8 = |tokens| rows(tokens) * (2048 / 32 * 36 + 8);
+    let f32 = |tokens| rows(tokens) * (4 * (2048 + 512) + 8);
+    assert_eq!(most(Some(70), 63), q8(63));
+    assert_eq!(most(Some(70), 64), f32(64));
+    assert_eq!(most(Some(70), 1900), f32(1900));
+    for cc in [None, Some(61), Some(75), Some(80), Some(121)] {
+        assert_eq!(most(cc, 1900), q8(1900), "{cc:?}");
+    }
+}
