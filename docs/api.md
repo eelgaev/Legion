@@ -428,6 +428,9 @@ curl -s localhost:8090/v1/messages/count_tokens -H 'content-type: application/js
 | `max_output_tokens` | integer | Optional. |
 | `temperature` | float | Optional. |
 | `top_p` | float | Optional. |
+| `min_tokens` | integer | Default `0` (not an OpenAI field). The reply cannot end before this many tokens, reasoning included. At most the effective `max_output_tokens`. |
+| `top_k`, `min_p`, `seed`, `presence_penalty`, `frequency_penalty`, `repetition_penalty`, `ignore_eos`, `stop`, `thinking_budget_tokens`, `chat_template_kwargs` | | Optional (not OpenAI fields here). As on [`/v1/chat/completions`](#v1chatcompletions). |
+| `extra_params` | object | Optional (llama.cpp's way to send such fields). Its fields count as if they stood in the request itself and win over the ones that do: `{"extra_params": {"seed": 42, "min_p": 0.05}}`. `repeat_penalty` works as a name for `repetition_penalty`. |
 | `stream` | boolean | Default `false`. |
 | `reasoning` | object | Optional. |
 | `text.format` | object | JSON output format; see [JSON output](#json-output). |

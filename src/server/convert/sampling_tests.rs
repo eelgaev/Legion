@@ -92,9 +92,7 @@ async fn request_fields_win_and_temperature_zero_stays_greedy() {
     for (api, s) in all_endpoints(&state(DefaultsMode::Model), req) {
         assert_eq!(s.temperature, 0.0, "{api}: greedy");
         assert_eq!(s.top_p, 0.5, "{api}");
-        // the Responses API has no top_k: the model's
-        let k = if api == "responses" { 20 } else { 3 };
-        assert_eq!(s.top_k, k, "{api}");
+        assert_eq!(s.top_k, 3, "{api}");
     }
 }
 

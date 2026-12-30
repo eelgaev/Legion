@@ -1,10 +1,14 @@
 //! Wire types for `POST /v1/responses`, the stateless subset.
 
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
 
 use super::Timings;
+use crate::api::OneOrMany;
 
+/// Read through its own `Deserialize` below, which first merges `extra_params` into the body.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(remote = "Self")]
 pub struct ResponsesRequest {
     pub model: String,
     pub text: Option<serde_json::Value>,
@@ -15,6 +19,23 @@ pub struct ResponsesRequest {
     pub max_output_tokens: Option<u32>,
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
+    /// Not in the OpenAI spec (vLLM extension); must be <= the effective `max_output_tokens`.
+    pub min_tokens: Option<u32>,
+    // The fields from here to `chat_template_kwargs` are not in the OpenAI spec either; they mean
+    // what they mean on `/v1/chat/completions`.
+    pub top_k: Option<u32>,
+    pub min_p: Option<f32>,
+    pub seed: Option<u64>,
+    pub presence_penalty: Option<f32>,
+    pub frequency_penalty: Option<f32>,
+    /// `repeat_penalty` is llama.cpp's name.
+    #[serde(alias = "repeat_penalty")]
+    pub repetition_penalty: Option<f32>,
+    pub ignore_eos: Option<bool>,
+    pub stop: Option<OneOrMany>,
+    #[serde(alias = "reasoning_budget_tokens")]
+    pub thinking_budget_tokens: Option<u32>,
+    pub chat_template_kwargs: Option<serde_json::Map<String, serde_json::Value>>,
     #[serde(default)]
     pub stream: bool,
     pub reasoning: Option<ReasoningConfig>,
@@ -28,6 +49,37 @@ pub struct ResponsesRequest {
     pub control_vector: Option<crate::api::ControlVector>,
     /// The end user, the fair-share key under `--fair-share user` (#625).
     pub user: Option<String>,
+}
+
+/// The fields of [`ResponsesRequest`] that have two names.
+const SAME_FIELD: [[&str; 2]; 2] = [
+    ["repetition_penalty", "repeat_penalty"],
+    ["thinking_budget_tokens", "reasoning_budget_tokens"],
+];
+
+impl<'de> Deserialize<'de> for ResponsesRequest {
+    /// llama.cpp's `extra_params`: an object whose fields count as if they stood in the request
+    /// itself, and win over the ones that do.
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut body = serde_json::Value::deserialize(d)?;
+        if let Some(fields) = body.as_object_mut() {
+            match fields.remove("extra_params") {
+                None | Some(serde_json::Value::Null) => {}
+                Some(serde_json::Value::Object(extra)) => {
+                    // The other name of a field would stay beside it and read as a duplicate.
+                    for pair in SAME_FIELD {
+                        if pair.iter().any(|name| extra.contains_key(*name)) {
+                            fields.retain(|name, _| !pair.contains(&name.as_str()));
+                        }
+                    }
+                    fields.extend(extra);
+                }
+                Some(_) => return Err(D::Error::custom("`extra_params` must be an object")),
+            }
+        }
+        // The derived reader, not this one: `remote = "Self"` makes it an inherent function.
+        Self::deserialize(body).map_err(D::Error::custom)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

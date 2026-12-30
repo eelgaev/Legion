@@ -13,6 +13,14 @@ use axum::http::StatusCode;
 use common::*;
 use serde_json::{Value, json};
 
+fn response(extra: Value) -> Value {
+    let mut body = json!({"model": "mock", "input": "hi there"});
+    body.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    body
+}
+
 fn completion(extra: Value) -> Value {
     let mut body = json!({"model": "mock", "prompt": "hi"});
     body.as_object_mut()
@@ -55,6 +63,45 @@ async fn chat_min_tokens_pads_the_answer() {
     assert_eq!(status, StatusCode::OK, "{v}");
     let n = v["usage"]["completion_tokens"].as_u64().unwrap();
     assert!(n >= 30, "expected at least 30 tokens, got {n}: {v}");
+}
+
+#[tokio::test]
+async fn responses_min_tokens_pads_the_answer() {
+    let (status, v) = json_of(post(
+        "/v1/responses",
+        response(json!({"min_tokens": 30, "max_output_tokens": 40})),
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let n = v["usage"]["output_tokens"].as_u64().unwrap();
+    assert!(n >= 30, "expected at least 30 tokens, got {n}: {v}");
+
+    // Off by default, and equal to the maximum is fine.
+    let (status, v) = json_of(post("/v1/responses", response(json!({})))).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["usage"]["output_tokens"], 4, "{v}");
+    let (status, v) = json_of(post(
+        "/v1/responses",
+        response(json!({"min_tokens": 40, "max_output_tokens": 40})),
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["usage"]["output_tokens"], 40, "{v}");
+}
+
+#[tokio::test]
+async fn responses_min_tokens_above_max_output_tokens_is_a_400() {
+    // The second request leaves `max_output_tokens` to the server's default.
+    for extra in [
+        json!({"min_tokens": 41, "max_output_tokens": 40}),
+        json!({"min_tokens": u32::MAX}),
+    ] {
+        let (status, v) = json_of(post("/v1/responses", response(extra))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(v["error"]["param"], "min_tokens", "{v}");
+        let message = v["error"]["message"].as_str().unwrap();
+        assert!(message.contains("max_output_tokens"), "{v}");
+    }
 }
 
 #[tokio::test]

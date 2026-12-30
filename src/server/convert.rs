@@ -132,12 +132,13 @@ fn max_tokens(value: Option<u32>, default: u32, param: &str) -> Result<u32, ApiE
     }
 }
 
-/// `min_tokens` (vLLM extension): off by default, at most the effective `max_tokens`.
-fn min_tokens(value: Option<u32>, max: u32) -> Result<u32, ApiError> {
+/// `min_tokens` (vLLM extension): off by default, at most the effective `max_tokens`,
+/// which the request calls `max_param`.
+fn min_tokens(value: Option<u32>, max: u32, max_param: &str) -> Result<u32, ApiError> {
     match value {
         Some(n) if n > max => Err(ApiError::invalid_param(
             "min_tokens",
-            format!("min_tokens must be at most max_tokens ({max}), got {n}"),
+            format!("min_tokens must be at most {max_param} ({max}), got {n}"),
         )),
         Some(n) => Ok(n),
         None => Ok(0),
@@ -331,24 +332,7 @@ pub fn chat_request(
     if req.tool_choice.as_ref().and_then(|c| c.as_str()) == Some("none") {
         template_kwargs.insert(TOOL_CHOICE_KWARG.into(), "none".into());
     }
-    // `chat_template_kwargs.enable_thinking` wins over `reasoning_effort`.
-    let effort_off = req.reasoning_effort.as_deref().is_some_and(is_off);
-    let (thinking, off) = match template_kwargs.get("enable_thinking") {
-        Some(serde_json::Value::Bool(b)) => (Some(*b), !*b),
-        Some(_) => {
-            return Err(ApiError::invalid_param(
-                "chat_template_kwargs.enable_thinking",
-                "`enable_thinking` must be a boolean",
-            ));
-        }
-        None => (
-            req.reasoning_effort
-                .as_deref()
-                .map(|e| !matches!(e, "none" | "minimal" | "off")),
-            effort_off,
-        ),
-    };
-    set_off(&mut template_kwargs, off);
+    let thinking = thinking(&mut template_kwargs, req.reasoning_effort.as_deref())?;
     Ok(GenerateRequest {
         model: state.resolve_model(&req.model)?.engine_id,
         prompt: Prompt::Chat {
@@ -373,7 +357,7 @@ pub fn chat_request(
         max_tokens: max,
         stop: req.stop.clone().map(|s| s.into_vec()).unwrap_or_default(),
         ignore_eos: req.ignore_eos.unwrap_or(false),
-        min_tokens: min_tokens(req.min_tokens, max)?,
+        min_tokens: min_tokens(req.min_tokens, max, "max_tokens")?,
         thinking,
         response_format: super::response_format::parse(
             state,
@@ -384,6 +368,29 @@ pub fn chat_request(
         cancel: CancellationToken::new(),
         scheduling: scheduling(req.priority),
     })
+}
+
+/// Whether the request asks for thinking, and marks `kwargs` when it asks for none at all.
+/// `chat_template_kwargs.enable_thinking` wins over the effort.
+fn thinking(
+    kwargs: &mut serde_json::Map<String, serde_json::Value>,
+    effort: Option<&str>,
+) -> Result<Option<bool>, ApiError> {
+    let (thinking, off) = match kwargs.get("enable_thinking") {
+        Some(serde_json::Value::Bool(b)) => (Some(*b), !*b),
+        Some(_) => {
+            return Err(ApiError::invalid_param(
+                "chat_template_kwargs.enable_thinking",
+                "`enable_thinking` must be a boolean",
+            ));
+        }
+        None => (
+            effort.map(|e| !matches!(e, "none" | "minimal" | "off")),
+            effort.is_some_and(is_off),
+        ),
+    };
+    set_off(kwargs, off);
+    Ok(thinking)
 }
 
 /// An effort that asks for no thinking at all (`minimal` asks for a little).
@@ -609,7 +616,7 @@ pub fn completion_request(
         max_tokens: max,
         stop: req.stop.clone().map(|s| s.into_vec()).unwrap_or_default(),
         ignore_eos: req.ignore_eos.unwrap_or(false),
-        min_tokens: min_tokens(req.min_tokens, max)?,
+        min_tokens: min_tokens(req.min_tokens, max, "max_tokens")?,
         thinking: None,
         response_format: super::response_format::parse(
             state,
@@ -857,7 +864,17 @@ pub fn responses_request(
 ) -> Result<GenerateRequest, ApiError> {
     use openai::{InputContent, InputItem, InputPart, ResponsesInput};
 
-    validate_sampling(req.temperature, req.top_p, None, None, Penalties::default())?;
+    validate_sampling(
+        req.temperature,
+        req.top_p,
+        req.min_p,
+        None,
+        penalties(
+            req.presence_penalty,
+            req.frequency_penalty,
+            req.repetition_penalty,
+        ),
+    )?;
     if req.previous_response_id.is_some() {
         return Err(ApiError::invalid_param(
             "previous_response_id",
@@ -1021,6 +1038,11 @@ fn responses_finish_with_system(
     system: Vec<String>,
     messages: Vec<Message>,
 ) -> Result<GenerateRequest, ApiError> {
+    let max = max_tokens(
+        req.max_output_tokens,
+        state.config.default_max_tokens,
+        "max_output_tokens",
+    )?;
     check_images(state, &req.model, &messages)?;
     let mut tools = Vec::with_capacity(req.tools.len());
     for (i, t) in req.tools.iter().enumerate() {
@@ -1048,9 +1070,11 @@ fn responses_finish_with_system(
         });
     }
     let effort = req.reasoning.as_ref().and_then(|r| r.effort.as_deref());
-    let thinking = effort.map(|e| !matches!(e, "none" | "minimal" | "off"));
-    let mut template_kwargs = serde_json::Map::new();
-    set_off(&mut template_kwargs, effort.is_some_and(is_off));
+    let mut template_kwargs = req.chat_template_kwargs.clone().unwrap_or_default();
+    if let Some(budget) = req.thinking_budget_tokens {
+        template_kwargs.insert(BUDGET_KWARG.into(), budget.into());
+    }
+    let thinking = thinking(&mut template_kwargs, effort)?;
     Ok(GenerateRequest {
         model: state.resolve_model(&req.model)?.engine_id,
         prompt: Prompt::Chat {
@@ -1062,20 +1086,20 @@ fn responses_finish_with_system(
             &state.sampling_defaults(&req.model)?,
             req.temperature,
             req.top_p,
-            None,
-            None,
-            None,
-            Penalties::default(),
+            req.top_k,
+            req.min_p,
+            req.seed,
+            penalties(
+                req.presence_penalty,
+                req.frequency_penalty,
+                req.repetition_penalty,
+            ),
             None,
         ),
-        max_tokens: max_tokens(
-            req.max_output_tokens,
-            state.config.default_max_tokens,
-            "max_output_tokens",
-        )?,
-        stop: vec![],
-        ignore_eos: false,
-        min_tokens: 0,
+        max_tokens: max,
+        stop: req.stop.clone().map(|s| s.into_vec()).unwrap_or_default(),
+        ignore_eos: req.ignore_eos.unwrap_or(false),
+        min_tokens: min_tokens(req.min_tokens, max, "max_output_tokens")?,
         thinking,
         response_format: super::response_format::responses(state, req.text.as_ref())?,
         template_kwargs: steering_kwargs(&state.steering, req.control_vector, template_kwargs)?,
@@ -1091,6 +1115,9 @@ mod steering_tests;
 
 #[cfg(test)]
 mod sampling_tests;
+
+#[cfg(test)]
+mod responses_fields_tests;
 
 #[cfg(test)]
 mod prompt_logprobs_tests;
