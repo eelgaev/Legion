@@ -14,7 +14,7 @@ Sampling fields a request leaves out (`temperature`, `top_p`, `top_k`, `min_p`, 
 |---|---|---|
 | `model` | string | Required. |
 | `messages` | array | Required. List of chat messages. |
-| `max_tokens` | integer | Optional. |
+| `max_tokens` | integer | Optional. Without it the reply may use the rest of the context (or `--default-max-tokens`, if the server sets it; 4096 was the default before). |
 | `max_completion_tokens` | integer | Optional. |
 | `temperature` | float | Optional. |
 | `top_p` | float | Optional. |
@@ -425,7 +425,7 @@ curl -s localhost:8090/v1/messages/count_tokens -H 'content-type: application/js
 | `input` | string | array | Required. |
 | `instructions` | string | Optional. |
 | `tools` | array | Default `[]`. |
-| `max_output_tokens` | integer | Optional. |
+| `max_output_tokens` | integer | Optional. Without it the reply may use the rest of the context (or `--default-max-tokens`, if the server sets it; 4096 was the default before). |
 | `temperature` | float | Optional. |
 | `top_p` | float | Optional. |
 | `min_tokens` | integer | Default `0` (not an OpenAI field). The reply cannot end before this many tokens, reasoning included. At most the effective `max_output_tokens`. |

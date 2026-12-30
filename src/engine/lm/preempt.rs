@@ -25,6 +25,12 @@
 //!   victim still reading its prompt just reads it again. Recurrent state (DeltaNet, Mamba) is
 //!   rebuilt by the same prefill, or from a saved prefix state.
 //!
+//! **A request without a limit** (no `max_tokens`: the rest of the context,
+//! [`REST_OF_CONTEXT`](crate::engine::REST_OF_CONTEXT), #1529) grows under `reserve` too: its
+//! admission reserves [`OPEN_ENDED_RESERVE`] tokens past the prompt, not the whole context, and
+//! once its reply has used them its blocks grow as under `on-demand`. When the pool runs short,
+//! only such requests are preempted; one with a limit keeps its whole reservation.
+//!
 //! Recompute, not swap: the prompt steps that rebuild the cache are the engine's fastest path,
 //! and they need no host copy of the blocks or the states. A victim's greedy output is the
 //! uninterrupted run's wherever a prompt step gives a decode step's bits (the CPU reference
@@ -35,9 +41,13 @@ use std::cmp::Reverse;
 use std::time::Instant;
 
 use super::stream::Outbox;
-use super::{FinishReason, Job, KV_BLOCK, Placement, Pool, Seq, Worker};
+use super::{FinishReason, Job, KV_BLOCK, Placement, Pool, Seq, Worker, kv_fit};
 use crate::engine::queue::{SchedulingPolicy, Ticket, WaitQueue};
 use crate::engine::saved_states::save_points;
+
+/// Tokens past its prompt that a request without a limit reserves at admission. Small in tests,
+/// whose models' replies are short.
+pub(super) const OPEN_ENDED_RESERVE: u32 = if cfg!(test) { 64 } else { 4096 };
 
 /// `--kv-admission`: how admission sizes a request's KV cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
@@ -141,16 +151,36 @@ pub(super) fn victim_rank(
     (priority, Reverse(n_past), arrival)
 }
 
+impl Seq<'_> {
+    /// The blocks to have ready for it ahead of its steps (the lends of the KV pools' tail): its
+    /// whole length, or without a limit what it holds and has reserved.
+    pub(super) fn need_ahead(&self) -> usize {
+        if self.open_ended {
+            self.table.blocks().len() + self.reserved
+        } else {
+            self.need
+        }
+    }
+}
+
 impl Worker {
     pub(super) fn on_demand(&self) -> bool {
         self.kv_admission == KvAdmission::OnDemand
     }
 
+    /// Whether a sequence can take blocks past its reservation: not with decoding groups in
+    /// flight or KV slots ([`resolve`]), where every request reserves its whole length.
+    pub(super) fn can_grow(&self) -> bool {
+        self.pipeline_groups <= 1 && self.exec.kv_slot_blocks() == 0
+    }
+
     /// The blocks admission reserves for a prompt of `len` tokens whose whole length needs
-    /// `need`.
-    pub(super) fn admit_blocks(&self, len: usize, need: usize) -> usize {
+    /// `need`; `open_ended`: a request without a limit.
+    pub(super) fn admit_blocks(&self, len: usize, need: usize, open_ended: bool) -> usize {
         if self.on_demand() {
             cover(len, self.spec_k, need)
+        } else if open_ended {
+            kv_fit::blocks(len, OPEN_ENDED_RESERVE, self.max_ctx, self.spec_k).min(need)
         } else {
             need
         }
@@ -167,7 +197,7 @@ impl Worker {
             .saturating_sub(seq.table.blocks().len() + seq.reserved)
     }
 
-    /// `on-demand`, before admission (see the module docs): tops up the decoding sequences'
+    /// `on-demand`, or with replies without a limit, before admission (see the module docs): tops up the decoding sequences'
     /// reservations for their next step, preempting victims into `waiting` while the pool is
     /// short. Decoding sequences hold state slots `0..` in order (whole steps).
     pub(super) fn make_room<'t>(
@@ -186,14 +216,25 @@ impl Worker {
                 radix.evict(&mut self.pool, short as u32);
             }
             while want > self.unreserved() && self.evict_warm() {}
+            // A finished chat's saved state holds its partly filled last block, as in
+            // `Worker::place`.
+            if want > self.unreserved() {
+                for b in self.saved.drop_tails(None) {
+                    self.pool.decref(b);
+                }
+            }
             if want <= self.unreserved() {
                 break;
             }
             let policy = self.scheduling;
+            // Under `reserve` a request with a limit keeps what it reserved.
+            let all = self.on_demand();
             let rank = |s: &Seq<'_>| victim_rank(policy, &s.ticket, s.n_past);
             let victim = (decoding.iter().enumerate())
-                .map(|(i, s)| (rank(s), true, i))
-                .chain((prefilling.iter().enumerate()).map(|(i, s)| (rank(s), false, i)))
+                .map(|(i, s)| (s, true, i))
+                .chain((prefilling.iter().enumerate()).map(|(i, s)| (s, false, i)))
+                .filter(|(s, ..)| all || s.open_ended)
+                .map(|(s, was_decoding, i)| (rank(s), was_decoding, i))
                 .max_by_key(|c| c.0);
             let Some((_, was_decoding, i)) = victim else {
                 break;
@@ -219,7 +260,8 @@ impl Worker {
             seq.reserved += add;
             self.reserved += add;
         }
-        self.kv_keep = decoding.len();
+        let all = self.on_demand();
+        self.kv_keep = decoding.iter().filter(|s| all || s.open_ended).count();
         Ok(())
     }
 
@@ -276,7 +318,7 @@ impl Worker {
             seq.preempt_ms += since.elapsed().as_secs_f64() * 1e3;
         }
         let len = seq.prompt.len();
-        let take = self.admit_blocks(len, seq.need);
+        let take = self.admit_blocks(len, seq.need, seq.open_ended);
         // A preemption that was still hydrating resumes its task; `cache_key` borrows the
         // sequence, so the task travels through a local for the call.
         let mut hydrate = seq.hydrate.take();

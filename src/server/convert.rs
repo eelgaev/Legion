@@ -12,7 +12,7 @@ use crate::engine::sampling_defaults::SamplingDefaults;
 use crate::engine::{
     BUDGET_KWARG, CONTROL_VECTOR_KWARG, EFFORT_KWARG, GenerateRequest, ImageInput, MAX_LOGPROBS,
     MAX_PROMPT_LOGPROBS_LAST, MAX_PROMPT_LOGPROBS_TOP, Message, OFF_KWARG, Prompt, PromptLogprobs,
-    Role, SamplingParams, TOOL_CHOICE_KWARG, Tool, ToolCall,
+    REST_OF_CONTEXT, Role, SamplingParams, TOOL_CHOICE_KWARG, Tool, ToolCall,
 };
 
 /// The penalty parameters of a request; `None` keeps the engine default.
@@ -300,7 +300,7 @@ pub fn chat_request(
     }
     let max = max_tokens(
         req.max_completion_tokens.or(req.max_tokens),
-        state.config.default_max_tokens,
+        state.config.default_max_tokens.unwrap_or(REST_OF_CONTEXT),
         "max_tokens",
     )?;
     let mut messages = Vec::with_capacity(req.messages.len());
@@ -1040,7 +1040,7 @@ fn responses_finish_with_system(
 ) -> Result<GenerateRequest, ApiError> {
     let max = max_tokens(
         req.max_output_tokens,
-        state.config.default_max_tokens,
+        state.config.default_max_tokens.unwrap_or(REST_OF_CONTEXT),
         "max_output_tokens",
     )?;
     check_images(state, &req.model, &messages)?;

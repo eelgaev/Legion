@@ -212,3 +212,19 @@ fn a_request_is_on_its_way_until_it_is_queued() {
         });
     }
 }
+
+/// A request without a limit gets the context minus its prompt, or what a smaller pool holds
+/// (#1529), and always fits the pool unless its prompt does not.
+#[test]
+fn rest_is_what_the_context_or_the_pool_leaves() {
+    assert_eq!(rest(100, 4096, 0, 1000), 3996);
+    assert_eq!(rest(100, 4096, 0, 32), 32 * KV_BLOCK as u32 - 100);
+    assert_eq!(rest(100, 4096, 3, 32), 32 * KV_BLOCK as u32 - 103);
+    for (prompt, spec_k, pool) in [(1, 0, 2), (100, 3, 2), (127, 0, 2), (4000, 16, 100)] {
+        let n = rest(prompt, 4096, spec_k, pool);
+        check(prompt, n, 4096, spec_k, pool).unwrap();
+    }
+    // A prompt over the pool is still refused.
+    assert_eq!(rest(500, 4096, 0, 2), 1);
+    assert!(check(500, 1, 4096, 0, 2).is_err());
+}

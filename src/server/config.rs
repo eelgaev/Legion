@@ -16,8 +16,9 @@ pub struct ServerConfig {
     /// TLS certificate chain and private key (`--tls-cert` and `--tls-key`). `None` keeps the
     /// listener on plain HTTP.
     pub tls: Option<TlsConfig>,
-    /// Used when an OpenAI chat request sets neither `max_tokens` nor `max_completion_tokens`.
-    pub default_max_tokens: u32,
+    /// The limit of an OpenAI chat or Responses request that sets none (`--default-max-tokens`).
+    /// `None`: the rest of the context.
+    pub default_max_tokens: Option<u32>,
     /// Accepted API keys (`--api-key`, `LEGION_API_KEY`); a request may present any one of
     /// them. Empty means auth is off and every request is served without a key.
     pub api_keys: Vec<String>,
@@ -59,7 +60,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             tls: None,
-            default_max_tokens: 4096,
+            default_max_tokens: None,
             api_keys: Vec::new(),
             admin_keys: Vec::new(),
             cors_origins: Vec::new(),

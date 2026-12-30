@@ -223,12 +223,17 @@ pub const TOOL_CHOICE_KWARG: &str = "legion.tool_choice";
 /// and taken out before rendering: how strongly the server's control vector steers it.
 pub const CONTROL_VECTOR_KWARG: &str = "legion.control_vector";
 
+/// [`GenerateRequest::max_tokens`] of a request that sets no limit: the engine takes the rest of
+/// the context, as vLLM does (#1529).
+pub const REST_OF_CONTEXT: u32 = u32::MAX;
+
 #[derive(Debug, Clone)]
 pub struct GenerateRequest {
     /// Model id, already resolved against [`Engine::models`].
     pub model: String,
     pub prompt: Prompt,
     pub sampling: SamplingParams,
+    /// The most tokens to generate; [`REST_OF_CONTEXT`] without a limit.
     pub max_tokens: u32,
     /// Stop strings. They are not included in the output.
     pub stop: Vec<String>,
@@ -348,6 +353,12 @@ pub enum EngineError {
         "the request needs {need} KV cache tokens (prompt + max_tokens), the cache holds {holds}"
     )]
     KvOverflow { need: usize, holds: usize },
+    /// A request without a limit asks for at least more tokens than are left for its reply.
+    #[error(
+        "min_tokens must be at most the tokens left for the reply ({left}; the request sets no \
+         max_tokens / max_output_tokens), got {min}"
+    )]
+    MinTokens { min: u32, left: u32 },
     #[error("server is overloaded, try again later")]
     Overloaded,
     #[error("{0}")]

@@ -133,3 +133,23 @@ async fn extra_params_win_over_the_other_name_of_a_field() {
         assert_eq!(settings(&r), settings(&want), "{outer} under {inner}");
     }
 }
+
+/// Without a limit both APIs leave the reply the rest of the context (#1529);
+/// `--default-max-tokens` and the request's own limit still count.
+#[tokio::test]
+async fn no_limit_is_the_rest_of_the_context() {
+    use crate::engine::REST_OF_CONTEXT;
+    let none = json!({});
+    assert_eq!(chat(&none).max_tokens, REST_OF_CONTEXT);
+    assert_eq!(response(&none).unwrap().max_tokens, REST_OF_CONTEXT);
+    assert_eq!(chat(&json!({"max_tokens": 5})).max_tokens, 5);
+    let five = response(&json!({"max_output_tokens": 5})).unwrap();
+    assert_eq!(five.max_tokens, 5);
+    let mut state = state();
+    let mut config = (*state.config).clone();
+    config.default_max_tokens = Some(77);
+    state.config = Arc::new(config);
+    let body = json!({"model": "mock", "messages": [{"role": "user", "content": "hi"}]});
+    let req: openai::ChatCompletionRequest = serde_json::from_value(body).unwrap();
+    assert_eq!(chat_request(&state, &req).unwrap().max_tokens, 77);
+}

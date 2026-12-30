@@ -219,7 +219,7 @@ impl Engine for MockEngine {
         }
     }
 
-    fn generate(&self, req: GenerateRequest) -> Result<TokenStream, EngineError> {
+    fn generate(&self, mut req: GenerateRequest) -> Result<TokenStream, EngineError> {
         let prompt_tokens = self.count_tokens(&req)?;
         let (_, last_user, last_role) = flatten(&req.prompt);
         let (_, last_images) = prompt_images(&req.prompt);
@@ -228,6 +228,17 @@ impl Engine for MockEngine {
                 prompt: prompt_tokens,
                 context: self.cfg.context_length,
             });
+        }
+        if req.max_tokens == super::REST_OF_CONTEXT {
+            let holds = self.cfg.kv_tokens.unwrap_or(u32::MAX);
+            let left = self.cfg.context_length.min(holds);
+            req.max_tokens = left.saturating_sub(prompt_tokens).max(1);
+            if req.min_tokens > req.max_tokens {
+                return Err(EngineError::MinTokens {
+                    min: req.min_tokens,
+                    left: req.max_tokens,
+                });
+            }
         }
         if let Some(holds) = self.cfg.kv_tokens {
             let need = prompt_tokens as usize + req.max_tokens as usize;

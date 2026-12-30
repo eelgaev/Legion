@@ -91,3 +91,5 @@ fn on_demand_falls_back_where_sequences_cannot_leave() {
 fn reserve_is_the_default() {
     assert_eq!(KvAdmission::default(), KvAdmission::Reserve);
 }
+
+mod open_ended;

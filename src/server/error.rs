@@ -123,7 +123,9 @@ impl From<EngineError> for ApiError {
     fn from(e: EngineError) -> Self {
         let kind = match &e {
             EngineError::ModelNotFound(_) => ErrorKind::NotFound,
-            EngineError::InvalidRequest(_) => ErrorKind::InvalidRequest,
+            EngineError::InvalidRequest(_) | EngineError::MinTokens { .. } => {
+                ErrorKind::InvalidRequest
+            }
             EngineError::ContextOverflow { .. } | EngineError::KvOverflow { .. } => {
                 ErrorKind::ContextLength
             }
@@ -133,7 +135,7 @@ impl From<EngineError> for ApiError {
         Self {
             kind,
             message: e.to_string(),
-            param: None,
+            param: matches!(e, EngineError::MinTokens { .. }).then(|| "min_tokens".into()),
         }
     }
 }

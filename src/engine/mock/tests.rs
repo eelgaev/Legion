@@ -170,3 +170,23 @@ async fn stats_report_waiting_classes_and_keys() {
     );
     while first.next().await.is_some() {}
 }
+
+/// A request without a limit fits a KV cache smaller than the context.
+#[tokio::test]
+async fn no_limit_takes_what_the_cache_holds() {
+    let engine = MockEngine::new(MockConfig {
+        step: Duration::from_millis(1),
+        kv_tokens: Some(64),
+        ..Default::default()
+    });
+    let req = GenerateRequest {
+        max_tokens: crate::engine::REST_OF_CONTEXT,
+        ..request("a b c d")
+    };
+    assert!(
+        usage_of(engine.generate(req).unwrap())
+            .await
+            .completion_tokens
+            > 0
+    );
+}

@@ -104,7 +104,7 @@ Supported devices: `cpu` or `cuda`.
 | `--spec-draft-vocab-conv` | - | `off` | Model engine, with `--spec-draft-vocab-list`: each drafting sequence's MTP head pass also scores the last N distinct tokens of its own conversation (prompt and answer) that the list lacks (`on`: 256; `off`: none; or a number), read from the whole output head beside the list's rows, so a token outside the list stays draftable once the conversation used it. Same idea as Basalt's context rows. On a Basalt pack of Qwen4-35B-A3B (one GB10, 1 user, with `--spec-pad-longest on --spec-chain-stop on`): json 122 -> 134 tok/s (+10%), lru +4%, chats +3%, count/ipv4/prose within 1-3%, 4 users -1%; a draft pass +0.03 ms. Drafts only; text identical at a fixed width (`--spec-fixed --spec-p-min 0`). |
 | `--spec-fast-climb` | - | `off` | Model engine, `--spec mtp` without `--spec-fixed`/`--deterministic`: one request's depth may climb after two steps whose drafts were all accepted, instead of four or five at each depth (still priced from measured step times). Basalt pack of Qwen4-35B-A3B with the list (GB10): count 212-214 in every server instead of 182 or 213, the rest unchanged. No effect with `--spec-pad-longest on` for one request (the depth is the cap there). |
 | `--spec-p-floor` | - | `0.5` | Model engine, drafters other than `mtp`: the adaptive depth is the largest one whose last draft is still accepted with at least this probability, in (0, 1). |
-| `--default-max-tokens` | - | `4096` | `max_tokens` for OpenAI chat requests that set none. |
+| `--default-max-tokens` | - | rest of the context | Limit in tokens for replies to OpenAI chat and Responses requests that set none. Unset, a reply may use the context minus its prompt, as in vLLM. See [Requests without a limit](#requests-without-a-limit). |
 | `--tool-grammar` | - | off | Constrain every tool call of a request with tools (unless its `tool_choice` is `none`), not only `strict` tools' calls: declared names, the schema's parameters where the grammar can follow it. Changes what the model writes. See [Constrained output](#constrained-output-json-and-strict-tool-calls). |
 | `--stop-on-reasoning-close` | - | off | A chat reply ends (finish reason `stop`, the token left out) when the model writes its end of reasoning (`</think>`, Gemma 4's `<channel\|>`) with no reasoning open: a second close after the reasoning closed, or any close with thinking off. For checkpoints that end a reply with `</think>` before the end-of-turn token and, when sampled, run on in one answer after another (Fara1.5). |
 | `--control-vector`, `--control-vector-layers`, `--control-vector-mode`, `--control-vector-default` | - | off | Steer replies with a control vector file (requests opt in). See [Control vectors](#control-vectors). |
@@ -931,10 +931,31 @@ other than priority 0 or more than one client waits. `/metrics` has
 OpenAI response's `timings` and the request log line carry `queue_ms`, the time the request
 waited for a slot.
 
+### Requests without a limit
+
+A chat or Responses request that sets no `max_tokens` (`max_completion_tokens`,
+`max_output_tokens`) may use the rest of the context: `--ctx-size` minus its prompt, or what the
+KV cache holds if that is less. `--default-max-tokens` sets a number instead.
+
+Such a request does not reserve the whole context. It is admitted with room for its prompt and
+4096 tokens, and takes more KV cache as its reply grows past them. When the cache runs short then,
+cached chats go first; after that a running request without a limit is paused, and read again once
+there is room, as described under [KV admission on demand](#kv-admission-on-demand). A request with
+a limit keeps the whole reservation it was admitted with and is never paused for this. With
+`--pipeline-groups` above 1 or KV slots (`--kv-slots`), where a request can't be paused, one without
+a limit reserves the rest of the context.
+
+This default **moves output**: before it, such a reply ended at 4096 tokens, and a paused request
+that is read again may continue with different text on a GPU, as with on-demand admission.
+`--default-max-tokens 4096` gives the old limit and the old reservation back.
+
+A `min_tokens` above what is left for the reply is refused with 400.
+
 ### KV admission on demand
 
 By default (`--kv-admission reserve`) a request is admitted only when the KV cache has room for
-its prompt plus its whole `max_tokens`, and those blocks stay reserved until it ends. Clients
+its prompt plus its whole `max_tokens`, and those blocks stay reserved until it ends (one
+[without a limit](#requests-without-a-limit) reserves 4096 tokens past its prompt and grows). Clients
 often send `max_tokens` far above what they use (an agent asking for 32K tokens that stops
 after 300), so the cache holds few sequences and requests queue while most of it sits unused.
 

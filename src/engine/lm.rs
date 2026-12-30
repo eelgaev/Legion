@@ -3066,6 +3066,9 @@ struct Job {
     steering: steering::Steering,
     sampling: SamplingParams,
     max_tokens: u32,
+    /// The request set no limit: `max_tokens` is the rest of the context, and its KV blocks grow
+    /// with the reply ([`preempt`]).
+    open_ended: bool,
     stop: Vec<String>,
     ignore_eos: bool,
     min_tokens: u32,
@@ -10488,11 +10491,24 @@ impl LmEngine {
                 context: self.ctx_size as u32,
             });
         }
+        let open_ended = req.max_tokens == super::REST_OF_CONTEXT;
+        let max_tokens = if open_ended {
+            let left = kv_fit::rest(prompt.len(), self.ctx_size, self.spec_k, self.kv_blocks);
+            if req.min_tokens > left {
+                return Err(EngineError::MinTokens {
+                    min: req.min_tokens,
+                    left,
+                });
+            }
+            left
+        } else {
+            req.max_tokens
+        };
         // Nor one whose prompt and `max_tokens` need more KV cache than the pool holds: the
         // worker's admission would refuse it after it queued (#125).
         kv_fit::check(
             prompt.len(),
-            req.max_tokens,
+            max_tokens,
             self.ctx_size,
             self.spec_k,
             self.kv_blocks,
@@ -10532,7 +10548,8 @@ impl LmEngine {
             key,
             steering,
             sampling: req.sampling,
-            max_tokens: req.max_tokens,
+            max_tokens,
+            open_ended,
             stop: req.stop,
             ignore_eos: req.ignore_eos,
             min_tokens: req.min_tokens,
@@ -10580,6 +10597,7 @@ impl LmEngine {
                 steering: p.steering,
                 sampling: p.sampling,
                 max_tokens: p.max_tokens,
+                open_ended: p.open_ended,
                 stop: p.stop,
                 ignore_eos: p.ignore_eos,
                 min_tokens: p.min_tokens,
@@ -10621,6 +10639,9 @@ pub struct Prepared {
     steering: steering::Steering,
     sampling: SamplingParams,
     max_tokens: u32,
+    /// The request set no limit: `max_tokens` is the rest of the context, and its KV blocks grow
+    /// with the reply ([`preempt`]).
+    open_ended: bool,
     stop: Vec<String>,
     ignore_eos: bool,
     min_tokens: u32,
@@ -11112,6 +11133,8 @@ struct Seq<'t> {
     ticket: Ticket,
     /// Blocks its whole length needs (`prompt + max_tokens`, what `reserve` admission takes).
     need: usize,
+    /// It set no limit and grows past what its admission reserved ([`preempt`]).
+    open_ended: bool,
     /// Preempted while decoding and reading its tokens again ([`preempt`]): once read, it
     /// decodes on from `next` without sampling.
     resuming: bool,
@@ -11391,11 +11414,14 @@ impl Worker {
             }
             self.warming_changed();
             self.verify_warming_changed();
-            // `on-demand`: room for the decoding sequences' next step, victims preempted.
-            if self.on_demand()
-                && let Err(e) = self.make_room(&mut decoding, &mut prefilling, &mut waiting)
-            {
-                self.fail_all(&e, &mut pipe, &mut decoding, &mut prefilling);
+            // `on-demand`, and replies without a limit: room for the decoding sequences' next
+            // step, victims preempted.
+            if self.on_demand() || decoding.iter().any(|s| s.open_ended) {
+                if let Err(e) = self.make_room(&mut decoding, &mut prefilling, &mut waiting) {
+                    self.fail_all(&e, &mut pipe, &mut decoding, &mut prefilling);
+                }
+            } else {
+                self.kv_keep = 0;
             }
 
             // Requests that reached the queue while the ones before them were admitted join the
@@ -11799,7 +11825,8 @@ impl Worker {
         ) {
             return Admission::Failed(job, e.to_string());
         }
-        let take = self.admit_blocks(len, need);
+        let open_ended = job.open_ended && self.can_grow();
+        let take = self.admit_blocks(len, need, open_ended);
         // The hydration (if any) is `place()`'s to drive; a `Wait` hands it back with the job.
         let mut hydrate = job.hydrate.take();
         let Placed {
@@ -11884,7 +11911,11 @@ impl Worker {
             preempt_ms: 0.0,
             paused_since: None,
             hydrating_since: None,
-            history: if self.drafting.is_on() || self.warm_on || self.on_demand() || self.end_saves
+            history: if self.drafting.is_on()
+                || self.warm_on
+                || self.on_demand()
+                || self.end_saves
+                || open_ended
             {
                 job.prompt.clone()
             } else {
@@ -11904,6 +11935,7 @@ impl Worker {
             conv_shared: false,
             ticket,
             need,
+            open_ended,
             resuming: false,
             take_in: None,
             stashed: Vec::new(),
@@ -13768,7 +13800,7 @@ impl Worker {
         // kept blocks (`plan_step`); it stays until that reply is over.
         if self.kv_tier {
             let ahead = kv_vmm::tier_blocks_ahead(
-                (decoding.iter()).map(|s| (s.need, s.table.blocks().len())),
+                (decoding.iter()).map(|s| (s.need_ahead(), s.table.blocks().len())),
             );
             if ahead > self.pool.free_fast_blocks() as usize {
                 self.kv_tail_used = Instant::now();
@@ -14605,7 +14637,7 @@ impl Worker {
         {
             let ahead = kv_vmm::tier_blocks_ahead(
                 (prefilling.iter().chain(decoding.iter()))
-                    .map(|s| (s.need, s.table.blocks().len())),
+                    .map(|s| (s.need_ahead(), s.table.blocks().len())),
             );
             let first = self.kv_lend.as_ref().is_some_and(|l| !l.grown);
             let mapped = self.kv_make_room(ahead, false)?;
@@ -15017,7 +15049,8 @@ impl Worker {
         // Tokens sampled this step, a sequence's last (its stop, or the length cap) included,
         // as for the prompts that end on their first token below.
         let mut sampled = 0u64;
-        // Drafters, warm sequences and `on-demand`'s recompute read the tokens so far.
+        // Drafters, warm sequences and `on-demand`'s recompute read the tokens so far (a reply
+        // without a limit may be recomputed under `reserve` too).
         let keep_history = self.spec_k > 0 || self.warm_on || self.on_demand() || self.end_saves;
         // Whether a row's device argmax is the host argmax of its logits (#695).
         let exact = self.exec.model().hp.arch.argmax_first_of_ties();
@@ -15170,7 +15203,7 @@ impl Worker {
                     self.trim(seq, n_past);
                 }
             }
-            if keep_history && !appended.is_empty() {
+            if (keep_history || seq.open_ended) && !appended.is_empty() {
                 seq.history.extend(&appended);
                 if let Some(d) = &mut seq.drafter {
                     d.accepted(&appended);
@@ -15402,7 +15435,7 @@ impl Worker {
                     Some(t) => {
                         seq.next = t;
                         joined.push(i);
-                        if keep_history {
+                        if keep_history || seq.open_ended {
                             seq.history.push(t);
                             if let Some(d) = &mut seq.drafter {
                                 d.accepted(&[t]);

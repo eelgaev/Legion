@@ -14,6 +14,15 @@ pub fn blocks(prompt: usize, max_tokens: u32, max_ctx: usize, spec_k: usize) -> 
     max_len.saturating_add(spec_k).div_ceil(KV_BLOCK)
 }
 
+/// The tokens a request without a limit may generate
+/// ([`REST_OF_CONTEXT`](crate::engine::REST_OF_CONTEXT)): the context minus its prompt, or what a
+/// smaller pool holds past the prompt. At least 1, so [`check`] refuses a prompt over the pool.
+pub fn rest(prompt: usize, max_ctx: usize, spec_k: usize, pool_blocks: usize) -> u32 {
+    let holds = pool_blocks.saturating_mul(KV_BLOCK).saturating_sub(spec_k);
+    let left = max_ctx.min(holds).saturating_sub(prompt).max(1);
+    u32::try_from(left).unwrap_or(u32::MAX)
+}
+
 /// The most [`blocks`] gives for a `ctx_size` context: what the automatic KV pool counts per
 /// context, so a request whose prompt and `max_tokens` fill the context runs with `spec_k`
 /// drafts on. Saturates, so a huge `--ctx-size` asks for more than any pool instead of wrapping.

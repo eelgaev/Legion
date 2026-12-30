@@ -2401,9 +2401,12 @@ struct ServerArgs {
     /// PEM PKCS#8 or RSA private key for HTTPS. Requires --tls-cert.
     #[arg(long, env = "LEGION_TLS_KEY", value_name = "PEM")]
     tls_key: Option<PathBuf>,
-    /// max_tokens for OpenAI chat requests that set none.
-    #[arg(long, default_value_t = 4096)]
-    default_max_tokens: u32,
+    /// Limit in tokens for replies to OpenAI chat and Responses requests that set none
+    /// (max_tokens, max_completion_tokens, max_output_tokens). Unset: the rest of the context,
+    /// as vLLM does. Such a request reserves KV cache for its prompt and 4096 tokens and takes
+    /// more as its reply grows.
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    default_max_tokens: Option<u32>,
     /// Require this API key (`Authorization: Bearer <key>` or `x-api-key: <key>`) on every
     /// route except GET /health. May be given several times; any key matches. Without a key
     /// the server stays open, as before.

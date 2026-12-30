@@ -91,7 +91,7 @@ async fn responses_min_tokens_pads_the_answer() {
 
 #[tokio::test]
 async fn responses_min_tokens_above_max_output_tokens_is_a_400() {
-    // The second request leaves `max_output_tokens` to the server's default.
+    // The second request sets no limit: the reply may take the rest of the context.
     for extra in [
         json!({"min_tokens": 41, "max_output_tokens": 40}),
         json!({"min_tokens": u32::MAX}),
