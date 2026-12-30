@@ -79,9 +79,22 @@ pub(super) struct StepRoom {
     given_at: usize,
     /// The slots of the cache without VRAM when [`Self::reach`] last looked.
     without: usize,
+    /// An image being read has VRAM of the cache ([`Executor::give_image_room`]): what was free
+    /// before.
+    image: Option<usize>,
+    /// What was free once not all of it came back ([`StepRoom::image_back`]).
+    image_tried: Option<usize>,
 }
 
 impl StepRoom {
+    /// What the cache leaves free when it takes back what an image had, with `free` bytes free
+    /// now: `room`, or what was free before the image where that was less. `None`: a try left
+    /// slots out and no more is free since, so another one would stop the steps for nothing.
+    fn image_back(&self, free: usize, room: usize) -> Option<usize> {
+        let grew = (self.image_tried).is_none_or(|t| free >= t.saturating_add(GROWTH_ROOM_MIN));
+        grew.then(|| self.image.map_or(room, |before| room.min(before)))
+    }
+
     /// Whether the buffer of a `kind` step of `tokens` tokens surely fits `free` bytes beside
     /// `room`: twice what such steps took would. Then it is not planned, so steps with VRAM to
     /// spare do not pay for it.
@@ -101,11 +114,13 @@ impl StepRoom {
         let before = std::mem::replace(&mut self.longest, longest);
         // A refill had no room for as many slots as before ([`Executor::refill_room`]): also where
         // the cache still lacks some of an earlier long chat's.
-        if given_slots > self.without {
-            self.given_at = self.given_at.max(before).max(longest);
+        if self.image.is_none() {
+            if given_slots > self.without {
+                self.given_at = self.given_at.max(before).max(longest);
+            }
+            self.without = given_slots;
         }
-        self.without = given_slots;
-        self.short_again()
+        self.image.is_none() && self.short_again()
     }
 
     /// Whether the cache takes its VRAM back: the longest chat is less than half as long as when
@@ -292,7 +307,6 @@ impl Executor {
         if self.freeing.wait() && short(self) == 0 {
             return Ok(());
         }
-        let external = |e: String| ModelError::Ggml(GgmlError::External(e));
         if self.cache_lent {
             let freed = self.lend_rest()?;
             tracing::debug!(
@@ -323,25 +337,13 @@ impl Executor {
         }
         let left = short(self);
         let mut given = 0;
-        // Graphs built while every expert of a layer had a slot may read slots alone: they go when
-        // the cache gives, so it does not where one of them holds `rows`.
-        let layers = self.stages[s].layers.clone();
-        let experts = self.model.experts_mut().expect("checked by room_device");
-        let home = (layers.into_iter()).any(|il| experts.layer(il).is_some_and(|l| l.home()));
-        let held = home && self.stages[s].mixed.iter().any(|(_, g)| read(g));
+        // The graph that holds `rows` would go with the slots its layers read.
+        let held = self.any_home(s) && self.stages[s].mixed.iter().any(|(_, g)| read(g));
         if left > 0 && !held {
-            given = experts
-                .give_tails(cuda, left as u64)
-                .map_err(|e| external(format!("expert cache: {e}")))?;
-            let slots = experts.given_slots();
+            let slots;
+            (given, slots) = self.give_slots(s, cuda, left)?;
             if given > 0 {
                 self.room.given_at = self.room.longest.max(self.room.given_at);
-                if home {
-                    let st = &mut self.stages[s];
-                    st.decode.clear();
-                    st.mixed.clear();
-                    st.verify_lanes.clear();
-                }
                 tracing::info!(
                     device = cuda,
                     given_mib = given >> 20,
@@ -363,6 +365,90 @@ impl Executor {
             "made room for a step's compute buffer"
         );
         Ok(())
+    }
+
+    /// Whether a layer of stage `s` has every expert in a slot: graphs built then may read slots
+    /// alone.
+    fn any_home(&self, s: usize) -> bool {
+        let mut layers = self.stages[s].layers.clone().into_iter();
+        (self.model.experts())
+            .is_some_and(|x| layers.any(|il| x.layer(il).is_some_and(|l| l.home())))
+    }
+
+    /// The expert cache gives `bytes` of stage `s`'s GPU `cuda` ([`ExpertResidency::give_tails`]):
+    /// the bytes given, and the slots without VRAM now.
+    ///
+    /// [`ExpertResidency::give_tails`]: crate::residency::experts::ExpertResidency::give_tails
+    fn give_slots(
+        &mut self,
+        s: usize,
+        cuda: usize,
+        bytes: usize,
+    ) -> Result<(u64, usize), ModelError> {
+        let home = self.any_home(s);
+        let Some(experts) = self.model.experts_mut() else {
+            return Ok((0, 0));
+        };
+        let given = experts
+            .give_tails(cuda, bytes as u64)
+            .map_err(|e| ModelError::Ggml(GgmlError::External(format!("expert cache: {e}"))))?;
+        let slots = experts.given_slots();
+        if given > 0 && home {
+            let st = &mut self.stages[s];
+            st.decode.clear();
+            st.mixed.clear();
+            st.verify_lanes.clear();
+        }
+        Ok((given, slots))
+    }
+
+    /// Before an image is read (#1527): the expert cache gives VRAM until `want` bytes are free on
+    /// the first stage's GPU, where the vision tower is. Between steps, while the cache is not
+    /// lent. The bytes given; the image does without what is missing.
+    pub fn give_image_room(&mut self, want: usize) -> Result<usize, ModelError> {
+        let Some(cuda) = self.stages[0].backend.device().discrete_cuda() else {
+            return Ok(0);
+        };
+        let left = want.saturating_sub(self.stage_free(0));
+        if left == 0 || self.cache_lent {
+            return Ok(0);
+        }
+        self.quiesce()?;
+        let (given, _) = self.give_slots(0, cuda, left)?;
+        if given > 0 {
+            self.room.image.get_or_insert(want - left);
+            self.room.image_tried = None;
+        }
+        Ok(given as usize)
+    }
+
+    /// After the last image: the expert cache has back what [`Self::give_image_room`] took, as far
+    /// as that leaves `room` bytes free. Whether it has all of it.
+    pub fn take_image_room(&mut self, room: usize) -> Result<bool, ModelError> {
+        if self.room.image.is_none() {
+            return Ok(true);
+        }
+        // A lend's restore gives the slots their VRAM.
+        if self.cache_lent {
+            return Ok(false);
+        }
+        let Some(room) = self.room.image_back(self.stage_free(0), room) else {
+            return Ok(false);
+        };
+        self.quiesce()?;
+        let mut left = 0;
+        if let Some(r) = self.model.experts_mut() {
+            r.set_refill_room(Some(room));
+            r.take_tails()
+                .map_err(|e| ModelError::Ggml(GgmlError::External(format!("expert cache: {e}"))))?;
+            left = r.given_slots();
+        }
+        if left == 0 {
+            self.room.image = None;
+        } else {
+            self.room.image_tried = Some(self.stage_free(0));
+        }
+        Ok(left == 0)
     }
 
     /// Whether [`Self::chats_reach`] with `longest` takes VRAM back for the expert cache. It must

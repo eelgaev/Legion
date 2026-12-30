@@ -5444,16 +5444,17 @@ impl ExpertResidency {
     /// lent (#1528): layers' slots past [`Layer::keep`], the layers' whose slots there were routed
     /// to least first, one layer after the other. Their experts are read from host memory, the
     /// kept slots go on swapping. The bytes given; fewer where no other layer can (no slots past
-    /// a kept part, or ones a parked staging buffer is made of), 0 with the bounded host tier or
-    /// whole experts of a pair. The caller has no step running, and drops the graphs built over
-    /// a layer that had every expert in a slot ([`TieredLayer::home`]).
+    /// a kept part, or ones a parked staging buffer is made of), 0 with the bounded host tier. A
+    /// pair's ranks each give their own: a step adds the same sums. The caller has no step
+    /// running, and drops the graphs built over a layer that had every expert in a slot
+    /// ([`TieredLayer::home`]).
     pub fn give_tails(&mut self, cuda: usize, bytes: u64) -> Result<u64, String> {
         #[cfg(feature = "cuda")]
         {
             let Some(d) = self.devices.iter().position(|d| d.place.cuda == Some(cuda)) else {
                 return Ok(0);
             };
-            if self.lent.is_some() || self.host.is_some() || self.whole_peer.is_some() {
+            if self.lent.is_some() || self.host.is_some() {
                 return Ok(0);
             }
             // No copy under way into a slot that goes.

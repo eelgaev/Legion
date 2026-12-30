@@ -295,3 +295,31 @@ fn an_image_leaves_the_steps_beside_the_expert_cache_their_room() {
     let small = CacheSteps { lent: 0, ..steps };
     assert_eq!(small.left(true, 4), 6);
 }
+
+/// An image beside a long prompt's step waited 5 s, was then read from host memory and slowed the
+/// step until the GPU pair gave up (#1527).
+#[test]
+fn an_image_waits_out_a_long_step_where_the_expert_cache_gives_the_vram() {
+    assert!(PATIENCE_CACHED > 4 * PATIENCE);
+    let desk = Desk::new(true);
+    assert!(desk.cached && !Desk::new(false).cached && !desk.is_clear());
+    std::thread::scope(|s| {
+        desk.counts(3);
+        let image = s.spawn(|| (desk.ask(7), desk.is_clear()));
+        let (want, n) = loop {
+            if let Some(o) = desk.order() {
+                break o;
+            }
+            std::thread::yield_now();
+        };
+        assert_eq!(want, 7);
+        // The steps' share now, not the one it counted.
+        assert_eq!(desk.want_beside(want, 10), 14);
+        // The worker runs no step until it is read.
+        desk.clear(true);
+        desk.done(n);
+        assert_eq!(image.join().unwrap(), (true, true));
+    });
+    desk.clear(false);
+    assert!(!desk.is_clear());
+}
