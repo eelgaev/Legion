@@ -53,7 +53,7 @@ struct Tables {
 }
 
 impl Case {
-    fn tokens(&self) -> usize {
+    pub(super) fn tokens(&self) -> usize {
         self.n_tok * self.n_past.len()
     }
 
@@ -309,6 +309,14 @@ pub(super) fn outputs(
     let mask_op = pool_mask(&ctx, vis, tb.n_pool as i64).as_output();
     let sel = select(&ctx, top, score, pidx, tail, Some(pos)).as_output();
     let att = attention(&ctx, q, kp, vp, table, sel).as_output();
+    // The same attention with half the pool's blocks copied first (#1531), where the kernels
+    // read copies: the same bits, whichever prompt kernel runs.
+    let n_past = input(types::I32, &[ns as i64]);
+    let copied = host_copy::tests::reads_copies(backend, c, types).then(|| {
+        let first = n_blocks / 2;
+        let t = host_copy::node(&ctx, [kp, vp], table, n_past, n_blocks, first, c.n_tok);
+        attention(&ctx, q, kp, vp, t, sel).as_output()
+    });
 
     let blocks = input(types::I32, &[(n_kv / KV_BLOCK * ns) as i64]);
     let mask = input(types::F32, &[n_kv as i64, nt, 1, ns as i64]);
@@ -328,7 +336,7 @@ pub(super) fn outputs(
         .as_output();
 
     let mut graph = ctx.new_graph(64);
-    for t in [mask_op, sel, att, gathered] {
+    for t in [mask_op, sel, att, gathered].into_iter().chain(copied) {
         graph.expand(t);
     }
     ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
@@ -362,9 +370,19 @@ pub(super) fn outputs(
         pidx.set_bytes(&bytes(&tb.pool_idxs));
         tail.set_bytes(&bytes(&tb.tail));
         pos.set_bytes(&bytes(&tb.pos));
+        if copied.is_some() {
+            n_past.set_i32(&c.n_past.iter().map(|&n| n as i32).collect::<Vec<_>>());
+        }
+    };
+    let same_copied = || {
+        if let Some(t) = copied {
+            let (x, y) = (bits_hash(&att.to_f32()), bits_hash(&t.to_f32()));
+            assert_eq!(x, y, "over copied blocks");
+        }
     };
     set_inputs();
     backend.compute(&graph).unwrap();
+    same_copied();
 
     // The selection ops are exact on every backend.
     let mask_got: Vec<u16> = mask_op
@@ -390,6 +408,7 @@ pub(super) fn outputs(
             tb.want,
             "selection"
         );
+        same_copied();
         bits_hash(&att.to_f32())
     });
     Outputs {

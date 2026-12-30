@@ -43,7 +43,7 @@ struct UnionSmem {
     float mrow[UROWS];
     int win[UT][MCH];      // token tt's next selection entries (INT_MAX past its count)
     unsigned owned[UT];    // bit l: window entry l is the first list's copy of its value
-    int cell[URING][MCH];  // a union chunk's cells (-1 past its count)
+    int cell[URING][MCH];  // a union chunk's cells (NO_CELL past its count)
     int mask[URING][MCH];  // bit tt: token tt selected the position
     int count[URING];      // the chunk's positions (0: the union is done)
     float qmax[UNW];
@@ -132,7 +132,7 @@ __global__ void __launch_bounds__(UTHREADS, 1) attn_union_kernel(legion_qsa_attn
             pend_off = x % BLK;
         }
         if (t < MCH && t >= cnt) {
-            S.cell[slot][t] = -1;
+            S.cell[slot][t] = NO_CELL;
             S.mask[slot][t] = 0;
         }
         if (t == 0) {
@@ -271,11 +271,12 @@ __global__ void __launch_bounds__(UTHREADS, 1) attn_union_kernel(legion_qsa_attn
         for (int i = 0; i < CPT; ++i) {
             const int q = t + UTHREADS * i, c = q / PIECES, pc = q % PIECES;
             const int cl = S.cell[slot][c];
-            const bool valid = cl >= 0;
-            const long long r = valid ? (long long) cl * p.kv_row + (long long) kvh * HD : 0;
-            cp_async16_l1(&S.kv[b][0][c][pc * 8], reinterpret_cast<const uint4 *>(p.k + r) + pc,
+            const bool valid = cl != NO_CELL;
+            const auto * k = valid ? kv_cell(p.k, p.k_copy, p.kv_row, cl) + kvh * HD : p.k;
+            const auto * v = valid ? kv_cell(p.v, p.v_copy, p.kv_row, cl) + kvh * HD : p.v;
+            cp_async16_l1(&S.kv[b][0][c][pc * 8], reinterpret_cast<const uint4 *>(k) + pc,
                           valid);
-            cp_async16_l1(&S.kv[b][1][c][pc * 8], reinterpret_cast<const uint4 *>(p.v + r) + pc,
+            cp_async16_l1(&S.kv[b][1][c][pc * 8], reinterpret_cast<const uint4 *>(v) + pc,
                           valid);
         }
         cp_async_commit();

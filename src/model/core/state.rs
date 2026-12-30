@@ -142,6 +142,8 @@ pub struct KvPool {
     ctx: Context,
     /// Blocks `0..hbm_blocks` are in VRAM; the rest in the host tier.
     hbm_blocks: usize,
+    /// See [`Self::sparse_top`].
+    sparse_top: usize,
     /// The host tier's staging slots (`stage_k` / `stage_v` in `ctx`), in blocks.
     stage_blocks: usize,
     n_blocks: usize,
@@ -597,6 +599,14 @@ impl KvPool {
             arena,
             ctx,
             hbm_blocks: tier.map_or(n_blocks.max(1), |t| t.hbm_blocks),
+            sparse_top: tier
+                .filter(|t| {
+                    stage_blocks > 0
+                        && t.split.is_none()
+                        && types.is_f16()
+                        && crate::model::qwen4::qsa_attn::host_copy::supported(hp, t.device)
+                })
+                .map_or(0, |_| hp.arch.sparse_top()),
             stage_blocks: if widest > 0 { stage_blocks } else { 0 },
             n_blocks: n_blocks.max(1),
             ring,
@@ -1572,6 +1582,21 @@ impl KvPool {
     /// Blocks in VRAM (the rest are in the host tier), or every block without one.
     pub fn hbm_blocks(&self) -> usize {
         self.hbm_blocks
+    }
+
+    /// Where prompt steps' sparse attention copies the host blocks it reads to VRAM first
+    /// (`qsa_attn::host_copy`, #1531): the positions a token attends to at most. 0: no such
+    /// copies (no host tier, or `--kv-stage-tokens 0`).
+    pub(crate) fn sparse_top(&self) -> usize {
+        self.sparse_top
+    }
+
+    /// Makes the pool say its blocks from `hbm_blocks` on are in host memory, and that sparse
+    /// attention of `sparse_top` positions a token copies them (0: that its device cannot).
+    #[cfg(test)]
+    pub(crate) fn pretend_tier(&mut self, hbm_blocks: usize, sparse_top: usize) {
+        self.hbm_blocks = hbm_blocks;
+        self.sparse_top = sparse_top;
     }
 
     /// The host tier layer `il` reads through, for paged attention: `None` without one, or for

@@ -242,6 +242,7 @@ impl Model {
             ));
         }
         let sel = self.nemochonk_select(pass, il, gi, iq)?;
+        let table = qsa_attn::host_copy::table(pass, gi, [k, v], table);
         let span = (sh.depth as i64 * qsa_attn::pass_positions() as i64).min(i32::MAX as i64);
         Ok(qsa_attn::attention_within(
             ctx,

@@ -16,6 +16,7 @@ fn group(n_tok: usize, verify: bool, n_pool: usize) -> GroupShape {
         n_new: 0,
         pick_all: false,
         depth: 0,
+        host_copy: 0,
         kv_slots: Vec::new(),
         par: false,
         pair: false,

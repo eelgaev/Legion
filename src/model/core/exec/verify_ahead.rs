@@ -83,8 +83,9 @@ pub(super) fn advanced<'b>(groups: &[Group<'b>], table: Option<usize>) -> Option
     Some(out)
 }
 
-/// Whether `next` is `cur` with other sparse-attention pools only (listed, new, all picked, depth)
-/// and not `cur` itself: the shape a verify step of the same sequences takes a few steps on.
+/// Whether `next` is `cur` with other sparse-attention pools only (listed, new, all picked, depth,
+/// host blocks copied) and not `cur` itself: the shape a verify step of the same sequences takes a
+/// few steps on.
 pub(super) fn pools_moved(cur: &[GroupShape], next: &[GroupShape]) -> bool {
     if cur.len() != next.len() || cur == next {
         return false;
@@ -94,6 +95,7 @@ pub(super) fn pools_moved(cur: &[GroupShape], next: &[GroupShape]) -> bool {
             && GroupShape {
                 n_pool: c.n_pool,
                 n_new: c.n_new,
+                host_copy: c.host_copy,
                 pick_all: c.pick_all,
                 depth: c.depth,
                 ..n.clone()

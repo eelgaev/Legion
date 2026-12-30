@@ -3735,6 +3735,10 @@ impl Arch for Qwen4Params {
         pass_depth(g, qsa_attn::pass_positions())
     }
 
+    fn sparse_top(&self) -> usize {
+        self.qsa.as_ref().map_or(0, |q| q.top_k)
+    }
+
     /// The sparse-attention tables and the per-layer embedding rows.
     fn fill_inputs(
         &self,
@@ -3869,6 +3873,7 @@ impl Arch for Qwen4Params {
         table: Tensor<'a>,
     ) -> Result<Tensor<'a>, ModelError> {
         let sel = m.qsa_select(pass, il, gi, iq)?;
+        let table = qsa_attn::host_copy::table(pass, gi, [k, v], table);
         let (depth, verify) = pass
             .groups()
             .nth(gi)

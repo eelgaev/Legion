@@ -159,6 +159,11 @@ struct legion_qsa_attn {
     // selections per CTA, F16 q and p; at most 8 query heads per kv head, else as 2). Every
     // other kernel ignores it.
     int32_t gw_half;
+    // Prompt steps over a pool with blocks in host memory (#1531; null: none copied): an entry
+    // of `table` below 0, -1 - slot, is the block's copy in slot `slot` of these (VRAM, laid out
+    // as pool blocks), see kv_cell. Only the sm_80+ F16 prompt kernels read such a table.
+    const half * k_copy;
+    const half * v_copy;
 };
 
 int legion_qsa_pool_mask_launch(const legion_qsa_pool_mask * p, void * stream);
@@ -309,6 +314,21 @@ int legion_qsa_attn_mma256(int dev);
 namespace {
 
 constexpr int BLK = 64;  // positions per KV block (KV_BLOCK on the Rust side)
+
+// No cell: a chunk's rows past the selection. Not -1, which is a copied block's cell.
+constexpr int NO_CELL = INT_MIN;
+
+// Cell `cell` (block entry * BLK + the position in the block) of a pool of `row` values a cell:
+// in the pool, or for a block entry below 0, -1 - slot, in the block's copy (legion_qsa_attn's
+// k_copy / v_copy).
+__device__ __forceinline__ const half * kv_cell(const half * pool, const half * copy, int64_t row, int cell) {
+    if (cell >= 0) {
+        return pool + cell * row;
+    }
+    static_assert(BLK == 64, "entry and position of a cell below 0");
+    return copy + ((int64_t) (-1 - (cell >> 6)) * BLK + (cell & (BLK - 1))) * row;
+}
+
 // launch_attn's result where attn_gw_kernel wrote the FP8 codes (legion_qsa_attn::codes).
 constexpr int CODES_WRITTEN = 16;
 

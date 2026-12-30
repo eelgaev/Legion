@@ -65,6 +65,9 @@ pub(crate) const PURE: &[&str] = &[
     "qsa_scores_dec",
     "qsa_topk",
     "qsa_attn",
+    // The copy of its host blocks to VRAM (#1531): two kernels, which find the blocks in the
+    // step's table on the device.
+    "qsa_host_copy",
     // The shared blocks: gated DeltaNet, the fused norms and gates, the MoE router and tail.
     "gdn",
     "conv_silu",

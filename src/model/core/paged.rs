@@ -1908,6 +1908,70 @@ unsafe fn cuda_paged_attn_launches(
     Ok(())
 }
 
+/// The host blocks of a group's sequences and where [`copy_host_blocks`] puts them (device
+/// pointers).
+#[cfg(feature = "cuda")]
+pub(crate) struct HostBlocks {
+    pub k: *const u8,
+    pub v: *const u8,
+    /// Bytes per position.
+    pub k_cell: usize,
+    pub v_cell: usize,
+    pub table: *const i32,
+    pub table_width: usize,
+    pub n_seqs: usize,
+    pub n_past: *const i32,
+    pub n_tok: usize,
+    /// The pool's first block in host memory.
+    pub first: usize,
+    /// Blocks there is room for: at least the host blocks the sequences hold.
+    pub slots: usize,
+    /// `[table_width, n_seqs]`: the table written, `-1 - slot` for a copied block.
+    pub entries: *mut i32,
+    /// `[table_width × n_seqs + n_seqs + 1 + slots]` of scratch.
+    pub walk: *mut i32,
+    pub k_copy: *mut u8,
+    pub v_copy: *mut u8,
+}
+
+/// Copies the host blocks of a group's sequences up to its last token to VRAM, each once, and
+/// writes the block table that reads them there: a tiered prefill's one piece ([`Tier`]) that
+/// takes every block.
+///
+/// # Safety
+/// `b`'s pointers are device memory of `stream`'s device with the room their fields say, the
+/// tables' entries blocks of the pools.
+#[cfg(feature = "cuda")]
+pub(crate) unsafe fn copy_host_blocks(b: &HostBlocks, stream: *mut c_void) -> Result<(), String> {
+    let tw = b.table_width * b.n_seqs;
+    // SAFETY: the caller's; every field of the parameters may be zero (null pointers, no option),
+    // and the kernels read only those set here.
+    let rc = unsafe {
+        let mut p: LaunchParams = std::mem::zeroed();
+        p.k = b.k as *const u16;
+        p.v = b.v as *const u16;
+        p.k_cell = b.k_cell as i64;
+        p.v_cell = b.v_cell as i64;
+        p.table = b.table;
+        p.table_width = b.table_width as i32;
+        p.n_seqs = b.n_seqs as i32;
+        p.n_past = b.n_past;
+        p.n_tok = b.n_tok as i32;
+        p.piece_ent = b.entries;
+        p.piece_blk = b.walk;
+        p.piece_n = b.walk.add(tw);
+        p.piece_cnt = b.walk.add(tw + b.n_seqs);
+        p.k_stage = b.k_copy;
+        p.v_stage = b.v_copy;
+        let src = b.walk.add(tw + b.n_seqs + 1);
+        legion_paged_attn_piece(&p, b.first as i32, b.slots as i32, 0, src, stream)
+    };
+    match rc {
+        0 => Ok(()),
+        e => Err(format!("CUDA launch failed ({e})")),
+    }
+}
+
 /// Whether a group reads a tiered pool through staging slots: prefill with more than one
 /// query tile (64 query rows, `n_tok × G`), each of which would read every host block over the
 /// link (one tile reads them once anyway).

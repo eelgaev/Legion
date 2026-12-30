@@ -786,6 +786,12 @@ pub struct GroupShape {
     /// Sparse attention: the architecture's depth class of the group ([`Arch::group_depth`]),
     /// coarse so that a long prompt's chunks keep sharing graphs; 0 without.
     pub(crate) depth: usize,
+    /// Sparse attention over a pool with a host tier: the host blocks its sequences hold, padded,
+    /// which each layer copies to VRAM once before it reads them ([`host_copy`], #1531). 0: they
+    /// are read in place.
+    ///
+    /// [`host_copy`]: crate::model::qwen4::qsa_attn::host_copy
+    pub(crate) host_copy: usize,
     /// Gather attention over a pool of sequence slots ([`KvPool::slot_span`]): each
     /// sequence's slot, whose span attention reads in place. Empty otherwise.
     pub(crate) kv_slots: Vec<u32>,
@@ -874,6 +880,7 @@ impl GroupShape {
             n_new,
             pick_all: arch.is_some_and(|a| a.group_picks_all(g)),
             depth: arch.map_or(0, |a| a.group_depth(g)),
+            host_copy: 0,
             kv_slots: Vec::new(),
             par: false,
             pair: false,
@@ -986,6 +993,11 @@ pub(crate) fn with_kv(
             {
                 sh.early = early_keys(s.n_past, sh.n_tok, sh.n_kv, kv.window());
             }
+        }
+    }
+    if kv.sparse_top() > 0 {
+        for (sh, g) in shape.iter_mut().zip(groups) {
+            sh.host_copy = crate::model::qwen4::qsa_attn::host_copy::blocks(g, sh, kv);
         }
     }
     let per = kv.slot_blocks() as u32;

@@ -10,6 +10,7 @@
 //! cache's), except while the cache is lent ([`ComputeAllocator::padded`]). The headroom only
 //! changes the buffer's size: the allocator plans each graph the same way.
 
+use super::GroupShape;
 use crate::ggml::{BufferType, ComputeAllocator, DeviceKind};
 
 /// Whether a new step graph's compute buffer gets headroom ([`ComputeAllocator::headroom`]):
@@ -60,6 +61,38 @@ pub(super) fn hopeless(
     scratch: usize,
 ) -> bool {
     free + held + kept + HOPELESS_SLACK < bytes + scratch
+}
+
+/// What a step graph does whose compute buffer still finds no room with nothing left to drop.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum NoRoom {
+    /// Built again as this shape, which reads its host KV blocks in place.
+    InPlace(Vec<GroupShape>),
+    /// Its buffer goes to unified memory.
+    Spill,
+    /// The step fails.
+    Fail,
+}
+
+/// The [`NoRoom`] of a step of `shape`. The copies of its host KV blocks ([`GroupShape::host_copy`],
+/// #1531) go first, unless they already did (`in_place`) or the buffer is `spilled`: also for a
+/// step that may not spill (`may_spill`), which without them may fit as it is.
+pub(super) fn no_room(
+    shape: &[GroupShape],
+    in_place: bool,
+    spilled: bool,
+    may_spill: bool,
+) -> NoRoom {
+    if !in_place && !spilled && shape.iter().any(|g| g.host_copy > 0) {
+        let mut plain = shape.to_vec();
+        plain.iter_mut().for_each(|g| g.host_copy = 0);
+        return NoRoom::InPlace(plain);
+    }
+    if may_spill {
+        NoRoom::Spill
+    } else {
+        NoRoom::Fail
+    }
 }
 
 #[cfg(test)]

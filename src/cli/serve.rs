@@ -1860,7 +1860,9 @@ struct EngineArgs {
     /// KV blocks) that prompt steps copy the host tier's blocks into, so a step reads each host
     /// block over the link once rather than once per 64 query rows; steps reaching more host
     /// tokens run in pieces of this many (a piece costs a launch and a pass over the output,
-    /// little next to the copy, so small slots are cheap). 0: read the host blocks in place.
+    /// little next to the copy, so small slots are cheap). The sparse attention of Qwen4 and
+    /// NemoChonk copies its host blocks into the step's own buffer instead, all at once.
+    /// 0: read the host blocks in place.
     #[arg(long, default_value_t = 16384, env = "LEGION_KV_STAGE_TOKENS")]
     kv_stage_tokens: usize,
     /// Model engine, under --tp: per-sequence KV slots. Each of --max-seqs sequences gets its

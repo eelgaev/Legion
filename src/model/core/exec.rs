@@ -2010,8 +2010,15 @@ impl Executor {
     }
 
     /// Gives the stages' KV pools host tiers (#352), one entry per stage (`None`: all in its
-    /// device's memory), from the next [`Self::resize_kv`] on.
+    /// device's memory), from the next [`Self::resize_kv`] on. The tiers start at the same block:
+    /// a step's shape counts its host blocks for all stages.
     pub fn set_kv_tiers(&mut self, tiers: Vec<Option<KvTier>>) {
+        let mut first = tiers.iter().flatten().map(|t| t.hbm_blocks);
+        let of = first.next();
+        assert!(
+            first.all(|b| Some(b) == of),
+            "the stages' host tiers start at different blocks"
+        );
         let stage = tiers.iter().flatten().map(|t| t.stage_blocks).max();
         self.model.set_kv_stage_blocks(stage.unwrap_or(0));
         self.kv_tiers = tiers;
@@ -5461,6 +5468,8 @@ impl Executor {
         let mut retry = true;
         // Before that, once more without the captures the dropped graphs left behind.
         let mut captures = !lent;
+        // Without its copies of host KV blocks (#1531), as a step was before them.
+        let mut in_place: Option<Vec<GroupShape>> = None;
         let mut spilled = forced.is_some();
         // Under tensor parallelism: the kind's shared buffer could not grow to this step.
         let mut tp_over = false;
@@ -5473,7 +5482,7 @@ impl Executor {
                     &stage.kv,
                     &stage.rec,
                     opts,
-                    shape,
+                    in_place.as_deref().unwrap_or(shape),
                     Traced::Nothing,
                     stage.layers.clone(),
                 )?;
@@ -5675,7 +5684,24 @@ impl Executor {
                             // steps, and a step that ran some of its micro-chunks, spill.
                             let may_spill = !spilled
                                 && (step_partial || prompt_chunk(shape) <= spill_max_tokens);
-                            if let Some(spill) = may_spill.then(|| spill_type(stage)).flatten() {
+                            let next =
+                                headroom::no_room(shape, in_place.is_some(), spilled, may_spill);
+                            if let headroom::NoRoom::InPlace(plain) = next {
+                                tracing::debug!(
+                                    stage = s,
+                                    tokens,
+                                    need_mib = bytes >> 20,
+                                    "out of memory for a step's compute buffer: without room for \
+                                     its host KV blocks, which it reads in place"
+                                );
+                                in_place = Some(plain);
+                                allocator = Some(headroom::step_allocator(
+                                    buft, padded, roomy, passes, floor,
+                                ));
+                                continue;
+                            }
+                            let spill = matches!(next, headroom::NoRoom::Spill);
+                            if let Some(spill) = spill.then(|| spill_type(stage)).flatten() {
                                 tracing::warn!(
                                     stage = s,
                                     tokens,
@@ -5715,6 +5741,22 @@ impl Executor {
                             // lanes (their graphs go with them), and this graph is built in a
                             // buffer of its own as without lanes, not kept beside the other lane.
                             Err(GgmlError::Alloc { .. }) => {
+                                // First once more in the lane without the copies of host KV
+                                // blocks (#1531), as smaller lanes are better than none.
+                                if let headroom::NoRoom::InPlace(plain) =
+                                    headroom::no_room(shape, in_place.is_some(), false, false)
+                                {
+                                    tracing::debug!(
+                                        stage = s,
+                                        lane = l,
+                                        "out of memory in a shared prompt compute buffer: \
+                                         without room for its host KV blocks, which it reads in \
+                                         place"
+                                    );
+                                    drop_lane(&mut stage.mixed, &a);
+                                    in_place = Some(plain);
+                                    continue;
+                                }
                                 // By field: `opts` holds the stage's other parts. The kept
                                 // count drops now, before an error below can return.
                                 leave_lanes(

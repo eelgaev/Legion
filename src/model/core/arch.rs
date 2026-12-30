@@ -280,6 +280,12 @@ pub trait Arch: Debug + Send + Sync + Any {
         0
     }
 
+    /// Sparse attention ([`crate::model::qwen4::qsa_attn`]): the positions a token attends to at
+    /// most; 0 where no layer has it.
+    fn sparse_top(&self) -> usize {
+        0
+    }
+
     /// Fills the architecture's inputs of a step (after [`Inputs::fill`]) through `sink`.
     #[allow(clippy::too_many_arguments)]
     fn fill_inputs(

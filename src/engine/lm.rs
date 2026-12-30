@@ -2181,7 +2181,8 @@ pub struct LmConfig {
     pub kv_host_tokens: Option<usize>,
     /// With a host tier: tokens of VRAM staging slots per GPU that prefill copies host blocks
     /// into, so each step reads a host block over the link once instead of once per query
-    /// tile; taken from the device blocks. Steps reaching more host tokens run in pieces.
+    /// tile; taken from the device blocks. Steps reaching more host tokens run in pieces. Sparse
+    /// attention copies into the step's own buffer (`qsa_attn::host_copy`). 0: neither.
     pub kv_stage_tokens: usize,
     /// Under `--tp`: whether each sequence gets its own slot of the KV cache, which attention
     /// reads in place (no gathered copy), the slot's first part in VRAM and the rest in the

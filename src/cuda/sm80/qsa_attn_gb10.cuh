@@ -83,14 +83,14 @@ __global__ void __launch_bounds__(THREADS, 2) attn_gb_kernel(legion_qsa_attn p) 
     const int gid = lane >> 2, tig = lane & 3;
     const int pc = t % PIECES;
 
-    // The cells of chunk c0's rows this thread copies (-1 past the selection), found once for
+    // The cells of chunk c0's rows this thread copies (NO_CELL past the selection), found once for
     // its K and its V copy.
     int cells[RPT];
     auto locate = [&](int c0) {
 #pragma unroll
         for (int i = 0; i < RPT; ++i) {
             const int c = t / PIECES + i * ROWS_PER_PASS;
-            int cell = -1;
+            int cell = NO_CELL;
             if (c0 + c < n) {
                 const int pos = __ldg(ids + c0 + c);
                 cell = __ldg(table + pos / BLK) * BLK + pos % BLK;
@@ -99,20 +99,20 @@ __global__ void __launch_bounds__(THREADS, 2) attn_gb_kernel(legion_qsa_attn p) 
         }
     };
     // One buffer's rows (K or V) of the located chunk; cells past the selection are zeros.
-    auto issue = [&](const half * src, __half (*dst)[GbSmem<HD>::R]) {
+    auto issue = [&](const half * src, const half * copy, __half (*dst)[GbSmem<HD>::R]) {
 #pragma unroll
         for (int i = 0; i < RPT; ++i) {
             const int c = t / PIECES + i * ROWS_PER_PASS;
-            const bool valid = cells[i] >= 0;
-            const long long r = valid ? (long long) cells[i] * p.kv_row + (long long) kvh * HD : 0;
-            cp_async16(&dst[c][pc * 8], reinterpret_cast<const uint4 *>(src + r) + pc, valid);
+            const bool valid = cells[i] != NO_CELL;
+            const half * a = valid ? kv_cell(src, copy, p.kv_row, cells[i]) + kvh * HD : src;
+            cp_async16(&dst[c][pc * 8], reinterpret_cast<const uint4 *>(a) + pc, valid);
         }
         cp_async_commit();
     };
     if (n > 0) {
         locate(0);
-        issue(p.k, S.k);
-        issue(p.v, S.v);
+        issue(p.k, p.k_copy, S.k);
+        issue(p.v, p.v_copy, S.v);
     }
 
     // q: as attn_mma_kernel (G heads + zero rows, times a power of two that puts its largest
@@ -198,7 +198,7 @@ __global__ void __launch_bounds__(THREADS, 2) attn_gb_kernel(legion_qsa_attn p) 
         // K is free: the next chunk's K comes in during the softmax and p.v.
         if (more) {
             locate(c0 + MCH);
-            issue(p.k, S.k);
+            issue(p.k, p.k_copy, S.k);
         }
         // online softmax (base 2): row t / 8, MCH / 8 cells per thread; p (at most 1) times
         // 2^14 so its lo half stays normal, split into hi + lo halves for p.v
@@ -286,7 +286,7 @@ __global__ void __launch_bounds__(THREADS, 2) attn_gb_kernel(legion_qsa_attn p) 
         cp_async_wait<0>();
         __syncthreads();
         if (more) {
-            issue(p.v, S.v);
+            issue(p.v, p.v_copy, S.v);
         }
     }
     const float l0 = S.lsum[gid], l1 = S.lsum[gid + 8];
@@ -564,7 +564,7 @@ __global__ void __launch_bounds__(THREADS, 2) attn_gw_kernel(legion_qsa_attn p) 
     // Lane l: the position of row l of the chunk at c0 (-1 past the selection), its cell.
     auto pos_at = [&](int c0) { return c0 + lane < n ? ld_issue(ids + c0 + lane) : -1; };
     auto cell_of = [&](int pos) {
-        return pos < 0 ? -1 : ld_issue(table + pos / BLK) * BLK + pos % BLK;
+        return pos < 0 ? NO_CELL : ld_issue(table + pos / BLK) * BLK + pos % BLK;
     };
     // This warp's K rows / V dims of the chunk whose cells `cell` holds (lane = row); cells past
     // the selection are zeros.
@@ -574,12 +574,12 @@ __global__ void __launch_bounds__(THREADS, 2) attn_gw_kernel(legion_qsa_attn p) 
         for (int i = 0; i < KPL; ++i) {
             const int q = lane + 32 * i, c = warp * KR + q / PIECES, pc = q % PIECES;
             const int cl = __shfl_sync(0xffffffffu, cell, c);
-            const bool valid = cl >= 0;
-            const long long r = valid ? (long long) cl * p.kv_row + (long long) kvh * HD : 0;
+            const bool valid = cl != NO_CELL;
+            const half * a = valid ? kv_cell(p.k, p.k_copy, p.kv_row, cl) + kvh * HD : p.k;
             if constexpr ((VAR & GW_CAK) != 0) {
-                cp_async16_l1(&S.k[c][pc * 8], reinterpret_cast<const uint4 *>(p.k + r) + pc, valid);
+                cp_async16_l1(&S.k[c][pc * 8], reinterpret_cast<const uint4 *>(a) + pc, valid);
             } else {
-                cp_async16(&S.k[c][pc * 8], reinterpret_cast<const uint4 *>(p.k + r) + pc, valid);
+                cp_async16(&S.k[c][pc * 8], reinterpret_cast<const uint4 *>(a) + pc, valid);
             }
         }
         cp_async_commit();
@@ -590,18 +590,18 @@ __global__ void __launch_bounds__(THREADS, 2) attn_gw_kernel(legion_qsa_attn p) 
         for (int i = 0; i < VPL; ++i) {
             const int q = lane + 32 * i, c = q / VP, pc = warp * VP + q % VP;
             const int cl = __shfl_sync(0xffffffffu, cell, c);
-            const bool valid = cl >= 0;
-            const long long r = valid ? (long long) cl * p.kv_row + (long long) kvh * HD : 0;
+            const bool valid = cl != NO_CELL;
+            const half * a = valid ? kv_cell(p.v, p.v_copy, p.kv_row, cl) + kvh * HD : p.v;
             if constexpr ((VAR & GW_CAV) != 0) {
-                cp_async16_l1(&S.v[c][pc * 8], reinterpret_cast<const uint4 *>(p.v + r) + pc, valid);
+                cp_async16_l1(&S.v[c][pc * 8], reinterpret_cast<const uint4 *>(a) + pc, valid);
             } else {
-                cp_async16(&S.v[c][pc * 8], reinterpret_cast<const uint4 *>(p.v + r) + pc, valid);
+                cp_async16(&S.v[c][pc * 8], reinterpret_cast<const uint4 *>(a) + pc, valid);
             }
         }
         cp_async_commit();
     };
     int pos_n = -1;  // the next chunk's positions
-    [[maybe_unused]] int cell_0 = -1;  // QN: the first chunk's V comes after the q tile
+    [[maybe_unused]] int cell_0 = NO_CELL;  // QN: the first chunk's V comes after the q tile
     if (c_begin < c_end) {
         const int cell0 = cell_of(pos_at(c_begin));
         issue_k(cell0);

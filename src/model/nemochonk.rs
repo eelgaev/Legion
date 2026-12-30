@@ -613,6 +613,10 @@ impl Arch for NemoChonkParams {
         crate::model::qwen4::pass_depth(g, qsa_attn::pass_positions())
     }
 
+    fn sparse_top(&self) -> usize {
+        self.indexer.top_k
+    }
+
     fn fill_inputs(
         &self,
         _m: &Model,

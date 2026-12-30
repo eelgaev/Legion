@@ -104,14 +104,16 @@ __global__ void __launch_bounds__(THREADS) attn_mma_kernel(legion_qsa_attn p) {
 #pragma unroll
         for (int c = t / PIECES; c < MCH; c += ROWS_PER_PASS) {
             const bool valid = c0 + c < n;
-            long long r = 0;
+            const half * k = p.k;
+            const half * v = p.v;
             if (valid) {
                 const int pos = __ldg(ids + c0 + c);
-                const long long cell = (long long) __ldg(table + pos / BLK) * BLK + pos % BLK;
-                r = cell * p.kv_row + (long long) kvh * HD;
+                const int cell = __ldg(table + pos / BLK) * BLK + pos % BLK;
+                k = kv_cell(p.k, p.k_copy, p.kv_row, cell) + kvh * HD;
+                v = kv_cell(p.v, p.v_copy, p.kv_row, cell) + kvh * HD;
             }
-            cp_async16(&S.k[st][c][pc * 8], reinterpret_cast<const uint4 *>(p.k + r) + pc, valid);
-            cp_async16(&S.v[st][c][pc * 8], reinterpret_cast<const uint4 *>(p.v + r) + pc, valid);
+            cp_async16(&S.k[st][c][pc * 8], reinterpret_cast<const uint4 *>(k) + pc, valid);
+            cp_async16(&S.v[st][c][pc * 8], reinterpret_cast<const uint4 *>(v) + pc, valid);
         }
         cp_async_commit();
     };
