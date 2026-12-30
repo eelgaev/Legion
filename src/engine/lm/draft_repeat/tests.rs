@@ -46,6 +46,8 @@ impl ModelDrafter for Oracle {
     fn step(&mut self, batch: &mut [DraftRequest<'_>]) -> Result<(), String> {
         let mut seen = self.seen.lock().unwrap();
         for r in batch {
+            // As the real drafter: never more than its block.
+            let max = r.max.min(BLOCK);
             if self.drafts == Drafts::None {
                 match seen.iter_mut().find(|t| r.tokens.starts_with(t)) {
                     Some(t) => *t = r.tokens.to_vec(),
@@ -55,10 +57,10 @@ impl ModelDrafter for Oracle {
             }
             if self.drafts == Drafts::Noise {
                 let n = r.tokens.len() as u32;
-                r.out.tokens = (0..r.max as u32)
+                r.out.tokens = (0..max as u32)
                     .map(|i| 10 + (n * 31 + i * 37) % 200)
                     .collect();
-                r.out.confidence = vec![0.9; r.max];
+                r.out.confidence = vec![0.9; max];
                 continue;
             }
             let tree = self.drafts == Drafts::Tree;
@@ -74,12 +76,12 @@ impl ModelDrafter for Oracle {
                 }
             };
             let line = |i| if tree { wrong(i) } else { next(i) };
-            r.out.tokens = (0..r.max).map(line).collect();
-            r.out.confidence = vec![0.9; r.max];
+            r.out.tokens = (0..max).map(line).collect();
+            r.out.confidence = vec![0.9; max];
             if tree {
-                r.out.confidence = vec![0.3; r.max];
+                r.out.confidence = vec![0.3; max];
                 let last = r.tokens[r.tokens.len() - 1];
-                r.out.tree = Some(grow(last, 15, r.max, |i, _| {
+                r.out.tree = Some(grow(last, 15, max, |i, _| {
                     vec![(next(i), 0.9), (wrong(i), 0.05)]
                 }));
             }
