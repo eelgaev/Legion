@@ -13417,6 +13417,10 @@ impl Worker {
     /// kept in host memory: the tail is mapped whatever `need`, and those
     /// blocks are copied back into VRAM before a step reads them.
     ///
+    /// Cached chats worth more than the mapping are not evicted for the kept blocks they hold
+    /// (#1526, [`kv_vmm::keeps_chats`]): the tail is mapped and they move there, so the sequence
+    /// gets kept blocks and the next shrink takes the chats to host memory.
+    ///
     /// The bounded host tier (#37) maps only the pieces of the tail the `need` blocks are in
     /// (the expert cache keeps the rest of its VRAM), and maps more when a sequence needs
     /// more. Whether anything was mapped.
@@ -13446,7 +13450,12 @@ impl Worker {
                     kv_vmm::tier_evicts(l.grown, need, free, cached as usize + warm + tails)
                 }
             });
-        if !resume && evicts {
+        let stay = if resume {
+            Vec::new()
+        } else {
+            self.kv_chats_to_keep(need)
+        };
+        if !resume && evicts && stay.is_empty() {
             // Everything they hold is a kept block while the tail is lent, but blocks the
             // last shrink kept in host memory (#1196) or, with the bounded tier, past a
             // partial grow's limit (#1232): evicting a chat that holds only those makes no
@@ -13527,7 +13536,42 @@ impl Worker {
                  (slower attention past the kept blocks) instead of failing the request"
             );
         }
+        if !stay.is_empty() {
+            self.kv_copy_to_tail(
+                &stay,
+                "KV pools: cached chats moved to the tail, off the blocks a new sequence needs, \
+                 instead of being evicted",
+            );
+        }
         Ok(true)
+    }
+
+    /// The blocks of the cached chats that [`Self::kv_make_room`] moves to the tail rather than
+    /// evict them for `need` blocks (#1526, [`kv_vmm::keeps_chats`]); none: it evicts. Never under
+    /// the bounded host tier, which maps the tail by its own rule ([`kv_vmm::tier_evicts`]), nor
+    /// where the blocks cannot be copied now: layers in another process, or groups in flight.
+    fn kv_chats_to_keep(&self, need: usize) -> Vec<BlockId> {
+        let (Some(radix), Some(lend)) = (&self.radix, &self.kv_lend) else {
+            return Vec::new();
+        };
+        let copies = self.exec.copies_kv_blocks() && self.pipeline_groups <= 1;
+        if self.kv_tier || lend.host_budget == 0 || !copies {
+            return Vec::new();
+        }
+        let free = self.pool.allocatable() as usize;
+        let short = need.saturating_sub(free);
+        let (_, lost) = radix.would_evict(&self.pool, short as u32);
+        if lost * KV_BLOCK < kv_vmm::KEEP_CHATS_MIN {
+            return Vec::new();
+        }
+        let n = kv_vmm::blocks_to_clear(need, free, lend.keep);
+        let (blocks, _) = radix.would_evict(&self.pool, n as u32);
+        let bytes = lend.host_bytes_for(&self.pool.slow_used(), blocks.len());
+        if kv_vmm::keeps_chats(lost * KV_BLOCK, bytes, lend.host_budget) {
+            blocks
+        } else {
+            Vec::new()
+        }
     }
 
     /// The expert cache's refit (#1194): builds the expert cache again at the VRAM measured now
@@ -13686,13 +13730,12 @@ impl Worker {
     /// that the shrink after this takes back. Resuming it maps the tail either way. Not under the
     /// bounded host tier, which maps the tail rather than evict.
     fn kv_move_to_tail(&mut self, keep: u32, budget: usize) {
-        let (Some(radix), Some(lend)) = (&mut self.radix, &self.kv_lend) else {
+        let (Some(radix), Some(lend)) = (&self.radix, &self.kv_lend) else {
             return;
         };
         if self.kv_tier {
             return;
         }
-        let t = Instant::now();
         let from = radix.movable_past(&self.pool, keep);
         let to = self.pool.slow_free();
         let used = self.pool.slow_used();
@@ -13704,9 +13747,23 @@ impl Worker {
         if n == 0 {
             return;
         }
-        let pairs: Vec<(u32, u32)> = (from.iter().zip(&to))
-            .take(n)
-            .map(|(a, &b)| (a.0, b))
+        self.kv_copy_to_tail(
+            &from[..n],
+            "KV pools: the rest of the cached long chats moved to the tail, off the blocks that \
+             keep their VRAM",
+        );
+    }
+
+    /// Copies the prefix cache's blocks `from` to the mapped tail's lowest free ones, on every
+    /// rank, and gives the old ones back; logged as `what`. A copy that fails leaves the chats
+    /// where they are.
+    fn kv_copy_to_tail(&mut self, from: &[BlockId], what: &'static str) {
+        let Some(radix) = &mut self.radix else {
+            return;
+        };
+        let t = Instant::now();
+        let pairs: Vec<(u32, u32)> = (from.iter().zip(self.pool.slow_free()))
+            .map(|(a, b)| (a.0, b))
             .collect();
         match self.exec.copy_kv_blocks(&pairs) {
             Ok(true) => {}
@@ -13727,9 +13784,8 @@ impl Worker {
         }
         tracing::info!(
             ms = t.elapsed().as_secs_f64() * 1e3,
-            tokens = n * KV_BLOCK,
-            "KV pools: the rest of the cached long chats moved to the tail, off the blocks that \
-             keep their VRAM"
+            tokens = pairs.len() * KV_BLOCK,
+            "{what}"
         );
     }
 

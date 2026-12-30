@@ -603,3 +603,62 @@ fn forget_drops_an_entry_up_to_what_others_share() {
     assert_eq!(cache.forget(&mut pool, &[1, 2, 9, 9]), 0);
     assert_eq!((cache.cached_blocks(), pool.free_blocks()), (0, 16));
 }
+
+/// #1526: a pool of 8 kept blocks and 8 past them that cannot be handed out now, with three chats
+/// on the kept ones, `[1..]` the least recently used.
+fn three_kept_chats() -> (BlockPool, RadixCache, [Vec<BlockId>; 3]) {
+    let mut pool = BlockPool::with_fast(16, 1, 8);
+    pool.set_slow_limit(8);
+    let mut cache = RadixCache::new(1);
+    let a = insert(&mut cache, &mut pool, &[1, 2, 3]);
+    let b = insert(&mut cache, &mut pool, &[4, 5]);
+    let c = insert(&mut cache, &mut pool, &[6, 7, 8]);
+    (pool, cache, [a, b, c])
+}
+
+#[test]
+fn what_an_eviction_would_take_is_what_it_takes() {
+    for n in 0..=9 {
+        let (mut pool, mut cache, _) = three_kept_chats();
+        // A later turn of the first chat: an entry under its start, used last.
+        let m = cache.match_prefix(&[1, 2]);
+        cache.unlock(&m);
+        let (blocks, lost) = cache.would_evict(&pool, n);
+        assert_eq!(cache.cached_blocks(), 8, "nothing evicted");
+        let freed = cache.evict_allocatable(&mut pool, n);
+        assert_eq!((blocks.len(), lost), (freed as usize, freed as usize));
+        assert!(blocks.iter().all(|&b| pool.ref_count(b) == 0));
+    }
+}
+
+#[test]
+fn chats_moved_to_the_tail_leave_the_kept_blocks_and_stay_cached() {
+    let (mut pool, mut cache, [a, b, c]) = three_kept_chats();
+    let (from, lost) = cache.would_evict(&pool, 4);
+    assert_eq!((from, lost), ([&a[..], &b[..]].concat(), 5));
+    // The tail is mapped, the two chats move there, and it is lent again.
+    pool.set_slow_limit(16);
+    let from = [&a[..], &b[..]].concat();
+    let to: Vec<_> = pool.slow_free().into_iter().map(BlockId).collect();
+    let map: HashMap<_, _> = from.iter().copied().zip(to.iter().copied()).collect();
+    cache.rename(&map);
+    for (&old, &new) in &map {
+        assert!(pool.take_slow(new));
+        assert!(pool.decref(old));
+    }
+    pool.set_slow_limit(8);
+    assert_eq!(pool.allocatable(), 5);
+    check_match(&mut cache, &[1, 2, 3], &to[..3]);
+    check_match(&mut cache, &[4, 5], &to[3..5]);
+    check_match(&mut cache, &[6, 7, 8], &c);
+    // Chats on the tail give no kept block back: only the third would go.
+    assert_eq!(cache.would_evict(&pool, 8), (c, 3));
+}
+
+#[test]
+fn a_locked_chat_would_not_be_evicted() {
+    let (pool, mut cache, [_, b, c]) = three_kept_chats();
+    let m = cache.match_prefix(&[1, 2, 3]);
+    assert_eq!(cache.would_evict(&pool, 8), ([&b[..], &c[..]].concat(), 5));
+    cache.unlock(&m);
+}

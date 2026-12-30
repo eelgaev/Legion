@@ -410,6 +410,28 @@ pub(super) fn fit_host<S>(
     }
 }
 
+/// The fewest cached tokens worth keeping by mapping the KV pools' tail and lending it again
+/// ([`keeps_chats`]): the two take about a second (2.7 GB on two V100s), in which these GPUs read
+/// 3K to 7K tokens of a prompt.
+pub(super) const KEEP_CHATS_MIN: usize = 8192;
+
+/// Whether cached chats move to the KV pools' tail, and from there to host memory with the next
+/// shrink, rather than be evicted for a sequence that needs the kept blocks they hold (#1526):
+/// evicting them would lose `lost` tokens, enough to be worth the mapping, and their copy
+/// takes `bytes` (`None`: the tail has too few free blocks) of the host `budget`. What the
+/// budget holds already does not count: the shrink evicts the least recently used chats there
+/// until the rest fits ([`fit_host`]). A request that would evict only a small chat evicts it.
+pub(super) fn keeps_chats(lost: usize, bytes: Option<usize>, budget: usize) -> bool {
+    lost >= KEEP_CHATS_MIN && bytes.is_some_and(|b| b > 0 && b <= budget)
+}
+
+/// How many kept blocks to free once the tail is mapped to keep cached chats (#1526): the
+/// `need` ones, and half of the `keep` ones at least, so that the short requests after this
+/// one do not map the tail again each. `free` of them are.
+pub(super) fn blocks_to_clear(need: usize, free: usize, keep: usize) -> usize {
+    need.max(keep / 2).saturating_sub(free)
+}
+
 /// How many of `n` blocks to move to the tail before a shrink (#1451): all of them when their
 /// host copy (`bytes` of the first so many, with what is there already) fits `budget`, else
 /// half as many until it does.
@@ -622,6 +644,16 @@ impl KvLend {
     /// The host copy a shrink would keep for blocks `held` (ascending, all past `keep`).
     pub(super) fn host_plan(&self, held: &[u32]) -> HostPlan {
         host_plan(&self.tails, held)
+    }
+
+    /// The host bytes of `n` more blocks on the tail, on its lowest ones not in `used`
+    /// (ascending). `None`: it has fewer.
+    pub(super) fn host_bytes_for(&self, used: &[u32], n: usize) -> Option<usize> {
+        let free: Vec<u32> = (self.keep as u32..self.n_blocks as u32)
+            .filter(|b| used.binary_search(b).is_err())
+            .take(n)
+            .collect();
+        (free.len() == n).then(|| self.host_plan(&free).bytes)
     }
 
     /// Unmaps every stage's blocks past `keep`, keeping `host`'s pieces in host memory. Per

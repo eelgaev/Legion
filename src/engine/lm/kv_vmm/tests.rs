@@ -512,3 +512,26 @@ fn blocks_move_to_the_tail_as_far_as_the_host_budget_goes() {
     assert_eq!(movable(8, 100, bytes), 0);
     assert_eq!(movable(0, 0, bytes), 0);
 }
+
+#[test]
+fn cached_chats_worth_the_mapping_are_kept() {
+    let min = KEEP_CHATS_MIN;
+    assert!(keeps_chats(14_016, Some(100), 100));
+    assert!(keeps_chats(min, Some(1), 100));
+    // A small chat is read again faster than the tail is mapped and lent.
+    assert!(!keeps_chats(min - 1, Some(1), 100));
+    // More than the host budget, no host budget, a tail without room, nothing to move.
+    assert!(!keeps_chats(min, Some(101), 100));
+    assert!(!keeps_chats(min, Some(1), 0));
+    assert!(!keeps_chats(min, None, 100));
+    assert!(!keeps_chats(min, Some(0), 100));
+}
+
+#[test]
+fn keeping_chats_clears_half_of_the_kept_blocks_at_least() {
+    // A short request: half of 512, less what is free.
+    assert_eq!(blocks_to_clear(8, 4, 512), 252);
+    // A long one: what it needs.
+    assert_eq!(blocks_to_clear(400, 60, 512), 340);
+    assert_eq!(blocks_to_clear(8, 300, 512), 0);
+}

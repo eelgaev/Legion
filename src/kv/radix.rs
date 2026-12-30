@@ -6,7 +6,7 @@
 //! release its references. Cached KV contents must remain immutable.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use super::blocks::{BlockId, BlockPool};
 
@@ -176,31 +176,57 @@ impl RadixCache {
             if freed >= n {
                 return freed;
             }
-            let gives = |node: &Node| {
-                (node.blocks.iter()).any(|&b| pool.ref_count(b) == 1 && pool.frees_allocatable(b))
-            };
-            let victim = (self.nodes.iter())
-                .filter(|(id, node)| **id != 0 && node.locks == 0 && node.children.is_empty())
-                .filter_map(|(&id, node)| {
-                    let mut at = node;
-                    let mut depth = 0;
-                    while !gives(at) {
-                        if at.parent == 0 {
-                            return None;
-                        }
-                        (at, depth) = (&self.nodes[&at.parent], 1);
-                        if at.locks > 0 {
-                            return None;
-                        }
-                    }
-                    Some((depth, node.last_access, id))
-                })
-                .min();
-            let Some((_, _, id)) = victim else {
+            let Some(id) = self.next_victim(pool, &HashSet::new()) else {
                 return freed;
             };
             self.remove_leaf(pool, id);
         }
+    }
+
+    /// The entry [`Self::evict_allocatable`] evicts next, were those in `gone` evicted already.
+    fn next_victim(&self, pool: &BlockPool, gone: &HashSet<usize>) -> Option<usize> {
+        let gives = |node: &Node| {
+            (node.blocks.iter()).any(|&b| pool.ref_count(b) == 1 && pool.frees_allocatable(b))
+        };
+        (self.nodes.iter())
+            .filter(|(id, node)| **id != 0 && node.locks == 0 && !gone.contains(id))
+            .filter(|(_, node)| node.children.values().all(|c| gone.contains(c)))
+            .filter_map(|(&id, node)| {
+                let mut at = node;
+                let mut depth = 0;
+                while !gives(at) {
+                    if at.parent == 0 {
+                        return None;
+                    }
+                    (at, depth) = (&self.nodes[&at.parent], 1);
+                    if at.locks > 0 {
+                        return None;
+                    }
+                }
+                Some((depth, node.last_access, id))
+            })
+            .min()
+            .map(|(_, _, id)| id)
+    }
+
+    /// What [`Self::evict_allocatable`] for `n` blocks would evict, evicting nothing: the blocks
+    /// it would free, least recently used entries first (fewer than `n` when it cannot free as
+    /// many), and how many blocks those entries hold in all, the cached tokens that would be lost.
+    pub fn would_evict(&self, pool: &BlockPool, n: u32) -> (Vec<BlockId>, usize) {
+        let (mut out, mut lost, mut gone) = (Vec::new(), 0, HashSet::new());
+        while out.len() < n as usize {
+            let Some(id) = self.next_victim(pool, &gone) else {
+                break;
+            };
+            let blocks = &self.nodes[&id].blocks;
+            lost += blocks.len();
+            out.extend(
+                (blocks.iter().copied())
+                    .filter(|&b| pool.ref_count(b) == 1 && pool.frees_allocatable(b)),
+            );
+            gone.insert(id);
+        }
+        (out, lost)
     }
 
     /// Removes the unlocked leaf `id`, giving its blocks' references back.

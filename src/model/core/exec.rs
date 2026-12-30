@@ -2030,14 +2030,19 @@ impl Executor {
         self.stages.iter().map(|s| s.kv.block_tensors()).collect()
     }
 
+    /// Whether [`Self::copy_kv_blocks`] copies: every layer's pool is in this process (or a rank's
+    /// it leads), and none has a host tier.
+    pub fn copies_kv_blocks(&self) -> bool {
+        self.remote.is_none() && self.kv_tiers.iter().all(Option::is_none)
+    }
+
     /// Copies KV block `from` over block `to` for each pair, in every stage's pool and the MTP
     /// head's own, once nothing queued runs any more. No block may be in two pairs. With tensor
     /// parallelism the other ranks copy theirs first ([`Self::tp_kv_copy`]). False (nothing
     /// copied) where another process holds some of the layers, or with a host tier. An error: some
     /// rank may have copied nothing or a part, so `from` stays the one to read on all of them.
     pub fn copy_kv_blocks(&mut self, pairs: &[(u32, u32)]) -> Result<bool, ModelError> {
-        let tiered = self.kv_tiers.iter().any(Option::is_some);
-        if self.remote.is_some() || tiered {
+        if !self.copies_kv_blocks() {
             return Ok(false);
         }
         self.tp_kv_copy(pairs)?;
