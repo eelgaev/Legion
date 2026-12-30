@@ -20,11 +20,11 @@
 // - fragments come from ldmatrix (K, and V transposed), and the softmax writes p's hi and lo
 //   halves once, where every warp used to convert the whole chunk's p for itself.
 
-template <int HD>
+template <int HD, bool NO_K = false>
 struct GbSmem {
     static constexpr int R = HD + 8;    // halves per K / V row (conflict-free ldmatrix rows)
     static constexpr int PR = MCH + 8;  // halves per p row
-    __half k[MCH][R];
+    __half k[NO_K ? 1 : MCH][R];  // NO_K: the keys go from global memory into registers
     __half v[MCH][R];
     __half ph[ROWS][PR];
     __half pl[ROWS][PR];
@@ -343,6 +343,76 @@ constexpr int GW_ONE = 8;  // launched with 64 KB of shared memory: one CTA per 
 // Gulfo) do: F16 q and P, F32 accumulators. K and V are the cache's F16 either way.
 constexpr int GW_P1 = 16;
 constexpr int GW_Q1 = 32;
+// An nvfp4 cache (KT 3, #1516): q.k as FP4 products (mma.sync mxf4nvf4, 64 dims each) of the
+// cache's codes and scales as they are stored, loaded from global memory straight into the B
+// fragments, with q as GW_TERMS terms of FP4 values and scales. 4 GW_TERMS products take the
+// place of 32 F16 ones, and without K in shared memory (~22 KB) three CTAs fit an SM. p.v stays
+// F16: V's scales run along the head, the FP4 products take theirs along the cells.
+constexpr int GW_FP4 = 64;
+constexpr int GW_TERMS = 2;
+
+__host__ __device__ constexpr int gw_ctas(int var) { return (var & GW_FP4) != 0 ? 3 : 2; }
+
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
+#define LEGION_QSA_FP4
+#endif
+
+// Four bytes of E2M1 pairs (byte i: lo[i] in the low nibble, hi[i] in the high one).
+__device__ __forceinline__ uint32_t kv_e2m1x8(const float * lo, const float * hi) {
+    uint32_t r = 0;
+#ifdef LEGION_QSA_FP4
+    asm("{\n.reg .b8 b0, b1, b2, b3;\n"
+        "cvt.rn.satfinite.e2m1x2.f32 b0, %2, %1;\n"
+        "cvt.rn.satfinite.e2m1x2.f32 b1, %4, %3;\n"
+        "cvt.rn.satfinite.e2m1x2.f32 b2, %6, %5;\n"
+        "cvt.rn.satfinite.e2m1x2.f32 b3, %8, %7;\n"
+        "mov.b32 %0, {b0, b1, b2, b3};\n}"
+        : "=r"(r)
+        : "f"(lo[0]), "f"(hi[0]), "f"(lo[1]), "f"(hi[1]), "f"(lo[2]), "f"(hi[2]), "f"(lo[3]), "f"(hi[3]));
+#else
+    __trap();
+#endif
+    return r;
+}
+
+// The UE4M3 code nearest to x >= 0 (ties to even, at most 448), and a code's value.
+__device__ __forceinline__ uint32_t kv_ue4m3(float x) {
+    x = fminf(x, 448.0f);
+    if (x < 0x1p-6f) {
+        return (uint32_t) rintf(x * 512.0f);
+    }
+    uint32_t u = __float_as_uint(x);
+    u += 0x7ffffu + ((u >> 20) & 1u);
+    return (u >> 20) - (120u << 3);
+}
+__device__ __forceinline__ float kv_ue4m3_value(uint32_t c) {
+    return c < 8 ? (float) c * 0x1p-9f : __uint_as_float((c + (120u << 3)) << 20);
+}
+
+__device__ __forceinline__ void mma_qk_fp4(float * c, const uint32_t * a, uint32_t b0, uint32_t b1, uint32_t sa,
+                                           uint32_t sb) {
+#ifdef LEGION_QSA_FP4
+    asm volatile(
+        "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, %10, {0, 0}, %11, {0, 0};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sa), "r"(sb));
+#else
+    __trap();
+#endif
+}
+
+// ggml's NVFP4 block (64 values: 4 UE4M3 scales, then 4 groups of 8 bytes) as F16 values.
+__device__ __forceinline__ void nvfp4_unpack(const uint32_t * w, __half * dst) {
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        uint32_t h[8];
+        nv_group(w[1 + 2 * g], w[2 + 2 * g], w[0] >> (8 * g), h);
+        uint4 * d = reinterpret_cast<uint4 *>(dst + 16 * g);
+        d[0] = make_uint4(h[0], h[1], h[2], h[3]);
+        d[1] = make_uint4(h[4], h[5], h[6], h[7]);
+    }
+}
 
 // The token CTA blockIdx.x takes.
 template <int VAR>
@@ -516,6 +586,10 @@ __device__ __forceinline__ void qpair_load(QPair<TY> & q, const char * row, int 
 // The two blocks as 64 F16 values at `dst` (16-byte aligned).
 template <int TY>
 __device__ __forceinline__ void qpair_unpack(const QPair<TY> & q, __half * dst) {
+    if constexpr (TY == 3) {
+        nvfp4_unpack(q.w, dst);
+        return;
+    } else {
     constexpr int NW = QPair<TY>::WORDS;
     uint32_t w[NW + 1];
 #pragma unroll
@@ -533,6 +607,7 @@ __device__ __forceinline__ void qpair_unpack(const QPair<TY> & q, __half * dst) 
             d[j] = make_uint4(h[4 * j], h[4 * j + 1], h[4 * j + 2], h[4 * j + 3]);
         }
     }
+    }
 }
 
 // PASS (#1237, without CODES): one position pass of legion_qsa_attn's pass_r / pass_k. The
@@ -544,9 +619,13 @@ __device__ __forceinline__ void qpair_unpack(const QPair<TY> & q, __half * dst) 
 // not end the selection stores them back instead of the output. So the output has the
 // one-pass bits.
 template <int HD, int VAR, bool CODES = false, bool QN = false, bool PASS = false, int KT = 0, int VT = 0>
-__global__ void __launch_bounds__(THREADS, 2) attn_gw_kernel(legion_qsa_attn p) {
+__global__ void __launch_bounds__(THREADS, gw_ctas(VAR)) attn_gw_kernel(legion_qsa_attn p) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
-    GbSmem<HD> & S = *reinterpret_cast<GbSmem<HD> *>(smem_raw);
+    constexpr bool FP4 = (VAR & GW_FP4) != 0;  // the scores straight from the FP4 codes
+    constexpr int QT4 = GW_TERMS;
+    using Smem = GbSmem<HD, FP4>;
+    Smem & S = *reinterpret_cast<Smem *>(smem_raw);
+    static_assert(!FP4 || (KT == 3 && HD == 256 && !QN), "FP4 scores: an nvfp4 cache");
     constexpr int NW = THREADS / 32;          // warps
     constexpr int PIECES = HD * 2 / 16;       // 16-byte pieces per K or V row
     constexpr int KR = MCH / NW;              // K rows (score cells) per warp
@@ -575,6 +654,9 @@ __global__ void __launch_bounds__(THREADS, 2) attn_gw_kernel(legion_qsa_attn p) 
     static_assert((KT == 0) == (VT == 0) && (KT == 0 || HD == 256), "F16 both, or quantized both");
     [[maybe_unused]] QPair<KT == 0 ? 2 : KT> kq;
     [[maybe_unused]] QPair<VT == 0 ? 2 : VT> vq;
+    // FP4: this lane's B fragments of its warp's 8 rows (column lane / 4) and, in lanes 0 of a
+    // column, the scale words, per block of 64 dims.
+    [[maybe_unused]] uint32_t kb[4][2], ks4[4];
 
     // The selection's entries this launch runs: [c_begin, c_end), whole chunks of one pass.
     int c_begin = 0, c_end = n;
@@ -619,6 +701,17 @@ __global__ void __launch_bounds__(THREADS, 2) attn_gw_kernel(legion_qsa_attn p) 
             const int cl = __shfl_sync(0xffffffffu, cell, warp * KR + (lane >> 2));
             const char * row = (const char *) p.k + (long long) max(cl, 0) * p.k_nb1 +
                                (long long) kvh * (HD / QB) * qblock_bytes(KT);
+            if constexpr (FP4) {
+                const int32_t * w = reinterpret_cast<const int32_t *>(row);
+                const int at = 1 + 2 * (tig >> 1) + (tig & 1);
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    kb[b][0] = cl >= 0 ? (uint32_t) ld_issue(w + 9 * b + at) : 0u;
+                    kb[b][1] = cl >= 0 ? (uint32_t) ld_issue(w + 9 * b + at + 4) : 0u;
+                    ks4[b] = cl >= 0 && tig == 0 ? (uint32_t) ld_issue(w + 9 * b) : 0u;
+                }
+                return;
+            }
             qpair_load<KT>(kq, row, 2 * (lane & 3), cl >= 0);
             return;
         }
@@ -676,7 +769,7 @@ __global__ void __launch_bounds__(THREADS, 2) attn_gw_kernel(legion_qsa_attn p) 
     // V is issued after that barrier). Each value is made once: thread t takes columns t and
     // t + HD / 2 of every head (so warp w the 32-column segments w and w + NW, as ggml's warps).
     constexpr int QSEG = HD / 32;                  // a row's 32-column segments (ggml's warps)
-    constexpr int QT = GbSmem<HD>::R;              // floats per q tile row: conflict-free float2s
+    constexpr int QT = Smem::R;                    // floats per q tile row: conflict-free float2s
     [[maybe_unused]] float * const qn_seg = &S.s[0][0];              // [ROWS][QSEG]: the sums
     [[maybe_unused]] float * const qn_scale = qn_seg + ROWS * QSEG;  // [ROWS]
     [[maybe_unused]] float * const qn_cs = qn_scale + ROWS;  // [HD]: pair i's cos at i, sin at HD/2+i
@@ -769,10 +862,73 @@ __global__ void __launch_bounds__(THREADS, 2) attn_gw_kernel(legion_qsa_attn p) 
     if (qm > 0.0f) {
         frexpf(qm, &qe);  // qm < 2^qe
     }
-    const float qup = ldexpf(1.0f, 14 - qe), qdown = ldexpf(p.scale_log2, qe - 14);
-    uint32_t qh[KS][4], ql[KS][4];
+    // FP4: q below 2^11, so its largest scale (a sixth) is below UE4M3's 448.
+    constexpr int QTOP = FP4 ? 11 : 14;
+    const float qup = ldexpf(1.0f, QTOP - qe), qdown = ldexpf(p.scale_log2, qe - QTOP);
+    [[maybe_unused]] uint32_t qh[KS][4], ql[KS][4];
+    // FP4: q as QT4 terms of FP4 values with a UE4M3 scale per 16 dims, each term what the ones
+    // before it left; the A fragments and scale words per block of 64 dims, in the codes' order
+    // of the cache.
+    [[maybe_unused]] uint32_t q4[QT4][4][4], q4s[QT4][4];
+    if constexpr (FP4) {
 #pragma unroll
-    for (int ks = 0; ks < KS; ++ks) {
+        for (int b = 0; b < 4; ++b) {
+            uint32_t sw[QT4][2];
+#pragma unroll
+            for (int e = 0; e < QT4; ++e) {
+                sw[e][0] = sw[e][1] = 0;
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int h = gid + 8 * (i & 1), g = (tig >> 1) + 2 * (i >> 1);
+                const float * qr = (const float *) (qb + (size_t) h * p.q_nb1) + b * 64 + g * 16 + 4 * (tig & 1);
+                float lo[4], hi[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    lo[j] = h < G ? qr[j] * qup : 0.0f;
+                    hi[j] = h < G ? qr[j + 8] * qup : 0.0f;
+                }
+#pragma unroll
+                for (int e = 0; e < QT4; ++e) {
+                    float am = 0.0f;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        am = fmaxf(am, fmaxf(fabsf(lo[j]), fabsf(hi[j])));
+                    }
+                    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
+                    const uint32_t c = kv_ue4m3(am * (1.0f / 6.0f));
+                    const float sv = kv_ue4m3_value(c), inv = c != 0 ? 1.0f / sv : 0.0f;
+                    float a[4], z[4];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        a[j] = lo[j] * inv;
+                        z[j] = hi[j] * inv;
+                    }
+                    const uint32_t w = kv_e2m1x8(a, z);
+                    q4[e][b][i] = w;
+                    sw[e][i & 1] |= c << (8 * g);
+                    uint32_t v[4];
+                    nv_f16x4(w & 0x0f0f0f0fu, v[0], v[1]);
+                    nv_f16x4((w >> 4) & 0x0f0f0f0fu, v[2], v[3]);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const __half2 x = *reinterpret_cast<__half2 *>(&v[j / 2]);
+                        const __half2 y = *reinterpret_cast<__half2 *>(&v[2 + j / 2]);
+                        lo[j] -= (j % 2 ? __high2float(x) : __low2float(x)) * sv;
+                        hi[j] -= (j % 2 ? __high2float(y) : __low2float(y)) * sv;
+                    }
+                }
+            }
+#pragma unroll
+            for (int e = 0; e < QT4; ++e) {
+                const uint32_t w0 = sw[e][0] | __shfl_xor_sync(0xffffffffu, sw[e][0], 2);
+                const uint32_t w1 = sw[e][1] | __shfl_xor_sync(0xffffffffu, sw[e][1], 2);
+                q4s[e][b] = tig == 0 ? w0 : w1;  // lane 0: row gid's, lane 1: row gid + 8's
+            }
+        }
+    }
+#pragma unroll
+    for (int ks = 0; ks < (FP4 ? 0 : KS); ++ks) {
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int h = gid + 8 * (i & 1), d = ks * 16 + 2 * tig + 8 * (i >> 1);
@@ -858,7 +1014,8 @@ __global__ void __launch_bounds__(THREADS, 2) attn_gw_kernel(legion_qsa_attn p) 
             }
         }
         // This warp's K rows (its V dims may still be on their way).
-        if constexpr (KT != 0) {
+        if constexpr (FP4) {
+        } else if constexpr (KT != 0) {
             qpair_unpack<KT>(kq, reinterpret_cast<__half *>(&S.k[warp * KR + (lane >> 2)][64 * (lane & 3)]));
         } else {
             cp_async_wait<1>();
@@ -868,7 +1025,25 @@ __global__ void __launch_bounds__(THREADS, 2) attn_gw_kernel(legion_qsa_attn p) 
         {
             const int cb = warp * KR;
             float sc[4] = {0.f, 0.f, 0.f, 0.f};
-            if (cb < nh) {
+            if (FP4 && cb < nh) {
+                float tg[4][4];
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    tg[b][0] = tg[b][1] = tg[b][2] = tg[b][3] = 0.0f;
+                }
+#pragma unroll
+                for (int e = 0; e < QT4; ++e) {
+#pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        mma_qk_fp4(tg[b], q4[e][b], kb[b][0], kb[b][1], q4s[e][b], ks4[b]);
+                    }
+                }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    sc[i] = (tg[0][i] + tg[1][i]) + (tg[2][i] + tg[3][i]);
+                }
+            }
+            if (!FP4 && cb < nh) {
 #pragma unroll
                 for (int ks = 0; ks < KS; ks += 2) {
                     uint32_t b[4];

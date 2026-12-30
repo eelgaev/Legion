@@ -7659,7 +7659,7 @@ impl LmEngine {
             if sparse && cfg.attention != crate::model::core::Attention::Gather && !gpu_reads {
                 return Err(LoadError::Device(format!(
                     "{} models' sparse attention reads --cache-type-k / --cache-type-v F16, or \
-                     q8_0 / q4_0 for both (not {:?} / {:?})",
+                     q8_0 / q4_0 / nvfp4 for both (not {:?} / {:?})",
                     hp.arch.name(),
                     types.k,
                     types.v
@@ -7678,6 +7678,18 @@ impl LmEngine {
             }
             crate::model::core::turboquant::check(&hp, types, cfg.tp, cfg.kv_slots == KvSlots::On)
                 .map_err(LoadError::Device)?;
+            crate::model::core::nvfp4_kv::check(
+                &hp,
+                types,
+                sparse && hp.arch.sparse_reads(&hp, types),
+                cfg.attention == crate::model::core::Attention::Gather,
+                tp_pair::degree(&cfg),
+                // Every stage's GPU: a layer split may mix generations.
+                device.is_some().then(|| {
+                    (stage_cuda(&layout).into_iter()).all(crate::model::nvfp4_a4::supported_on)
+                }),
+            )
+            .map_err(LoadError::Device)?;
         }
         let paged = match cfg.attention {
             crate::model::core::Attention::Gather => false,

@@ -7,7 +7,7 @@
 use super::tests::DENSE_TOLERANCE;
 use super::tests::{Case, GATHER_TOLERANCE, cpu, run_typed};
 use super::*;
-use crate::model::core::KvType::{self, F16, Q4_0, Q5_1, Q8_0};
+use crate::model::core::KvType::{self, F16, Nvfp4, Q4_0, Q5_1, Q8_0};
 use crate::model::core::KvTypes;
 
 /// The quantized pairs the CUDA kernels read.
@@ -23,6 +23,11 @@ fn reads_types_takes_f16_or_both_quantized() {
     assert!(
         !t(F16, Q8_0) && !t(Q4_0, F16),
         "F16 beside a quantized cache"
+    );
+    assert!(t(Nvfp4, Nvfp4));
+    assert!(
+        !t(Nvfp4, Q4_0) && !t(F16, Nvfp4),
+        "nvfp4 for one of the two"
     );
     assert!(
         !t(Q5_1, Q5_1) && !t(Q8_0, Q5_1),
@@ -55,6 +60,14 @@ fn cpu_op_reads_quantized_caches() {
         },
     ];
     let mut backend = cpu();
+    // An NVFP4 block is 64 values: the case whose heads hold whole ones.
+    let r = run_typed(&cases[1], &mut backend, 1.0, KvTypes { k: Nvfp4, v: Nvfp4 });
+    assert!(r.op_rounded < 1e-5, "nvfp4: |op - oracle| {}", r.op_rounded);
+    assert!(
+        r.op_gather < GATHER_TOLERANCE,
+        "nvfp4: |op - gather| {}",
+        r.op_gather
+    );
     for c in &cases {
         // Every type the gather path reads, not only the kernels' pairs.
         for (k, v) in PAIRS.into_iter().chain([(F16, Q8_0), (Q5_1, Q5_1)]) {
@@ -151,6 +164,72 @@ fn cuda_reads_quantized_caches() {
         }
     }
 }
+
+/// The CUDA kernels over an nvfp4 cache (#1516, compute capability 12.x): decode and verify steps
+/// read its values exactly, so they keep the F16 tolerances; prompt steps multiply the stored
+/// keys by q as a sum of FP4 terms, so their error is the rest those terms leave of q.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU (compute capability 12.x)"]
+fn cuda_reads_nvfp4_caches() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    if !crate::model::nvfp4_a4::device_supported() {
+        println!("skipped: no FP4 products on this GPU");
+        return;
+    }
+    let mut backend = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    // (heads, kv heads, context, tokens, sequences)
+    let cases = [
+        (24, 2, 8192, 1, 1),
+        (24, 2, 5000, 3, 2),
+        (16, 2, 8192, 1, 1),
+        (24, 2, 300, 300, 1),
+        (24, 2, 8192, 128, 1),
+        (16, 2, 8192, 2048, 1),
+        (16, 2, 5000, 300, 2),
+    ];
+    for (n_head, n_head_kv, n_ctx, n_tok, n_seqs) in cases {
+        let n_blocks = n_ctx / KV_BLOCK + 1;
+        let tables: Vec<Vec<u32>> = (0..n_seqs)
+            .map(|s| {
+                (0..n_blocks)
+                    .map(|i| (s * n_blocks + i * 37 % n_blocks) as u32)
+                    .collect()
+            })
+            .collect();
+        let c = Case {
+            d: 256,
+            n_head,
+            n_head_kv,
+            kpool: 4,
+            n_top: 512,
+            n_tok,
+            n_past: (0..n_seqs).map(|s| n_ctx - n_tok - 7 * s).collect(),
+            tables,
+        };
+        let r = run_typed(&c, &mut backend, 3.0, KvTypes { k: Nvfp4, v: Nvfp4 });
+        println!(
+            "nvfp4, {n_head}/{n_head_kv} heads, {n_seqs} x {n_tok} tokens at {n_ctx}: op vs exact \
+             {:.2e} (bias {:.1e})",
+            r.op_exact, r.op_bias
+        );
+        let (most, bias) = if n_tok * n_seqs <= DECODE_TOKENS as usize {
+            (3e-5, 1e-6)
+        } else {
+            (NVFP4_PROMPT_TOLERANCE, 1e-4)
+        };
+        assert!(r.op_exact < most, "|op - exact| {}", r.op_exact);
+        assert!(r.op_bias.abs() < bias, "relative bias {}", r.op_bias);
+    }
+}
+
+/// The largest output error of a prompt step over an nvfp4 cache (noise of magnitude ~1).
+#[cfg(feature = "cuda")]
+const NVFP4_PROMPT_TOLERANCE: f32 = 3e-2;
 
 /// Times the CUDA kernels at qwen4exp's shape per cache type, twice over (the types in turn): a
 /// 4,096-token prompt chunk at the end of a 32K and of a 123K context, and decode steps of 1 and

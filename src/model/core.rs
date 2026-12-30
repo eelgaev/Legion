@@ -128,6 +128,7 @@ pub use verify_inv::set_verify_invariant;
 pub(crate) mod router_bf16;
 pub use bf16_pack::set_bf16_pack;
 pub use router_bf16::set_router_bf16;
+pub mod nvfp4_kv;
 pub mod router_cells;
 pub mod router_tf32;
 pub use router_tf32::set_router_tf32;

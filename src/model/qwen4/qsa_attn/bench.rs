@@ -1093,6 +1093,8 @@ pub struct Timing {
     pub keys: u64,
     /// Chunks of 32 selected keys over all tokens (the prompt kernels' unit of work).
     pub chunks: u64,
+    /// The same in chunks of 16: what the m8n8k4 kernel multiplies, over a quantized cache.
+    pub chunks_16: u64,
     /// K / V rows a pair of neighbouring tokens sharing a 64-slot window would load over all
     /// tokens (each kv head, [`super::sel_dump::pair_window`]): what sharing could save.
     pub pair_rows: u64,
@@ -1208,10 +1210,11 @@ pub fn prompt_ms(
             rows
         }
     };
-    let (mut keys, mut chunks) = (0u64, 0u64);
+    let (mut keys, mut chunks, mut chunks_16) = (0u64, 0u64, 0u64);
     for r in rows.chunks_exact(1 + cap) {
         keys += r[0] as u64;
         chunks += (r[0] as u64).div_ceil(32);
+        chunks_16 += (r[0] as u64).div_ceil(16);
     }
     let (pair_rows, _) = super::sel_dump::pair_window(&rows, 1 + cap, n_tok);
     sel.set_i32(&rows);
@@ -1227,6 +1230,7 @@ pub fn prompt_ms(
             err_rel: 0.0,
             keys,
             chunks,
+            chunks_16,
             pair_rows,
             ctx: n_ctx,
             tokens: n_tok,

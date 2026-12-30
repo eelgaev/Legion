@@ -15,6 +15,9 @@ fn bytes(v: &[i32]) -> Vec<u8> {
 
 fn max_diff(x: &[f32], y: &[f32]) -> f32 {
     assert_eq!(x.len(), y.len());
+    // `f32::max` drops NaNs.
+    let finite = |v: &[f32]| v.iter().all(|x| x.is_finite());
+    assert!(finite(x) && finite(y), "values that are not finite");
     x.iter()
         .zip(y)
         .map(|(x, y)| (x - y).abs())
@@ -331,9 +334,15 @@ pub(super) fn outputs(
     };
     let kq = ctx.mul_mat(ctx.permute(k, [0, 2, 1, 3]), ctx.permute(q, [0, 2, 1, 3]));
     let kq = ctx.soft_max_ext(kq, mask, 1.0 / (d as f32).sqrt(), 0.0);
-    let gathered = ctx
-        .cont(ctx.permute(ctx.mul_mat(vt, kq), [0, 2, 1, 3]))
-        .as_output();
+    // ggml's CUDA get_rows does not read NVFP4: no gather path there, the op's own output stands
+    // in for it.
+    let gather = types.k != KvType::Nvfp4 || backend.buffer_type().is_host();
+    let gathered = if !gather {
+        att
+    } else {
+        ctx.cont(ctx.permute(ctx.mul_mat(vt, kq), [0, 2, 1, 3]))
+            .as_output()
+    };
 
     let mut graph = ctx.new_graph(64);
     for t in [mask_op, sel, att, gathered].into_iter().chain(copied) {
@@ -362,8 +371,10 @@ pub(super) fn outputs(
     let set_inputs = || {
         q.set_f32(&qdat);
         table.set_i32(&t);
-        blocks.set_i32(&b);
-        mask.set_f32(&m);
+        if gather {
+            blocks.set_i32(&b);
+            mask.set_f32(&m);
+        }
         vis.set_bytes(&bytes(&tb.vis));
         score.set_f32(&tb.score);
         top.set_bytes(&bytes(&tb.top));

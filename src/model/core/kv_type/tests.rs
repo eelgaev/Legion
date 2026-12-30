@@ -13,6 +13,8 @@ fn sizes_and_fit() {
     assert_eq!(KvType::Q4_0.bytes(128, 256), 8 * 18);
     assert_eq!(KvType::Q5_1.bytes(128, 256), 8 * 24);
     assert_eq!(KvType::Iq4Nl.bytes(128, 256), 8 * 18);
+    assert_eq!(KvType::Nvfp4.bytes(256, 512), KvType::Q4_0.bytes(256, 512));
+    assert!(KvType::Nvfp4.fits(256, 512) && !KvType::Nvfp4.fits(96, 96));
     assert!(KvType::Q8_0.fits(128, 4096));
     assert!(!KvType::Q8_0.fits(48, 48));
     // TurboQuant: per head d × b / 8 bytes of indices and a 2-byte norm, the cell padded to 16.
@@ -186,6 +188,8 @@ fn round_trip(backend: &mut Backend, types: KvTypes, read: Read, exact: bool) {
         // Unsigned 4 and 5 bits over the block's span (2 for [-1, 1)).
         KvType::Q4_1 => 2.0 * step(15.0),
         KvType::Q5_1 => 2.0 * step(31.0),
+        // Its write has its own tests (`nvfp4_kv`): the CUDA one gives the CPU's bytes.
+        KvType::Nvfp4 => 0.0,
         // The CUDA kernels' norm and transform sum in another order: an index can land on the
         // other side of a boundary (a centroid gap of up to ~0.9 × n / sqrt(d), spread back
         // over the head by the inverse transform).

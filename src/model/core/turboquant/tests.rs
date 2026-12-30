@@ -236,7 +236,7 @@ fn cell_layout() {
 }
 
 /// One attention layer of `head_dim`-wide heads, 8 query and 2 kv heads.
-fn hparams(head_dim: i64) -> crate::model::core::Hparams {
+pub(in crate::model::core) fn hparams(head_dim: i64) -> crate::model::core::Hparams {
     crate::model::core::Hparams {
         n_layer: 1,
         n_embd: head_dim * 8,

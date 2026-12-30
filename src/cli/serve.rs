@@ -1740,6 +1740,9 @@ struct EngineArgs {
     /// 4 bits per value and an F16 norm per head, about 0.20 / 0.26 of F16's bytes), read by
     /// Legion's own paged kernels on every GPU from sm_70 and by the gather path; head sizes
     /// 128, 256 or 512; not with --tp > 1, --kv-slots on or the sparse attention kernels.
+    /// nvfp4 (#1516, both K and V; q4_0's size): for sparse attention at head size 256 on
+    /// compute capability 12.x, whose prompt kernel multiplies the 4-bit keys without unpacking
+    /// them; not with --tp > 1 or --attention gather.
     #[arg(long, value_enum, default_value_t, env = "LEGION_CACHE_TYPE_K")]
     cache_type_k: legion::model::core::KvType,
     /// Model engine: the V cache's element type.

@@ -1661,6 +1661,9 @@ impl KvPool {
             match self.tq_cache(il, ty) {
                 // TurboQuant: Legion's kernel, in place of set_rows.
                 Some(c) => super::turboquant::write(ctx, graph, c, self.tensor(kind, il), x, cells),
+                None if ty == KvType::Nvfp4 => {
+                    super::nvfp4_kv::write(ctx, graph, self.tensor(kind, il), x, cells);
+                }
                 None => graph.expand(ctx.set_rows(self.tensor(kind, il), x, cells)),
             }
         }

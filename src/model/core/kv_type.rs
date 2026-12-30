@@ -32,6 +32,10 @@ pub enum KvType {
     Q5_1,
     #[value(name = "iq4_nl")]
     Iq4Nl,
+    /// NVFP4: E2M1 values, 16 to a group with one UE4M3 scale (`nvfp4_kv`: sparse attention on
+    /// compute capability 12.x only).
+    #[value(name = "nvfp4")]
+    Nvfp4,
     /// TurboQuant (arXiv 2504.19874), 3 bits per value + an F16 norm per head; head_dim a
     /// power of two.
     #[value(name = "tq3")]
@@ -54,6 +58,7 @@ impl KvType {
             KvType::Q5_0 => ffi::ggml_type_GGML_TYPE_Q5_0,
             KvType::Q5_1 => types::Q5_1,
             KvType::Iq4Nl => types::IQ4_NL,
+            KvType::Nvfp4 => ffi::ggml_type_GGML_TYPE_NVFP4,
             KvType::Tq3 | KvType::Tq4 => ffi::ggml_type_GGML_TYPE_I8,
         }
     }

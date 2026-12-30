@@ -50,9 +50,13 @@ fn needs_tp_2_and_one_gpu_per_rank() {
 
 #[test]
 fn each_rank_loads_one_gpu_of_the_pair() {
+    assert_eq!(degree(&cfg(1)), 1);
+    assert_eq!(degree(&cfg(4)), 4);
     let [r0, r1] = rank_configs(&cfg(2), cpu_sum(), 2);
     for (want, c) in [r0, r1].iter().enumerate() {
         assert_eq!(c.tp, 1);
+        // Start checks that refuse tensor parallelism still see the pair (#1516).
+        assert_eq!(degree(c), 2);
         assert!(!c.tp_per_gpu, "a rank's load must not split again");
         let p = c.tp_pair.as_ref().unwrap();
         assert_eq!((p.rank, p.cuda), (want, 2 + want));

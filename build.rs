@@ -406,6 +406,7 @@ fn build_cuda_kernels(ggml: &Path) {
         "src/cuda/stage_pull.cu",
         "src/cuda/input_pack.cu",
         "src/cuda/turboquant.cu",
+        "src/cuda/kv_nvfp4.cu",
         "src/cuda/tp_net.cu",
     ];
     let objects = whole_program_objects(ggml, &archs, &files);

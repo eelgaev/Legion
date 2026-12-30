@@ -376,13 +376,14 @@ and what Volta (sm_70), Turing (sm_75; the GTX 16xx have no tensor cores) and Am
 | Programmatic dependent launch (PDL) | no | no | 12.x default, Hopper opt-in (`--hopper-pdl`) | griddepcontrol is sm_90+ |
 | Bulk L2 prefetch (`l2_prefetch.cu`) | no | no | sm_90+ | cp.async.bulk.prefetch is sm_90+; the paged kernels' `prefetch.global.L2` (any GPU) is what older GPUs get |
 | FP8 matmuls on E4M3 tensor cores | no | no (FP8 weights take the BF16 tensor-core path) | sm_89+ | no FP8 tensor cores before Ada |
-| FP8 KV cache | — | — | — | no FP8 KV type in Legion on any GPU (`--cache-type-k/v` take F16, BF16, ggml types, tq3/tq4); were one added, Ampere and older would dequantize tiles to F16 in shared memory as the staged q8_0 / q4_0 kernel does |
+| FP8 KV cache | — | — | — | no FP8 KV type in Legion on any GPU (`--cache-type-k/v` take F16, BF16, ggml types with nvfp4, tq3/tq4); were one added, Ampere and older would dequantize tiles to F16 in shared memory as the staged q8_0 / q4_0 kernel does |
 | TurboQuant caches (tq3 / tq4) | yes | yes | yes | — |
 | qwen4exp sparse attention over q8_0 / q4_0 (K and V both) | yes (m8n8k4 prompt kernel) | same kernel | 12.x: `attn_gw_kernel` at head size 256 (#1506; without the norm + RoPE fold and `--qsa-attn-half`, which read F16), else as before | the mma and `Gb` prompt kernels read F16 only; the 12.x pick is a measured choice of sm_80 code |
 | qwen4exp tensor-core indexer scores, candidate keep | no (exact FP32 kernel) | yes | yes | sm_80 instructions |
 | GLM-5.3-Flash sparse MLA prompt kernel (`mla_gb`) | no (`mla_tiled`) | yes (#1212) | 12.x | needs sm_80's 99 KB shared memory a block |
 | Fused Q4_0 output quantization of the attention (Gemma 4 QAT o-proj) | quantized after the kernel (same bytes) | in the kernel | in the kernel | written by the sm_80 kernels |
 | Host KV tier (staged pieces), Gemma 4 compact KV, sliding-window rings | yes | yes | yes | — |
+| qwen4exp sparse attention over an nvfp4 cache (K and V both, #1516) | no | no | 12.x at head size 256, opt-in (`--cache-type-k nvfp4 --cache-type-v nvfp4`): `attn_gw_kernel` multiplies the stored FP4 keys as they are, q split into two FP4 terms; decode steps unpack to F16 | the FP4 products (`mma.sync` mxf4nvf4) are sm_120 instructions; elsewhere the server refuses the type |
 | BF16 and other ggml KV types (q4_1, q5_0, q5_1, iq4_nl) | gather path | gather path | gather path | the paged kernels read F16, q8_0, q4_0 and tq only |
 
 An RTX 50 (sm_120) is not a benchmarked target, but it builds (`CMAKE_CUDA_ARCHITECTURES=120`, see

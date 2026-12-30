@@ -343,6 +343,13 @@ pub(super) fn is_arch(cfg: &LmConfig, archs: &[&str]) -> bool {
         })
 }
 
+/// How many GPUs share each layer in this process's load: `--tp`, or 2 for a rank of a pair or of
+/// several machines, whose own `tp` is 1 ([`rank_configs`]).
+pub(super) fn degree(cfg: &LmConfig) -> usize {
+    let rank = cfg.tp_pair.is_some() || cfg.tp_net.is_some();
+    cfg.tp.max(if rank { 2 } else { 1 })
+}
+
 /// Each rank's config: its share of `cfg`, one GPU (of each pair), the pairs' all-reduce. The sliding layers
 /// in rings whatever the attention (the CPU gathers), as under the meta device.
 pub(super) fn rank_configs(cfg: &LmConfig, sum: Arc<PairSum>, first: usize) -> [LmConfig; 2] {

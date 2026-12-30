@@ -667,4 +667,4 @@ unsafe fn cuda_rows(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), S
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

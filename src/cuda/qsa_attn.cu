@@ -522,7 +522,59 @@ constexpr int GROUPS = 8;     // q.k dim groups
 constexpr int QB = 32;  // values per block
 constexpr int QW = 9;   // 32-bit words that cover a q8_0 block (34 bytes) at a 2-byte offset
 
+// q8_0 34, q4_0 18; nvfp4: half of ggml's block of 64 values (36 bytes: the scales of its four
+// groups of 16, then their codes), so the row offsets of even blocks are the same expression.
 __device__ __forceinline__ int qblock_bytes(int ty) { return ty == 1 ? 34 : 18; }
+
+// Four E2M1 codes (the low nibbles of `a`'s bytes, the high ones 0) as two F16 pairs: the values
+// 0, 0.5, 1, 1.5, 2, 3, 4 and 6 by the high bytes of their F16 bits, the sign on top.
+__device__ __forceinline__ void nv_f16x4(uint32_t a, uint32_t & h0, uint32_t & h1) {
+    const uint32_t m = a & 0x07070707u, p = m | (m >> 4);
+    const uint32_t hb = __byte_perm(0x3e3c3800u, 0x46444240u, __byte_perm(p, 0u, 0x4420u)) |
+                        ((a & 0x08080808u) << 4);
+    h0 = __byte_perm(hb, 0u, 0x1404u);
+    h1 = __byte_perm(hb, 0u, 0x3424u);
+}
+
+// A UE4M3 scale code as F16 (exact): its bits shifted are the F16 value / 2^8.
+__device__ __forceinline__ __half nv_scale(uint32_t c) {
+    return __hmul(__ushort_as_half((unsigned short) ((c & 0x7fu) << 7)), __float2half_rn(256.0f));
+}
+
+// The 16 values of an nvfp4 group (codes w0, w1: value j in the low, j + 8 in the high nibble of
+// byte j) as F16 pairs: exact, a 2-bit times a 4-bit significand.
+__device__ __forceinline__ void nv_group(uint32_t w0, uint32_t w1, uint32_t scale, uint32_t * h) {
+    const __half2 s = __half2half2(nv_scale(scale));
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        nv_f16x4((w0 >> (4 * k)) & 0x0f0f0f0fu, h[4 * k], h[4 * k + 1]);
+        nv_f16x4((w1 >> (4 * k)) & 0x0f0f0f0fu, h[4 * k + 2], h[4 * k + 3]);
+    }
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const __half2 x = __hmul2(*reinterpret_cast<__half2 *>(&h[k]), s);
+        h[k] = *reinterpret_cast<const uint32_t *>(&x);
+    }
+}
+
+// Values 32 b .. 32 b + 31 of an nvfp4 row as F16 pairs.
+__device__ __forceinline__ void nv_block(const char * row, int b, uint32_t (&h)[16]) {
+    const uint32_t * w = reinterpret_cast<const uint32_t *>(row + (b >> 1) * 36);
+    const uint32_t sc = __ldg(w) >> (16 * (b & 1));
+    const uint32_t * c = w + 1 + 4 * (b & 1);
+    nv_group(__ldg(c), __ldg(c + 1), sc, h);
+    nv_group(__ldg(c + 2), __ldg(c + 3), sc >> 8, h + 8);
+}
+
+// Value d of an nvfp4 row.
+__device__ __forceinline__ float nv_value(const unsigned char * row, int d) {
+    const unsigned char * blk = row + d / 64 * 36;
+    const int g = d % 64 / 16, j = d % 16;
+    const uint32_t c = blk[4 + 8 * g + (j & 7)] >> (4 * (j >> 3));
+    uint32_t h0, h1;
+    nv_f16x4(c & 0xfu, h0, h1);
+    return __half2float(__hmul(__ushort_as_half((unsigned short) h0), nv_scale(blk[g])));
+}
 
 // Loads block `b` of a row at `row` (4-byte aligned, an even number of blocks per row and
 // head): the words from the 4-byte boundary at or before it (an odd block starts 2 bytes past
@@ -754,7 +806,8 @@ int use_gb(int forced) {
 // order), one CTA per (token, kv head, part) in chunks of DCH cells: scores with a lane per cell
 // (warp w takes heads w, w + 4, ...), an online base-2 softmax per head, P·V with each thread
 // owning HD / 128 output dims of every head; all in F32 (q is not rounded, K and V are the
-// cache's F16; QUANT: a q8_0 / q4_0 cache's values as F16, as `qunpack` gives them, #263). Each
+// cache's F16; QUANT: a q8_0 / q4_0 (1) or nvfp4 (3) cache's values as F16, as `qunpack` and
+// `nv_block` give them, #263, #1516). Each
 // part writes its max, sum and weighted V; `combine` adds the parts in part order, so results
 // do not depend on scheduling.
 
@@ -762,7 +815,7 @@ constexpr int DCH = 32;        // cells per chunk: one per lane
 constexpr int DTHREADS = 128;  // 4 warps
 constexpr int DMAXG = 16;      // query heads per kv head
 
-template <int HD, bool QUANT>
+template <int HD, int QUANT>
 __global__ void __launch_bounds__(DTHREADS) decode_kernel(legion_qsa_attn p) {
     constexpr int DPT = HD / DTHREADS;  // output dims per thread
     const int tt = blockIdx.x, kvh = blockIdx.y, part = blockIdx.z;
@@ -810,15 +863,20 @@ __global__ void __launch_bounds__(DTHREADS) decode_kernel(legion_qsa_attn p) {
             float sc[DMAXG / 4];
 #pragma unroll
             for (int i = 0; i < DMAXG / 4; i++) sc[i] = 0.0f;
-            if (QUANT && lane < nc) {
+            if (QUANT != 0 && lane < nc) {
                 // The lane's key a block of 32 values at a time.
                 const int bytes = qblock_bytes(p.k_type);
                 const char * kr = (const char *) p.k + (int64_t) cells[lane] * p.k_nb1 +
                                   (int64_t) kvh * (HD / QB) * bytes;
                 for (int b = 0; b < HD / QB; ++b) {
-                    uint32_t w[QW], h[16];
-                    qload(kr, b, p.k_type, w);
-                    qunpack(w, p.k_type, b & 1, h);
+                    uint32_t h[16];
+                    if constexpr (QUANT == 3) {
+                        nv_block(kr, b, h);
+                    } else {
+                        uint32_t w[QW];
+                        qload(kr, b, p.k_type, w);
+                        qunpack(w, p.k_type, b & 1, h);
+                    }
 #pragma unroll
                     for (int u = 0; u < 16; u++) {
                         const float2 f = __half22float2(*reinterpret_cast<const half2 *>(&h[u]));
@@ -890,7 +948,12 @@ __global__ void __launch_bounds__(DTHREADS) decode_kernel(legion_qsa_attn p) {
         }
         for (int c = 0; c < nc; c++) {
             float vf[DPT];
-            if constexpr (QUANT) {
+            if constexpr (QUANT == 3) {
+                const unsigned char * vr = (const unsigned char *) p.v + (int64_t) cells[c] * p.v_nb1 +
+                                           (int64_t) kvh * (HD / QB) * qblock_bytes(3);
+#pragma unroll
+                for (int j = 0; j < DPT; j++) vf[j] = nv_value(vr, threadIdx.x * DPT + j);
+            } else if constexpr (QUANT != 0) {
                 // The thread's dims d0 .. d0 + DPT - 1, in one block: its scale and codes.
                 const int bytes = qblock_bytes(p.v_type);
                 const int d0 = threadIdx.x * DPT, j0 = d0 % QB;
@@ -999,18 +1062,23 @@ __device__ __forceinline__ void prefetch_l2(const void * p, int bytes) {
 }
 
 // Scores of `n` (<= NS) query heads from g_lo for one cell: decode_kernel's chains.
-template <int HD, bool QUANT, int NS>
+template <int HD, int QUANT, int NS>
 __device__ __forceinline__ void cell_scores(const legion_qsa_attn & p, int kvh, int cell, const float (*qs)[HD],
                                             int g_lo, int n, float (&s)[NS]) {
 #pragma unroll
     for (int i = 0; i < NS; i++) s[i] = 0.0f;
-    if constexpr (QUANT) {
+    if constexpr (QUANT != 0) {
         const int bytes = qblock_bytes(p.k_type);
         const char * kr = (const char *) p.k + (int64_t) cell * p.k_nb1 + (int64_t) kvh * (HD / QB) * bytes;
         for (int b = 0; b < HD / QB; ++b) {
-            uint32_t w[QW], h[16];
-            qload(kr, b, p.k_type, w);
-            qunpack(w, p.k_type, b & 1, h);
+            uint32_t h[16];
+            if constexpr (QUANT == 3) {
+                nv_block(kr, b, h);
+            } else {
+                uint32_t w[QW];
+                qload(kr, b, p.k_type, w);
+                qunpack(w, p.k_type, b & 1, h);
+            }
 #pragma unroll
             for (int u = 0; u < 16; u++) {
                 const float2 f = __half22float2(*reinterpret_cast<const half2 *>(&h[u]));
@@ -1048,7 +1116,7 @@ __device__ __forceinline__ void cell_scores(const legion_qsa_attn & p, int kvh, 
     }
 }
 
-template <int HD, bool QUANT, int GM>
+template <int HD, int QUANT, int GM>
 __global__ void __launch_bounds__(HD, 2) decode_fast_kernel(legion_qsa_attn p) {
     pdl_enter();
     constexpr int RC = HD;                // cells per round
@@ -1096,7 +1164,7 @@ __global__ void __launch_bounds__(HD, 2) decode_fast_kernel(legion_qsa_attn p) {
             const int pos = row[1 + base + t];
             const int cell = tab[pos / BLK] * BLK + pos % BLK;
             cells[t] = cell;
-            if constexpr (QUANT) {
+            if constexpr (QUANT != 0) {
                 const int bytes = qblock_bytes(p.v_type);
                 prefetch_l2((const char *) p.v + (int64_t) cell * p.v_nb1 + (int64_t) kvh * (HD / QB) * bytes,
                             (HD / QB) * bytes);
@@ -1187,7 +1255,11 @@ __global__ void __launch_bounds__(HD, 2) decode_fast_kernel(legion_qsa_attn p) {
             }
         };
         const auto load_v = [&](int c) -> float {
-            if constexpr (QUANT) {
+            if constexpr (QUANT == 3) {
+                return nv_value((const unsigned char *) p.v + (int64_t) cells[c] * p.v_nb1 +
+                                    (int64_t) kvh * (HD / QB) * qblock_bytes(3),
+                                t);
+            } else if constexpr (QUANT != 0) {
                 const int bytes = qblock_bytes(p.v_type);
                 const unsigned char * blk = (const unsigned char *) p.v + (int64_t) cells[c] * p.v_nb1 +
                                             ((int64_t) kvh * (HD / QB) + t / QB) * bytes;
@@ -1318,7 +1390,7 @@ int decode_hgroups(const legion_qsa_attn & p) {
     return hg;
 }
 
-template <int HD, bool QUANT>
+template <int HD, int QUANT>
 void launch_decode_fast(const legion_qsa_attn & p, int hgroups, cudaStream_t st) {
     const int G = p.n_head / p.n_head_kv;
     const int gh = (G + hgroups - 1) / hgroups;
@@ -1339,17 +1411,21 @@ void launch_decode_fast(const legion_qsa_attn & p, int hgroups, cudaStream_t st)
 template <int HD>
 int launch_decode(const legion_qsa_attn & p, cudaStream_t st) {
     if (p.hgroups < 0) {
-        if (p.k_type != 0) {
-            decode_kernel<HD, true><<<dim3(p.grid[0], p.grid[1], p.splits), DTHREADS, 0, st>>>(p);
+        if (p.k_type == 3) {
+            decode_kernel<HD, 3><<<dim3(p.grid[0], p.grid[1], p.splits), DTHREADS, 0, st>>>(p);
+        } else if (p.k_type != 0) {
+            decode_kernel<HD, 1><<<dim3(p.grid[0], p.grid[1], p.splits), DTHREADS, 0, st>>>(p);
         } else {
-            decode_kernel<HD, false><<<dim3(p.grid[0], p.grid[1], p.splits), DTHREADS, 0, st>>>(p);
+            decode_kernel<HD, 0><<<dim3(p.grid[0], p.grid[1], p.splits), DTHREADS, 0, st>>>(p);
         }
     } else {
         const int hg = decode_hgroups(p);
-        if (p.k_type != 0) {
-            launch_decode_fast<HD, true>(p, hg, st);
+        if (p.k_type == 3) {
+            launch_decode_fast<HD, 3>(p, hg, st);
+        } else if (p.k_type != 0) {
+            launch_decode_fast<HD, 1>(p, hg, st);
         } else {
-            launch_decode_fast<HD, false>(p, hg, st);
+            launch_decode_fast<HD, 0>(p, hg, st);
         }
     }
     if (cudaGetLastError() != cudaSuccess) {
@@ -1363,7 +1439,7 @@ int launch_decode(const legion_qsa_attn & p, cudaStream_t st) {
     return cudaGetLastError() == cudaSuccess ? 0 : 2;
 }
 
-// KT / VT: the K / V cache types (0 F16, 1 q8_0, 2 q4_0; both F16 or both quantized).
+// KT / VT: the K / V cache types (0 F16, 1 q8_0, 2 q4_0, 3 nvfp4; both F16 or both quantized).
 template <int HD, bool CHAIN, int KT, int VT>
 int launch_attn_as(const legion_qsa_attn & p, cudaStream_t st) {
     const int bytes = (int) sizeof(Smem<HD>);
@@ -1689,7 +1765,7 @@ inline long long gw_span(const legion_qsa_attn & p) {
 template <int HD, int VAR, bool CODES = false, bool QN = false, bool PASS = false, int KT = 0, int VT = 0>
 int launch_gw_variant(const legion_qsa_attn & p, cudaStream_t st) {
     void (*kern)(legion_qsa_attn) = attn_gw_kernel<HD, VAR, CODES, QN, PASS, KT, VT>;
-    int bytes = (int) sizeof(GbSmem<HD>);
+    int bytes = (int) sizeof(GbSmem<HD, (VAR & GW_FP4) != 0>);
     if constexpr ((VAR & GW_ONE) != 0) {
         bytes = 64 * 1024;  // over half of the SM's shared memory
         if (cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
@@ -1782,14 +1858,16 @@ int launch_gw_quant(const legion_qsa_attn & p, cudaStream_t st) {
         if ((p.mma_kernel != 0 && p.mma_kernel != 3) || p.gw_cg != 0 || use_gb<HD>(p.mma_kernel) != 3) {
             return -1;
         }
+        // An nvfp4 cache's keys go into the FP4 products as they are (#1516).
+        constexpr int VAR = KT == 3 ? GW_CA | GW_FP4 : GW_CA;
         if (gw_passes(p)) {
-            return launch_gw_variant<HD, GW_CA, false, false, true, KT, VT>(p, st);
+            return launch_gw_variant<HD, VAR, false, false, true, KT, VT>(p, st);
         }
         if (p.codes != nullptr && p.mma_kernel == 0) {
-            const int r = launch_gw_variant<HD, GW_CA, true, false, false, KT, VT>(p, st);
+            const int r = launch_gw_variant<HD, VAR, true, false, false, KT, VT>(p, st);
             return r == 0 ? CODES_WRITTEN : r;
         }
-        return launch_gw_variant<HD, GW_CA, false, false, false, KT, VT>(p, st);
+        return launch_gw_variant<HD, VAR, false, false, false, KT, VT>(p, st);
     } else {
         return -1;
     }
@@ -1839,6 +1917,11 @@ int launch_attn(const legion_qsa_attn & p, cudaStream_t st) {
             case 6: return launch_quant<HD, 1, 2>(p, st);
             case 9: return launch_quant<HD, 2, 1>(p, st);
             case 10: return launch_quant<HD, 2, 2>(p, st);
+            case 15: {
+                // nvfp4: the FP4 products of compute capability 12.x only.
+                const int r = launch_gw_quant<HD, 3, 3>(p, st);
+                return r >= 0 ? r : 1;
+            }
             default: return 1;
         }
     }
@@ -4046,14 +4129,18 @@ int legion_qsa_attn_launch(const legion_qsa_attn * p, void * stream) {
     if (p->n_head / p->n_head_kv > ROWS) {
         return 1;
     }
-    // F16 K and V, or both quantized (q8_0 / q4_0): rows the prompt kernel's loads are aligned
+    // F16 K and V, or both quantized (q8_0 / q4_0, or both nvfp4: 16-byte aligned rows of 144 bytes
+    // a head at HD 256, 72 at HD 128): rows the prompt kernel's loads are aligned
     // to (a head's row is HD / 32 blocks of 34 or 18 bytes: a multiple of 16 bytes at HD 256,
     // of 8 at HD 128).
-    const auto quant = [](int t) { return t == 1 || t == 2; };
+    const auto quant = [](int t) { return t >= 1 && t <= 3; };
     if (p->k_type != 0 || p->v_type != 0) {
         const int lw = p->head_dim % 256 == 0 ? 16 : 8;
         if (!quant(p->k_type) || !quant(p->v_type) || p->k_nb1 % lw != 0 || p->v_nb1 % lw != 0 ||
             (uintptr_t) p->k % lw != 0 || (uintptr_t) p->v % lw != 0) {
+            return 1;
+        }
+        if ((p->k_type == 3) != (p->v_type == 3)) {
             return 1;
         }
     }
