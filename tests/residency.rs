@@ -1151,6 +1151,31 @@ fn cuda_give_and_take_back_the_slots() {
     r.take_tails().unwrap();
     refilled(&mut r, &full, "room again");
 
+    // #1533: what something else holds comes off every layer evenly, not off whole layers.
+    let hold = |b: u64| [(0usize, b)];
+    r.lend().unwrap();
+    r.restore_leaving(|| (), &hold(8 * expert)).unwrap();
+    let cut = r.cut_slots();
+    assert!((8..2 * one).contains(&cut), "{cut} cut");
+    // The last layer gives the odd one.
+    let shared = vec![full[0] - cut / 2, full[1] - cut.div_ceil(2)];
+    refilled(&mut r, &shared, "a share left");
+    // A short lend that left tails mapped at that size, then a restore with nothing to leave.
+    r.set_lean_lend(true);
+    r.lend().unwrap();
+    r.set_lean_lend(false);
+    r.restore().unwrap();
+    refilled(&mut r, &full, "the share back after a lean lend");
+    assert_eq!(r.cut_slots(), 0);
+    // Steps that take from a cache with a share left give back no more than that leaves.
+    r.lend().unwrap();
+    r.restore_leaving(|| (), &hold(8 * expert)).unwrap();
+    refilled(&mut r, &shared, "a share left again");
+    assert!(r.give_tails(0, u64::MAX).unwrap() > 0);
+    r.take_tails().unwrap();
+    refilled(&mut r, &shared, "given and taken back");
+    assert_eq!(r.cut_slots(), cut);
+
     // Layers lent whole that a refill has no room for at all count the same, and come back.
     drop(r);
     let cfg = ResidencyConfig {

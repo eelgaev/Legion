@@ -667,6 +667,45 @@ impl KvLend {
         Ok((bytes, tails, times))
     }
 
+    /// The blocks a [`Self::grow`] asked for `blocks` maps up to.
+    fn grow_to(&self, blocks: usize) -> usize {
+        if self.partial {
+            blocks.clamp(self.keep, self.n_blocks)
+        } else {
+            self.n_blocks
+        }
+    }
+
+    /// Per CUDA device, the VRAM a [`Self::grow`] to `blocks` maps new and its
+    /// `--keep-vram-free` ([`floor_short`]).
+    fn vram_need(&self, exec: &Executor, blocks: usize) -> Vec<(usize, usize, usize)> {
+        let blocks = self.grow_to(blocks);
+        let mut need: Vec<(usize, usize, usize)> = Vec::new();
+        for (s, tensors) in exec.kv_block_tensors().into_iter().enumerate() {
+            let floor = self.vram_reserve.get(s).copied().unwrap_or(0);
+            let Some(device) = self.stages.get(s).and_then(|st| st.0) else {
+                continue;
+            };
+            let n = (tensors.into_iter())
+                .map(|t| unbacked(t, upto(t, blocks, self.n_blocks)))
+                .sum::<usize>();
+            match need.iter_mut().find(|x| x.0 == device) {
+                Some(x) => (x.1, x.2) = (x.1 + n, x.2.max(floor)),
+                None => need.push((device, n, floor)),
+            }
+        }
+        need
+    }
+
+    /// Whether every GPU has the VRAM of a [`Self::grow`] to `blocks` free now, with `room` bytes
+    /// and its `--keep-vram-free` still free after it: then the expert cache keeps all of its own.
+    pub(super) fn fits_free(&self, exec: &Executor, blocks: usize, room: usize) -> bool {
+        self.dry.is_none()
+            && self.stages.iter().all(|s| s.0.is_some())
+            && (self.vram_need(exec, blocks).iter())
+                .all(|&(d, n, floor)| free_vram(d).is_some_and(|f| f >= n + floor + room))
+    }
+
     /// Maps the blocks past `keep` again: zeroed, or with the bytes a shrink kept in host
     /// memory. Returns the bytes mapped into VRAM, of them those copied back from host
     /// memory, and the bytes left in (or mapped from) host memory because the GPU had no
@@ -692,34 +731,13 @@ impl KvLend {
             (self.grown, self.mapped, self.host_held) = (true, self.n_blocks, 0);
             return Ok((0, 0, 0));
         }
-        let blocks = if self.partial {
-            blocks.clamp(self.keep, self.n_blocks)
-        } else {
-            self.n_blocks
-        };
+        let blocks = self.grow_to(blocks);
         let n_blocks = self.n_blocks;
-        let upto_of = |t: crate::ggml::Tensor<'_>| {
-            if blocks >= n_blocks {
-                usize::MAX
-            } else {
-                blocks * KV_BLOCK * t.nb()[1]
-            }
-        };
+        let upto_of = |t: crate::ggml::Tensor<'_>| upto(t, blocks, n_blocks);
         // Where a grow has no host fallback, `--keep-vram-free` is checked for the whole grow
         // first (#1399): it fails before mapping anything rather than part way.
         if !self.host_ok && self.vram_reserve.iter().any(|&r| r > 0) {
-            let mut need: Vec<(usize, usize, usize)> = Vec::new();
-            for (s, tensors) in exec.kv_block_tensors().into_iter().enumerate() {
-                let floor = self.vram_reserve.get(s).copied().unwrap_or(0);
-                let Some(device) = self.stages.get(s).and_then(|st| st.0) else {
-                    continue;
-                };
-                let n: usize = tensors.into_iter().map(|t| unbacked(t, upto_of(t))).sum();
-                match need.iter_mut().find(|x| x.0 == device) {
-                    Some(x) => (x.1, x.2) = (x.1 + n, x.2.max(floor)),
-                    None => need.push((device, n, floor)),
-                }
-            }
+            let need = self.vram_need(exec, blocks);
             if let Some((device, n, free)) = floor_short(&need, free_vram) {
                 return Err(format!(
                     "no VRAM for the KV pools' tail beside --keep-vram-free on CUDA{device}: it \
@@ -806,6 +824,15 @@ impl KvLend {
         }
         self.host_held = host.map_or(0, |h| h.bytes);
         Ok(bytes.iter().sum())
+    }
+}
+
+/// The bytes from cache tensor `t`'s start that `blocks` of `n_blocks` blocks take (all: no end).
+fn upto(t: crate::ggml::Tensor<'_>, blocks: usize, n_blocks: usize) -> usize {
+    if blocks >= n_blocks {
+        usize::MAX
+    } else {
+        blocks * KV_BLOCK * t.nb()[1]
     }
 }
 

@@ -6725,7 +6725,7 @@ impl Executor {
         self.freeing = freeing;
         self.mixed_kept = self.prompt_kept;
         self.cache_lent = false;
-        let room = self.refill_room().filter(|_| leave.is_empty());
+        let room = self.refill_room();
         let experts = self.model.experts_mut().expect("checked above");
         experts.set_refill_room(room);
         experts

@@ -5181,6 +5181,16 @@ fn build_expert_cache(
     // The MTP head (layer n_layer) takes long prompts in as K/V only: no staging.
     cfg.stage_below = Some(hp.n_layer);
     let stage_cuda = stage_cuda(layout);
+    cfg.cache_beside = vec![0; stage_cuda.iter().max().map_or(0, |&d| d + 1)];
+    if let Some(asked) = cfg.cache_bytes {
+        for (i, (&c, (d, _))) in stage_cuda.iter().zip(&layout.stages).enumerate() {
+            let keep = compute.get(i).map_or(headroom, |&b| b + COMPUTE_MARGIN);
+            let free = d.map_or(0, |d| {
+                (d.memory().0).saturating_sub(keep + reserve_on(d.kind(), keep_vram_free))
+            }) as u64;
+            cfg.cache_beside[c] = free.saturating_sub(cfg.cache_reserve + asked);
+        }
+    }
     if cfg.lend_keep.is_empty() && !long.is_empty() {
         let need: Vec<u64> = layout
             .stages
@@ -13635,7 +13645,15 @@ impl Worker {
             blocks = blocks.max(self.pool.slow_used().last().map_or(0, |&b| b as usize + 1));
         }
         let t = Instant::now();
-        if !self.lent && self.can_lend {
+        // VRAM nothing uses (the cache holds every expert) takes the blocks without a lend.
+        let idle = (!self.lent && !resume)
+            .then(|| self.exec.refill_room())
+            .flatten()
+            .filter(|&room| {
+                let lend = self.kv_lend.as_ref().expect("a lent KV tail");
+                lend.host_held == 0 && lend.fits_free(&self.exec, blocks, room)
+            });
+        if idle.is_none() && !self.lent && self.can_lend {
             // Lent for the mapping alone (most of a second): all of the tail at once, as the
             // next sequence would lend it again for more. Only a long prompt's lend maps parts.
             blocks = usize::MAX;
@@ -13651,7 +13669,7 @@ impl Worker {
         self.kv_tail_used = Instant::now();
         let lend = self.kv_lend.as_mut().expect("a lent KV tail");
         let host_held = lend.host_held;
-        let reserve = self.long_reserve;
+        let reserve = self.long_reserve.max(idle.unwrap_or(0));
         let grown = self
             .exec
             .tp_kv_grow(reserve)
@@ -13996,7 +14014,7 @@ impl Worker {
                 {
                     tracing::warn!(error = %e, "could not refill the expert cache");
                 }
-                // The bounded host tier's even share (#37): every layer's tail is mapped at
+                // The layers' even shares (#37): every layer's tail is mapped at
                 // its full size again by a lend and the restore the loop runs next.
                 let cut = (self.exec.model().experts()).is_some_and(|x| x.cut_slots() > 0);
                 if cut && !self.lent && self.can_lend {
@@ -14153,10 +14171,9 @@ impl Worker {
 
     /// Takes the expert cache's VRAM back after a long prompt; the slots refill in the
     /// background while steps run on.
-    /// `--kv-vmm-keep` (#814): while the KV pools' tail is mapped, the cache's slots that held
-    /// its VRAM stay without (whole layers; their experts read from host memory) until
-    /// [`Self::kv_shrink`] gives it back. The bounded host tier (#37) takes it from every
-    /// layer's last slots instead, a few each.
+    /// `--kv-vmm-keep` (#814): while the KV pools' tail is mapped, what it holds of the cache's
+    /// VRAM is missing at every layer's last slots, a few each, until [`Self::kv_shrink`] gives it
+    /// back: their experts are read from host memory. VRAM no slot ever took goes first.
     fn restore_cache(&mut self) {
         let t = Instant::now();
         let leave = self

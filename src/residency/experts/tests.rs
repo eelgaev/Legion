@@ -2,9 +2,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Barrier, Mutex};
 
 use super::{
-    Refilled, TailGate, by_device, move_runs, names_slots, per_device_thread, pick_cover,
-    pick_parts, piece_groups, plan_staging, refill_fits, refill_gated, refill_per_device,
-    refill_until, run_rows, runs_of, stage_width, stages_all, stages_entry, take_device,
+    Refilled, TailGate, beyond_spare, by_device, move_runs, names_slots, per_device_thread,
+    pick_cover, pick_parts, piece_groups, plan_staging, refill_fits, refill_gated,
+    refill_per_device, refill_until, run_rows, runs_of, stage_width, stages_all, stages_entry,
+    take_device,
 };
 
 /// #37 round 27: the layers lent whole are refilled at once; the lent tails wait for the
@@ -53,6 +54,18 @@ fn a_refill_leaves_slots_out_where_the_vram_is_short() {
     // Its kept slots are mapped, or all its memory waits in kept staging.
     assert_eq!(gets(0, 200, true, 10), Refilled::Kept);
     assert_eq!(gets(0, 0, true, 0), Refilled::All);
+}
+
+/// #1533: VRAM the slots never took (every expert has one) is left before any slot.
+#[test]
+fn what_a_mapped_kv_tail_holds_comes_from_spare_vram_first() {
+    let spare = [(0, 100), (1, 0)];
+    assert_eq!(beyond_spare(&[(0, 90)], &spare), vec![]);
+    assert_eq!(
+        beyond_spare(&[(0, 130), (1, 7)], &spare),
+        vec![(0, 30), (1, 7)]
+    );
+    assert_eq!(beyond_spare(&[(2, 5)], &spare), vec![(2, 5)]);
 }
 
 /// A lend while the tails wait (back-to-back prompts, or an idle gap): it sets the stop, then

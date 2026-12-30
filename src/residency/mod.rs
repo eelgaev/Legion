@@ -395,6 +395,9 @@ pub struct ResidencyConfig {
     /// a long prompt reads the experts already cached and copies in only the others. The
     /// engine measures it at load; empty: every slot is lent.
     pub lend_need: Vec<u64>,
+    /// By CUDA device: the VRAM an asked size ([`Self::cache_bytes`]) leaves beside the steps'
+    /// room, which something else may take without a slot going. The engine sets it.
+    pub cache_beside: Vec<u64>,
     /// With the automatic keep ([`Self::lend_need`]): the longest prompt (tokens still to
     /// read) whose one step fits beside the kept slots (#37: one GPU with every expert in host
     /// memory, measured at load). A lend for a longer one keeps what [`Self::lend_more`] leaves,
@@ -519,6 +522,7 @@ impl Default for ResidencyConfig {
             lend_spread: false,
             lend_repack: 40960,
             lend_need: Vec::new(),
+            cache_beside: Vec::new(),
             lend_spread_upto: usize::MAX,
             lend_more: None,
             route_gate: 0,

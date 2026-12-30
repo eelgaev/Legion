@@ -1562,6 +1562,13 @@ impl Slots {
         Self(self.0, self.1, cut, (b.vram_bytes - bytes, pad))
     }
 
+    /// Whether the range's tail is mapped with another cut than [`Self::with_cut`]'s.
+    pub fn other_cut(&self) -> bool {
+        // SAFETY: reading the fields of the live tiered buffer.
+        let b = unsafe { &*self.0 };
+        !b.hole && !b.tail_hole && b.cut != self.2
+    }
+
     /// The range's own allocations `(vram, tail)` (from [`slot_handles`], 0: none), which a
     /// device's kept staging buffers hold while its slots are lent: [`Self::reback`] maps them
     /// back instead of new memory, and they stay the staging buffers' (`shared`).
