@@ -41,6 +41,9 @@ pub struct Caps {
     pub supports_tool_calls: bool,
     pub supports_tools: bool,
     pub supports_typed_content: bool,
+    /// A system message right after a tool's result shows there (#1505).
+    #[serde(skip)]
+    pub system_after_result: bool,
     /// What each effort does, for `/v1/models` and the request path.
     #[serde(skip)]
     pub effort: Effort,
@@ -223,6 +226,18 @@ pub fn probe(t: &ChatTemplate) -> Caps {
             try_render(t, &tool_conversation(&arguments, true, true), &tools, &none)
                 .is_some_and(|s| &s != calls);
     }
+
+    // A system message after a tool's result, as the last one: some templates raise on it, and
+    // some leave it out.
+    let mut later = tool_conversation(&arguments, true, false);
+    if let Some(list) = later.as_array_mut() {
+        list.truncate(3);
+        list.push(json!({"role": "system", "content": "System message"}));
+    }
+    caps.system_after_result = try_render(t, &later, &tools, &none).is_some_and(|s| {
+        let result = s.find("Tool response");
+        result.is_some_and(|at| s[at..].contains("System message"))
+    });
 
     // Reasoning of an earlier turn shows when the client asks to keep it.
     const PLACEHOLDER: &str = "<REASONING_CONTENT_PLACEHOLDER>";

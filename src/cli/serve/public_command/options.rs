@@ -378,6 +378,7 @@ pub const PLAIN: &[&str] = &[
     "ring-checkpoint-log",
     "undeclared-tool-calls",
     "tool-grammar",
+    "deferred-tools",
     "stop-on-reasoning-close",
     "prefix-capture-cut",
     "prefix-state-digests",

@@ -3,16 +3,20 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use tokio_util::sync::CancellationToken;
 
+use agent_items::{Found, ToolBlock, ToolPlace};
+
 use super::AppState;
+use super::config::DeferredTools;
 use super::error::ApiError;
 use super::steering::SteeringDefault;
 use crate::api::{anthropic, openai};
 use crate::engine::queue::Scheduling;
 use crate::engine::sampling_defaults::SamplingDefaults;
 use crate::engine::{
-    BUDGET_KWARG, CONTROL_VECTOR_KWARG, EFFORT_KWARG, GenerateRequest, ImageInput, MAX_LOGPROBS,
-    MAX_PROMPT_LOGPROBS_LAST, MAX_PROMPT_LOGPROBS_TOP, Message, OFF_KWARG, Prompt, PromptLogprobs,
-    REST_OF_CONTEXT, Role, SamplingParams, TOOL_CHOICE_KWARG, Tool, ToolCall,
+    BUDGET_KWARG, CONTROL_VECTOR_KWARG, EFFORT_KWARG, GenerateRequest, ImageInput,
+    LOADED_TOOLS_KWARG, MAX_LOGPROBS, MAX_PROMPT_LOGPROBS_LAST, MAX_PROMPT_LOGPROBS_TOP, Message,
+    OFF_KWARG, Prompt, PromptLogprobs, REST_OF_CONTEXT, Role, SamplingParams, TOOL_CHOICE_KWARG,
+    Tool, ToolCall,
 };
 
 /// The penalty parameters of a request; `None` keeps the engine default.
@@ -277,6 +281,35 @@ fn check_images(state: &AppState, requested: &str, messages: &[Message]) -> Resu
     .map_err(ApiError::invalid)
 }
 
+/// Where the prompt shows the tools that a search finds: `--deferred-tools`, else `default`.
+fn tool_place(state: &AppState, requested: &str, default: DeferredTools) -> ToolPlace {
+    ToolPlace {
+        deferred: state.config.deferred_tools.unwrap_or(default),
+        chosen: state.config.deferred_tools.is_some(),
+        block: tool_block(state, requested),
+    }
+}
+
+/// What the model's chat template can show in the conversation.
+fn tool_block(state: &AppState, requested: &str) -> ToolBlock {
+    let Ok(resolved) = state.resolve_model(requested) else {
+        return ToolBlock::default(); // refused where the request resolves its model
+    };
+    let models = state.engine.models();
+    let model = models.iter().find(|m| m.id == resolved.engine_id);
+    let Some(meta) = model.map(|m| &m.meta) else {
+        return ToolBlock::default();
+    };
+    // A text of the template's own (GLM-5.3's `tool_reference` parts) comes first.
+    if (meta.chat_template.as_deref()).is_some_and(|t| t.contains("tool_reference")) {
+        ToolBlock::Bare
+    } else if (meta.template_caps.as_ref()).is_some_and(|c| c.system_after_result) {
+        ToolBlock::SystemTurn
+    } else {
+        ToolBlock::Announced
+    }
+}
+
 pub fn chat_request(
     state: &AppState,
     req: &openai::ChatCompletionRequest,
@@ -319,6 +352,7 @@ pub fn chat_request(
         })
         .collect();
     let mut template_kwargs = req.chat_template_kwargs.clone().unwrap_or_default();
+    template_kwargs.remove(LOADED_TOOLS_KWARG); // the server's own mark
     // The effort as sent, for the templates that read it themselves (no default here).
     if let Some(effort) = &req.reasoning_effort {
         template_kwargs.insert(
@@ -564,6 +598,7 @@ fn openai_message(i: usize, m: &openai::ChatMessage) -> Result<Message, ApiError
             })
             .collect(),
         tool_call_id: m.tool_call_id.clone(),
+        ..Default::default()
     })
 }
 
@@ -661,20 +696,16 @@ pub fn messages_request(
         ),
     };
     let mut messages = Vec::new();
+    // The request holds the deferred tools too, and clients defer them without being asked to.
+    let place = tool_place(state, &req.model, DeferredTools::Upfront);
+    let mut found = Found::new(place);
     for (i, m) in req.messages.iter().enumerate() {
-        anthropic_message(i, m, &mut messages)?;
+        anthropic_message(i, m, &req.tools, &mut found, &mut messages)?;
     }
+    found.add_turns(&mut messages);
     check_images(state, &req.model, &messages)?;
-    let tools = req
-        .tools
-        .iter()
-        .map(|t| Tool {
-            name: t.name.clone(),
-            description: t.description.clone(),
-            parameters: t.input_schema.clone(),
-            strict: false,
-        })
-        .collect();
+    let mut template_kwargs = serde_json::Map::new();
+    let tools = tool_refs::tools(req, place, &mut template_kwargs)?;
     // `thinking` decides; without it an effort of `none` (or `off`) is off too.
     let effort = req.output_config.as_ref().and_then(|c| c.effort.as_ref());
     let thinking = match &req.thinking {
@@ -682,7 +713,6 @@ pub fn messages_request(
         None => effort.is_some_and(|e| is_off(e)).then_some(false),
     };
     // `thinking: {type: "enabled", budget_tokens: N}`: N reasoning tokens at most.
-    let mut template_kwargs = serde_json::Map::new();
     if let Some(anthropic::ThinkingConfig {
         kind,
         budget_tokens: Some(budget),
@@ -742,6 +772,8 @@ pub fn messages_request(
 fn anthropic_message(
     i: usize,
     m: &anthropic::InputMessage,
+    tools: &[anthropic::ToolDef],
+    found: &mut Found,
     out: &mut Vec<Message>,
 ) -> Result<(), ApiError> {
     let role = match m.role.as_str() {
@@ -817,14 +849,10 @@ fn anthropic_message(
                 let mut text = match content {
                     None => String::new(),
                     Some(anthropic::ToolResultContent::Text(t)) => t.clone(),
-                    Some(anthropic::ToolResultContent::Blocks(bs)) => bs
-                        .iter()
-                        .filter_map(|b| match b {
-                            anthropic::InputBlock::Text { text } => Some(text.as_str()),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n"),
+                    Some(anthropic::ToolResultContent::Blocks(bs)) => {
+                        let param = format!("messages[{i}].content[{j}].content");
+                        tool_refs::result_text(&param, bs, tools, found, out.len())?
+                    }
                 };
                 if *is_error {
                     text = format!("Error: {text}");
@@ -840,6 +868,12 @@ fn anthropic_message(
                 return Err(ApiError::invalid_param(
                     &format!("messages[{i}].content"),
                     "only text content is supported for now",
+                ));
+            }
+            anthropic::InputBlock::ToolReference { .. } => {
+                return Err(ApiError::invalid_param(
+                    &format!("messages[{i}].content[{j}]"),
+                    "a `tool_reference` belongs in a `tool_result`'s content",
                 ));
             }
             anthropic::InputBlock::RedactedThinking { .. } | anthropic::InputBlock::Unknown => {}
@@ -906,6 +940,10 @@ pub fn responses_request(
             messages.push(m);
         }
     };
+    let mut agent_items = agent_items::Reader::new(
+        tool_place(state, &req.model, DeferredTools::ToolList),
+        &req.tools,
+    )?;
     let assistant = || Message {
         role: Some(Role::Assistant),
         ..Default::default()
@@ -980,6 +1018,7 @@ pub fn responses_request(
             }
             InputItem::FunctionCall {
                 call_id,
+                namespace,
                 name,
                 arguments,
             } => open
@@ -987,7 +1026,7 @@ pub fn responses_request(
                 .tool_calls
                 .push(ToolCall {
                     id: call_id.clone(),
-                    name: name.clone(),
+                    name: agent_items::flat_name(namespace.as_deref(), name),
                     arguments: arguments.clone(),
                 }),
             InputItem::FunctionCallOutput { call_id, output } => {
@@ -1003,16 +1042,27 @@ pub fn responses_request(
                     ..Default::default()
                 });
             }
+            InputItem::Agent(v) => {
+                match agent_items.item(&param, messages.len() + usize::from(open.is_some()), v)? {
+                    agent_items::Read::Call(call) => {
+                        open.get_or_insert_with(assistant).tool_calls.push(call)
+                    }
+                    agent_items::Read::Message(m) => {
+                        flush(&mut open, &mut messages);
+                        messages.push(m);
+                    }
+                }
+            }
             InputItem::Unknown => {
                 return Err(ApiError::invalid_param(
                     &format!("{param}.type"),
-                    "unsupported input item type; supported: message, function_call, function_call_output, reasoning",
+                    "unsupported input item type; supported: message, function_call, function_call_output, reasoning, agent_message, tool_search_call, tool_search_output",
                 ));
             }
         }
     }
     flush(&mut open, &mut messages);
-    responses_finish_with_system(state, req, system, messages)
+    responses_finish_with_system(state, req, system, messages, agent_items)
 }
 
 fn user_message(content: String) -> Message {
@@ -1029,14 +1079,19 @@ fn responses_finish(
     messages: Vec<Message>,
 ) -> Result<GenerateRequest, ApiError> {
     let system = req.instructions.iter().cloned().collect();
-    responses_finish_with_system(state, req, system, messages)
+    let agent_items = agent_items::Reader::new(
+        tool_place(state, &req.model, DeferredTools::ToolList),
+        &req.tools,
+    )?;
+    responses_finish_with_system(state, req, system, messages, agent_items)
 }
 
 fn responses_finish_with_system(
     state: &AppState,
     req: &openai::ResponsesRequest,
     system: Vec<String>,
-    messages: Vec<Message>,
+    mut messages: Vec<Message>,
+    agent_items: agent_items::Reader,
 ) -> Result<GenerateRequest, ApiError> {
     let max = max_tokens(
         req.max_output_tokens,
@@ -1044,36 +1099,12 @@ fn responses_finish_with_system(
         "max_output_tokens",
     )?;
     check_images(state, &req.model, &messages)?;
-    let mut tools = Vec::with_capacity(req.tools.len());
-    for (i, t) in req.tools.iter().enumerate() {
-        let bad = |msg: &str| ApiError::invalid_param(&format!("tools[{i}]"), msg.to_string());
-        if t.get("type").and_then(|v| v.as_str()) != Some("function") {
-            return Err(bad("only tools of type `function` are supported"));
-        }
-        let name = t
-            .get("name")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| bad("function tool needs a `name`"))?;
-        tools.push(Tool {
-            name: name.to_string(),
-            description: t
-                .get("description")
-                .and_then(|v| v.as_str())
-                .map(String::from),
-            parameters: t
-                .get("parameters")
-                .cloned()
-                .filter(|v| !v.is_null())
-                .unwrap_or_else(|| serde_json::json!({"type": "object", "properties": {}})),
-            // Only an explicit `strict: true` constrains the calls.
-            strict: t.get("strict").and_then(|v| v.as_bool()) == Some(true),
-        });
-    }
-    let effort = req.reasoning.as_ref().and_then(|r| r.effort.as_deref());
     let mut template_kwargs = req.chat_template_kwargs.clone().unwrap_or_default();
     if let Some(budget) = req.thinking_budget_tokens {
         template_kwargs.insert(BUDGET_KWARG.into(), budget.into());
     }
+    let tools = agent_items.tools(&mut template_kwargs, &mut messages)?;
+    let effort = req.reasoning.as_ref().and_then(|r| r.effort.as_deref());
     let thinking = thinking(&mut template_kwargs, effort)?;
     Ok(GenerateRequest {
         model: state.resolve_model(&req.model)?.engine_id,
@@ -1107,6 +1138,9 @@ fn responses_finish_with_system(
         scheduling: scheduling(req.priority),
     })
 }
+
+pub(super) mod agent_items;
+mod tool_refs;
 
 #[cfg(test)]
 mod budget_tests;

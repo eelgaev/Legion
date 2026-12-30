@@ -277,7 +277,7 @@ curl -s localhost:8090/v1/completions -H 'content-type: application/json' \
 | `top_k` | integer | Optional. |
 | `stream` | boolean | Default `false`. |
 | `metadata` | any | Optional. `metadata.user_id` is the client under `--fair-share user`. |
-| `tools` | array | Default `[]`. |
+| `tools` | array | Default `[]`. `defer_loading: true` changes nothing by default; with `--deferred-tools chat` or `tool-list` the tool stays out of the prompt until a `tool_reference` names it; see [Tool search](#tool-search). |
 | `tool_choice` | any | Optional. |
 | `thinking` | object | Optional. `{"type": "enabled", "budget_tokens": N}` caps the reasoning at N tokens; see [Thinking budget](#thinking-budget). |
 | `output_config` | object | Optional. `effort` is the reasoning effort, as `reasoning_effort` on chat completions (the levels are in `/v1/models`); see [Thinking budget](#thinking-budget). |
@@ -422,9 +422,9 @@ curl -s localhost:8090/v1/messages/count_tokens -H 'content-type: application/js
 | Field | Type | Notes |
 |---|---|---|
 | `model` | string | Required. |
-| `input` | string | array | Required. |
+| `input` | string | array | Required. Items: `message`, `function_call`, `function_call_output`, `reasoning`, [`agent_message`](#agent-messages), [`tool_search_call` and `tool_search_output`](#tool-search). |
 | `instructions` | string | Optional. |
-| `tools` | array | Default `[]`. |
+| `tools` | array | Default `[]`. Types: `function`, [`namespace`](#namespaces), [`tool_search`](#tool-search). Any other type is a 400. |
 | `max_output_tokens` | integer | Optional. Without it the reply may use the rest of the context (or `--default-max-tokens`, if the server sets it; 4096 was the default before). |
 | `temperature` | float | Optional. |
 | `top_p` | float | Optional. |
@@ -439,6 +439,97 @@ curl -s localhost:8090/v1/messages/count_tokens -H 'content-type: application/js
 | `priority` | integer | Default `0`. Queue order under `--scheduling-policy priority`, lower first. |
 | `control_vector` | boolean or number | Optional (not an OpenAI field). `true` steers the reply with the server's control vector, a number with that factor, `false` leaves it alone; default: `false`, unless the server runs with `--control-vector-default on` or an admin [changed it](serving.md#change-the-default-while-the-server-runs). With `--control-vector-override` the vector is always on: leave the field out or send `true`; see [Control vectors](serving.md#control-vectors). |
 | `user` | string | Optional. The client under `--fair-share user`. |
+
+### Agent messages
+
+Codex's multi-agent mode delivers a message between agents as an `agent_message` item:
+
+```json
+{"type": "agent_message", "author": "/root", "recipient": "/root/worker",
+ "content": [{"type": "input_text", "text": "Look at the failing test."}]}
+```
+
+The model reads it as a user turn that starts with who sent it: `Message from agent /root to
+/root/worker:` and a line break, then the text. A text that already starts with Codex's own header
+(`Message Type: ...`, `Sender: ...`, `Payload:`) is left as it is, as long as its sender is the
+`author`. The parts are joined as sent: `input_text`, `encrypted_content` and `input_image` (a
+`data:` URL). Codex puts the message for a model that isn't OpenAI's in `encrypted_content` as plain
+text; Legion passes it on as text and can't read one that is really encrypted.
+
+### Namespaces
+
+A tool of type `namespace` groups functions. The model sees each member as one function called
+`NAMESPACE__NAME`; its call goes back with `namespace` and `name` apart, and a `function_call` in
+`input` takes `namespace` too. Members of the namespace `functions` keep their plain names. A
+namespace's own description is not shown to the model. Two tools that end up with the same name are
+a 400 (only a plain function may be there twice, as before).
+
+### Tool search
+
+With hundreds of tools, the client can leave their definitions out and let the model ask. The client
+runs the search; Legion passes the items on.
+
+1. Declare a tool `{"type": "tool_search", "execution": "client", "description": ..., "parameters":
+   ...}`. The model sees a function `tool_search`. Say in the description what can be found: Legion
+   shows nothing of the tools themselves. Functions with `defer_loading: true` may be in `tools` or
+   left out; neither costs a prompt token until a search finds them (with `--deferred-tools upfront`,
+   those in `tools` are in the prompt from the start).
+2. The model's search comes back as a `tool_search_call` item with its `arguments` as an object. When
+   streaming, that is `response.output_item.added` and `response.output_item.done`; there are no
+   events for the arguments.
+3. Send that item back, followed by a `tool_search_output` with the same `call_id` and the definitions
+   found in `tools` (types `function` and `namespace`):
+
+```json
+{"type": "tool_search_output", "call_id": "call_0", "execution": "client", "status": "completed",
+ "tools": [{"type": "namespace", "name": "mcp__calendar", "description": "Calendar", "tools": [
+   {"type": "function", "name": "create_event", "description": "Create an event.",
+    "defer_loading": true, "parameters": {"type": "object", "properties": {"title": {"type": "string"}}}}]}]}
+```
+
+From then on the model can call them, and `strict` and `--tool-grammar` cover them like any other
+tool. Keep the output in `input`: a tool is loaded for as long as the conversation holds the item that
+brought it.
+
+Tool search run by the server (`execution` missing on the tool, or `server`) and `custom` tools are a
+400. So is a field Legion doesn't know on any of these items and tools (an unknown field on a plain
+function is still ignored).
+
+A search may also return a tool that is in `tools` without `defer_loading`. It keeps the definition it
+has there.
+
+Without a `tool_search` tool, `defer_loading` on a function is ignored and the function is listed, as
+before. If the server runs with `--deferred-tools chat` or `tool-list`, that is a 400.
+
+On `/v1/messages` this is Anthropic's custom tool search: put the tools in `tools` with
+`defer_loading: true` and answer the model's call to your search function with a `tool_result` that
+holds `{"type": "tool_reference", "tool_name": "..."}` blocks. Start the server with `--deferred-tools`
+for this: by default every tool is in the prompt and `tool_reference` blocks in a result are ignored.
+With `chat` and `tool-list`, at least one tool must not be deferred. Anthropic's
+`tool_search_tool_regex_*` and `tool_search_tool_bm25_*` run on the server and are a 400.
+
+#### Where found tools go
+
+`--deferred-tools` says what the prompt does with tools that wait for a search:
+
+| Value | The model sees them | Prompt tokens | Prefix cache |
+|---|---|---|---|
+| `chat` | Once found, in the conversation. | Only for tools that were found. | Kept. |
+| `tool-list` | Once found, in the conversation and at the end of the prompt's tool list, in the order they were found. | Only for tools that were found. | The whole conversation is read again after a search that finds a new tool, or another definition of one. |
+| `upfront` | All from the start, in the tool list, as if they weren't deferred. | For every tool. | Kept. |
+
+Without the option, `/v1/responses` uses `tool-list`. `/v1/messages` lists every tool, as `upfront`
+does, but the result doesn't name the tools found. Setting `upfront` adds the names, and in our tests
+models then called the right tool more often. With `chat`, Qwen4-35B-A3B often doesn't notice that it can
+call a tool it has found, and runs shell commands instead. Nemotron 3.5 30B and Muse Glimmer 1.5 mostly
+do, so with those `chat` is worth a try for long conversations with many searches.
+
+- **`chat` and `tool-list`:** the search's result has the names, and a system turn that Legion adds right after it has the
+  definitions. If the chat template takes no system turn there (Qwen3.6's, Gemma 3's), the definitions
+  are in the result. GLM-5.3 gets the text its own template writes for them.
+- **`upfront`:** the result only names the tools.
+- **`upfront` needs the tools in the request.** `/v1/messages` clients always send them. Codex keeps them
+  to itself and sends only what a search found, so there `upfront` does the same as `tool-list`.
 
 ### Example
 

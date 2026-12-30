@@ -20,6 +20,7 @@ use crate::engine::{FinishReason, TokenEvent, ToolCall, Usage};
 use crate::server::AppState;
 use crate::server::collect::collect;
 use crate::server::convert;
+use crate::server::convert::agent_items::{CallNames, CallTarget};
 use crate::server::error::{ApiError, ErrorKind, OpenAiError};
 use crate::server::fair_share::{self, CallerKey};
 
@@ -40,6 +41,7 @@ pub async fn responses(
     let guard = gen_req.cancel.clone().drop_guard();
     let tokens = state.engine.generate(gen_req)?;
     let base = Base::new(&req, model);
+    let names = CallNames::read(&req);
 
     if !req.stream {
         let c = collect(tokens).await.map_err(|message| ApiError {
@@ -55,7 +57,7 @@ pub async fn responses(
         if !c.text.is_empty() || c.tool_calls.is_empty() {
             output.push(message_item(new_id("msg_"), c.text));
         }
-        output.extend(c.tool_calls.into_iter().map(call_item));
+        output.extend(c.tool_calls.into_iter().map(|c| call_item(&names, c)));
         let finish = c.finish.unwrap_or(FinishReason::Stop);
         let resp = base.object(finish_status(finish), output, Some(c.usage));
         return Ok(Json(resp).into_response());
@@ -63,6 +65,7 @@ pub async fn responses(
 
     let mut st = ResponsesStream {
         base,
+        names,
         seq: 0,
         open: None,
         output: Vec::new(),
@@ -100,13 +103,64 @@ fn message_item(id: String, text: String) -> OutputItem {
     }
 }
 
-fn call_item(c: ToolCall) -> OutputItem {
-    OutputItem::FunctionCall {
-        id: new_id("fc_"),
-        call_id: c.id,
-        name: c.name,
-        arguments: c.arguments,
-        status: "completed",
+fn call_item(names: &CallNames, c: ToolCall) -> OutputItem {
+    match names.target(c.name) {
+        CallTarget::Function { namespace, name } => OutputItem::FunctionCall {
+            id: new_id("fc_"),
+            call_id: c.id,
+            namespace,
+            name,
+            arguments: c.arguments,
+            status: "completed",
+        },
+        CallTarget::Search => OutputItem::ToolSearchCall {
+            id: new_id("tsc_"),
+            call_id: c.id,
+            execution: "client",
+            arguments: match c.arguments.trim() {
+                "" => json!({}),
+                // Only an object goes back in as one; anything else stays the model's text.
+                text => match serde_json::from_str(text) {
+                    Ok(v @ Value::Object(_)) => v,
+                    _ => Value::String(c.arguments),
+                },
+            },
+            status: "completed",
+        },
+    }
+}
+
+/// A finished call's item as it was when it was added: nothing of its arguments yet.
+fn started(item: &OutputItem) -> Value {
+    match item {
+        OutputItem::FunctionCall {
+            id,
+            call_id,
+            namespace,
+            name,
+            ..
+        } => {
+            let mut item = json!({
+                "id": id, "type": "function_call", "call_id": call_id, "name": name,
+                "arguments": "", "status": "in_progress",
+            });
+            if let Some(namespace) = namespace {
+                item["namespace"] = namespace.as_str().into();
+            }
+            item
+        }
+        OutputItem::ToolSearchCall {
+            id,
+            call_id,
+            execution,
+            ..
+        } => json!({
+            "id": id, "type": "tool_search_call", "call_id": call_id, "execution": execution,
+            "arguments": {}, "status": "in_progress",
+        }),
+        OutputItem::Reasoning { .. } | OutputItem::Message { .. } => {
+            unreachable!("call_item builds calls")
+        }
     }
 }
 
@@ -201,6 +255,7 @@ enum Open {
 
 struct ResponsesStream {
     base: Base,
+    names: CallNames,
     seq: u32,
     open: Option<Open>,
     /// Items already finished, in output order.
@@ -343,34 +398,22 @@ impl ResponsesStream {
             TokenEvent::ToolCall(c) => {
                 self.close(&mut out);
                 let index = self.next_index();
-                let item = call_item(c);
-                let OutputItem::FunctionCall {
-                    id,
-                    call_id,
-                    name,
-                    arguments,
-                    ..
-                } = &item
-                else {
-                    unreachable!("call_item builds function calls");
-                };
-                let added = json!({
-                    "id": id, "type": "function_call", "call_id": call_id, "name": name,
-                    "arguments": "", "status": "in_progress",
-                });
-                let (id, arguments) = (id.clone(), arguments.clone());
+                let item = call_item(&self.names, c);
                 out.push(self.event(
                     "response.output_item.added",
-                    json!({"output_index": index, "item": added}),
+                    json!({"output_index": index, "item": started(&item)}),
                 ));
-                out.push(self.event(
-                    "response.function_call_arguments.delta",
-                    json!({"item_id": id, "output_index": index, "delta": arguments}),
-                ));
-                out.push(self.event(
-                    "response.function_call_arguments.done",
-                    json!({"item_id": id, "output_index": index, "arguments": arguments}),
-                ));
+                // The API has no argument events for a tool search.
+                if let OutputItem::FunctionCall { id, arguments, .. } = &item {
+                    out.push(self.event(
+                        "response.function_call_arguments.delta",
+                        json!({"item_id": id, "output_index": index, "delta": arguments}),
+                    ));
+                    out.push(self.event(
+                        "response.function_call_arguments.done",
+                        json!({"item_id": id, "output_index": index, "arguments": arguments}),
+                    ));
+                }
                 out.push(self.event(
                     "response.output_item.done",
                     json!({"output_index": index, "item": item}),

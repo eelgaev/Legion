@@ -182,3 +182,24 @@ fn one_level_and_the_default_without_an_effort() {
         "thinking is off without enable_thinking"
     );
 }
+
+/// Which templates show a system message right after a tool's result (#1505): Gemma 3's raises
+/// on it, and Qwen3.6's leaves it out.
+#[test]
+fn a_system_message_after_a_result() {
+    for (name, takes) in [
+        ("deepseek41", true),
+        ("gemma3", false),
+        ("gemma4", true),
+        ("glm53", true),
+        ("inkling2", true),
+        ("muse15", true),
+        ("nemotron35", true),
+        ("qwen3", true),
+        ("qwen36", false),
+        ("qwen4", true),
+    ] {
+        let caps = probe(&fixture(name, "", ""));
+        assert_eq!(caps.system_after_result, takes, "{name}");
+    }
+}

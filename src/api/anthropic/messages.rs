@@ -90,6 +90,10 @@ pub enum InputBlock {
     RedactedThinking {
         data: String,
     },
+    /// In a `tool_result`: a deferred tool the client's search found.
+    ToolReference {
+        tool_name: String,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -103,10 +107,15 @@ pub enum ToolResultContent {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ToolDef {
+    /// `custom`, or one of Anthropic's own tools.
+    #[serde(rename = "type")]
+    pub kind: Option<String>,
     pub name: String,
     pub description: Option<String>,
     #[serde(default)]
     pub input_schema: serde_json::Value,
+    /// `true`: not in the prompt until a `tool_reference` names it.
+    pub defer_loading: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -19,6 +19,7 @@ use legion::residency::lookup_table::{self, RamBudget, TableIo};
 use legion::residency::policy::SwapRule;
 use legion::residency::ssd_experts::{ExpertSsd, SsdArgs, SsdPrefetch};
 use legion::residency::{ExpertMode, Fetch, ResidencyConfig};
+use legion::server::config::DeferredTools;
 use legion::server::fair_share::FairShare;
 use legion::server::registry::{self, RegistryConfig};
 use legion::server::{self, AppState, ServerConfig, TlsConfig};
@@ -2450,6 +2451,16 @@ struct ServerArgs {
             .range(1..=i64::from(legion::vision::size::MAX_MEGAPIXELS))
     )]
     max_image_megapixels: u32,
+    /// Tool search: what the prompt does with a client's deferred tools. `chat`: hidden until a
+    /// search finds them, then shown where its result is, so the prefix cache is kept.
+    /// `tool-list`: shown there and also added at the end of the prompt's tool list; a search that
+    /// finds a new tool makes the model read the whole conversation again, but some models call
+    /// the tools more reliably. `upfront`: all in the tool list from the start, as if not deferred; tools
+    /// that the client keeps to itself until a search finds them (Codex) go as with `tool-list`.
+    /// Default: `tool-list` on /v1/responses; on /v1/messages all are in the tool list as with
+    /// `upfront`, but a search's result doesn't name the tools it found.
+    #[arg(long, value_enum)]
+    deferred_tools: Option<DeferredTools>,
     /// On SIGINT/SIGTERM, wait this many seconds for in-flight requests, then end the responses
     /// still streaming (cleanly, so clients see the stream end) and exit. `--conv-disk` writes
     /// what it has queued until the same limit. A second signal, a second or more later, ends the
@@ -2609,6 +2620,7 @@ impl ServerArgs {
             webui: !self.no_webui,
             max_request_mb: self.max_request_mb,
             max_image_megapixels: self.max_image_megapixels,
+            deferred_tools: self.deferred_tools,
             shutdown_timeout_secs: self.shutdown_timeout_secs,
             served_model_names: self.served_model_name.clone(),
             sampling_mode: self.sampling_defaults,

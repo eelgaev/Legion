@@ -11,6 +11,22 @@ pub struct TlsConfig {
     pub key: PathBuf,
 }
 
+/// What the prompt does with tools that wait for a tool search (`--deferred-tools`, #1505).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum DeferredTools {
+    /// Hidden until a search finds them, then shown in the conversation where the result is.
+    /// Nothing before it changes, so the prefix cache goes on matching.
+    Chat,
+    /// The same, and once found they are also added at the end of the prompt's tool list, in the
+    /// order they were found. A search that finds a new one changes the start of the prompt, so
+    /// the whole conversation is read again.
+    ToolList,
+    /// In the prompt's tool list from the start, as if they weren't deferred. Tools the request
+    /// doesn't hold before a search finds them (Codex keeps them to itself) are added then, as
+    /// with `tool-list`.
+    Upfront,
+}
+
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
     /// TLS certificate chain and private key (`--tls-cert` and `--tls-key`). `None` keeps the
@@ -37,6 +53,11 @@ pub struct ServerConfig {
     /// The largest image a request may carry, in megapixels once unpacked, read from its header
     /// (`--max-image-megapixels`, #1503); all images of a request may have twice that.
     pub max_image_megapixels: u32,
+    /// What the prompt does with tools that wait for a tool search (`--deferred-tools`). `None`:
+    /// `ToolList` on `/v1/responses` and `Upfront` on `/v1/messages`, but `tool_reference`
+    /// blocks add no text, and `defer_loading` is ignored in requests without a `tool_search`
+    /// tool, as before tool search.
+    pub deferred_tools: Option<DeferredTools>,
     /// Seconds to let in-flight requests finish after SIGINT/SIGTERM before exiting anyway
     /// (`--shutdown-timeout-secs`).
     pub shutdown_timeout_secs: u64,
@@ -67,6 +88,7 @@ impl Default for ServerConfig {
             webui: true,
             max_request_mb: 64,
             max_image_megapixels: crate::vision::size::DEFAULT_MEGAPIXELS,
+            deferred_tools: None,
             shutdown_timeout_secs: 30,
             served_model_names: Vec::new(),
             sampling_mode: Default::default(),

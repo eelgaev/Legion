@@ -255,6 +255,8 @@ HTTP clients ──► src/server ──► src/engine (trait Engine) ──► 
 | `src/server/collect.rs` | Drains an engine stream into a complete reply, for non-streaming requests. |
 | `src/server/config.rs` | Server settings. |
 | `src/server/convert.rs` | Wire requests -> `GenerateRequest`, including validation shared by all front ends. |
+| `src/server/convert/agent_items.rs` | What agents send `/v1/responses` beyond plain functions (#1505): `agent_message` items, `namespace` tools and tool search run by the client, and the names the model's calls go back under. |
+| `src/server/convert/tool_refs.rs` | Tool search on `/v1/messages`: deferred tools, loaded by a result's `tool_reference` blocks. |
 | `src/server/error.rs` | API errors, rendered in the shape of whichever front end the request came through. |
 | `src/server/metrics.rs` | Prometheus metrics for `GET /metrics`. |
 | `src/server/metrics/bandwidth.rs` | The model-bytes families by kind and stage, the rooflines, and the hardware counters' gauges. |

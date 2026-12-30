@@ -102,6 +102,7 @@ pub enum InputItem {
     Message(InputMessage),
     FunctionCall {
         call_id: String,
+        namespace: Option<String>,
         name: String,
         arguments: String,
     },
@@ -113,6 +114,9 @@ pub enum InputItem {
         content: Vec<ReasoningPart>,
         summary: Vec<ReasoningPart>,
     },
+    /// `agent_message`, `tool_search_call` or `tool_search_output`, as sent: the server reads
+    /// it, so that an error can say which field is wrong.
+    Agent(serde_json::Value),
     Unknown,
 }
 
@@ -121,6 +125,12 @@ impl TryFrom<serde_json::Value> for InputItem {
 
     fn try_from(mut v: serde_json::Value) -> Result<Self, Self::Error> {
         let kind = v.get("type").and_then(|t| t.as_str()).unwrap_or("message");
+        if matches!(
+            kind,
+            "agent_message" | "tool_search_call" | "tool_search_output"
+        ) {
+            return Ok(Self::Agent(v));
+        }
         if !matches!(
             kind,
             "message" | "function_call" | "function_call_output" | "reasoning"
@@ -135,10 +145,12 @@ impl TryFrom<serde_json::Value> for InputItem {
             TypedItem::Message(m) => Self::Message(m),
             TypedItem::FunctionCall {
                 call_id,
+                namespace,
                 name,
                 arguments,
             } => Self::FunctionCall {
                 call_id,
+                namespace,
                 name,
                 arguments,
             },
@@ -156,6 +168,7 @@ enum TypedItem {
     Message(InputMessage),
     FunctionCall {
         call_id: String,
+        namespace: Option<String>,
         name: String,
         arguments: String,
     },
@@ -269,8 +282,20 @@ pub enum OutputItem {
     FunctionCall {
         id: String,
         call_id: String,
+        /// Of a `namespace` tool's member.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        namespace: Option<String>,
         name: String,
         arguments: String,
+        status: &'static str,
+    },
+    /// The model searches for tools; the client answers with a `tool_search_output`.
+    ToolSearchCall {
+        id: String,
+        call_id: String,
+        execution: &'static str,
+        /// The arguments' JSON object (their text, should the model write something else).
+        arguments: serde_json::Value,
         status: &'static str,
     },
 }

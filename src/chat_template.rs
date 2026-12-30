@@ -274,6 +274,8 @@ fn hf_message(m: &Message, markup: &Markup) -> Result<Value, ChatTemplateError> 
     // as [`Message::images`] says), then the text. Vision templates (Qwen3.5's) render each
     // image part as its placeholder, e.g. `<|vision_start|><|image_pad|><|vision_end|>`.
     let place = match m.role {
+        // Tool definitions, protected like those in the tool list.
+        Some(Role::System) if m.shows_tools => Place::Other,
         Some(Role::System) => Place::System,
         Some(Role::User) => Place::User,
         Some(Role::Assistant) => Place::Reply,
@@ -349,6 +351,18 @@ fn hf_tool(t: &Tool, markup: &Markup) -> Value {
         ("type", Value::from("function")),
         ("function", Value::from_pairs(f)),
     ])
+}
+
+/// A tool's definition on one line, as the templates that list JSON definitions write it.
+pub(crate) fn tool_json(t: &Tool) -> String {
+    let mut f = serde_json::json!({"name": t.name});
+    if let Some(description) = &t.description {
+        f["description"] = description.as_str().into();
+    }
+    f["parameters"] = t.parameters.clone();
+    let none = Kwargs::from_iter(std::iter::empty::<(&str, Value)>());
+    let json = tojson(Value::from(Serde(f)), none, false).expect("a tool definition serializes");
+    json.to_string()
 }
 
 /// Jinja2's `iterable` test: `none` (what HF passes as `tools` when there are none) is not

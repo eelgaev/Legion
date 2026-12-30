@@ -89,6 +89,10 @@ pub struct Message {
     pub tool_calls: Vec<ToolCall>,
     /// For `Role::Tool`: the id of the call this message answers.
     pub tool_call_id: Option<String>,
+    /// For `Role::System`: the server wrote it, to show tools a search found (#1505). It stays a
+    /// system turn where it is ([`later_system_turns`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shows_tools: bool,
 }
 
 /// A tool the model may call. `parameters` is a JSON schema.
@@ -226,6 +230,40 @@ pub const CONTROL_VECTOR_KWARG: &str = "legion.control_vector";
 /// [`GenerateRequest::max_tokens`] of a request that sets no limit: the engine takes the rest of
 /// the context, as vLLM does (#1529).
 pub const REST_OF_CONTEXT: u32 = u32::MAX;
+
+/// The names of the request's tools that a tool search loaded (#1505), carried like
+/// [`BUDGET_KWARG`] and taken out before rendering. Such a tool can be called like any other,
+/// but its definition comes with the search's result, so the prompt's tool list leaves it
+/// out ([`listed_tools`]) and the prompt before the search stays as it was.
+pub const LOADED_TOOLS_KWARG: &str = "legion.loaded_tools";
+
+/// The tools of a request that its prompt lists: all but those [`LOADED_TOOLS_KWARG`] names.
+pub fn listed_tools<'a>(
+    tools: &'a [Tool],
+    kwargs: &serde_json::Map<String, serde_json::Value>,
+) -> std::borrow::Cow<'a, [Tool]> {
+    let Some(loaded) = kwargs.get(LOADED_TOOLS_KWARG).and_then(|v| v.as_array()) else {
+        return tools.into();
+    };
+    let loaded: std::collections::HashSet<&str> =
+        loaded.iter().filter_map(|v| v.as_str()).collect();
+    let listed = tools.iter().filter(|t| !loaded.contains(t.name.as_str()));
+    listed.cloned().collect::<Vec<_>>().into()
+}
+
+/// `messages` with the client's later system turns as user turns at their position: Qwen templates
+/// only take a system message first, and Claude Code sends more. That keeps the conversation's
+/// earlier prefix (and its cache) unchanged. `system`: the request has a system prompt. A turn
+/// that shows tools is only written for templates that take it, and stays.
+pub fn later_system_turns(messages: &[Message], system: bool) -> Vec<Message> {
+    let mut messages = messages.to_vec();
+    for (i, m) in messages.iter_mut().enumerate() {
+        if m.role == Some(Role::System) && (i > 0 || system) && !m.shows_tools {
+            m.role = Some(Role::User);
+        }
+    }
+    messages
+}
 
 #[derive(Debug, Clone)]
 pub struct GenerateRequest {

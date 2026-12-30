@@ -58,6 +58,8 @@ pub struct MockConfig {
     pub scheduling: SchedulingPolicy,
     /// The control vector the model says it has (none by default); replies ignore it.
     pub control_vector: Option<super::model_meta::ControlVector>,
+    /// The chat template the model says it has (none by default); replies ignore it.
+    pub chat_template: Option<String>,
 }
 
 impl Default for MockConfig {
@@ -73,6 +75,7 @@ impl Default for MockConfig {
             sampling: Default::default(),
             scheduling: SchedulingPolicy::Fcfs,
             control_vector: None,
+            chat_template: None,
         }
     }
 }
@@ -179,6 +182,10 @@ impl Engine for MockEngine {
             // No checkpoint: every other meta field unknown.
             meta: Arc::new(super::model_meta::ModelMeta {
                 control_vector: self.cfg.control_vector.clone(),
+                chat_template: self.cfg.chat_template.clone(),
+                template_caps: (self.cfg.chat_template.as_deref())
+                    .and_then(|t| crate::chat_template::ChatTemplate::new(t, "", "").ok())
+                    .map(|t| crate::chat_template::caps::probe(&t)),
                 ..Default::default()
             }),
         }]
@@ -204,7 +211,7 @@ impl Engine for MockEngine {
         if req.model != self.cfg.model {
             return Err(EngineError::ModelNotFound(req.model.clone()));
         }
-        let (prompt_text, _, _) = flatten(&req.prompt);
+        let (prompt_text, _, _) = flatten(req);
         let (image_tokens, _) = prompt_images(&req.prompt);
         Ok(words(&prompt_text).len() as u32 + image_tokens)
     }
@@ -221,7 +228,7 @@ impl Engine for MockEngine {
 
     fn generate(&self, mut req: GenerateRequest) -> Result<TokenStream, EngineError> {
         let prompt_tokens = self.count_tokens(&req)?;
-        let (_, last_user, last_role) = flatten(&req.prompt);
+        let (_, last_user, last_role) = flatten(&req);
         let (_, last_images) = prompt_images(&req.prompt);
         if prompt_tokens > self.cfg.context_length {
             return Err(EngineError::ContextOverflow {
@@ -345,8 +352,8 @@ fn words(text: &str) -> VecDeque<String> {
 }
 
 /// All prompt text joined (for the token count), the last user message, and the role of the last message.
-fn flatten(prompt: &Prompt) -> (String, Option<String>, Option<Role>) {
-    match prompt {
+fn flatten(req: &GenerateRequest) -> (String, Option<String>, Option<Role>) {
+    match &req.prompt {
         Prompt::Text(t) => (t.clone(), Some(t.clone()), Some(Role::User)),
         Prompt::Chat {
             system,
@@ -354,7 +361,7 @@ fn flatten(prompt: &Prompt) -> (String, Option<String>, Option<Role>) {
             tools,
         } => {
             let mut all = system.clone().unwrap_or_default();
-            for t in tools {
+            for t in super::listed_tools(tools, &req.template_kwargs).iter() {
                 all.push(' ');
                 all.push_str(&t.name);
             }

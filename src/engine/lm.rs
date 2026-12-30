@@ -97,7 +97,7 @@ use super::saved_states::{
 };
 use super::stop::StopMatcher;
 use super::{
-    Engine, EngineError, EngineStats, FinishReason, GenerateRequest, ModelInfo, Prompt, Role,
+    Engine, EngineError, EngineStats, FinishReason, GenerateRequest, ModelInfo, Prompt,
     SamplingParams, TokenEvent, TokenStream, Usage,
 };
 use crate::chat_template::{ChatTemplate, Markup, Rendered};
@@ -10324,8 +10324,9 @@ impl LmEngine {
             Prompt::Chat { system, tools, .. } => (system.as_deref(), tools),
         };
         let (template, messages, kwargs) = self.template_args(req)?;
+        let tools = super::listed_tools(tools, &req.template_kwargs);
         let rendered = template
-            .render_chat(system, &messages, tools, true, &kwargs)
+            .render_chat(system, &messages, &tools, true, &kwargs)
             .map_err(|e| EngineError::InvalidRequest(e.to_string()))?;
         let reasoning = (self.chat_format).prompt_reasoning(&rendered.without_spelled());
         Ok((
@@ -10344,10 +10345,11 @@ impl LmEngine {
         if !self.saves_messages || tokens.len() <= super::saved_states::STEP_SAVE_MIN {
             return 0;
         }
+        let tools = super::listed_tools(tools, &req.template_kwargs);
         self.template_args(req)
             .ok()
             .and_then(|(template, messages, kwargs)| {
-                template.message_start(text, system.as_deref(), &messages, tools, &kwargs)
+                template.message_start(text, system.as_deref(), &messages, &tools, &kwargs)
             })
             .map_or(0, |at| self.tokenizer.tokens_within(tokens, text, at))
     }
@@ -10388,22 +10390,10 @@ impl LmEngine {
         let off = kwargs.remove(super::OFF_KWARG) == Some(Value::Bool(true));
         kwargs.remove(super::CONTROL_VECTOR_KWARG);
         kwargs.remove(super::TOOL_CHOICE_KWARG);
+        kwargs.remove(super::LOADED_TOOLS_KWARG);
         think_budget::effort_kwargs(&mut kwargs, effort, off, &self.effort_switch)
             .map_err(EngineError::InvalidRequest)?;
-        // Qwen templates only accept a system message first. Later ones (Claude Code
-        // sends system turns mid-conversation) become user turns at their position,
-        // which keeps the conversation's earlier prefix (and its cache) unchanged.
-        let messages: Vec<super::Message> = messages
-            .iter()
-            .enumerate()
-            .map(|(i, m)| {
-                let mut m = m.clone();
-                if m.role == Some(Role::System) && (i > 0 || system.is_some()) {
-                    m.role = Some(Role::User);
-                }
-                m
-            })
-            .collect();
+        let messages = super::later_system_turns(messages, system.is_some());
         Ok((template, messages, kwargs))
     }
 
