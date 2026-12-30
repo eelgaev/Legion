@@ -81,6 +81,16 @@ impl Rooms {
         self.free().filter(|_| !self.integrated)
     }
 
+    /// Whether a scratch of `total` bytes goes to VRAM whole now, `scores` of them the attention's
+    /// scores and probabilities ([`Place::first`]).
+    pub(super) fn fits(&self, total: usize, scores: usize) -> bool {
+        #[cfg(test)]
+        if let Some(p) = self.force {
+            return p == Place::Vram;
+        }
+        Place::first(total, scores, self.known_free(), self.steps_now()) == Place::Vram
+    }
+
     /// VRAM the language model's step buffers may still take, now.
     pub(super) fn steps_now(&self) -> usize {
         self.steps.load(Ordering::Relaxed)

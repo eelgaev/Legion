@@ -19,7 +19,7 @@ use std::os::raw::{c_int, c_void};
 
 use super::glm5v::{Dims, Lin, Run, Scratch};
 use super::{
-    Build, CC_MAJOR, GELU, Kernel, OUT_F16, Op, Pinned, Rooms, Stream, Vector, Weights,
+    Build, CC_MAJOR, GELU, Kernel, OUT_F16, Op, Pinned, Rooms, Stream, TILE, Vector, Weights,
     cudaDeviceGetAttribute, cudaSetDevice, cudaStreamDestroy, ok, sm_count, values, vector,
 };
 use crate::vision::hold::MmprojMode;
@@ -27,6 +27,12 @@ use crate::vision::pixtral::{ROPE_THETA, break_row, column_scale, rows, with_bre
 use crate::vision::qwen3vl::{Encoder, EncoderConfig, ImageEmbedding};
 use crate::vision::share::{Caps, Turns};
 use crate::vision::{Preprocessed, VisionError, VisionHparams};
+
+/// The patches of a block's wide products at a time: whole tiles, so the bits are those of one
+/// product over all of them. The largest picture's q, k and v alone took 284 MiB at once, more
+/// than a loaded server has free. Where the scratch is in host memory all the same, an image takes
+/// its patches at once: parts would only read more over the link.
+pub(super) const STEP: usize = 8 * TILE;
 
 struct Block {
     ln1: Vector,
@@ -70,6 +76,13 @@ pub struct PixtralGpu {
 // SAFETY: as `QwenGpu`: device / pinned allocations and a stream owned by the encoder, used by
 // one thread at a time.
 unsafe impl Send for PixtralGpu {}
+
+/// The parts of `n` patches the wide products take, `step` at a time (`None`: all at once): each
+/// one's first patch and its patches.
+fn steps(n: usize, step: Option<usize>) -> impl Iterator<Item = (usize, usize)> {
+    let step = step.unwrap_or(n.max(1));
+    (0..n).step_by(step).map(move |i| (i, step.min(n - i)))
+}
 
 /// `rows` of `k` values (a `q` or `k` matrix: the outputs of heads of `d` values) with each
 /// head's outputs `2 j` and `2 j + 1` moved to `j` and `j + d / 2`.
@@ -291,6 +304,7 @@ impl PixtralGpu {
             // output would.
             mff: 4 * self.patch.k,
             n_out: self.cfg.n_out,
+            step: Some(STEP),
         }
     }
 
@@ -349,23 +363,6 @@ impl PixtralGpu {
         let side = gx.max(gy);
         let cs = rotation(side, d);
 
-        let Scratch {
-            pix: o_pix,
-            cs: o_cs,
-            x: o_x,
-            h: o_h,
-            big: o_big,
-            ff: o_ff,
-            q: o_q,
-            k: o_k,
-            vt: o_vt,
-            s: o_s,
-            p: o_p,
-            out: o_out,
-            total,
-            chunk,
-        } = self.dims().scratch(n, p.pixels.len(), cs.len());
-
         let in_bytes = (p.pixels.len() + cs.len()) * 4;
         let out_bytes = n_tok * n_out * 4;
         // SAFETY: the calling thread's current device.
@@ -383,9 +380,37 @@ impl PixtralGpu {
             );
         }
 
+        // In parts where that brings the scratch into VRAM, beside the weights brought there.
+        let mut dims = self.dims();
+        let parts = dims.scratch(n, p.pixels.len(), cs.len());
+        self.weights.bring(parts.total, &self.rooms)?;
+        if !self.rooms.fits(parts.total, parts.out - parts.s) {
+            dims.step = None;
+        }
+        let Scratch {
+            pix: o_pix,
+            cs: o_cs,
+            x: o_x,
+            h: o_h,
+            big: o_big,
+            ff: o_ff,
+            q: o_q,
+            k: o_k,
+            vt: o_vt,
+            s: o_s,
+            p: o_p,
+            out: o_out,
+            total,
+            chunk,
+        } = dims.scratch(n, p.pixels.len(), cs.len());
+
+        // The host memory is made for the largest image with its patches at once.
+        let largest = Dims {
+            step: None,
+            ..self.dims()
+        }
+        .scratch_bound(self.hp.image_max_pixels as usize, c.patch_size, d);
         // The scores and probabilities are one range, up to the rows' offset.
-        let largest = self.scratch_bytes();
-        self.weights.bring(total, &self.rooms)?;
         let room = self.rooms.take(total, o_s..o_out, largest)?;
         let ptr = |o: usize| room.at(o);
         let run = Run {
@@ -457,41 +482,61 @@ impl PixtralGpu {
                 ..geo
             };
             run.launch(Kernel::Im2col, n, 256, &mut o)?;
-            run.linear(&self.patch, ffp, n, bigp, null, 0)?;
-            let mut o = Op {
-                x: bigp.cast(),
-                w: self.weights.vector(self.pre_ln),
-                y: x,
-                ..geo
-            };
-            run.rows(Kernel::RmsAdd, n, &mut o)?;
+            let w = self.weights.matrix(self.patch.w)?;
+            for (i, m) in steps(n, dims.step) {
+                // SAFETY: rows of the `n` patches', here and in the blocks' parts below.
+                let (from, y) = unsafe { (ffp.cast::<u16>().add(i * self.patch.k), x.add(i * e)) };
+                run.linear_at(&self.patch, w, 1.0, from.cast(), m, bigp, null, 0)?;
+                let mut o = Op {
+                    x: bigp.cast(),
+                    w: self.weights.vector(self.pre_ln),
+                    y,
+                    n: m as i32,
+                    ..geo
+                };
+                run.rows(Kernel::RmsAdd, m, &mut o)?;
+            }
             tap("patches".into(), x.cast::<c_void>(), n * e, false)?;
 
             for (il, blk) in self.blocks.iter().enumerate() {
                 norm(blk.ln1)?;
-                run.linear(&blk.qkv, h.cast(), n, bigp, null, 0)?;
-                let mut o = Op {
-                    x: bigp.cast(),
-                    cs: ptr(o_cs).cast(),
-                    h0: q,
-                    h1: k,
-                    h2: vt,
-                    ..geo
-                };
-                run.launch(Kernel::Rope, n, 256, &mut o)?;
+                let w = self.weights.matrix(blk.qkv.w)?;
+                for (i, m) in steps(n, dims.step) {
+                    // SAFETY: as above.
+                    let from = unsafe { h.add(i * e) };
+                    run.linear_at(&blk.qkv, w, 1.0, from.cast(), m, bigp, null, 0)?;
+                    let mut o = Op {
+                        x: bigp.cast(),
+                        cs: ptr(o_cs).cast(),
+                        h0: q,
+                        h1: k,
+                        h2: vt,
+                        i0: i as i32,
+                        cm: m as i32,
+                        ..geo
+                    };
+                    run.launch(Kernel::Rope, m, 256, &mut o)?;
+                }
                 run.attend(&geo, q, k, vt, ptr(o_s), ptr(o_p), h)?;
                 run.linear(&blk.out, h.cast(), n, x.cast(), x, 0)?;
                 tap(format!("blk.{il}.attn"), x.cast::<c_void>(), n * e, false)?;
                 norm(blk.ln2)?;
-                run.linear(&blk.gate_up, h.cast(), n, bigp, null, OUT_F16)?;
-                let mut o = Op {
-                    h1: bigp.cast(),
-                    h0: ffp.cast(),
-                    e: self.n_ff as i32,
-                    sfx: 1.0 / blk.ff_scale,
-                    ..geo
-                };
-                run.rows(Kernel::SwigluClamp, n, &mut o)?;
+                let w = self.weights.matrix(blk.gate_up.w)?;
+                for (i, m) in steps(n, dims.step) {
+                    // SAFETY: as above.
+                    let (from, to) =
+                        unsafe { (h.add(i * e), ffp.cast::<u16>().add(i * self.n_ff)) };
+                    run.linear_at(&blk.gate_up, w, 1.0, from.cast(), m, bigp, null, OUT_F16)?;
+                    let mut o = Op {
+                        h1: bigp.cast(),
+                        h0: to,
+                        n: m as i32,
+                        e: self.n_ff as i32,
+                        sfx: 1.0 / blk.ff_scale,
+                        ..geo
+                    };
+                    run.rows(Kernel::SwigluClamp, m, &mut o)?;
+                }
                 run.linear_scaled(&blk.down, blk.ff_scale, ffp, n, x.cast(), x, 0)?;
                 tap(format!("blk.{il}"), x.cast::<c_void>(), n * e, false)?;
             }

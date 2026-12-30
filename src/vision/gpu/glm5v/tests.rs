@@ -35,6 +35,7 @@ fn scratch_bound_covers_a_smaller_grid_with_a_larger_chunk() {
         mw: 32,
         mff: 32,
         n_out: 32,
+        step: None,
     };
     let (patch, d_head, max_px) = (6, 8, 3364 * 36);
     let largest = dims.scratch(3364, 3 * max_px, 3364 * d_head / 2);
@@ -63,6 +64,7 @@ fn scratch_bound_of_the_real_tower_is_its_largest_grid() {
         mw: 4096,
         mff: 10240,
         n_out: 4096,
+        step: None,
     };
     let (patch, d_head, max_px) = (14, 64, 8000 * 28 * 28);
     let n_max = max_px / (patch * patch);
@@ -89,6 +91,7 @@ fn scratch_bound_under_one_patch_is_one_merged_patch() {
         mw: 32,
         mff: 32,
         n_out: 32,
+        step: None,
     };
     // No patches give no queries, without dividing by zero keys; one merged patch takes one.
     assert_eq!(dims.chunk(0, 0), 0);

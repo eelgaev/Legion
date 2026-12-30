@@ -437,6 +437,28 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
         legion::model::qwen4::qsa_reads_types(types),
         "--cache-type: f16, q8_0 or q4_0"
     );
+    // Over a quantized cache only the auto, gw and gw-pass choices reach attn_gw_kernel, always at
+    // full precision; the other names would time the m8n8k4 kernel under the wrong label.
+    if !types.is_f16() {
+        for ((kernel, _, half), name) in kernels.iter().zip(&args.kernels) {
+            anyhow::ensure!(
+                *half == QsaAttnHalf::Off,
+                "--kernels: {name}: +p, +qp and +u need --cache-type f16"
+            );
+            anyhow::ensure!(
+                matches!(
+                    kernel,
+                    PromptKernel::Auto
+                        | PromptKernel::Mma
+                        | PromptKernel::Gw
+                        | PromptKernel::GwPass
+                ),
+                "--kernels: {name} needs --cache-type f16 (a quantized cache: auto, mma, gw, gw-pass)"
+            );
+        }
+    }
+    // Whether the launcher's own pick is attn_gw_kernel (compute capability 12.x).
+    let auto_gw = legion::hw::per_device::cc(0).is_some_and(|c| c.0 == 12);
     println!(
         "pair/key: K / V rows per selected key a pair of neighbouring tokens sharing a 64-slot \
          window would load (every kernel here loads every key)"
@@ -494,7 +516,14 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
             // Exact kernels against the first exact one (the first kernel stays the time and
             // error reference).
             let exact = |r: &qsa_bench::Timing| {
-                r.half == QsaAttnHalf::Off && (types.is_f16() || r.kernel != PromptKernel::Mma)
+                // Over a quantized cache m8n8k4 adds in another order than attn_gw_kernel.
+                let same_order = match r.kernel {
+                    _ if types.is_f16() => true,
+                    PromptKernel::Gw => true,
+                    PromptKernel::Auto | PromptKernel::GwPass => auto_gw,
+                    _ => false,
+                };
+                r.half == QsaAttnHalf::Off && same_order
             };
             if let Some(e) = t.iter().find(|r| exact(r)) {
                 differ += (exact(r) && r.bits != e.bits) as usize;

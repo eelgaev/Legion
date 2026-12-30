@@ -52,7 +52,8 @@ fn rows_and_columns_have_their_own_frequencies() {
 }
 
 /// NemoChonk's tower (2048 wide, 16 heads, 1,540 pixels a side): the bound covers every grid
-/// with both rotation tables, and the patch rows fit where they go.
+/// with both rotation tables, what each part holds ends before the next one starts, and the
+/// largest picture fits beside a loaded server (it took 899 MiB with its products in one go).
 #[test]
 fn scratch_bound_of_the_real_tower() {
     let dims = Dims {
@@ -64,15 +65,38 @@ fn scratch_bound_of_the_real_tower() {
         mw: 3072,
         mff: 4 * 592,
         n_out: 3072,
+        step: Some(STEP),
     };
     let bound = dims.scratch_bound(1540 * 1540, 14, 128);
-    assert!(bound < 1 << 30, "{bound}");
+    assert!(bound < 540 << 20, "{bound}");
     for gx in (2..=110).step_by(2) {
         for gy in (2..=110).step_by(2) {
             let n = gx * gy;
             let s = dims.scratch(n, 3 * n * 196, gx.max(gy) * 128);
             assert!(s.total <= bound, "{gx} x {gy}: {} > {bound}", s.total);
-            assert!(s.q - s.ff >= n * 592 * 2 && s.ff - s.big >= n * 2048 * 4);
+            let m = STEP.min(n);
+            // The pixels, then the normed rows; the patch rows or the SwiGLU's, then q and k.
+            assert_eq!((s.pix, s.q), (s.h, s.ff));
+            assert!(s.big - s.h >= (n * 2048 * 2).max(3 * n * 196 * 4));
+            assert!(s.ff - s.big >= m * 3 * 2048 * 4 && s.ff - s.big >= m * 2 * 6144 * 2);
+            assert!(s.vt - s.ff >= n * 6144 * 2 && s.vt - s.k >= n * 2048 * 2);
+            assert!(s.k - s.q >= n * 2048 * 2);
         }
     }
+}
+
+/// The parts cover every patch once, in order, each but the last of whole tiles.
+#[test]
+fn the_parts_cover_every_patch() {
+    for n in [4, STEP - 4, STEP, STEP + 4, 12100] {
+        assert_eq!(steps(n, None).collect::<Vec<_>>(), [(0, n)]);
+        let mut next = 0;
+        for (i, m) in steps(n, Some(STEP)) {
+            assert_eq!(i, next);
+            assert!(m > 0 && (m == STEP || i + m == n));
+            next = i + m;
+        }
+        assert_eq!(next, n);
+    }
+    assert_eq!(STEP % TILE, 0);
 }
