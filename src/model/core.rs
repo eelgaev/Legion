@@ -73,6 +73,7 @@ pub mod media;
 pub mod mma_peak;
 pub mod mmid_group;
 pub mod read_ahead;
+pub(crate) mod reader_rows;
 pub mod shares;
 pub(crate) mod whole_experts;
 pub use mmid_group::set_mmid_group;
@@ -826,6 +827,9 @@ pub struct GroupShape {
     /// Some sequence's tokens are a draft tree ([`tree`]): the paged attention's `n_past` input
     /// also holds every row's depth and ancestors ([`AttnInputs::Paged`]).
     pub(crate) tree: bool,
+    /// On a step's first group: its top layers run on some of its rows only ([`reader_rows`]).
+    /// `None`: every layer on every row.
+    pub(crate) upper: Option<Box<reader_rows::Upper>>,
 }
 
 impl GroupShape {
@@ -885,6 +889,7 @@ impl GroupShape {
             steer: false,
             tail_apart: false,
             tree: n_tok > 1 && g.seqs.iter().any(|s| s.tree.is_some()),
+            upper: None,
         }
     }
 
@@ -1109,6 +1114,8 @@ pub struct Inputs<'a> {
     /// A step that steers ([`GroupShape::steer`]): the control vector's factor of every token
     /// (F32 `[n]`).
     pub(crate) steer: Option<Tensor<'a>>,
+    /// The inputs of a step's top layers that run on some of its rows ([`GroupShape::upper`]).
+    pub(crate) upper: Option<Box<reader_rows::UpperInputs<'a>>>,
     /// The sliding window of the gather masks' second half, 0 for none (see [`AttnInputs`]).
     swa: usize,
     /// The gather masks hide each query's own position too: it sees the keys before it only
@@ -1143,7 +1150,9 @@ pub struct StepOutput {
     /// The full row (`n_vocab` floats), or empty for [`Logits::Greedy`] rows.
     pub rows: Vec<Vec<f32>>,
     /// Per captured layer ([`Executor::capture_hidden`]): its output for every token of the
-    /// step, `[tokens][n_embd]` in the order of groups, sequences, tokens.
+    /// step, `[tokens][n_embd]` in the order of groups, sequences, tokens. The last layer's for
+    /// an MTP head that reads the target's cache ([`Arch::mtp_shares_kv`]) may hold zeros for
+    /// prompt rows without logits, or be empty when no row has any ([`reader_rows`]).
     pub hidden: Vec<Vec<f32>>,
     /// The same rows left on the device instead ([`Executor::set_hidden_on_device`], #1181):
     /// per captured layer, its `[n_embd, tokens]` output in the step graph's buffer, valid
@@ -1184,6 +1193,10 @@ impl<'a> Inputs<'a> {
             v.extend([rows, idx]);
         }
         v.extend(self.steer);
+        if let Some(u) = &self.upper {
+            v.push(u.rows);
+            v.extend(u.inputs.list());
+        }
         v
     }
 
@@ -1217,6 +1230,10 @@ impl<'a> Inputs<'a> {
             all.extend([rows, idx]);
         }
         all.extend(self.steer);
+        if let Some(u) = &self.upper {
+            all.push(u.rows);
+            all.extend(u.inputs.to_fill());
+        }
         all
     }
 
@@ -1261,6 +1278,10 @@ impl<'a> Inputs<'a> {
             if !parts.head {
                 parts.n_hidden = 0;
             }
+        }
+        // No row of the last layer to capture ([`reader_rows::Upper::returns`]).
+        if reader_rows::upper(shape).is_some_and(|u| u.last_hidden && u.groups.is_empty()) {
+            parts.n_hidden = 0;
         }
         let InputParts {
             n_hidden,
@@ -1319,11 +1340,31 @@ impl<'a> Inputs<'a> {
         // As [`Model::stage_inputs`] makes them: the first stage's, when images are in the step.
         let img = (!parts.res_in && shape.iter().any(|g| g.img > 0)).then(|| (next(), next()));
         let steer = shape.iter().any(|g| g.steer).then(&mut next);
+        let upper = reader_rows::upper(shape).filter(|u| !u.groups.is_empty());
+        let upper_rows = upper.map(|_| next());
+        let at = i;
+        let upper = upper.zip(upper_rows).map(|(u, rows)| {
+            // As [`Model::stage_inputs`] makes them: no extras, nothing read back.
+            let parts = InputParts {
+                seq_ids: false,
+                n_hidden: 0,
+                ple: false,
+                group: 0,
+                head: false,
+                res_in: false,
+                res_out: false,
+                swa: parts.swa,
+            };
+            let own: &dyn Fn(usize) -> Tensor<'a> = &|k| t(at + k);
+            let inputs = Self::from_parts(&u.groups, parts, own);
+            Box::new(reader_rows::UpperInputs { rows, inputs })
+        });
         Self {
             res_in,
             res_out,
             img,
             steer,
+            upper,
             swa: parts.swa,
             exclusive: false,
             tokens: t(0),
@@ -1539,6 +1580,10 @@ impl<'a> Inputs<'a> {
                 };
                 out.extend((first..first + k).map(|r| r as i32));
             }
+        }
+        if let (Some(u), Some(part)) = (&self.upper, reader_rows::upper(shape)) {
+            sink.i32(u.rows, &part.rows(shape));
+            u.inputs.fill_into(&part.cut(groups), &part.groups, sink);
         }
         sink.i32(self.tokens, &ids);
         // The four RoPE sections one after another: [p, p, p, 0] for text tokens, an image's
@@ -4663,6 +4708,14 @@ impl Model {
                 .iter()
                 .any(|g| g.steer)
                 .then(|| input(types::F32, &[n], "cvec_steer")),
+            upper: reader_rows::upper(shape)
+                .filter(|u| !u.groups.is_empty())
+                .map(|u| {
+                    Box::new(reader_rows::UpperInputs {
+                        rows: input(types::I32, &[u.n() as i64], "upper_rows"),
+                        inputs: self.stage_inputs(ctx, &u.groups, false, layers.clone()),
+                    })
+                }),
         }
     }
 
@@ -4685,12 +4738,17 @@ impl Model {
         spec: Option<&SpecPool>,
         sink: &mut dyn InputSink,
     ) {
-        if let Some(t) = inputs.steer {
+        let mut steer = |t: Option<Tensor<'_>>, shape: &[GroupShape]| {
+            let Some(t) = t else { return };
             let coef: Vec<f32> = (shape.iter())
                 .flat_map(|g| (g.slot..g.slot + g.n_seqs).map(move |s| (s, g.n_tok)))
                 .flat_map(|(s, n)| std::iter::repeat_n(rec.steer(s), n))
                 .collect();
             sink.f32(t, &coef);
+        };
+        steer(inputs.steer, shape);
+        if let (Some(u), Some(part)) = (&inputs.upper, reader_rows::upper(shape)) {
+            steer(u.inputs.steer, &part.groups);
         }
         self.hp
             .arch
@@ -4820,13 +4878,67 @@ impl Model {
                 }
             }
         };
-        let (x, mut hidden) = arch.layers(self, &pass, x, opts.hidden, layers.clone())?;
+        // The top layers on the rows something reads only, or not at all ([`reader_rows`]).
+        let upper = reader_rows::upper(shape);
+        let captured: Vec<usize> = (opts.hidden.iter().copied())
+            .filter(|&il| upper.is_none_or(|u| u.returns(il)))
+            .collect();
+        let (x, mut hidden) = match upper {
+            None => arch.layers(self, &pass, x, &captured, layers.clone())?,
+            Some(u) => {
+                assert!(last && layers.start == 0, "one stage runs every layer");
+                let top = inputs.upper.as_deref().map(|t| {
+                    let top = Pass {
+                        ctx,
+                        graph: std::cell::RefCell::new(pass.graph.borrow().alias()),
+                        tap: Tap {
+                            ctx,
+                            on: false,
+                            last: None,
+                            taps: Default::default(),
+                        },
+                        kv,
+                        rec,
+                        saved: None,
+                        spec: opts.spec,
+                        shape: &u.groups,
+                        pos: t.inputs.pos,
+                        cells: t.inputs.cells,
+                        ring_cells: t.inputs.ring_cells,
+                        attn: t.inputs.attn.clone(),
+                        out_rows: t.inputs.out_rows,
+                        ple: None,
+                        group: Vec::new(),
+                        seq_ids: None,
+                        n: u.n() as i64,
+                        exclusive: false,
+                        split: None,
+                        mtp: opts.mtp,
+                        final_norm: Default::default(),
+                        early: Default::default(),
+                        steer: t.inputs.steer,
+                    };
+                    (top, t.rows)
+                });
+                let top = top.as_ref().map(|(p, rows)| (p, *rows));
+                let out = arch.layers_split(self, &pass, top, x, &captured, u.from)?;
+                if let Some((p, _)) = top {
+                    pass.final_norm.set(p.final_norm.take());
+                }
+                out
+            }
+        };
+        // The logits rows among the rows the last layer ran on.
+        let out_rows = match &inputs.upper {
+            Some(u) => u.inputs.out_rows,
+            None => inputs.out_rows,
+        };
         // Some architectures' MTP heads read the last layer's output after the final norm
         // (llama.cpp's `h_nextn`), so that is what a capture of the last layer returns; logits
         // reuse it. The layers may have made it already ([`Pass::final_norm`]).
         let mut final_norm = pass.final_norm.take().filter(|_| last);
         let normed = arch.capture_normed() || (opts.mtp && arch.mtp_capture_normed());
-        if normed && last && opts.hidden.contains(&(hp.n_layer - 1)) {
+        if normed && last && captured.contains(&(hp.n_layer - 1)) {
             let normed = match final_norm {
                 Some(t) => t,
                 None => ctx.mul(ctx.rms_norm(x, hp.rms_eps), self.w("output_norm.weight")?),
@@ -4861,7 +4973,7 @@ impl Model {
             inputs.res_out = Some(out);
             return Ok((graph, inputs, taps));
         }
-        for &il in opts.hidden {
+        for &il in &captured {
             let (_, t) = hidden
                 .iter()
                 .find(|(l, _)| *l == il)
@@ -4878,7 +4990,7 @@ impl Model {
                     Some(normed) => normed,
                     None => ctx.mul(ctx.rms_norm(x, hp.rms_eps), self.w("output_norm.weight")?),
                 };
-                match inputs.out_rows {
+                match out_rows {
                     Some(rows) => ctx.get_rows(x, rows),
                     None => x,
                 }
@@ -4899,10 +5011,12 @@ impl Model {
             graph.expand(argmax);
             inputs.logits = Some(logits);
             inputs.argmax = Some(argmax);
-        } else {
+        } else if upper.is_none() {
             // Nothing to read back: the step only fills the caches.
             graph.expand(x);
         }
+        // (With [`GroupShape::upper`] the cache writes, in the graph already, are the step: what
+        // the last writing layer computes after its write is left out too.)
         Ok((graph, inputs, taps))
     }
 

@@ -81,6 +81,11 @@ pub(crate) fn diff(a: &[GroupShape], b: &[GroupShape]) -> Vec<String> {
         );
         f("fold_at", x.fold_at.to_string(), y.fold_at.to_string());
         f("tree", x.tree.to_string(), y.tree.to_string());
+        let upper = |g: &GroupShape| match &g.upper {
+            Some(u) => format!("{}@{}", u.n(), u.from),
+            None => "-".into(),
+        };
+        f("upper", upper(x), upper(y));
     }
     out
 }

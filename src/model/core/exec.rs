@@ -1046,6 +1046,9 @@ pub struct Executor {
     /// The first captured row the next step still reads back when it leaves them on the
     /// device ([`Self::set_hidden_on_device_from`]).
     hidden_dev_from: Option<usize>,
+    /// Prompt steps run the layers that keep nothing on the rows something reads only
+    /// ([`Self::set_reader_rows`]).
+    reader_rows: bool,
     /// The device rows the next MTP pass copies into its input after the host rows
     /// ([`Self::mtp_step_rows`]).
     mtp_rows_in: Option<crate::ggml::RowsAt>,
@@ -1401,6 +1404,7 @@ impl Executor {
             hidden_from: 0,
             hidden_on_device: None,
             hidden_dev_from: None,
+            reader_rows: super::reader_rows::on(),
             mtp_rows_in: None,
             take_in_stash: Default::default(),
             stop_tokens: Vec::new(),
@@ -4471,6 +4475,9 @@ impl Executor {
                 .flatten()
                 .for_each(|g| g.head_half = head_half);
         }
+        for (shape, groups) in shapes.iter_mut().zip(&micros) {
+            *shape = self.with_reader_rows(std::mem::take(shape), groups, n_micro);
+        }
         // A decode or verify step's inputs as copies queued ahead of each stage's graph
         // (`step_fill`).
         let queued = step_fill::queued(n_micro, prompt, paired, self.remote.is_some());
@@ -5164,6 +5171,49 @@ impl Executor {
                 }]
             })
             .collect()
+    }
+
+    /// Whether prompt steps run a model's top layers that only read caches (Gemma 4 E2B and
+    /// E4B) on the rows something reads only (the default, [`super::reader_rows`]), instead of on
+    /// every row: for comparisons.
+    pub fn set_reader_rows(&mut self, on: bool) {
+        self.reader_rows = on;
+    }
+
+    /// `shape`, of `groups` (the step's `n_micro` micro-chunks' or one of them), with its top
+    /// layers on the rows something reads only ([`super::reader_rows`]), where this executor can:
+    /// one stage of every layer on one device, no tensor parallelism.
+    pub(super) fn with_reader_rows(
+        &self,
+        shape: Vec<GroupShape>,
+        groups: &[Group<'_>],
+        n_micro: usize,
+    ) -> Vec<GroupShape> {
+        let hp = &self.model.hp;
+        let first = hp.arch.reader_layers(hp).filter(|_| {
+            self.reader_rows
+                && self.stages.len() == 1
+                && self.stages[0].layers == (0..hp.n_layer)
+                && !self.stages[0].backend.is_meta()
+                && !self.model.tp_on()
+                && self.tp.is_none()
+                && self.remote.is_none()
+        });
+        // The assistant reads the residual of a sequence's last kept row. Its rows come back
+        // whole, at their places in the step (`stage_output`).
+        let last_row_head = self.mtp_enabled
+            && hp.arch.mtp_shares_kv()
+            && n_micro == 1
+            && self.hidden_from == 0
+            && self.hidden_on_device.is_none();
+        super::reader_rows::with_upper(
+            shape,
+            groups,
+            first,
+            hp.n_layer,
+            &self.hidden,
+            last_row_head,
+        )
     }
 
     /// The layers stage `s` captures for [`Self::capture_hidden`].
@@ -6000,6 +6050,13 @@ impl Executor {
         });
         for (&layer, &(src, n)) in captured.iter().zip(&started) {
             deferred.start(k, layer, parity, src, n);
+        }
+        if let Some(u) = super::reader_rows::upper(shape).filter(|u| u.last_hidden) {
+            // The last layer's rows at their places, or none ([`StepOutput::hidden`]).
+            match o.hidden.first_mut() {
+                Some(rows) => *rows = u.spread(shape, rows),
+                None => o.hidden.push(Vec::new()),
+            }
         }
         hidden[k].extend(captured.into_iter().zip(std::mem::take(&mut o.hidden)));
         if let Some(rows) = on_device {

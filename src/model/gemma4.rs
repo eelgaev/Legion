@@ -447,6 +447,48 @@ impl Arch for Gemma4Params {
         m.gemma4_layers(pass, x, per_layer, capture, layers)
     }
 
+    /// The layers that share an earlier layer's cache (E2B: 20 of 35, E4B: 18 of 42).
+    fn reader_layers(&self, hp: &Hparams) -> Option<usize> {
+        (self.n_layer_kv < hp.n_layer).then_some(self.n_layer_kv)
+    }
+
+    fn layers_split<'a>(
+        &self,
+        m: &'a Model,
+        pass: &Pass<'a>,
+        top: Option<(&Pass<'a>, Tensor<'a>)>,
+        x: Tensor<'a>,
+        capture: &[usize],
+        from: usize,
+    ) -> Result<(Tensor<'a>, Vec<(usize, Tensor<'a>)>), ModelError> {
+        let ctx = pass.ctx;
+        let rows = top.map(|(_, rows)| rows);
+        let (low, high) = match pass.ple {
+            Some(ple) => {
+                let inp = m.gemma4_token_inputs(ctx, x, ple)?;
+                let (npl, n_layer, n) = (inp.ne()[0], inp.ne()[1], inp.ne()[2]);
+                let high = rows.map(|rows| {
+                    let t = ctx.get_rows(ctx.reshape_2d(inp, npl * n_layer, n), rows);
+                    let t = ctx.reshape_3d(t, npl, n_layer, rows.ne()[0]);
+                    ctx.cont(ctx.permute(t, [0, 2, 1, 3]))
+                });
+                let nb = inp.nb();
+                let low = ctx.view_3d(inp, [npl, from as i64, n], [nb[1], nb[2]], 0);
+                let low = ctx.cont(ctx.permute(low, [0, 2, 1, 3]));
+                (Some(low), high)
+            }
+            None => (None, None),
+        };
+        let (x, mut hidden) = m.gemma4_layers(pass, x, low, capture, 0..from)?;
+        let Some((top, rows)) = top else {
+            return Ok((x, hidden));
+        };
+        let x = ctx.get_rows(x, rows);
+        let (x, more) = m.gemma4_layers(top, x, high, capture, from..m.hp.n_layer)?;
+        hidden.extend(more);
+        Ok((x, hidden))
+    }
+
     fn capture_normed(&self) -> bool {
         true
     }
@@ -619,6 +661,17 @@ impl Model {
         x: Tensor<'a>,
         rows: Tensor<'a>,
     ) -> Result<Tensor<'a>, ModelError> {
+        let inp = self.gemma4_token_inputs(ctx, x, rows)?;
+        Ok(ctx.cont(ctx.permute(inp, [0, 2, 1, 3])))
+    }
+
+    /// [`Self::gemma4_per_layer_inputs`] token by token: `[n_embd_per_layer, n_layer, n]`.
+    fn gemma4_token_inputs<'a>(
+        &'a self,
+        ctx: &'a Context,
+        x: Tensor<'a>,
+        rows: Tensor<'a>,
+    ) -> Result<Tensor<'a>, ModelError> {
         let hp = &self.hp;
         let npl = self.gemma().n_embd_per_layer;
         let n_layer = hp.n_layer as i64;
@@ -632,8 +685,7 @@ impl Model {
             ctx.rms_norm(proj, hp.rms_eps),
             self.w("per_layer_proj_norm.weight")?,
         );
-        let inp = ctx.scale(ctx.add(proj, rows), 1.0 / 2f32.sqrt());
-        Ok(ctx.cont(ctx.permute(inp, [0, 2, 1, 3])))
+        Ok(ctx.scale(ctx.add(proj, rows), 1.0 / 2f32.sqrt()))
     }
 
     /// The layers `layers` of a Gemma 4 stack over the residual `x`; returns the last one's

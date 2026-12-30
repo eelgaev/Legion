@@ -174,6 +174,7 @@ impl Executor {
         {
             g.fold_at = fold_at;
         }
+        let next = self.with_reader_rows(next, &ahead, 1);
         (next.as_slice() != shape && st.kept(&next).is_none()).then_some(next)
     }
 

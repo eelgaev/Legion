@@ -27,6 +27,7 @@ fn group(n_tok: usize, verify: bool, n_pool: usize) -> GroupShape {
         steer: false,
         tail_apart: false,
         tree: false,
+        upper: None,
     }
 }
 

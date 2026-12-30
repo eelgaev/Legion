@@ -1360,6 +1360,16 @@ pub struct Graph<'a> {
 }
 
 impl<'a> Graph<'a> {
+    /// Another handle to the same graph, for a second part of it built by code that holds one of
+    /// its own (its nodes go behind those already there, whichever handle adds them).
+    pub(crate) fn alias(&self) -> Graph<'a> {
+        Graph {
+            raw: self.raw,
+            ctx: self.ctx,
+            _ctx: PhantomData,
+        }
+    }
+
     pub(crate) fn raw(&self) -> *mut ffi::ggml_cgraph {
         self.raw.as_ptr()
     }

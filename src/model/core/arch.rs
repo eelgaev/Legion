@@ -405,6 +405,30 @@ pub trait Arch: Debug + Send + Sync + Any {
         layers: Range<usize>,
     ) -> Result<(Tensor<'a>, Vec<(usize, Tensor<'a>)>), ModelError>;
 
+    /// The first of the top layers that keep nothing of a token (they only read caches layers
+    /// below wrote), if the model has such layers and [`Self::layers_split`]: a prompt step runs
+    /// them on the rows something reads only ([`crate::model::core::reader_rows`]).
+    fn reader_layers(&self, _hp: &Hparams) -> Option<usize> {
+        None
+    }
+
+    /// [`Self::layers`] of the whole model in two parts: the layers below `from` over every row
+    /// (`pass`), and those from it on over the rows `top.1` (I32) of the step, which the pass
+    /// `top.0` describes. Returns that part's output rows; without `top`, the lower part's
+    /// output. Only with [`Self::reader_layers`].
+    #[allow(clippy::type_complexity)]
+    fn layers_split<'a>(
+        &self,
+        _m: &'a Model,
+        _pass: &Pass<'a>,
+        _top: Option<(&Pass<'a>, Tensor<'a>)>,
+        _x: Tensor<'a>,
+        _capture: &[usize],
+        _from: usize,
+    ) -> Result<(Tensor<'a>, Vec<(usize, Tensor<'a>)>), ModelError> {
+        unreachable!("an architecture with reader layers splits its layers")
+    }
+
     /// The embeddings of `tokens` (I32 `[n]`) when the architecture computes them itself
     /// (`None`: the core's `get_rows` of `token_embd.weight`, then [`Self::embed`]).
     fn embed_tokens<'a>(

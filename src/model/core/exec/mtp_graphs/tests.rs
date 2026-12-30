@@ -29,6 +29,7 @@ fn shape(n_tok: usize) -> Vec<GroupShape> {
         steer: false,
         tail_apart: false,
         tree: false,
+        upper: None,
     }]
 }
 
