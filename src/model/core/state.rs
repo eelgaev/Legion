@@ -385,7 +385,9 @@ impl KvPool {
     /// full-attention layer's K and V live in pinned host memory on the GPU's node, mapped right
     /// after the VRAM blocks in one virtual range, so every kernel and ggml op reads a block
     /// through the same pointer wherever it lives ([`crate::residency::cuda::tiered_rows`]).
-    /// Rings and the indexer keys stay in VRAM. CUDA only.
+    /// The indexer's raw keys go with them where its pool keys are packed apart: a step reads
+    /// the raw keys of the pools it completes, nothing else. Rings and the pool keys, which
+    /// every token's scores read, stay in VRAM. CUDA only.
     pub fn new_tiered(
         hp: &Hparams,
         buft: BufferType,
@@ -461,8 +463,8 @@ impl KvPool {
                 let name = format!("cache_{kind}-{il}");
                 if tier.is_some() && !ring_layers[il] {
                     // In the tiered ranges below (a sparse-attention layer's K and V too: its
-                    // kernels read cells through the same pointers; its indexer keys stay in
-                    // VRAM).
+                    // kernels read cells through the same pointers; its raw indexer keys
+                    // below).
                     host_tensors.push((name, ty.ggml(), ne0, pad));
                 } else {
                     ctx.new_tensor(ty.ggml(), &[ne0, cells + pad]).named(&name);
@@ -479,8 +481,14 @@ impl KvPool {
                 let scratch = (QSA_SCRATCH * pkey.max(1)) as i64;
                 // With packed pool keys the raw keys alone: the pooled half would go unused.
                 let idx_row = if pkey > 0 { idx_dim } else { 2 * idx_dim };
-                ctx.new_tensor(types::F16, &[idx_row, cells + scratch])
-                    .named(&format!("cache_idx-{il}"));
+                let name = format!("cache_idx-{il}");
+                if pkey > 0 && tier.is_some_and(|t| t.split.is_none()) {
+                    // The scratch rows end the arena's part.
+                    host_tensors.push((name, types::F16, idx_row, scratch));
+                } else {
+                    ctx.new_tensor(types::F16, &[idx_row, cells + scratch])
+                        .named(&name);
+                }
                 if pkey > 0 {
                     // The last scratch key reaches `kpool - 1` rows past the scratch cells.
                     let width = idx_dim / pkey as i64;
@@ -893,10 +901,7 @@ impl KvPool {
             .filter(|&(il, _)| !self.ring_layers[il])
             .filter_map(|(il, d)| d.map(|(_, row)| (il, row as usize)))
             .map(|(il, row)| {
-                let idx = self
-                    .ctx
-                    .tensor(&format!("cache_idx-{il}"))
-                    .map_or(0, |t| t.nb()[1])
+                let idx = self.idx_tensor(il).map_or(0, |t| t.nb()[1])
                     + self
                         .ctx
                         .tensor(&format!("cache_pkey-{il}"))
@@ -923,7 +928,7 @@ impl KvPool {
                 }
                 r => out.push(self.types.v.bytes(dim + r as usize, row)),
             }
-            if let Some(t) = self.ctx.tensor(&format!("cache_idx-{il}")) {
+            if let Some(t) = self.idx_tensor(il) {
                 out.push(t.nb()[1]);
             }
             if let Some(t) = self.ctx.tensor(&format!("cache_pkey-{il}")) {
@@ -951,28 +956,14 @@ impl KvPool {
                 if let Some(t) = self.ctx.tensor(&name) {
                     // An untiered pool's tensor: VRAM, or all host in a spilled pool.
                     out.push(self.plain_base(&t, device));
-                } else if let Some(t) = self.tiers.iter().find_map(|c| c.tensor(&name)) {
-                    // A tiered range: its VRAM blocks in this VA, its arena blocks in
-                    // the arena tensor (CPU addresses). No arena: a tensor-parallel
-                    // tier, which [`Executor::conv_tiers_addressable`] keeps out.
-                    let Some(ht) = self
-                        .arena
-                        .as_ref()
-                        .and_then(|a| a.tensor(&format!("host_{name}")))
-                    else {
-                        continue;
-                    };
-                    out.push(ConvBlockBase {
-                        dev: unsafe { t.data_addr() } as usize,
-                        host: Some(unsafe { ht.data_addr() } as usize),
-                        stride: KV_BLOCK * t.nb()[1],
-                        hbm: self.hbm_blocks,
-                        device,
-                    });
+                } else if let Some(e) = self.tiered_base(&name, device) {
+                    out.push(e);
                 }
             }
             if let Some(t) = self.ctx.tensor(&format!("cache_idx-{il}")) {
                 out.push(self.plain_base(&t, device));
+            } else if let Some(e) = self.tiered_base(&format!("cache_idx-{il}"), device) {
+                out.push(e);
             }
             if let Some(t) = self.ctx.tensor(&format!("cache_pkey-{il}")) {
                 // A block's pool keys start `pkey - 1` rows into it ([`Self::pkey_shift`]).
@@ -990,6 +981,29 @@ impl KvPool {
             );
         }
         out
+    }
+
+    /// [`Self::block_template`]'s entry of the tiered cache `name`: its VRAM blocks in the
+    /// range's addresses, its arena blocks in the arena tensor (CPU addresses). `None` without
+    /// an arena: a tensor-parallel tier, which [`Executor::conv_tiers_addressable`] keeps out.
+    fn tiered_base(&self, name: &str, device: u32) -> Option<ConvBlockBase> {
+        let t = self.tiers.iter().find_map(|c| c.tensor(name))?;
+        let ht = self.arena.as_ref()?.tensor(&format!("host_{name}"))?;
+        // SAFETY: both contexts are allocated and live as long as the pool.
+        let (dev, host) = unsafe { (t.data_addr() as usize, ht.data_addr() as usize) };
+        Some(ConvBlockBase {
+            dev,
+            host: Some(host),
+            stride: KV_BLOCK * t.nb()[1],
+            hbm: self.hbm_blocks,
+            device,
+        })
+    }
+
+    /// Layer `il`'s indexer cache, in VRAM or a tiered range, if the layer has one.
+    fn idx_tensor(&self, il: usize) -> Option<Tensor<'_>> {
+        let name = format!("cache_idx-{il}");
+        (self.ctx.tensor(&name)).or_else(|| self.tiers.iter().find_map(|c| c.tensor(&name)))
     }
 
     /// The dump order of the cold tier's block layout: the pool's own non-ring source
@@ -1033,7 +1047,7 @@ impl KvPool {
                 t.set_bytes_at(b * cellb, &bytes[at..at + cellb]);
                 at += cellb;
             }
-            if let Some(t) = self.ctx.tensor(&format!("cache_idx-{il}")) {
+            if let Some(t) = self.idx_tensor(il) {
                 let cellb = KV_BLOCK * t.nb()[1];
                 t.set_bytes_at(b * cellb, &bytes[at..at + cellb]);
                 at += cellb;
@@ -1158,7 +1172,7 @@ impl KvPool {
                 io.write_bytes_parts_at(backend, t, b * cellb, &pieces);
                 at += cellb;
             }
-            if let Some(t) = self.ctx.tensor(&format!("cache_idx-{il}")) {
+            if let Some(t) = self.idx_tensor(il) {
                 let cellb = KV_BLOCK * t.nb()[1];
                 pieces.clear();
                 pieces.extend(blocks.iter().map(|bytes| &bytes[at..at + cellb]));

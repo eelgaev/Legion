@@ -647,6 +647,88 @@ fn raw_keys_alone_round_trip_with_packed_pool_keys() {
     assert_eq!(read.to_f32(), vals);
 }
 
+/// #1528: over a host tier the raw indexer keys of its blocks (and the scratch cells') are in
+/// the tier, not in VRAM: written and read back through the one range, on both sides of the
+/// border, with the pool keys still in VRAM for every block.
+#[test]
+#[cfg(feature = "cuda")]
+#[ignore = "needs a GPU; note: the driver must map host NUMA memory"]
+fn raw_keys_past_the_vram_blocks_live_in_the_host_tier() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    use crate::model::core::{Hparams, KV_BLOCK, KvTier, KvTypes};
+    let mut backend = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    let caps = crate::residency::cuda::caps(0).expect("CUDA0");
+    if !caps.host_numa_vmm || caps.host_numa_id < 0 {
+        eprintln!("skipped: no host NUMA memory through cuMemCreate on this driver");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("model.gguf");
+    tiny::write_cuda_indexer(&path, None, 1).unwrap();
+    let hp = Hparams::from_gguf(&crate::gguf::GgufFile::open(&path).unwrap()).unwrap();
+    let il = (0..hp.n_layer)
+        .find(|&il| hp.owns_kv(il) && hp.arch.indexed(il))
+        .expect("an indexed layer");
+    let (hbm_blocks, n_blocks) = (2, 6);
+    let tier = KvTier {
+        device: 0,
+        node: caps.host_numa_id as u32,
+        hbm_blocks,
+        stage_blocks: 0,
+        split: None,
+        alias: None,
+    };
+    let buft = backend.buffer_type();
+    let types_ = KvTypes::default();
+    let pool = KvPool::new_tiered(&hp, buft, n_blocks, &[il], None, types_, Some(tier)).unwrap();
+    // The same bytes per block as counted for the fit, and one template entry per tensor.
+    assert_eq!(
+        KvPool::layer_block_bytes(&hp, il, types_),
+        pool.bytes_per_block()
+    );
+    assert!(pool.cell_tensor_bytes().ends_with(&[256, 64]));
+    let template = pool.block_template(0);
+    assert_eq!(
+        template.iter().map(|e| e.stride).sum::<usize>(),
+        pool.bytes_per_block()
+    );
+    // K, V and the raw keys have an arena part; the pool keys do not.
+    let in_host: Vec<bool> = template.iter().map(|e| e.host.is_some()).collect();
+    assert_eq!(in_host, [true, true, true, false]);
+
+    let ctx = Context::new(16, 16);
+    let border = hbm_blocks * KV_BLOCK;
+    let last = n_blocks * KV_BLOCK - 1;
+    let cells = [0, border - 1, border, last, pool.scratch_cell(0)];
+    let (d, n) = (128usize, cells.len());
+    // Exact in F16: quarters below 64.
+    let vals: Vec<f32> = (0..d * n)
+        .map(|i| (i * 53 % 241) as f32 * 0.25 - 29.0)
+        .collect();
+    let raw_keys = ctx.new_tensor(types::F32, &[d as i64, n as i64]).as_input();
+    let at = ctx.new_tensor(types::I64, &[n as i64]).as_input();
+    let ids = ctx.new_tensor(types::I32, &[n as i64]).as_input();
+    let mut graph = ctx.new_graph(16);
+    pool.idx_write(&ctx, &mut graph, il, raw_keys, at);
+    let read = ctx.get_rows(pool.idx_rows(&ctx, il).0, ids).as_output();
+    graph.expand(read);
+    ctx.alloc_graph(&graph, ComputeAllocator::new(buft))
+        .unwrap();
+    raw_keys.set_f32(&vals);
+    let at_bytes: Vec<u8> = cells
+        .iter()
+        .flat_map(|&c| (c as i64).to_ne_bytes())
+        .collect();
+    at.set_bytes(&at_bytes);
+    ids.set_i32(&cells.iter().map(|&c| c as i32).collect::<Vec<_>>());
+    backend.compute(&graph).unwrap();
+    assert_eq!(read.to_f32(), vals);
+}
+
 /// #1375: a prompt group's depth class is the passes of its deepest position (so a 32K
 /// prompt's last chunk stays in one pass of 32,768 positions, and the class moves only every
 /// pass); decode and verify groups, and the passes off, have none.
