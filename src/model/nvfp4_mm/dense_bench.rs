@@ -20,16 +20,16 @@ pub const GEMM_DENSE_TUNES: [i32; 8] = [31, 8032, 8041, 8022, 4031, 4032, 4023, 
 /// no activation copies; wrong outputs, timing only), then the default shape in CTAs of 4 / 6 /
 /// 8 warps (10 million * warps above the code; the same bits), then the tiles in two halves of k
 /// (5 ...; other bits), the last two of them in CTAs of 8 warps.
-pub const GEMM_STREAM_TUNES: [i32; 20] = [
-    411_099, 311_099, 321_099, 412_099, 322_099, 1_411_099, 2_411_099, 3_411_099, 4_411_099,
-    1_412_099, 3_412_099, 40_411_099, 60_411_099, 80_411_099, 5_411_099, 5_321_099, 5_412_099,
-    5_322_099, 85_411_099, 85_321_099,
+pub const GEMM_STREAM_TUNES: [i32; 21] = [
+    7_411_099, 411_099, 311_099, 321_099, 412_099, 322_099, 1_411_099, 2_411_099, 3_411_099,
+    4_411_099, 1_412_099, 3_412_099, 40_411_099, 60_411_099, 80_411_099, 5_411_099, 5_321_099,
+    5_412_099, 5_322_099, 85_411_099, 85_321_099,
 ];
 
 /// The streaming GEMM's variants of the fused GLU, then its default in CTAs of 2-6 warps.
-pub const GEMM_STREAM_GLU_TUNES: [i32; 10] = [
-    412_099, 312_099, 322_099, 20_412_099, 30_412_099, 40_412_099, 50_412_099, 60_412_099,
-    60_312_099, 50_322_099,
+pub const GEMM_STREAM_GLU_TUNES: [i32; 11] = [
+    6_412_099, 412_099, 312_099, 322_099, 20_412_099, 30_412_099, 40_412_099, 50_412_099,
+    60_412_099, 60_312_099, 50_322_099,
 ];
 
 /// One measured variant.
@@ -192,6 +192,22 @@ pub fn run(
             }
             if let Kernel::Gemm { mi, nt } = default_kernel {
                 kernels.extend(pfs.iter().map(|&pf| (None, pf, None)));
+                // The streaming GEMM of 65-256 tokens (#1525).
+                if nt == 16 {
+                    let codes: &[i32] = if glu {
+                        &[6_312_099]
+                    } else {
+                        &[6_311_099, 8_211_099]
+                    };
+                    for &code in codes {
+                        let kernel = (!glu).then_some(Kernel::Gemm { mi: 1, nt });
+                        kernels.push((kernel, 0, Some(GemmTune::from_code(code))));
+                    }
+                }
+                if !glu && m <= 2048 {
+                    let few = Some(super::STREAM_FEW);
+                    kernels.push((Some(Kernel::Gemm { mi: 1, nt: 4 }), 0, few));
+                }
                 // The GEMM's other shapes at 64-token tiles (#1181): the same bits.
                 if nt == 8 {
                     for code in GEMM_DENSE_TUNES {

@@ -1429,6 +1429,128 @@ mod cuda {
         }
     }
 
+    /// The streaming GEMM at 33-256 tokens (#1525), as [`nvfp4_mm::dense_stream`] picks it and
+    /// with each of its tunes forced (also in CTAs of a set warp count), against the default
+    /// GEMM's bits: Muse Glimmer 1.5 30B's shapes, 8192 and 12288 rows, rows past a tile and rows
+    /// that are not 16-byte aligned (the fallback). Last, launches of different token counts back
+    /// to back in one graph, computed twice.
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn cuda_stream_33_256_keeps_the_gemm_bits() {
+        use nvfp4_mm::{GEMM_DEFAULT, GemmTune};
+        let Some(mut gpu) = gpu() else { return };
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let ns = [
+            33, 40, 41, 47, 63, 64, 65, 72, 73, 80, 95, 96, 97, 105, 127, 128, 129, 130, 144, 145,
+            161, 191, 192, 193, 200, 225, 255, 256,
+        ];
+        let nt = |n: usize| if n <= 64 { 8 } else { 16 };
+        let shapes = [
+            (6656, 256),
+            (6656, 1000),
+            (2048, 2048),
+            (6656, 4096),
+            (4096, 6656),
+            (19968, 6656),
+            (5376, 8192),
+            (5376, 4104),
+            (6656, 12288),
+            (5184, 4096),
+        ];
+        for (k, m) in shapes {
+            let w = weights(k, m, (k * 7 + m) as u64);
+            for n in ns {
+                let xs = activations(k, n, (n * 13 + k) as u64);
+                let mut at = |kernel, tune| {
+                    nvfp4_mm::force_kernel(kernel);
+                    nvfp4_mm::force_gemm_tune(tune, None);
+                    let out = bits(&run(&mut gpu, &w, &xs, Some(0.03), (k, m, n)));
+                    nvfp4_mm::force_kernel(None);
+                    nvfp4_mm::force_gemm_tune(None, None);
+                    out
+                };
+                let gemm = |nt| Some(Kernel::Gemm { mi: 1, nt });
+                let want = at(gemm(nt(n)), Some(GEMM_DEFAULT));
+                assert!(at(None, None) == want, "k {k} m {m} n {n}: bits differ");
+                let mut tunes = vec![(4, 241_099)];
+                if n <= 64 {
+                    tunes.extend([(8, 7_411_099), (8, 47_411_099)]);
+                } else {
+                    tunes.extend([(16, 6_311_099), (16, 56_311_099), (16, 8_211_099)]);
+                }
+                for (nt, code) in tunes {
+                    let got = at(gemm(nt), Some(GemmTune::from_code(code)));
+                    assert!(
+                        got == want,
+                        "k {k} m {m} n {n} nt {nt} t{code}: bits differ"
+                    );
+                }
+            }
+            println!("k {k} m {m}: streaming 33-256 tokens bitwise");
+        }
+        for (k, m) in [(6656, 19968), (5376, 4104), (6656, 9984)] {
+            let (wg, wu) = (weights(k, m, 81), weights(k, m, 82));
+            for n in ns {
+                let xs = activations(k, n, 5 * n as u64);
+                let mut at = |tune| {
+                    nvfp4_mm::force_gemm_tune(tune, None);
+                    let s = (Some(0.02), Some(0.04));
+                    let out = bits(&run_glu(&mut gpu, (&wg, &wu), &xs, s, (k, m, n), true));
+                    nvfp4_mm::force_gemm_tune(None, None);
+                    out
+                };
+                let want = at(Some(GEMM_DEFAULT));
+                assert!(at(None) == want, "geglu k {k} m {m} n {n}: bits differ");
+                let code = if n <= 64 { 6_412_099 } else { 6_312_099 };
+                for code in [code, 40_000_000 + code] {
+                    let got = at(Some(GemmTune::from_code(code)));
+                    assert!(got == want, "geglu k {k} m {m} n {n} t{code}: bits differ");
+                }
+            }
+            println!("geglu k {k} m {m}: streaming 33-256 tokens bitwise");
+        }
+        let ns = [128, 33, 160, 8, 65, 256, 40, 192, 129, 96];
+        for (k, m, glu) in [
+            (19968, 6656, false),
+            (6656, 19968, true),
+            (6656, 256, false),
+        ] {
+            let (w, wu) = (weights(k, m, 91), weights(k, m, 92));
+            let wu = glu.then_some(wu.as_slice());
+            let xs: Vec<_> = (0..ns.len())
+                .map(|i| activations(k, ns[i], 200 + i as u64))
+                .collect();
+            let mut want = Vec::new();
+            for (&n, xs) in ns.iter().zip(&xs) {
+                if n > 32 {
+                    if !glu {
+                        nvfp4_mm::force_kernel(Some(Kernel::Gemm { mi: 1, nt: nt(n) }));
+                    }
+                    nvfp4_mm::force_gemm_tune(Some(GEMM_DEFAULT), None);
+                }
+                let s = (Some(0.03), Some(0.04));
+                let out = match wu {
+                    Some(wu) => run_glu(&mut gpu, (&w, wu), xs, s, (k, m, n), true),
+                    None => run(&mut gpu, &w, xs, s.0, (k, m, n)),
+                };
+                nvfp4_mm::force_kernel(None);
+                nvfp4_mm::force_gemm_tune(None, None);
+                want.push(bits(&out));
+            }
+            let rounds = run_seq(&mut gpu, (&w, wu), &xs, (k, m), &ns, 2);
+            for (r, outs) in rounds.iter().enumerate() {
+                for (i, out) in outs.iter().enumerate() {
+                    let n = ns[i];
+                    assert!(
+                        bits(out) == want[i],
+                        "k {k} m {m} glu {glu} round {r} launch {i} (n {n}): bits differ"
+                    );
+                }
+            }
+            println!("k {k} m {m} glu {glu}: back-to-back launches bitwise");
+        }
+    }
+
     /// Qwen3.8-Flash-Next's routed experts at prefill chunks (512 experts, 10 used): the fused
     /// gate/up/SwiGLU GEMM against the chain, and the down GEMM's tiles.
     #[test]

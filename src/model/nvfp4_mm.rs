@@ -1870,6 +1870,7 @@ pub const VERIFY_MAX_M: i64 = 8192;
 /// up to [`STREAM_LONG_K_MAX_N`] tokens), [`GEMM_VERIFY`] on the rest of [`MV_RTW2_MIN_M`] to
 /// [`VERIFY_MAX_M`] rows (not the GLU), otherwise the default.
 /// `LEGION_DEBUG_NVFP4_VERIFY_TUNE=0`: the default everywhere (the way before), for A/B runs.
+/// On compute capability 12.x [`dense_stream`] comes first.
 pub fn dense_gemm_tune(k: i64, m: i64, n: i64, nt: i32, glu: bool) -> GemmTune {
     let verify = nt == 8 && n > MV_MAX_N && n <= 64;
     let rows = (MV_RTW2_MIN_M..=VERIFY_MAX_M).contains(&m);
@@ -1884,6 +1885,67 @@ pub fn dense_gemm_tune(k: i64, m: i64, n: i64, nt: i32, glu: bool) -> GemmTune {
         }
     }
     if on_verify { GEMM_VERIFY } else { GEMM_DEFAULT }
+}
+
+/// The fewest-row matmuls' streaming GEMM ([`dense_stream`]): 32-token tiles, stages of four blocks.
+pub const STREAM_FEW: GemmTune = GemmTune::stream(1, 4, 2);
+/// [`GEMM_STREAM`] with shorter weight prefetches (`VS_NEAR` in `src/cuda/nvfp4_mm/common.cuh`).
+pub const STREAM_64: GemmTune = GemmTune::stream(7001, 1, 4);
+/// 128-token tiles, two warps a row tile with half of the tokens each (`VS_SPLIT`).
+pub const STREAM_128: GemmTune = GemmTune::stream(6001, 1, 3);
+/// [`STREAM_128`] with 192-token tiles (the kernel's own; the caller counts 128-token ones).
+pub const STREAM_192: GemmTune = GemmTune::stream(8001, 1, 2);
+/// The fused GLU's of 64- and 128-token tiles, tokens split as in [`STREAM_128`].
+pub const STREAM_GLU_64: GemmTune = GemmTune::stream(6002, 1, 4);
+pub const STREAM_GLU_128: GemmTune = GemmTune::stream(6002, 1, 3);
+
+/// The most rows and the shortest k [`STREAM_FEW`] takes (as far as it was measured).
+pub const STREAM_FEW_MAX_M: i64 = 2048;
+pub const STREAM_FEW_MIN_K: i64 = 2048;
+
+/// The streaming GEMM of a dense matmul at 33-256 tokens on compute capability 12.x (#1525: a
+/// verify step of several users' drafts): its tokens per tile (`nt`) and tune, by the shape
+/// alone; `None`: [`pick_dense`]'s GEMM and [`dense_gemm_tune`]. The same bits as those.
+///
+/// GB10 (48 SMs), of that way's time, by tokens (`legion nvfp4-mv-bench --dense / --dense-glu`):
+///
+/// | weight | 33 | 64 | 65 | 128 | 129 | 192 | 256 |
+/// |---|---|---|---|---|---|---|---|
+/// | GLU 6656:19968 | 0.78 | 0.76 | 0.80 | 0.87 | - | - | - |
+/// | 19968:6656 | 0.70 | 0.93 | 0.63 | 0.60 | 0.81 | 0.72 | 0.81 |
+/// | 4096:6656 | 0.97 | 0.97 | 0.71 | 0.70 | 0.85 | 0.77 | 0.81 |
+/// | 6656:4096 | 0.92 | 0.92 | 0.91 | 0.93 | 0.77 | 0.76 | 0.88 |
+/// | 6656:2048 | 0.66 | 0.73 | 0.46 | 0.60 | - | 0.82 | 0.96 |
+/// | 6656:256 | 0.53 | 0.55 | 0.35 | 0.36 | 0.36 | 0.36 | 0.36 |
+/// | 6656:202048 | 0.52 | 0.51 | 0.76 | 0.77 | - | - | - |
+///
+/// The others stay where they are: the GLU past 128 tokens (1.05 and more) and, where the
+/// GEMM's 128-row tiles give every SM one CTA at most (4097-6144 rows on 48 SMs: Gemma 4 31B's
+/// 21504:5376 and 8192:5376), all but 129-192 tokens (0.97-1.08; 0.82 there).
+pub fn dense_stream(k: i64, m: i64, n: i64, sms: i64, glu: bool) -> Option<(i32, GemmTune)> {
+    if glu {
+        return match n {
+            33..=64 if m >= STREAM_MIN_M => Some((8, STREAM_GLU_64)),
+            65..=128 if m >= STREAM_MIN_M => Some((16, STREAM_GLU_128)),
+            _ => None,
+        };
+    }
+    if (33..=256).contains(&n) && m <= STREAM_FEW_MAX_M && k >= STREAM_FEW_MIN_K {
+        return Some((4, STREAM_FEW));
+    }
+    if m < STREAM_MIN_M {
+        return None;
+    }
+    let one_round = m > STREAM_MIN_M && m <= 128 * sms;
+    match n {
+        33..=64 if one_round && k >= 3 * m && n <= STREAM_LONG_K_MAX_N => None,
+        33..=64 => Some((8, STREAM_64)),
+        65..=128 if !one_round => Some((16, STREAM_128)),
+        // One CTA per SM of at most nine row tiles (their shared memory).
+        129..=192 if m <= 9 * 16 * sms => Some((16, STREAM_192)),
+        193..=256 if !one_round && m <= VERIFY_MAX_M => Some((16, STREAM_128)),
+        _ => None,
+    }
 }
 
 /// The dense streaming GEMM ([`GemmTune::stream`]) of a plain matmul at 33-64 tokens: one
@@ -2275,6 +2337,17 @@ mod cuda {
         crate::model::dense_mv::compute_capability() == Some(89)
     }
 
+    /// [`super::dense_stream`] on compute capability 12.x, where it was measured, and where no
+    /// bench forces a tune, the copies or the prefetch.
+    fn cc12_stream(k: i64, m: i64, n: i64, glu: bool) -> Option<(i32, GemmTune)> {
+        let on = crate::model::dense_mv::compute_capability().is_some_and(|cc| cc / 10 == 12)
+            && super::verify_stream()
+            && forced_tune().is_none()
+            && forced_pf() | l1() == 0;
+        on.then(|| super::dense_stream(k, m, n, sms(), glu))
+            .flatten()
+    }
+
     fn sms() -> i64 {
         // SAFETY: a device query.
         unsafe { legion_cuda_sm_count() as i64 }
@@ -2291,7 +2364,10 @@ mod cuda {
             Kernel::Gemm { mi, nt } if !p.plan.is_null() => forced_tune()
                 .unwrap_or_else(|| grouped_gemm_tune(p.k, p.n_expert as i64, mi, nt, false)),
             Kernel::Gemm { mi: 1, nt } => {
-                forced_tune().unwrap_or_else(|| dense_tune(p.k, p.m, p.n, nt, false))
+                forced_tune().unwrap_or_else(|| match cc12_stream(p.k, p.m, p.n, false) {
+                    Some((tile, tune)) if tile == nt && forced().is_none() => tune,
+                    _ => dense_tune(p.k, p.m, p.n, nt, false),
+                })
             }
             _ => forced_tune().unwrap_or(GEMM_DEFAULT),
         };
@@ -2433,6 +2509,11 @@ mod cuda {
                 match pick_dense(k, m, n, sms(), max) {
                     // The streaming tiles have 128 rows, also for an output head's many.
                     Kernel::Gemm { nt: 8, .. } if ada => Kernel::Gemm { mi: 1, nt: 8 },
+                    Kernel::Gemm { mi, nt } => {
+                        cc12_stream(k, m, n, false).map_or(Kernel::Gemm { mi, nt }, |(nt, _)| {
+                            Kernel::Gemm { mi: 1, nt }
+                        })
+                    }
                     kernel if on_ada => plain_mv(kernel),
                     kernel => kernel,
                 }
@@ -2546,7 +2627,10 @@ mod cuda {
         } else {
             (false, tokens_tile(n, 16).max(4))
         };
-        let tune = forced_tune().unwrap_or_else(|| dense_tune(k, m, n, nt, true));
+        let tune = forced_tune().unwrap_or_else(|| match cc12_stream(k, m, n, true) {
+            Some((_, tune)) if !mv => tune,
+            _ => dense_tune(k, m, n, nt, true),
+        });
         let rows = if mv { 16 } else { tune.rows(128) };
         let p = Params {
             w: wg.data as *const u8,

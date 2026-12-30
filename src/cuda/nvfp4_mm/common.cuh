@@ -989,10 +989,11 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) nvfp4_gemm(const legion_nvfp
 #endif
 }
 
-// The dense streaming GEMM of 33-64 tokens (#1181: a verify step of 5-8 users' drafts). At these
-// batches the matrix has one token tile, so its rows are all the parallelism there is: a CTA per
-// SM, as many warps as the rows give each SM (vs_warps), every warp 16 * RTW weight rows by all
-// 64 tokens over the whole of k, the CTA looping over its row tiles. The weights come in stages
+// The dense streaming GEMM of 33-256 tokens (#1181, #1525: a verify step of several users'
+// drafts). At these batches the matrix has one token tile (two at most), so its rows are all the
+// parallelism there is: a CTA per SM, as many warps as the rows give each SM (vs_warps), every
+// warp 16 * RTW weight rows by all of the tile's 8 * NT tokens (VS_SPLIT: half of them) over the
+// whole of k, the CTA looping over its row tiles. The weights come in stages
 // of VS_SB blocks per row (144-byte runs, 16-byte copies, two stages), the activations in stages
 // of XB blocks (XS of them in flight), shared by all the CTA's warps: the activations are read
 // from L2 once per SM instead of once per 64 or 128 rows.
@@ -1011,7 +1012,14 @@ constexpr int VS_SMEM_MAX = 99 * 1024;  // an sm_120 / sm_121 CTA's shared memor
 // rows at the same CTA count. The two sums are added in F32 (a + b has the same bits whichever CTA
 // comes second), so the bits differ from the unsplit kernel's, and are the same from run to run.
 // Plain matmuls into F32 of up to 64 tokens only.
-constexpr int VS_K2 = 65536;
+constexpr int VS_K2 = 1 << 16;
+// DIAG bit: the L2 prefetch in runs of 8 blocks instead of 32, and a row tile's last run fetches
+// the first one of the CTA's next row tile. GB10 at 33-64 tokens: 0.86-0.97 of the time.
+constexpr int VS_NEAR = 1 << 17;
+// DIAG bit: two warps per row tile, each with half of the tokens. They decode the same weights,
+// but a CTA has twice the warps to hide the MMAs' latency in the same shared memory. GB10, the
+// fused GLU at 33-128 tokens: 0.79-0.9 of the time.
+constexpr int VS_SPLIT = 1 << 18;
 constexpr int VS_MEETS = 16;        // launches that may run at the same time (one per stream)
 constexpr int VS_MEET_TILES = 512;  // row tiles of one launch
 // Per launch and row tile: 1 for each CTA that is done computing, 4 once the first one's sums are
@@ -1020,27 +1028,39 @@ static __device__ uint32_t vs_meet[VS_MEETS][VS_MEET_TILES];
 __host__ __device__ constexpr int vs_ldx(int xb) {
     return xb * BK + 8;  // BF16 per token row of an activation stage (conflict-free ldmatrix)
 }
-__host__ __device__ constexpr int vs_smem(int wrows, int xb, int xs) {
-    return xs * 64 * vs_ldx(xb) * 2 + 2 * wrows * VS_LDS;
+__host__ __device__ constexpr int vs_smem(int wrows, int xb, int xs, int bn) {
+    return xs * bn * vs_ldx(xb) * 2 + 2 * wrows * VS_LDS;
+}
+// Tokens of a token tile in shared memory: the tiles of a matmul get even shares, in whole n8
+// tiles. 64- and 192-token tiles are always whole ones (tokens past n are zeros).
+template <int NT> __host__ __device__ inline int vs_tokens(const legion_nvfp4_mm & p) {
+    if (NT == 8 || NT > 16) {
+        return 8 * NT;
+    }
+    const int t = (int) (((p.n + p.tiles_n - 1) / p.tiles_n + 7) / 8 * 8);
+    return t < 8 * NT ? t : 8 * NT;
 }
 
-template <int RTW, bool GLU, int XB, int XS, int DIAG>
-__global__ void __launch_bounds__(VS_MAX_ROWS / (16 * RTW) * 32, 1) nvfp4_vstream(const legion_nvfp4_mm p, int meet) {
+template <int NT, int RTW, bool GLU, int XB, int XS, int DIAG>
+__global__ void __launch_bounds__(VS_MAX_ROWS / (16 * RTW) * 32 * (DIAG & VS_SPLIT ? 2 : 1), 1) nvfp4_vstream(const legion_nvfp4_mm p, int meet) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     static_assert(!GLU || RTW == 2, "SwiGLU: gate and up tiles");
     // A weight stage is issued with the activation stage XS - 1 ahead of the one at its first
     // block, so it is complete by then when XS - 1 activation stages cover at most one weight stage.
     static_assert(VS_SB % XB == 0 && XS >= 2 && (XS - 1) * XB <= VS_SB, "stages");
-    constexpr int NT = 8, BN = 8 * NT, LDXS = vs_ldx(XB), XSTAGE = 64 * LDXS;  // XSTAGE in BF16
+    constexpr int LDXS = vs_ldx(XB), RUN = DIAG & VS_NEAR ? 8 : 32;
+    constexpr int TS = DIAG & VS_SPLIT ? 2 : 1, NW = NT / TS;  // warps per row tile, a warp's n8 tiles
     constexpr int OW = GLU ? 16 : 16 * RTW;                                     // output rows per warp
     extern __shared__ __align__(16) unsigned char smem[];
-    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    const int threads = blockDim.x, warps = threads / 32;
+    const int warp = threadIdx.x / 32 / TS, lane = threadIdx.x % 32;
+    const int t0 = threadIdx.x / 32 % TS * NW * 8;  // this warp's first token of the tile
+    const int threads = blockDim.x, warps = threads / 32 / TS;
+    const int bn = vs_tokens<NT>(p), XSTAGE = bn * LDXS;  // XSTAGE in BF16
     const int wrows = warps * 16 * RTW;
     __nv_bfloat16 * xsm = (__nv_bfloat16 *) smem;
     unsigned char * wsm = smem + XS * XSTAGE * 2;
-    const int64_t n0 = (int64_t) blockIdx.y * BN;
-    const int n_tok = (int) min((int64_t) BN, p.n - n0);
+    int64_t n0 = 0;
+    int n_tok = 0;
     const float sc = (p.scale ? *p.scale : 1.0f) * 1024.0f;  // 2^10 undoes the decoding's 2^-10
     const float sc2 = (p.scale2 ? *p.scale2 : 1.0f) * 1024.0f;
     constexpr bool K2 = (DIAG & VS_K2) != 0;
@@ -1082,14 +1102,14 @@ __global__ void __launch_bounds__(VS_MAX_ROWS / (16 * RTW) * 32, 1) nvfp4_vstrea
     auto load_x = [&](int u) {
         __nv_bfloat16 * xs = xsm + (u % XS) * XSTAGE;
         const int cols = min(XB, nblk - u * XB) * BK;
-        for (int c = threadIdx.x; c < BN * 8 * XB; c += threads) {
+        for (int c = threadIdx.x; c < bn * 8 * XB; c += threads) {
             const int t = c / (8 * XB), col = c % (8 * XB) * 8;
             const bool ok = t < n_tok && col < cols;
             const int64_t off = ok ? (n0 + t) * p.x_ld + (int64_t) (b0 + u * XB) * BK + col : 0;
             cp_async16(xs + t * LDXS + col, p.x + off, ok);
         }
     };
-    // Each row's next 32 blocks in one L2 bulk prefetch (nvfp4_gemm's dense runs).
+    // Each row's next RUN blocks in one L2 bulk prefetch (nvfp4_gemm's dense runs).
     auto prefetch = [&](int64_t m0, int b) {
 #if __CUDA_ARCH__ >= 900
         for (int r = threadIdx.x; !(DIAG & DIAG_NOW) && r < wrows && b < nblk; r += threads) {
@@ -1097,7 +1117,7 @@ __global__ void __launch_bounds__(VS_MAX_ROWS / (16 * RTW) * 32, 1) nvfp4_vstrea
             const uint8_t * row = w_row(m0, r, ok);
             if (ok) {
                 const uintptr_t a = (uintptr_t) (row + (int64_t) b * 36);
-                const uintptr_t e = a + min(32, nblk - b) * 36;
+                const uintptr_t e = a + min(RUN, nblk - b) * 36;
                 const uintptr_t a16 = a & ~(uintptr_t) 15;
                 asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;\n" ::"l"(a16),
                              "r"((uint32_t) ((e - a16 + 15) & ~(uintptr_t) 15)));
@@ -1106,9 +1126,9 @@ __global__ void __launch_bounds__(VS_MAX_ROWS / (16 * RTW) * 32, 1) nvfp4_vstrea
 #endif
     };
 
-    float acc[RTW][NT][4];
+    float acc[RTW][NW][4];
     // One block's MMAs (nvfp4_gemm's mma_stage): ws, this warp's rows' block in the weight slot;
-    // xs, the block's activations. FULL: a tile of BN tokens.
+    // xs, the block's activations. FULL: a whole tile of 8 * NT tokens.
     auto mma_block = [&](const unsigned char * ws, const __nv_bfloat16 * xs, auto full) {
         constexpr bool FULL = decltype(full)::value;
         const unsigned char * rows[RTW][2];
@@ -1134,13 +1154,13 @@ __global__ void __launch_bounds__(VS_MAX_ROWS / (16 * RTW) * 32, 1) nvfp4_vstrea
                     a[i][h] = mul_bf16x2(lo, d);
                     a[i][2 + h] = mul_bf16x2(hi, d);
                 }
-            uint32_t b[NT][2];
+            uint32_t b[NW][2];
 #pragma unroll
-            for (int j = 0; j < NT / 2; j++) {
-                if (!FULL && j * 16 >= n_tok) {
+            for (int j = 0; j < NW / 2; j++) {
+                if (!FULL && t0 + j * 16 >= n_tok) {
                     break;
                 }
-                const int tok = j * 16 + lane % 8 + (lane / 16) * 8;
+                const int tok = t0 + j * 16 + lane % 8 + (lane / 16) * 8;
                 const __nv_bfloat16 * src = xs + tok * LDXS + s * 16 + ((lane / 8) % 2) * 8;
                 const uint32_t addr = (uint32_t) __cvta_generic_to_shared(src);
                 asm("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
@@ -1150,8 +1170,8 @@ __global__ void __launch_bounds__(VS_MAX_ROWS / (16 * RTW) * 32, 1) nvfp4_vstrea
 #pragma unroll
             for (int i = 0; i < RTW; i++)
 #pragma unroll
-                for (int j = 0; j < NT; j++) {
-                    if (FULL || j * 8 < n_tok) {
+                for (int j = 0; j < NW; j++) {
+                    if (FULL || t0 + j * 8 < n_tok) {
                         if constexpr ((DIAG & DIAG_NOMMA) != 0) {
                             asm volatile("" ::"r"(a[i][0]), "r"(a[i][1]), "r"(a[i][2]), "r"(a[i][3]), "r"(b[j][0]),
                                          "r"(b[j][1]));
@@ -1164,16 +1184,23 @@ __global__ void __launch_bounds__(VS_MAX_ROWS / (16 * RTW) * 32, 1) nvfp4_vstrea
     };
 
     const int64_t rows_out = (int64_t) warps * OW;
-    for (int tile = blockIdx.x; tile < p.tiles_m; tile += gridDim.x) {
+    // A row tile's token tiles run at the same time on neighbouring CTAs (its weights come from
+    // memory once); a CTA takes the token tiles in turns.
+    for (int it = blockIdx.x; it < p.tiles_m * p.tiles_n; it += gridDim.x) {
+        const int tile = it / p.tiles_n, next = (it + (int) gridDim.x) / p.tiles_n;
+        n0 = (int64_t) ((it + it / (int) gridDim.x) % p.tiles_n) * bn;
+        n_tok = (int) min((int64_t) bn, p.n - n0);
         const int64_t m0 = (int64_t) tile * rows_out;
 #pragma unroll
         for (int i = 0; i < RTW; i++)
 #pragma unroll
-            for (int j = 0; j < NT; j++)
+            for (int j = 0; j < NW; j++)
 #pragma unroll
                 for (int e = 0; e < 4; e++) acc[i][j][e] = 0.0f;
-        prefetch(m0, 0);
-        prefetch(m0, 32);
+        if (!(DIAG & VS_NEAR) || it < (int) gridDim.x) {
+            prefetch(m0, 0);
+        }
+        prefetch(m0, RUN);
         // Groups: the prologue's XS - 1 (activation stages 0 .. XS - 2, weight stage 0 with the
         // first), then one per iteration u (activation stage u + XS - 1; at a weight stage's
         // first block, the next weight stage).
@@ -1197,8 +1224,11 @@ __global__ void __launch_bounds__(VS_MAX_ROWS / (16 * RTW) * 32, 1) nvfp4_vstrea
                 load_w(m0, u * XB / VS_SB + 1);
             }
             asm volatile("cp.async.commit_group;\n" ::);
-            if (u > 0 && u * XB % 32 == 0) {
-                prefetch(m0, u * XB + 32);
+            if (u > 0 && u * XB % RUN == 0) {
+                prefetch(m0, u * XB + RUN);
+            }
+            if ((DIAG & VS_NEAR) && u == max(0, nu - RUN / XB) && next < p.tiles_m) {
+                prefetch((int64_t) next * rows_out, 0);
             }
 #pragma unroll
             for (int bi = 0; bi < XB; bi++) {
@@ -1208,7 +1238,9 @@ __global__ void __launch_bounds__(VS_MAX_ROWS / (16 * RTW) * 32, 1) nvfp4_vstrea
                 }
                 const unsigned char * ws = wsm + (b / VS_SB % 2) * wrows * VS_LDS + b % VS_SB * 36;
                 const __nv_bfloat16 * xs = xsm + (u % XS) * XSTAGE + bi * BK;
-                if (n_tok == BN) {
+                if constexpr (NT > 16) {
+                    mma_block(ws, xs, std::true_type{});  // the partial tile's code spills registers
+                } else if (n_tok == 8 * NT) {
                     mma_block(ws, xs, std::true_type{});
                 } else {
                     mma_block(ws, xs, std::false_type{});
@@ -1221,11 +1253,11 @@ __global__ void __launch_bounds__(VS_MAX_ROWS / (16 * RTW) * 32, 1) nvfp4_vstrea
         if constexpr (GLU) {
             const int64_t r0 = m0 + warp * 16 + lane / 4;
 #pragma unroll
-            for (int j = 0; j < NT; j++) {
+            for (int j = 0; j < NW; j++) {
 #pragma unroll
                 for (int e = 0; e < 4; e++) {
                     const int64_t row = r0 + (e / 2) * 8;
-                    const int t = j * 8 + (lane % 4) * 2 + e % 2;
+                    const int t = t0 + j * 8 + (lane % 4) * 2 + e % 2;
                     if (row < p.m && t < n_tok) {
                         float gate = acc[0][j][e] * sc, up = acc[1][j][e] * sc2;
                         if (p.limit > 0.0f) {
@@ -1253,11 +1285,11 @@ __global__ void __launch_bounds__(VS_MAX_ROWS / (16 * RTW) * 32, 1) nvfp4_vstrea
             for (int i = 0; i < RTW; i++) {
                 const int64_t r0 = m0 + warp * 16 * RTW + i * 16 + lane / 4;
 #pragma unroll
-                for (int j = 0; j < NT; j++) {
+                for (int j = 0; j < NW; j++) {
 #pragma unroll
                     for (int e = 0; e < 4; e++) {
                         const int64_t row = r0 + (e / 2) * 8;
-                        const int t = j * 8 + (lane % 4) * 2 + e % 2;
+                        const int t = t0 + j * 8 + (lane % 4) * 2 + e % 2;
                         if (K2 && row < p.m && t < n_tok) {
                             volatile float * d = (volatile float *) p.dst + (n0 + t) * p.m + row;
                             // Rounded before the sum: as an FMA the second half's bits would
@@ -1884,16 +1916,21 @@ int gemm_dense_variant(const legion_nvfp4_mm & p, int variant, cudaStream_t st) 
 // 21504 over two machines) at 33-64 tokens: 2 warps (the fewest warp-rounds without this floor)
 // 811 us, the GEMM's default 561 us.
 constexpr int VS_MIN_WARPS = 4;
+// A round of the fused GLU's split CTAs (VS_SPLIT) at up to 96 tokens a tile takes as long as this
+// many warps more: GB10, 6656:19968 at 64 tokens, 4 / 5 / 6 warps (7 / 6 / 5 rounds): 0.90 / 0.86 /
+// 0.76 of the unsplit one's time; 5376:21504 0.85 / 0.84 / 0.73. At 128 tokens the rounds go by
+// the warps.
+constexpr int VS_SPLIT_FIXED = 7;
 
 // Warps per CTA of nvfp4_vstream over `units` warp tiles on `sms` SMs: the fewest warp-rounds
 // (rounds of every SM's CTA times its warps, a CTA counted as at least VS_MIN_WARPS; ties: more
-// warps), within the shared memory.
-inline int vs_warps(int64_t units, int sms, int rtw, int xb, int xs) {
+// warps), within the shared memory. `fixed`: a round's cost apart from its warps, in warps.
+inline int vs_warps(int64_t units, int sms, int rtw, int xb, int xs, int bn, int fixed) {
     int best = 0;
     int64_t cost = INT64_MAX;
-    for (int w = 1; w * 16 * rtw <= VS_MAX_ROWS && vs_smem(w * 16 * rtw, xb, xs) <= VS_SMEM_MAX; w++) {
+    for (int w = 1; w * 16 * rtw <= VS_MAX_ROWS && vs_smem(w * 16 * rtw, xb, xs, bn) <= VS_SMEM_MAX; w++) {
         const int64_t per = (int64_t) w * sms;
-        const int64_t c = (units + per - 1) / per * (w < VS_MIN_WARPS ? VS_MIN_WARPS : w);
+        const int64_t c = (units + per - 1) / per * ((w < VS_MIN_WARPS ? VS_MIN_WARPS : w) + fixed);
         if (c <= cost) {
             cost = c;
             best = w;
@@ -1930,46 +1967,54 @@ inline int vs_meet_of(cudaStream_t st) {
 // its row tiles), one CTA per SM; `fw` > 0: CTAs of that many warps instead (the bench's; -1
 // when they do not fit). Weights not 16-byte aligned (rows or base): nvfp4_gemm's default
 // instead (p.tiles_m as the caller set it for that).
-template <int RTW, bool GLU, int XB, int XS, int DIAG>
+template <int NT, int RTW, bool GLU, int XB, int XS, int DIAG>
 int vstream(const legion_nvfp4_mm & p0, cudaStream_t st, int fw = 0) {
     constexpr int MI = GLU ? 2 : 1;
     if (p0.plan) {
         return -1;
     }
+    legion_nvfp4_mm p = p0;
+    if (NT > 16) {
+        p.tiles_n = (int32_t) ((p.n + 8 * NT - 1) / (8 * NT));  // the caller's: 128-token tiles
+    }
     if (p0.w_ld % 16 != 0 || ((uintptr_t) p0.w | (uintptr_t) (GLU ? p0.w2 : p0.w)) % 16 != 0) {
-        return gemm<MI, 8, GLU>(p0, st);
+        return gemm<MI, NT < 16 ? NT : 16, GLU>(p0, st);
     }
     const int sm_count = legion_cuda_sm_count();
     const int sms = sm_count > 0 ? sm_count : 1;
     constexpr bool K2 = (DIAG & VS_K2) != 0;
     const int64_t ow = GLU ? 16 : 16 * RTW;
-    const int warps = fw > 0 ? fw : vs_warps((p0.m + ow - 1) / ow, K2 ? (sms + 1) / 2 : sms, RTW, XB, XS);
-    if (warps == 0 || warps * 16 * RTW > VS_MAX_ROWS || vs_smem(warps * 16 * RTW, XB, XS) > VS_SMEM_MAX) {
+    constexpr bool SPLIT = (DIAG & VS_SPLIT) != 0;
+    const int bn = vs_tokens<NT>(p), fixed = GLU && SPLIT && bn <= 96 ? VS_SPLIT_FIXED : 0;
+    const int warps = fw > 0 ? fw : vs_warps((p.m + ow - 1) / ow * p.tiles_n, K2 ? (sms + 1) / 2 : sms, RTW, XB, XS, bn, fixed);
+    if (warps == 0 || warps * 16 * RTW > VS_MAX_ROWS || vs_smem(warps * 16 * RTW, XB, XS, bn) > VS_SMEM_MAX) {
         return -1;
     }
-    legion_nvfp4_mm p = p0;
     const int64_t rows = warps * ow;
     p.tiles_m = (int32_t) ((p.m + rows - 1) / rows);
-    const int smem = vs_smem(warps * 16 * RTW, XB, XS);
-    auto kernel = nvfp4_vstream<RTW, GLU, XB, XS, DIAG>;
+    const int smem = vs_smem(warps * 16 * RTW, XB, XS, bn);
+    auto kernel = nvfp4_vstream<NT, RTW, GLU, XB, XS, DIAG>;
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
     int meet = 0;
     if constexpr (K2) {
         meet = vs_meet_of(st);
         if (meet < 0 || p.n > 64 || p.act != 0 || p.tiles_m > VS_MEET_TILES || p.k < 2 * VS_SB * BK) {
-            return vstream<RTW, GLU, XB, XS, 0>(p0, st, fw);
+            return vstream<NT, RTW, GLU, XB, XS, 0>(p0, st, fw);
         }
     }
-    const dim3 grid((unsigned) (p.tiles_m < sms ? p.tiles_m : sms), (unsigned) p.tiles_n, K2 ? 2 : 1);
-    kernel<<<grid, warps * 32, smem, st>>>(p, meet);
+    const int tiles = p.tiles_m * p.tiles_n;
+    const int most = sms < p.tiles_n ? p.tiles_n : sms / p.tiles_n * p.tiles_n;  // whole row tiles
+    const dim3 grid((unsigned) (tiles < most ? tiles : most), 1, K2 ? 2 : 1);
+    kernel<<<grid, warps * 32 * (SPLIT ? 2 : 1), smem, st>>>(p, meet);
     return status();
 }
 
 // nvfp4_vstream's variants (GemmTune::stream in src/model/nvfp4_mm.rs): variant % 1000 == 99,
 // variant / 1000 = RTW + 10 * XB + 100 * XS + 1000 * diagnostic (1: DIAG_NOW | DIAG_NOX, 2:
-// DIAG_NOMMA, 3: DIAG_NOW, 4: DIAG_NOX; the bench's) + 10000 * CTA warps (0: vs_warps'; the
-// bench's). 64-token tiles: the plain matmul (MI 1) and the fused GLU (MI 2, RTW 2). -2: not
-// such a variant; -1: not compiled.
+// DIAG_NOMMA, 3: DIAG_NOW, 4: DIAG_NOX; the bench's; 5: VS_K2, 6: VS_NEAR | VS_SPLIT, 7: VS_NEAR,
+// 8: 6 with 192-token tiles) + 10000 * CTA warps, a split row tile's two counted once (0:
+// vs_warps'; the bench's). The plain matmul (MI 1) and the fused GLU (MI 2, RTW 2). -2: not such a
+// variant; -1: not compiled.
 template <int MI, int NT, bool GLU>
 int vstream_variant(const legion_nvfp4_mm & p, int variant, cudaStream_t st) {
     if (variant < 1000 || variant % 1000 != 99) {
@@ -1980,30 +2025,50 @@ int vstream_variant(const legion_nvfp4_mm & p, int variant, cudaStream_t st) {
         const int fw = variant / 10000000;
         if constexpr (GLU) {
             switch (v) {
-                case 412: return vstream<2, true, 1, 4, 0>(p, st, fw);
-                case 312: return vstream<2, true, 1, 3, 0>(p, st, fw);
-                case 322: return vstream<2, true, 2, 3, 0>(p, st, fw);
+                case 412: return vstream<NT, 2, true, 1, 4, 0>(p, st, fw);
+                case 312: return vstream<NT, 2, true, 1, 3, 0>(p, st, fw);
+                case 322: return vstream<NT, 2, true, 2, 3, 0>(p, st, fw);
+                case 6412: return vstream<NT, 2, true, 1, 4, VS_NEAR | VS_SPLIT>(p, st, fw);
                 default: return -1;
             }
         } else {
             switch (v) {
-                case 411: return vstream<1, false, 1, 4, 0>(p, st, fw);
-                case 311: return vstream<1, false, 1, 3, 0>(p, st, fw);
-                case 321: return vstream<1, false, 2, 3, 0>(p, st, fw);
-                case 412: return vstream<2, false, 1, 4, 0>(p, st, fw);
-                case 322: return vstream<2, false, 2, 3, 0>(p, st, fw);
-                case 5411: return vstream<1, false, 1, 4, VS_K2>(p, st, fw);
-                case 5321: return vstream<1, false, 2, 3, VS_K2>(p, st, fw);
-                case 5412: return vstream<2, false, 1, 4, VS_K2>(p, st, fw);
-                case 5322: return vstream<2, false, 2, 3, VS_K2>(p, st, fw);
-                case 1411: return vstream<1, false, 1, 4, DIAG_NOW | DIAG_NOX>(p, st);
-                case 2411: return vstream<1, false, 1, 4, DIAG_NOMMA>(p, st);
-                case 3411: return vstream<1, false, 1, 4, DIAG_NOW>(p, st);
-                case 4411: return vstream<1, false, 1, 4, DIAG_NOX>(p, st);
-                case 1412: return vstream<2, false, 1, 4, DIAG_NOW | DIAG_NOX>(p, st);
-                case 3412: return vstream<2, false, 1, 4, DIAG_NOW>(p, st);
+                case 411: return vstream<NT, 1, false, 1, 4, 0>(p, st, fw);
+                case 311: return vstream<NT, 1, false, 1, 3, 0>(p, st, fw);
+                case 321: return vstream<NT, 1, false, 2, 3, 0>(p, st, fw);
+                case 412: return vstream<NT, 2, false, 1, 4, 0>(p, st, fw);
+                case 322: return vstream<NT, 2, false, 2, 3, 0>(p, st, fw);
+                case 7411: return vstream<NT, 1, false, 1, 4, VS_NEAR>(p, st, fw);
+                case 5411: return vstream<NT, 1, false, 1, 4, VS_K2>(p, st, fw);
+                case 5321: return vstream<NT, 1, false, 2, 3, VS_K2>(p, st, fw);
+                case 5412: return vstream<NT, 2, false, 1, 4, VS_K2>(p, st, fw);
+                case 5322: return vstream<NT, 2, false, 2, 3, VS_K2>(p, st, fw);
+                case 1411: return vstream<NT, 1, false, 1, 4, DIAG_NOW | DIAG_NOX>(p, st);
+                case 2411: return vstream<NT, 1, false, 1, 4, DIAG_NOMMA>(p, st);
+                case 3411: return vstream<NT, 1, false, 1, 4, DIAG_NOW>(p, st);
+                case 4411: return vstream<NT, 1, false, 1, 4, DIAG_NOX>(p, st);
+                case 1412: return vstream<NT, 2, false, 1, 4, DIAG_NOW | DIAG_NOX>(p, st);
+                case 3412: return vstream<NT, 2, false, 1, 4, DIAG_NOW>(p, st);
                 default: return -1;
             }
+        }
+    }
+    if constexpr (NT == 16 && MI == (GLU ? 2 : 1)) {
+        const int fw = variant / 10000000;
+        constexpr int R = GLU ? 2 : 1;
+        const int v = variant / 1000 % 10000;
+        if (v == 6310 + R) {
+            return vstream<NT, R, GLU, 1, 3, VS_NEAR | VS_SPLIT>(p, st, fw);
+        }
+        if constexpr (!GLU) {
+            if (v == 8211) {
+                return vstream<24, 1, false, 1, 2, VS_NEAR | VS_SPLIT>(p, st, fw);
+            }
+        }
+    }
+    if constexpr (NT == 4 && MI == 1 && !GLU) {
+        if (variant / 1000 % 10000 == 241) {
+            return vstream<NT, 1, false, 4, 2, 0>(p, st, variant / 10000000);
         }
     }
     return -1;

@@ -412,6 +412,64 @@ fn dense_gemm_tune_at_33_64_tokens() {
 }
 
 #[test]
+fn dense_stream_goes_by_the_shape() {
+    let at = |k, m, n| dense_stream(k, m, n, 48, false);
+    let glu = |m, n| dense_stream(6656, m, n, 48, true);
+    for n in [1, 32, 257, 4096] {
+        for (k, m) in [(6656, 256), (6656, 4096), (19968, 6656), (6656, 202_048)] {
+            assert_eq!(at(k, m, n), None, "{k}:{m} n {n}");
+        }
+        assert_eq!(glu(19968, n), None);
+    }
+    for (n, few_nt, q, down) in [
+        (33, 4, (8, STREAM_64), (8, STREAM_64)),
+        (64, 4, (8, STREAM_64), (8, STREAM_64)),
+        (65, 4, (16, STREAM_128), (16, STREAM_128)),
+        (128, 4, (16, STREAM_128), (16, STREAM_128)),
+        (129, 4, (16, STREAM_192), (16, STREAM_192)),
+        (192, 4, (16, STREAM_192), (16, STREAM_192)),
+        (193, 4, (16, STREAM_128), (16, STREAM_128)),
+        (256, 4, (16, STREAM_128), (16, STREAM_128)),
+    ] {
+        assert_eq!(at(6656, 256, n), Some((few_nt, STREAM_FEW)), "n {n}");
+        assert_eq!(at(6656, 2048, n), Some((few_nt, STREAM_FEW)), "n {n}");
+        assert_eq!(at(1024, 256, n), None, "n {n}");
+        assert_eq!(at(6656, 3072, n), None, "n {n}");
+        assert_eq!(at(6656, 4096, n), Some(q), "n {n}");
+        assert_eq!(at(19968, 6656, n), Some(down), "n {n}");
+    }
+    // An output head: up to 128 tokens.
+    assert_eq!(at(6656, 202_048, 64), Some((8, STREAM_64)));
+    assert_eq!(at(6656, 202_048, 128), Some((16, STREAM_128)));
+    assert_eq!(at(6656, 202_048, 129), None);
+    assert_eq!(at(6656, 202_048, 256), None);
+    // One 128-row tile per SM at most (Gemma 4 31B's down and o): the way before, but for
+    // 129-192 tokens; at 49-64 tokens (o: 33-64) both ways stream.
+    assert_eq!(at(21504, 5376, 48), None);
+    assert_eq!(at(21504, 5376, 49), Some((8, STREAM_64)));
+    assert_eq!(at(8192, 5376, 33), Some((8, STREAM_64)));
+    assert_eq!(at(8192, 5376, 128), None);
+    assert_eq!(at(8192, 5376, 160), Some((16, STREAM_192)));
+    assert_eq!(at(8192, 5376, 256), None);
+    assert_eq!(glu(19968, 64), Some((8, STREAM_GLU_64)));
+    assert_eq!(glu(19968, 65), Some((16, STREAM_GLU_128)));
+    assert_eq!(glu(19968, 129), None);
+    assert_eq!(glu(2048, 64), None);
+    for t in [
+        STREAM_FEW,
+        STREAM_64,
+        STREAM_128,
+        STREAM_192,
+        STREAM_GLU_64,
+        STREAM_GLU_128,
+    ] {
+        assert!(t.is_stream());
+        assert_eq!(GemmTune::from_code(t.code()), t);
+        assert_eq!(t.rows(128), 128);
+    }
+}
+
+#[test]
 fn bf16_rounding() {
     assert_eq!(bf16_bits(1.0), 0x3f80);
     // Ties to even: 1 + 2^-8 rounds down to 1, 1 + 3 * 2^-8 up to 1 + 2^-6.
