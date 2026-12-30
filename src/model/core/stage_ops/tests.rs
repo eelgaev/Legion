@@ -166,7 +166,16 @@ fn w4a4_ops_follow_the_small_step_mark() {
 fn verify_matmuls_follow_the_small_step_mark() {
     assert_eq!(
         SMALL_MM,
-        &["nvfp4_mvq", "fp8_mm", "i8_mm", "i8_quant", "i8_gate"][..]
+        &[
+            "nvfp4_mvq",
+            "fp8_mm",
+            "i8_mm",
+            "i8_quant",
+            "i8_gate",
+            "q4k_mm_quant",
+            "q4k_mm",
+            "q4k_mm_swiglu"
+        ][..]
     );
     for name in SMALL_MM {
         assert!(

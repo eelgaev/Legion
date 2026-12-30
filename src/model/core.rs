@@ -6708,7 +6708,7 @@ impl Model {
         let gate = self.q4k_weight(il, "ffn_gate.weight", n)?;
         let up = self.q4k_weight(il, "ffn_up.weight", n)?;
         let down = self.q4k_weight(il, "ffn_down.weight", n)?;
-        if !(q4k_mm::input_fits(h) && q4k_mm::pair_fits(gate, up)) {
+        if !(q4k_mm::input_fits(h) && q4k_mm::pair_fits(gate, up, n)) {
             return None;
         }
         let act = q4k_mm::mul_mat_swiglu_q(ctx, gate, up, q4k_mm::shared(ctx, h), n);

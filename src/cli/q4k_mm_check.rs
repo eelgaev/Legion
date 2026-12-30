@@ -1,4 +1,4 @@
-//! `legion q4k-mm-check`: the Q4_K and Q5_K prompt op (#1460), its bits and time against ggml's
+//! `legion q4k-mm-check`: the Q4_K and Q5_K op of 33 and more columns (#1460, #1514), its bits and time against ggml's
 //! `mul_mat` on one GPU (a development tool, so a build tree's release binary can check the box
 //! it runs on; pick the GPU with `CUDA_VISIBLE_DEVICES`).
 
@@ -30,7 +30,7 @@ pub struct Q4kMmCheckArgs {
     /// The FFN's `n_embd x n_ff`, from its norm to its down matmul, in place of the models'.
     #[arg(long)]
     ffn: Option<String>,
-    /// Columns (tokens) per step, comma separated (512 or more).
+    /// Columns (tokens) per step, comma separated (33 or more).
     #[arg(long, value_delimiter = ',', default_values_t = [1024, 4095, 4096])]
     cols: Vec<i64>,
     /// Column tiles per raster group, comma separated (0: the op's own).

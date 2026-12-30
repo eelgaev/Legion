@@ -1418,8 +1418,8 @@ pub(in crate::cli) struct SwitchArgs {
     /// ggml runs every tile on one CTA). The same output either way; for comparisons.
     #[arg(long, help_heading = HEADING)]
     q40_mm_ggml: bool,
-    /// Q4_K and Q5_K prompt matmuls (512+ tokens) on compute capability 12.1 GPUs (GB10; no
-    /// effect elsewhere): all on ggml's MMQ instead of Legion's op (the default: the same sums
+    /// Q4_K and Q5_K prompt matmuls (512+ tokens; Q4_K also verify steps of 33+) on compute
+    /// capability 12.1 GPUs (GB10; no effect elsewhere): all on ggml's MMQ instead of Legion's op (the default: the same sums
     /// from a pipelined loop in groups of a few column tiles; Muse Glimmer's norm and SwiGLU
     /// fused with the quantizations). The same output either way; for comparisons.
     #[arg(long, help_heading = HEADING)]

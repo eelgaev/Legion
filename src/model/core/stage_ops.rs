@@ -244,7 +244,20 @@ pub(crate) const SMALL: &[&str] = &[
 /// verify step of Qwen4-35B-A3B on its pack ran as ~120 small captures between ~480 direct
 /// launches on a DGX Spark (GB10); with them (and the 5-8 token NVFP4 experts,
 /// [`crate::ggml::stage_graph::ggml_capturable`]) it is one capture.
-pub(crate) const SMALL_MM: &[&str] = &["nvfp4_mvq", "fp8_mm", "i8_mm", "i8_quant", "i8_gate"];
+///
+/// And for the Q4_K matmuls of 33-511 columns (#1514, `crate::model::q4k_mm`): the quantization and
+/// the matmuls or the SwiGLU pair, one kernel each picked by the node's shapes and the device's SM
+/// count, a matmul's shared memory opt-in set once, at its first launch.
+pub(crate) const SMALL_MM: &[&str] = &[
+    "nvfp4_mvq",
+    "fp8_mm",
+    "i8_mm",
+    "i8_quant",
+    "i8_gate",
+    "q4k_mm_quant",
+    "q4k_mm",
+    "q4k_mm_swiglu",
+];
 
 /// Inkling-2's own ops (#1221, `src/cuda/inkling2.cu`), captured in small steps only, as
 /// [`SMALL`]: each launcher enqueues one `cudaLaunchKernelEx` (a prompt step's conv two; a

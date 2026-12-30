@@ -28,15 +28,76 @@ fn takes(ty: ffi::ggml_type, k: i64, rows: i64, n: i64) -> bool {
 }
 
 #[test]
-fn fits_weights_from_512_columns() {
+fn fits_weights_from_33_columns() {
     for (k, rows) in MUSE.into_iter().chain(QWEN) {
         for ty in TYPES {
-            assert!(takes(ty, k, rows, 512) && takes(ty, k, rows, 4096));
-            assert!(!takes(ty, k, rows, 511));
+            assert!(takes(ty, k, rows, 33) && takes(ty, k, rows, 4096));
+            assert!(!takes(ty, k, rows, 32));
         }
         assert!(!takes(types::Q4_0, k, rows, 4096));
     }
     assert!(!takes(types::Q4_K, 6656, 4100, 4096));
+    // The head: its last 64 rows are half a tile of ggml's.
+    assert!(takes(types::Q4_K, 6656, 202_048, 511));
+    assert!(!takes(types::Q4_K, 6656, 202_048, 512));
+}
+
+/// Below 512 columns: where ggml splits Muse Glimmer's tiles on a GB10 (48 SMs).
+#[test]
+fn ggml_splits_few_columns_but_not_the_ffns_wide_pair() {
+    for (k, rows) in MUSE {
+        for n in [33, 64, 128] {
+            assert_eq!(split_ctas_on(k, rows, n, 48), 48, "{k}x{rows} at {n}");
+        }
+    }
+    assert_eq!(split_ctas_on(6656, 202_048, 33, 48), 0);
+    assert_eq!(split_ctas_on(6656, 19968, 129, 48), 0);
+    assert_eq!(split_ctas_on(6656, 19968, 256, 48), 0);
+    assert_eq!(split_ctas_on(19968, 6656, 129, 48), 48);
+}
+
+/// Below 512 columns only the weights and sizes the op is faster on.
+#[test]
+fn few_columns_take_the_op_where_it_pays() {
+    let on = |k, rows, n| few_pays(k, rows, n, split_ctas_on(k, rows, n, 48) > 0);
+    for (n, gate, down) in [
+        (33, true, false),
+        (96, true, false),
+        (97, false, false),
+        (128, false, false),
+        (129, true, true),
+        (511, true, true),
+    ] {
+        assert_eq!(on(6656, 19968, n), gate, "gate at {n}");
+        assert_eq!(on(19968, 6656, n), down, "down at {n}");
+        assert!(on(6656, 202_048, n), "head at {n}");
+        // Query and attention output: 15 MB.
+        assert!(!on(6656, 4096, n) && !on(4096, 6656, n), "attention at {n}");
+    }
+    // 64 rows over: only whole tiles.
+    assert!(!few_pays(6656, 19968 + 64, 64, true) && few_pays(6656, 19968 + 64, 64, false));
+}
+
+/// Every column has a place of its own, in the column tile ggml has it in.
+#[test]
+fn columns_keep_ggmls_tiles() {
+    for n in (33..600).chain([4095]) {
+        let tw = tile_cols(n);
+        let pad = n_padded(n) as usize;
+        let mut seen = vec![false; pad];
+        for c in 0..n as usize {
+            let at = place(c, tw);
+            assert!(!std::mem::replace(&mut seen[at], true), "{n}: {c}");
+            assert_eq!(at / 128, c / tw as usize, "{n}: {c}");
+        }
+        if n < MIN_TOKENS {
+            assert_eq!(tw, crate::model::q8_mmq::plan(128, 1024, n, 48).j);
+        }
+    }
+    assert_eq!(
+        (tile_cols(33), tile_cols(129), tile_cols(512)),
+        (40, 80, 128)
+    );
 }
 
 /// ggml's plan on a GB10 (48 SMs): a CTA per tile for a whole 4096-token step, not for K and V.
@@ -114,6 +175,28 @@ fn cpu_mul_mat_is_near_ggmls() {
     }
 }
 
+/// The same in the pieces of a split grid, and a split sum is its pieces' in the fixup's order.
+#[test]
+fn cpu_split_mul_mat_is_near_ggmls() {
+    for n in [33, 100, 129, 200] {
+        let ggml = f32s(&run(types::Q4_K, |c, [x, w, _, _]| c.mul_mat(w, x), n));
+        let norm = |v: &mut dyn Iterator<Item = f32>| v.map(|v| (v * v) as f64).sum::<f64>().sqrt();
+        let all = norm(&mut ggml.iter().copied());
+        let mut outs = Vec::new();
+        for ctas in [0, 3, 7] {
+            let op = f32s(&run(
+                types::Q4_K,
+                |c, [x, w, _, _]| mul_mat_as(c, w, quantize(c, x), n, ctas),
+                n,
+            ));
+            let off = norm(&mut op.iter().zip(&ggml).map(|(a, b)| a - b));
+            assert!(off < 0.02 * all, "{n}, {ctas}: off by {off} of {all}");
+            outs.push(op);
+        }
+        assert!(outs[0] != outs[1], "{n}: the pieces change the rounding");
+    }
+}
+
 /// The FFN pair writes the quantization of the SwiGLU of the two matmuls.
 #[test]
 fn cpu_swiglu_pair_is_the_matmuls_quantized() {
@@ -161,7 +244,7 @@ fn the_check_refuses_sizes_past_the_limits() {
         (1000, 128, 512),
         (1024, 100, 512),
         (1024, 1 << 24, 512),
-        (1024, 128, 511),
+        (1024, 128, 32),
         // Past 256 MiB of quantized input.
         (1 << 23, 128, 512),
         (i64::MAX - 255, 128, 512),
@@ -191,6 +274,11 @@ fn cuda_q4k_mm_is_ggml_bit_for_bit() {
         let ffn = Some(shapes[0]);
         cases
             .extend(check::check(&mut gpu, ty, shapes, ffn, &[1024, 4095, 4096], &[0], 0).unwrap());
+        // Every tile width, one and more column tiles (#1514).
+        let few = [
+            33, 41, 64, 65, 96, 97, 128, 129, 161, 193, 225, 256, 257, 400, 511,
+        ];
+        cases.extend(check::check(&mut gpu, ty, shapes, ffn, &few, &[0], 0).unwrap());
     }
     assert!(cases.iter().any(|c| c.taken));
     for c in cases {

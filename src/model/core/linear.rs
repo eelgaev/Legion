@@ -558,7 +558,7 @@ impl Linear {
             crate::model::q40_mm::mul_mat(ctx, w, x)
         } else if crate::model::q4k_mm::takes(w, x) {
             // Q4_K and Q5_K prompt steps on a GB10: the same loop with those types' chain, the
-            // input quantized once for all its readers (#1460).
+            // input quantized once for all its readers (#1460); Q4_K from 33 columns (#1514).
             crate::model::q4k_mm::mul_mat(ctx, w, x)
         } else if crate::model::wgmma_gemm::takes_bf16(w, x) {
             // BF16 weights in prompt steps on an H100/H200/GH200, opt-in (--hopper-gemm,

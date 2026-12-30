@@ -534,7 +534,7 @@ impl Model {
         let (Some(gate), Some(up), Some(down)) = weights else {
             return self.ffn(ctx, il, h);
         };
-        if !q4k_mm::pair_fits(gate, up) {
+        if !q4k_mm::pair_fits(gate, up, n) {
             return self.ffn(ctx, il, h);
         }
         if q4k_mm::norm_fits(inp, norm) {

@@ -16,9 +16,16 @@
 //! ([`mul_mat_swiglu_q`]), so neither the two outputs nor the SwiGLU go through memory as F32.
 //!
 //! The same bits as ggml's: each output's sums run over the K sub-blocks in ggml's order from 0 in
-//! one thread, as in ggml's CTA per tile. Only plans on which ggml runs a CTA per tile are taken
-//! ([`takes_shape`]): its stream-k split adds the pieces of a tile in another order. Every
-//! model's dense matmuls of [`MIN_TOKENS`] or more tokens take the op in
+//! one thread, as in ggml's CTA per tile. From [`MIN_TOKENS`] columns only plans on which ggml runs
+//! a CTA per tile are taken ([`takes_shape`]).
+//!
+//! Large Q4_K weights also take the op at [`MIN_FEW`] to 511 columns where it is faster
+//! ([`few_pays`]; the verify steps of several users' drafts,
+//! #1514). There the weights' reads are most of the time, so it prefetches them
+//! into L2 ahead of the loop, and where ggml's stream-k split cuts a tile into pieces
+//! ([`split_ctas`]) it sums the same pieces and adds them in the order of ggml's fixup.
+//!
+//! Every model's dense matmuls of these sizes take the op in
 //! [`Linear::mul_mat`](crate::model::core::linear::Linear::mul_mat) ([`takes`]); the norm and the
 //! gate and up pair need the model's graph, which Muse Glimmer's ([`crate::model::muse`]) gives
 //! them. `legion serve --q4k-mm-ggml` keeps ggml's MMQ. Q5_K differs from Q4_K only in its block
@@ -65,8 +72,25 @@ static Q4K_SWIGLU: ExternalOp = ExternalOp {
     cuda: None,
 };
 
-/// Fewest columns the op takes: prompt steps.
+/// Fewest columns of a prompt step: from here on the op takes the plans ggml doesn't split.
 pub const MIN_TOKENS: i64 = 512;
+
+/// Fewest columns the op takes at all (#1514): up to 32 a Q4_K weight runs
+/// [`crate::model::core::q4k_mmq`]. Below [`MIN_TOKENS`] the pieces ggml splits its tiles into are
+/// summed in its fixup's order.
+pub const MIN_FEW: i64 = crate::model::core::q4k_mmq::MAX_COLS + 1;
+
+/// Below [`MIN_TOKENS`] only weights of more bytes than a GB10's L2 take the op: smaller ones, read
+/// again for every row tile from L2, gain nothing.
+const MIN_FEW_BYTES: i64 = 24 << 20;
+
+/// Most columns of one column tile (up to 128) at which a weight whose tiles ggml splits takes the
+/// op, which then still beats it if the weight has more rows than columns ([`few_pays`]).
+const MAX_SPLIT_COLS: i64 = 96;
+
+/// CTAs an SM runs at a time.
+#[cfg(feature = "cuda")]
+const CTAS_PER_SM: i64 = 2;
 
 /// Tile columns, and the multiple a weight's rows are of.
 const TILE: i64 = 128;
@@ -102,6 +126,12 @@ fn smem_bytes(q5: bool) -> usize {
     2 * (64 * row + subs * (128 * 32 + 4 * 36 * 4))
 }
 
+/// Shared memory of a Q4_K stage in tiles of `cols` columns (below [`MIN_TOKENS`]).
+#[cfg(feature = "cuda")]
+fn stage_bytes(cols: usize) -> usize {
+    64 * 80 + 4 * (cols * 32 + 4 * 36 * 4)
+}
+
 /// The quantized input of a group of column tiles that stays in a GB10's 24 MB of L2 beside the
 /// weight tiles in flight.
 const GROUP_BYTES: usize = 12 << 20;
@@ -111,6 +141,25 @@ static ON: AtomicBool = AtomicBool::new(true);
 
 /// Column tiles of a group, for [`check`]: 0, [`group`]'s own.
 static GROUP: AtomicI64 = AtomicI64::new(0);
+
+/// Units (256 values) of a row a step below [`MIN_TOKENS`] prefetches into L2 at a time.
+#[cfg(feature = "cuda")]
+static WINDOW: AtomicI64 = AtomicI64::new(4);
+
+/// The columns a column tile holds of `n`: 128, or below [`MIN_TOKENS`] ggml's tile width, so that
+/// no tile spans two of ggml's, which it may split at other places.
+fn tile_cols(n: i64) -> i64 {
+    if n < MIN_TOKENS {
+        crate::model::q8_mmq::tile_width(TILE, n)
+    } else {
+        TILE
+    }
+}
+
+/// Column `c`'s place among the padded ones: tiles of 128 that hold `tw` columns each.
+fn place(c: usize, tw: i64) -> usize {
+    c / tw as usize * TILE as usize + c % tw as usize
+}
 
 /// `false` (`legion serve --q4k-mm-ggml`) keeps ggml's MMQ for all (the same output).
 pub fn set_q4k_mm(on: bool) {
@@ -145,7 +194,40 @@ pub fn takes_shape(w: Tensor<'_>, n: i64) -> bool {
         && data != 0
         && data.is_multiple_of(16)
         && fits(w.ty(), w.ne(), w.nb(), n)
-        && !crate::model::q8_mmq::plan(w.ne()[1], w.ne()[0], n, sms).split()
+        && if n < MIN_TOKENS {
+            let [k, rows, ..] = w.ne();
+            w.ty() == types::Q4_K && few_pays(k, rows, n, split_ctas_on(k, rows, n, sms) > 0)
+        } else {
+            !crate::model::q8_mmq::plan(w.ne()[1], w.ne()[0], n, sms).split()
+        }
+}
+
+/// Whether a Q4_K weight of `rows` rows of `k` values runs on the op over `n` columns, fewer than
+/// [`MIN_TOKENS`], if ggml's plan is `split` or not: where it was faster than ggml's MMQ on a
+/// GB10 (#1514, Muse Glimmer 1.5 30B's weights). Whole tiles always; split ones where ggml walks
+/// the weight for a second column tile, or in few columns if the weight is wide.
+fn few_pays(k: i64, rows: i64, n: i64, split: bool) -> bool {
+    rows * (k / QK) * 144 > MIN_FEW_BYTES
+        && (!split
+            // Rows that don't fill ggml's tiles have it cut the columns at other places.
+            || rows % TILE == 0 && (n > TILE || n <= MAX_SPLIT_COLS && rows > k))
+}
+
+/// ggml's CTAs for `w` over `n` columns where it splits tiles over them, else 0.
+fn split_ctas(w: Tensor<'_>, n: i64) -> i64 {
+    let sms = w
+        .cuda_device()
+        .map_or(0, |dev| crate::hw::per_device::sm_count(dev) as i64);
+    split_ctas_on(w.ne()[0], w.ne()[1], n, sms)
+}
+
+/// [`split_ctas`] of a weight of `rows` rows of `k` values on a GPU with `sms` SMs.
+fn split_ctas_on(k: i64, rows: i64, n: i64, sms: i64) -> i64 {
+    if n >= MIN_TOKENS || sms == 0 {
+        return 0;
+    }
+    let p = crate::model::q8_mmq::plan(rows, k, n, sms);
+    if p.split() { p.ctas } else { 0 }
 }
 
 /// Whether ggml's `mul_mat(w, x)` runs on the op ([`mul_mat`]).
@@ -172,8 +254,8 @@ pub fn dims_fit(k: i64, rows: i64, n: i64) -> bool {
     (1..1 << 24).contains(&k)
         && k % QK == 0
         && (1..1 << 24).contains(&rows)
-        && rows % TILE == 0
-        && (MIN_TOKENS..1 << 24).contains(&n)
+        && rows % if n < MIN_TOKENS { TILE / 2 } else { TILE } == 0
+        && (MIN_FEW..1 << 24).contains(&n)
         && quant_bytes(k, n) <= MAX_QUANT_BYTES
 }
 
@@ -241,19 +323,33 @@ pub fn mul_mat<'a>(ctx: &'a Context, w: Tensor<'a>, x: Tensor<'a>) -> Tensor<'a>
 
 /// `w` over the `n` columns quantized in `xq`: ggml's `mul_mat`, F32 `[rows, n]`.
 pub fn mul_mat_q<'a>(ctx: &'a Context, w: Tensor<'a>, xq: Tensor<'a>, n: i64) -> Tensor<'a> {
-    let [k, rows, _, _] = w.ne();
+    let k = w.ne()[0];
     assert!(
         fits(w.ty(), w.ne(), w.nb(), n)
             && xq.ty() == types::I8
             && xq.ne()[0] as usize == quant_bytes(k, n),
         "q4k_mm: shapes"
     );
-    ctx.external(&Q4K_MM, types::F32, [rows, n, 1, 1], &[xq, w])
+    mul_mat_as(ctx, w, xq, n, split_ctas(w, n))
 }
 
-/// Whether [`mul_mat_swiglu_q`] takes the weights `gate` and `up`.
-pub fn pair_fits(gate: Tensor<'_>, up: Tensor<'_>) -> bool {
-    gate.ty() == up.ty()
+/// [`mul_mat_q`] in the pieces of a grid of `ctas` CTAs (0: whole tiles).
+fn mul_mat_as<'a>(
+    ctx: &'a Context,
+    w: Tensor<'a>,
+    xq: Tensor<'a>,
+    n: i64,
+    ctas: i64,
+) -> Tensor<'a> {
+    let ne = [w.ne()[1], n, 1, 1];
+    ctx.external_with(&Q4K_MM, types::F32, ne, &[xq, w], &[ctas as i32])
+}
+
+/// Whether [`mul_mat_swiglu_q`] takes the weights `gate` and `up` over `n` columns: ggml splits
+/// none of their tiles.
+pub fn pair_fits(gate: Tensor<'_>, up: Tensor<'_>, n: i64) -> bool {
+    split_ctas(gate, n) == 0
+        && gate.ty() == up.ty()
         && gate.ne() == up.ne()
         && gate.nb() == up.nb()
         && gate.cuda_device() == up.cuda_device()
@@ -273,7 +369,7 @@ pub fn mul_mat_swiglu_q<'a>(
     let bytes = quant_bytes(rows, n);
     assert!(
         fits(gate.ty(), gate.ne(), gate.nb(), n)
-            && pair_fits(gate, up)
+            && pair_fits(gate, up, n)
             && xq.ty() == types::I8
             && xq.ne()[0] as usize == quant_bytes(k, n)
             && bytes <= MAX_QUANT_BYTES,
@@ -298,6 +394,29 @@ fn quantize_col(x: &[f32]) -> (Vec<i8>, Vec<f32>) {
     });
     let ds = ds.collect();
     (q, ds)
+}
+
+/// [`row_dot`] in ggml's `pieces` of the row's blocks, added in its fixup's order.
+fn row_dot_pieces(
+    (row, block): (&[u8], usize),
+    q: &[i8],
+    ds: &[f32],
+    pieces: &[(i64, i64)],
+) -> f32 {
+    let one = |&(s, e): &(i64, i64)| {
+        let (s, e) = (s as usize, e as usize);
+        let values = s * QK as usize..e * QK as usize;
+        row_dot(
+            (&row[s * block..e * block], block),
+            &q[values],
+            &ds[s * 8..e * 8],
+        )
+    };
+    match pieces {
+        [] => 0.0,
+        [all] => one(all),
+        [before @ .., last] => one(last) + before.iter().rev().fold(0.0, |sum, p| sum + one(p)),
+    }
 }
 
 /// A row (its blocks, and the bytes of one) times a column of [`quantize_col`]: ggml's chain.
@@ -352,6 +471,25 @@ unsafe fn weight_row(w: &ffi::ggml_tensor, r: usize) -> (&[u8], usize) {
     (row, block)
 }
 
+/// Zeros in the padding columns this thread writes ([`zero_pad_cols`], with `n`'s [`place`]s).
+///
+/// # Safety
+/// As [`put_col`].
+unsafe fn zero_pads(buf: *mut u8, k: usize, n: usize, n_pad: usize, ith: usize, nth: usize) {
+    let tw = tile_cols(n as i64);
+    if tw == TILE {
+        // SAFETY: the caller's.
+        return unsafe { zero_pad_cols(buf, k, n, n_pad, ith, nth) };
+    }
+    let (q, d) = (vec![0i8; k], vec![0f32; k / SUB]);
+    let (tile, tw) = (TILE as usize, tw as usize);
+    let free = (0..n_pad).filter(|c| c % tile >= tw || c / tile * tw + c % tile >= n);
+    for c in free.skip(ith).step_by(nth) {
+        // SAFETY: the caller's.
+        unsafe { put_col(buf, k, n_pad, c, &q, &d) };
+    }
+}
+
 unsafe fn cpu_quant(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
     let eps = f32::from_bits(crate::ggml::external_params(dst)[0] as u32);
     let out = dst.data as *mut u8;
@@ -372,9 +510,9 @@ unsafe fn cpu_quant(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                 let v: Vec<f32> = col.iter().zip(w).map(|(x, w)| scale * x * w).collect();
                 quantize_col(&v)
             };
-            put_col(out, k, n_pad, c, &q, &d);
+            put_col(out, k, n_pad, place(c, tile_cols(n as i64)), &q, &d);
         }
-        zero_pad_cols(out, k, n, n_pad, ith, nth);
+        zero_pads(out, k, n, n_pad, ith, nth);
     }
 }
 
@@ -384,10 +522,27 @@ unsafe fn cpu_mm(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
         let (xq, w) = (&*dst.src[0], &*dst.src[1]);
         let (k, rows, n) = (w.ne[0] as usize, dst.ne[0] as usize, dst.ne[1] as usize);
         let xb = std::slice::from_raw_parts(xq.data as *const u8, xq.ne[0] as usize);
+        let (tw, nb) = (tile_cols(n as i64), k as i64 / QK);
+        let ctas = crate::ggml::external_params(dst)[0] as i64;
+        let ntx = n_padded(n as i64) / TILE;
+        // The pieces of row tile `it` of column tile `jt`.
+        let pieces = |it: i64, jt: i64| match ctas {
+            0 => vec![(0, nb)],
+            _ => {
+                let tiles = (rows as i64 + TILE - 1) / TILE * ntx;
+                let plan = crate::model::core::q4k_mmq::Plan { tiles, nb, ctas };
+                plan.pieces(it * ntx + jt)
+            }
+        };
         for c in (ith..n).step_by(nth) {
-            let (q, d) = get_col(xb, k, n_padded(n as i64) as usize, c);
+            let (q, d) = get_col(xb, k, n_padded(n as i64) as usize, place(c, tw));
+            let mut of = Vec::new();
             for r in 0..rows {
-                *(dst.data as *mut f32).add(c * rows + r) = row_dot(weight_row(w, r), &q, &d);
+                if r % TILE as usize == 0 {
+                    of = pieces(r as i64 / TILE, c as i64 / tw);
+                }
+                *(dst.data as *mut f32).add(c * rows + r) =
+                    row_dot_pieces(weight_row(w, r), &q, &d, &of);
             }
         }
     }
@@ -402,7 +557,7 @@ unsafe fn cpu_swiglu(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
         let n_pad = n_padded(n as i64) as usize;
         let xb = std::slice::from_raw_parts(xq.data as *const u8, xq.ne[0] as usize);
         for c in (ith..n).step_by(nth) {
-            let (q, d) = get_col(xb, k, n_pad, c);
+            let (q, d) = get_col(xb, k, n_pad, place(c, tile_cols(n as i64)));
             let v: Vec<f32> = (0..rows)
                 .map(|r| {
                     let g = row_dot(weight_row(gate, r), &q, &d);
@@ -410,9 +565,10 @@ unsafe fn cpu_swiglu(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                 })
                 .collect();
             let (vq, vd) = quantize_col(&v);
-            put_col(dst.data as *mut u8, rows, n_pad, c, &vq, &vd);
+            let at = place(c, tile_cols(n as i64));
+            put_col(dst.data as *mut u8, rows, n_pad, at, &vq, &vd);
         }
-        zero_pad_cols(dst.data as *mut u8, rows, n, n_pad, ith, nth);
+        zero_pads(dst.data as *mut u8, rows, n, n_pad, ith, nth);
     }
 }
 
@@ -441,6 +597,10 @@ mod cuda {
         ntx: i32,
         nty: i32,
         group: i32,
+        tw: i32,
+        ctas: i32,
+        window: i32,
+        next: i32,
     }
 
     /// `legion_q4k_quant` of `src/cuda/q4k_mm.cu`.
@@ -455,6 +615,7 @@ mod cuda {
         k: i32,
         n: i32,
         n_pad: i32,
+        tw: i32,
     }
 
     /// `dim3`.
@@ -466,8 +627,10 @@ mod cuda {
     }
 
     unsafe extern "C" {
-        /// The quantization, the norm's, the matmul and the FFN pair of Q4_K weights, then of Q5_K.
-        static legion_q4k_mm_kernels: [*const c_void; 6];
+        /// The quantization, the norm's, the matmul and the FFN pair of Q4_K weights, then of Q5_K;
+        /// below [`MIN_TOKENS`] the matmuls of tiles of 64, 96 and 128 columns, the pairs of 96
+        /// and 128.
+        static legion_q4k_mm_kernels: [*const c_void; 11];
         fn cudaLaunchKernel(
             func: *const c_void,
             grid: Dim3,
@@ -486,7 +649,7 @@ mod cuda {
     const DEVICES: usize = 64;
 
     /// The matmuls' shared-memory opt-in on each device: 0 not yet, 1 done, -1 refused.
-    static SMEM: [[AtomicI8; 4]; DEVICES] = [const { [const { AtomicI8::new(0) }; 4] }; DEVICES];
+    static SMEM: [[AtomicI8; 9]; DEVICES] = [const { [const { AtomicI8::new(0) }; 9] }; DEVICES];
 
     fn kernel(i: usize) -> *const c_void {
         // SAFETY: a constant of src/cuda/q4k_mm.cu.
@@ -523,8 +686,15 @@ mod cuda {
     /// Launches the matmul (or the `pair`) of weights of `block`-byte blocks with its shared memory.
     fn gemm(block: usize, pair: bool, p: &mut Params, stream: *mut c_void) -> Result<(), String> {
         let q5 = block == 176;
-        let shared = smem_bytes(q5);
-        let i = usize::from(pair) + 2 * usize::from(q5);
+        let few = (p.n as i64) < MIN_TOKENS;
+        // The narrowest tile that holds the columns of a column tile.
+        let cols = p.n.min(p.tw);
+        let (shared, i) = match cols {
+            _ if !few => (smem_bytes(q5), usize::from(pair) + 2 * usize::from(q5)),
+            ..=64 if !pair => (3 * stage_bytes(64), 4),
+            ..=96 => (2 * stage_bytes(96), if pair { 7 } else { 5 }),
+            _ => (2 * stage_bytes(128), if pair { 8 } else { 6 }),
+        };
         let mut dev: c_int = 0;
         // SAFETY: a plain query.
         if unsafe { cudaGetDevice(&mut dev) } != 0 || !(0..DEVICES as c_int).contains(&dev) {
@@ -549,6 +719,16 @@ mod cuda {
             return Err(format!("q4k_mm: {shared} bytes of shared memory"));
         }
         let grid = (p.ntx as i64 * p.nty as i64, 1);
+        if few {
+            // ggml's grid (a CTA per tile where it splits none), the L2 window, and the CTAs in
+            // flight.
+            let ggml_rows = if pair { 4 } else { 2 };
+            if p.ctas == 0 {
+                p.ctas = (p.nty + ggml_rows - 1) / ggml_rows * p.ntx;
+            }
+            p.window = WINDOW.load(Ordering::Relaxed) as i32;
+            p.next = CTAS_PER_SM as i32 * crate::hw::per_device::sm_count(dev as usize) as i32;
+        }
         launch(func, grid, 128, shared, p, stream)
     }
 
@@ -582,6 +762,7 @@ mod cuda {
                 k: k as i32,
                 n: n as i32,
                 n_pad: n_padded(n) as i32,
+                tw: tile_cols(n) as i32,
             };
             if norm {
                 launch(kernel(1), (n, 1), 256, 0, &mut p, stream)
@@ -613,6 +794,10 @@ mod cuda {
                 ntx: (n_padded(n) / TILE) as i32,
                 nty: (rows / 64) as i32,
                 group: group(k) as i32,
+                tw: tile_cols(n) as i32,
+                ctas: crate::ggml::external_params(dst)[0],
+                window: 0,
+                next: 0,
             };
             gemm(w.nb[0], false, &mut p, stream)
         }
@@ -642,6 +827,10 @@ mod cuda {
                 ntx: (n_padded(n) / TILE) as i32,
                 nty: (rows / 32) as i32,
                 group: group(k) as i32,
+                tw: tile_cols(n) as i32,
+                ctas: 0,
+                window: 0,
+                next: 0,
             };
             gemm(gate.nb[0], true, &mut p, stream)
         }
