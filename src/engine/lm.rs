@@ -9894,8 +9894,8 @@ impl LmEngine {
             told.store(cfg.compute_headroom, Ordering::Relaxed);
         }
         let image_desk = (vision.as_ref())
-            .filter(|_| tower_leaves.is_some() && slot_lend > 0)
-            .map(|v| v.open_desk());
+            .filter(|_| tower_leaves.is_some() && (slot_lend > 0 || cache_steps.is_some()))
+            .map(|v| v.open_desk(cache_steps.is_some()));
         let ring_ckpt_slots = exec.ring_save_slots();
         // #1216: a lend caps the long prompt's micro-chunks to what each stage's GPU has left
         // free. GLM-5.3-Flash over a layer split only (not its parallel decode). Its step
@@ -10299,6 +10299,10 @@ impl LmEngine {
             image_chunks: owed_chunks,
             owed_at_load: owed_chunks > 0,
             short_said: None,
+            image_slots: false,
+            image_first: false,
+            image_alone: false,
+            lend_waits: false,
             image_retry: None,
             settle_retry: None,
             max_ctx: cfg.ctx_size,
@@ -11118,6 +11122,16 @@ struct Worker {
     tower_leaves: Option<Arc<std::sync::atomic::AtomicUsize>>,
     /// Where images ask for the slots' shared VRAM, and the chunks of it they have now.
     image_desk: Option<Arc<image_room::Desk>>,
+    /// The expert cache lent an image VRAM it has not back yet ([`Self::serve_images_cached`]).
+    image_slots: bool,
+    /// An image that came while the cache was lent has the VRAM of the long prompt's steps: they
+    /// wait for it (#1527).
+    image_first: bool,
+    /// No step runs beside an image answered now: it may take the whole GPU.
+    image_alone: bool,
+    /// A prompt waits for an image to have the cache lent: the next image asks first, whatever
+    /// is free, and that prompt goes ahead of it.
+    lend_waits: bool,
     image_chunks: usize,
     /// Some of them are owed since the load ([`gpu_page_cache`], #1523): they leave free what
     /// the load would have.
@@ -11580,6 +11594,7 @@ impl Worker {
             {
                 self.take_step_room_back();
             }
+            self.image_alone = self.lent && (decoding.is_empty() || self.steady_steps);
             self.serve_images();
             // Block for work only when idle; otherwise take what arrived and keep stepping.
             if decoding.is_empty()
@@ -11850,7 +11865,10 @@ impl Worker {
             let stepped = if self.pipeline_groups > 1 {
                 self.step_piped(&mut pipe, &mut decoding, &mut prefilling)
             } else {
-                self.step(&mut decoding, &mut prefilling)
+                let mut waits = self.prompts_wait(&decoding, &mut prefilling);
+                let stepped = self.step(&mut decoding, &mut prefilling);
+                prefilling.append(&mut waits);
+                stepped
             };
             if let Some(t) = &mut vram_trace {
                 t.after(decoding.len() + pipe.len(), prefilling.len());
@@ -11961,7 +11979,11 @@ impl Worker {
             // Also for a tower on the CPU or none, which has no desk to look at.
             let half = (self.slot_backing.as_ref()).is_some_and(|b| b.half().is_some())
                 || self.exec.kv_slots_torn();
-            let again = image_room::idle_retry(self.drop_failed.is_some(), self.image_chunks, half);
+            let again = image_room::idle_retry(
+                self.drop_failed.is_some(),
+                self.image_chunks + usize::from(self.image_slots),
+                half,
+            );
             let waits = (release_left.into_iter().chain(refill_left))
                 .chain(look)
                 .chain(again);
@@ -13449,7 +13471,9 @@ impl Worker {
     /// [`image_room::CacheSteps::left`]).
     fn steps_kept(&self) -> usize {
         if let Some(steps) = self.cache_steps {
-            return steps.left(self.lent, self.exec.compute_bytes(0));
+            // The prompts wait for an image that has their buffers.
+            let lent = self.lent && !self.image_first;
+            return steps.left(lent, self.exec.compute_bytes(0));
         }
         self.step_room.map_or(0, |r| {
             r.kept(self.exec.compute_bytes(0), self.max_batch_tokens)
@@ -13548,6 +13572,10 @@ impl Worker {
     /// shared chunks, and they get it back after the last one (#1488). Never fails a request:
     /// what is not given, the image does without.
     fn serve_images(&mut self) {
+        if self.cache_steps.is_some() {
+            self.serve_images_cached();
+            return;
+        }
         let desk = self.image_desk.clone();
         let Some((desk, (want, n))) = desk.as_ref().and_then(|d| Some((d, d.order()?))) else {
             // Without a desk (no images) only a long prompt's chunks are owed (#1409).
@@ -13600,6 +13628,159 @@ impl Worker {
             );
         }
         desk.done(n);
+    }
+
+    /// [`Self::serve_images`] where the expert cache kept nothing for images (#1527): it gives an
+    /// image's scratch the VRAM of its least used slots and has it back after the last one. While
+    /// it is lent to a long prompt, that prompt's step buffers go instead and its next step waits
+    /// for the image ([`Self::image_first`]).
+    fn serve_images_cached(&mut self) {
+        let (Some(desk), Some(steps)) = (self.image_desk.clone(), self.cache_steps) else {
+            return;
+        };
+        let t = Instant::now();
+        let order = desk.order();
+        match order {
+            Some((want, _)) if want > 0 => {
+                // A prompt that waited for the last image to have the cache lent goes ahead of this
+                // one: an image that asks holds no lend up.
+                if !self.lent && std::mem::take(&mut self.lend_waits) {
+                    return;
+                }
+                // And one that has it lent has a step before the next image.
+                if self.lent && std::mem::take(&mut self.image_first) {
+                    self.tell_steps_room();
+                    return;
+                }
+                let mut freed = 0;
+                desk.clear(self.image_alone);
+                if self.lent {
+                    self.image_first = true;
+                    match self.exec.drop_prompt_steps() {
+                        Ok(n) => freed = n,
+                        Err(e) => tracing::error!("a long prompt's step buffers stay: {e}"),
+                    }
+                }
+                let kept = match self.lent {
+                    true => self.steps_kept(),
+                    false => steps.left(false, self.exec.compute_bytes(0)),
+                };
+                if let Some(t) = &self.tower_leaves {
+                    t.store(kept, Ordering::Relaxed);
+                }
+                let want = desk.want_beside(want, kept);
+                let given = self.exec.give_image_room(want).unwrap_or_else(|e| {
+                    tracing::error!("no GPU memory from the expert cache for an image: {e}");
+                    // Slots may be gone all the same: they are taken back after the image.
+                    self.image_slots = true;
+                    0
+                });
+                self.image_slots |= given > 0;
+                if given + freed > 0 {
+                    tracing::info!(
+                        want_mib = want >> 20,
+                        slots_mib = given >> 20,
+                        steps_mib = freed >> 20,
+                        ms = t.elapsed().as_secs_f64() * 1e3,
+                        "an image is read: GPU memory lent to it"
+                    );
+                }
+            }
+            _ => {
+                if order.is_some() && std::mem::take(&mut self.image_first) {
+                    self.tell_steps_room();
+                }
+                let since = self.image_retry.map(|t| t.elapsed());
+                let due = order.is_some() || image_room::tries_again(1, desk.idle(), since);
+                // A restore's refill is let finish first: it would be waited for here.
+                if self.image_slots && due && !self.exec.expert_refill_in_flight() {
+                    self.image_retry = Some(t);
+                    let room = self.steps_kept() + crate::ggml::pool_room::GROWTH_ROOM_MIN;
+                    match self.exec.take_image_room(room) {
+                        Ok(all) => self.image_slots = !all,
+                        Err(e) => tracing::warn!("the expert cache lacks an image's memory: {e}"),
+                    }
+                    if !self.image_slots {
+                        tracing::info!(
+                            ms = t.elapsed().as_secs_f64() * 1e3,
+                            "the images are read: the expert cache has its GPU memory back"
+                        );
+                    }
+                }
+            }
+        }
+        if let Some((_, n)) = order {
+            desk.set_prompt_waits(self.image_first);
+            desk.done(n);
+        }
+    }
+
+    /// Whether prompt `s` has the expert cache lent, as a long one (`true`) or a short one.
+    fn lends_for(&self, s: &Seq<'_>) -> Option<bool> {
+        let left = s.prompt.len() - s.n_past;
+        let can = self.can_lend.to_prompt(s.id);
+        if !can || left >= self.long.min_tokens {
+            return can.then_some(true);
+        }
+        // #1369: a prompt with that many image tokens left too.
+        let images = || {
+            s.media()
+                .map_or(0, |m| m.image_tokens(s.n_past..s.prompt.len()))
+        };
+        let short = self.long.short_from().is_some_and(|n| left >= n)
+            || (self.long.short_image_from()).is_some_and(|n| images() >= n);
+        short.then_some(false)
+    }
+
+    /// Notes [`Self::lend_waits`], and has the next image ask. The room told the tower stays: an
+    /// image being read takes its scratch by it, and the lend comes after that image.
+    fn set_lend_waits(&mut self, waits: bool) {
+        self.lend_waits = waits;
+        if let (Some(desk), true) = (&self.image_desk, self.cache_steps.is_some()) {
+            desk.set_prompt_waits(waits || self.image_first);
+        }
+    }
+
+    /// The prompts that sit out the next step for an image ([`Self::image_first`], or one whose
+    /// end their lend would wait for), while the chats in `decoding` go on. Where none does, or
+    /// the step's rows must not depend on when an image came (`--deterministic`), the image is
+    /// waited for here and none sits out.
+    fn prompts_wait<'t>(
+        &mut self,
+        decoding: &[Seq<'t>],
+        prefilling: &mut Vec<Seq<'t>>,
+    ) -> Vec<Seq<'t>> {
+        self.set_lend_waits(false);
+        if prefilling.is_empty() {
+            return Vec::new();
+        }
+        if !self.lent {
+            // An image that asks for VRAM does not run: a lend goes ahead of it.
+            let reads = !decoding.is_empty()
+                && !self.steady_steps
+                && self.cache_tower.as_ref().is_some_and(|v| v.reads());
+            let waits: Vec<_> = match reads {
+                true => (prefilling.extract_if(.., |s| self.lends_for(s).is_some())).collect(),
+                false => Vec::new(),
+            };
+            self.set_lend_waits(!waits.is_empty());
+            return waits;
+        }
+        if !self.image_first {
+            return Vec::new();
+        }
+        if !decoding.is_empty() && !self.steady_steps {
+            return std::mem::take(prefilling);
+        }
+        let (tower, desk) = (self.cache_tower.clone(), self.image_desk.clone());
+        if let (Some(tower), Some(desk)) = (tower, desk) {
+            // Until the encode is over, or the next image asks: its order is served after a step.
+            tower.wait();
+            if desk.order().is_some_and(|(want, _)| want == 0) {
+                self.serve_images();
+            }
+        }
+        Vec::new()
     }
 
     /// Grows `seq`'s block table to hold `n` tokens, from its reservation.
@@ -14390,10 +14571,11 @@ impl Worker {
     /// free, as a full lend leaves them.
     fn lend_cache(&mut self, tokens: usize, longest: usize, end: usize, lean: bool) {
         // The lend counts the cache's reserve free: an image being read may have it (#1489).
-        if let (Some(steps), Some(told)) = (self.cache_steps, &self.tower_leaves) {
+        if let (Some(steps), Some(told)) = (self.cache_steps, self.tower_leaves.clone()) {
             let left = steps.left(true, self.exec.compute_bytes(0));
             told.store(left, Ordering::Relaxed);
-            if let Some(v) = &self.cache_tower {
+            if let Some(v) = self.cache_tower.clone() {
+                // One that asks for VRAM meanwhile has it after the lend's first step.
                 v.wait();
             }
         }
@@ -14524,6 +14706,7 @@ impl Worker {
         }
         self.short_restore = self.short_gated && self.exec.n_stages() > 1;
         self.lent = false;
+        self.image_first = false;
         self.lent_short = false;
         self.short_gated = false;
         self.long_cap = 0;
@@ -15043,20 +15226,8 @@ impl Worker {
         // (`LongPrompts::short_min_tokens`) borrows it for staging only: its steps keep the
         // chunks and micro-chunks of an unlent cache, so its outputs stay the same.
         let left = |s: &Seq<'_>| s.prompt.len() - s.n_past;
-        let may = |s: &&Seq<'_>| self.can_lend.to_prompt(s.id);
-        let long = (prefilling.iter().filter(may)).any(|s| left(s) >= self.long.min_tokens);
-        // #1369: a prompt with that many image tokens left too.
-        let images = |s: &Seq<'_>| {
-            s.media()
-                .map_or(0, |m| m.image_tokens(s.n_past..s.prompt.len()))
-        };
-        let short = !long
-            && (self
-                .long
-                .short_from()
-                .is_some_and(|n| prefilling.iter().filter(may).any(|s| left(s) >= n))
-                || (self.long.short_image_from())
-                    .is_some_and(|n| prefilling.iter().filter(may).any(|s| images(s) >= n)));
+        let long = prefilling.iter().any(|s| self.lends_for(s) == Some(true));
+        let short = !long && prefilling.iter().any(|s| self.lends_for(s).is_some());
         // A restore's refill maps the slot VRAM a lend builds its staging on; a lend that
         // stops that thread at a layer boundary stages against a mix it cannot map
         // (`refill_in_flight`). A short prompt runs unstaged meanwhile - as when the cache

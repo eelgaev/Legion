@@ -490,9 +490,9 @@ impl GpuEncoder {
         self.weights().last()
     }
 
-    /// The free VRAM image `p` needs to be read at full speed, when the GPU has less
-    /// ([`super::hold::wanted`]; `several`: other images follow it).
-    pub fn short_of(&self, p: &Preprocessed, several: bool) -> Option<usize> {
+    /// The free VRAM image `p` needs to be read at full speed ([`super::hold::wanted`];
+    /// `several`: other images follow it). `None`: the GPU does not say what is free.
+    pub fn need_of(&self, p: &Preprocessed, several: bool) -> Option<super::hold::Need> {
         let w = self.weights();
         let scratch = match self {
             Self::Qwen(g) => g.scratch_of(p),
@@ -505,15 +505,15 @@ impl GpuEncoder {
             return None;
         }
         let rooms = self.rooms();
-        let need = super::hold::wanted(
-            w.mode(),
-            w.sizes(),
-            w.on_loan(),
-            scratch,
-            several,
-            rooms.steps_now(),
-        );
-        rooms.known_free().filter(|&f| f < need).map(|_| need)
+        // Read once: the worker may change it meanwhile.
+        let steps = rooms.steps_now();
+        let bytes = super::hold::wanted(w.mode(), w.sizes(), w.on_loan(), scratch, several, steps);
+        let short = rooms.known_free()? < bytes;
+        Some(super::hold::Need {
+            bytes,
+            steps,
+            short,
+        })
     }
 
     /// After the last image for now: the VRAM its weights were copied to goes back.

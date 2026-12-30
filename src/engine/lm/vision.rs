@@ -33,7 +33,7 @@ use crate::ggml::Backend;
 use crate::gguf::GgufFile;
 use crate::model::core::{ImageLayout, ImageSpan, Media};
 use crate::tokenizer::Tokenizer;
-use crate::vision::hold::MmprojMode;
+use crate::vision::hold::{MmprojMode, Need};
 use crate::vision::{
     Encoder, EncoderConfig, ImageEmbedding, Preprocessed, Projector, VisionError, VisionHparams,
 };
@@ -335,14 +335,14 @@ impl Tower {
         Ok(Tower::Cpu(enc))
     }
 
-    /// The free VRAM `p` needs to be read at full speed, when the GPU has less
-    /// ([`crate::vision::GpuEncoder::short_of`]).
+    /// The free VRAM `p` needs to be read at full speed
+    /// ([`crate::vision::GpuEncoder::need_of`]).
     #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
-    fn short_of(&self, p: &Preprocessed, several: bool) -> Option<usize> {
+    fn need_of(&self, p: &Preprocessed, several: bool) -> Option<Need> {
         match self {
             Tower::Cpu(_) => None,
             #[cfg(feature = "cuda")]
-            Tower::Gpu(e) => e.short_of(p, several),
+            Tower::Gpu(e) => e.need_of(p, several),
         }
     }
 
@@ -561,8 +561,9 @@ impl Vision {
 
     /// Images ask for VRAM of the chats' history from now on, at the desk returned: the
     /// engine's worker serves it ([`Desk`]).
-    pub(super) fn open_desk(&self) -> Arc<Desk> {
-        self.desk.get_or_init(Arc::default).clone()
+    /// `cached`: the expert cache gives it.
+    pub(super) fn open_desk(&self, cached: bool) -> Arc<Desk> {
+        (self.desk.get_or_init(|| Arc::new(Desk::new(cached)))).clone()
     }
 
     fn tower(&self) -> std::sync::MutexGuard<'_, Tower> {
@@ -579,20 +580,27 @@ impl Vision {
         alone: impl Fn() -> bool,
     ) -> Result<(ImageEmbedding, bool, Duration, Duration, &'static str), VisionError> {
         let mut tower = self.tower();
+        let mut clear = false;
         if let Some(desk) = self.desk.get() {
             let several = left > 0 || self.readers.load(Ordering::SeqCst) > 1;
-            if let Some(want) = tower.short_of(p, several)
-                && !desk.ask(want)
-            {
-                tracing::info!(
-                    want_mib = want >> 20,
-                    "vision: a long step runs, the image is read with the GPU memory free now"
-                );
+            // Also one that finds its VRAM free asks while a prompt waits: the prompt has a step
+            // then before this image is read.
+            let need = tower.need_of(p, several);
+            if let Some(need) = need.filter(|n| n.short || desk.prompt_waits()) {
+                let want = need.bytes;
+                let answered = desk.ask(want, need.steps);
+                clear = answered && desk.is_clear();
+                if !answered {
+                    tracing::info!(
+                        want_mib = want >> 20,
+                        "vision: a long step runs, the image is read with the GPU memory free now"
+                    );
+                }
             }
         }
         // Asked once the tower is ours: an encode queued behind another one sees the engine
         // as it is when its own encode starts.
-        let was_alone = alone();
+        let was_alone = clear || alone();
         let t = Instant::now();
         let e = finite(tower.encode(p, was_alone)?)?;
         let (copy, reach) = tower.last_reach();
@@ -610,9 +618,19 @@ impl Vision {
         self.tower.lock().unwrap().steps_room()
     }
 
-    /// Waits for the image being read, if any.
+    /// Whether an image is being encoded, not one that still asks for VRAM ([`Desk::ask`]).
+    pub(super) fn reads(&self) -> bool {
+        matches!(
+            self.tower.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ) && !self.desk.get().is_some_and(|d| d.asks())
+    }
+
+    /// Waits for the image being encoded, if any ([`Self::reads`]).
     pub(super) fn wait(&self) {
-        drop(self.tower());
+        while self.reads() {
+            std::thread::sleep(Duration::from_micros(200));
+        }
     }
 
     /// [`Tower::whole_leaves`].

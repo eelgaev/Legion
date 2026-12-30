@@ -143,6 +143,16 @@ pub fn tile_reads(rows: usize, tile: usize) -> usize {
 /// 10.6 s instead of 2.8 s.
 pub const DRIVER_ROUND: usize = 64 << 20;
 
+/// An image's [`wanted`] bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Need {
+    pub bytes: usize,
+    /// What they count for the steps' buffers.
+    pub steps: usize,
+    /// Less than that is free.
+    pub short: bool,
+}
+
 /// What the GPU must have free for an image to be read at full speed: `scratch` and what the
 /// weights still need of `w` beyond `held` bytes there already, the whole tower where several
 /// images follow each other (`several`; `Swap` only: one image copies each weight once either

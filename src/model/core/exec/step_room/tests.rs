@@ -97,6 +97,9 @@ fn every_round_of_the_groups_says_whether_the_cache_waits() {
     assert!(!r.reach(3_001, 10));
     r.given_at = 0;
     assert!(!r.reach(3_002, 0));
+    // An image being read has VRAM of the cache: `take_image_room` gives that back.
+    (r.given_at, r.image) = (300_000, Some(0));
+    assert!(!r.reach(3_003, 40));
 }
 
 /// A refill without room for some slots counts as given at the length of the chat before.
@@ -264,4 +267,22 @@ fn a_steps_rows_on_the_device_are_unread_until_the_next_step() {
     assert!(e.keeps_unread(0) && held(&e) == 0);
     e.drop_over_given();
     assert_eq!(e.stages[0].decode.len(), 1);
+}
+
+/// Two L40S with 700 MiB free and 1.2 GiB the steps had not taken yet: the slots an image had
+/// stayed out, and were tried again four times a second.
+#[test]
+fn the_cache_has_an_images_vram_back_on_a_gpu_fuller_than_planned() {
+    let mut r = StepRoom {
+        image: Some(700 * MIB),
+        ..Default::default()
+    };
+    assert_eq!(r.image_back(1_412 * MIB, 1_228 * MIB), Some(700 * MIB));
+    // Never less than the steps need where that was free.
+    r.image = Some(1_500 * MIB);
+    assert_eq!(r.image_back(2_034 * MIB, 1_228 * MIB), Some(1_228 * MIB));
+    // Not all came back: only once more is free again.
+    r.image_tried = Some(900 * MIB);
+    assert_eq!(r.image_back(900 * MIB, 1_228 * MIB), None);
+    assert_eq!(r.image_back(964 * MIB, 1_228 * MIB), Some(1_228 * MIB));
 }

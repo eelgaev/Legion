@@ -96,10 +96,10 @@ fn an_image_asks_at_the_desk_and_gives_back() {
     desk.give_back();
     assert_eq!(desk.order(), None);
     // No worker: the image goes on, the order stands.
-    assert!(!desk.ask_within(5 * MIB, Duration::from_millis(1)));
+    assert!(!desk.ask_within(5 * MIB, 0, Duration::from_millis(1)));
     assert_eq!(desk.order(), Some((5 * MIB, 1)));
     std::thread::scope(|s| {
-        let asks = s.spawn(|| desk.ask_within(7 * MIB, Duration::from_secs(60)));
+        let asks = s.spawn(|| desk.ask_within(7 * MIB, 0, Duration::from_secs(60)));
         let n = loop {
             match desk.order() {
                 Some((want, n)) if want == 7 * MIB => break n,
@@ -223,7 +223,7 @@ fn history_short_of_memory_is_tried_again() {
     assert!(!tries_again(0, true, None));
     let desk = Desk::default();
     assert!(desk.idle());
-    desk.ask_within(MIB, Duration::ZERO);
+    desk.ask_within(MIB, 0, Duration::ZERO);
     assert!(!desk.idle());
     desk.done(1);
     assert!(!desk.idle(), "the image is being read");
@@ -343,4 +343,53 @@ fn slots_that_share_nothing_are_owed_the_cache_the_fit_saw() {
     // Slots that share took what went at the end of the load.
     assert_eq!(cache_owed(1800 * MIB, 300 * MIB, 64), 300 * MIB);
     assert_eq!(cache_owed(0, 0, 0), 0);
+}
+
+/// An image beside a long prompt's step waited 5 s, was then read from host memory and slowed the
+/// step until the GPU pair gave up (#1527).
+#[test]
+fn an_image_waits_out_a_long_step_where_the_expert_cache_gives_the_vram() {
+    assert!(PATIENCE_CACHED > 4 * PATIENCE);
+    let desk = Desk::new(true);
+    assert!(desk.cached && !Desk::new(false).cached && !desk.is_clear());
+    std::thread::scope(|s| {
+        let image = s.spawn(|| (desk.ask(7, 3), desk.is_clear()));
+        let (want, n) = loop {
+            if let Some(o) = desk.order() {
+                break o;
+            }
+            std::thread::yield_now();
+        };
+        assert_eq!(want, 7);
+        // The steps' share now, not the one it counted.
+        assert_eq!(desk.want_beside(want, 10), 14);
+        // The worker runs no step until it is read.
+        desk.clear(true);
+        desk.done(n);
+        assert_eq!(image.join().unwrap(), (true, true));
+    });
+    desk.clear(false);
+    assert!(!desk.is_clear());
+}
+
+/// An image whose patience ended is read while its order still stands: who waits for the tower
+/// waits for it, and not for one that still asks (the worker answers that one).
+#[test]
+fn an_image_that_gave_up_waiting_is_read() {
+    let desk = Desk::new(true);
+    assert!(!desk.asks());
+    assert!(!desk.ask_within(5, 0, Duration::from_millis(1)));
+    assert!(desk.order().is_some() && !desk.asks());
+    std::thread::scope(|s| {
+        let image = s.spawn(|| desk.ask(7, 0));
+        while !desk.asks() {
+            std::thread::yield_now();
+        }
+        desk.set_prompt_waits(true);
+        desk.done(2);
+        assert!(!desk.asks(), "answered: it is read from now on");
+        assert!(image.join().unwrap());
+    });
+    // The next one asks even where its VRAM is free.
+    assert!(desk.prompt_waits());
 }

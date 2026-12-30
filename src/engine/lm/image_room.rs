@@ -26,6 +26,11 @@ pub(crate) fn lean(local_tp: bool, early: bool, image_step: usize, mode: MmprojM
 /// first. Past it the image is read with what is free.
 const PATIENCE: Duration = Duration::from_secs(5);
 
+/// [`PATIENCE`] where the expert cache gives the VRAM (#1527): one step of a long prompt may take
+/// longer than that, and an image read from host memory beside it slows it many times over (a
+/// GPU pair took that for a rank that stopped, and the server ended).
+const PATIENCE_CACHED: Duration = Duration::from_secs(60);
+
 /// How often an idle worker looks at the desk.
 pub(crate) const LOOK: Duration = Duration::from_millis(20);
 
@@ -39,6 +44,8 @@ pub(crate) const RETRY: Duration = Duration::from_millis(250);
 pub(crate) struct Desk {
     order: Mutex<Order>,
     answered: Condvar,
+    /// The expert cache gives the VRAM ([`PATIENCE_CACHED`]).
+    cached: bool,
 }
 
 #[derive(Debug, Default)]
@@ -48,6 +55,15 @@ struct Order {
     /// Orders placed, and the last one answered.
     placed: u64,
     done: u64,
+    /// No step runs beside the image answered last.
+    clear: bool,
+    /// What `want` counts for the steps' buffers.
+    steps: usize,
+    /// An image waits for the answer: not one whose patience ended, which is read while its order
+    /// still stands.
+    asking: bool,
+    /// A prompt sits out its steps for an image.
+    prompt_waits: bool,
 }
 
 impl Desk {
@@ -55,21 +71,71 @@ impl Desk {
         self.order.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Asks for `want` free bytes and waits until the worker did what it can, at most
-    /// `patience`: whether it answered.
-    fn ask_within(&self, want: usize, patience: Duration) -> bool {
+    /// Asks for `want` free bytes, `steps` of them for the steps' buffers, and waits until the
+    /// worker did what it can, at most `patience`: whether it answered.
+    fn ask_within(&self, want: usize, steps: usize, patience: Duration) -> bool {
         let mut o = self.lock();
-        o.want = want;
+        (o.want, o.steps, o.asking) = (want, steps, true);
         o.placed += 1;
         let mine = o.placed;
-        let (o, _) = (self.answered)
+        let (mut o, _) = (self.answered)
             .wait_timeout_while(o, patience, |o| o.done < mine)
             .unwrap_or_else(|e| e.into_inner());
+        o.asking = false;
         o.done >= mine
     }
 
-    pub fn ask(&self, want: usize) -> bool {
-        self.ask_within(want, PATIENCE)
+    pub fn ask(&self, want: usize, steps: usize) -> bool {
+        self.ask_within(
+            want,
+            steps,
+            if self.cached {
+                PATIENCE_CACHED
+            } else {
+                PATIENCE
+            },
+        )
+    }
+
+    /// A desk for an expert cache (`cached`) or for slots that share their VRAM.
+    pub fn new(cached: bool) -> Self {
+        Self {
+            cached,
+            ..Self::default()
+        }
+    }
+
+    /// Whether an image waits for the worker's answer, so that it is not read yet.
+    pub fn asks(&self) -> bool {
+        let o = self.lock();
+        o.asking && o.done < o.placed
+    }
+
+    /// The worker's: whether a prompt sits out its steps for an image.
+    pub fn set_prompt_waits(&self, waits: bool) {
+        self.lock().prompt_waits = waits;
+    }
+
+    /// Whether a prompt sits out its steps for an image: the next one asks, also for VRAM that is
+    /// free, as the prompt goes ahead of it.
+    pub fn prompt_waits(&self) -> bool {
+        self.lock().prompt_waits
+    }
+
+    /// The worker's: `want` of the order that waits with `steps` bytes for the steps' buffers
+    /// instead of what it counted for them.
+    pub fn want_beside(&self, want: usize, steps: usize) -> usize {
+        want.saturating_sub(self.lock().steps).saturating_add(steps)
+    }
+
+    /// The worker's, before [`Self::done`]: whether it runs no step until the image is read.
+    pub fn clear(&self, clear: bool) {
+        self.lock().clear = clear;
+    }
+
+    /// Whether the image just answered has the GPU to itself.
+    pub fn is_clear(&self) -> bool {
+        self.lock().clear
     }
 
     /// No image is read any more: the chats may have the VRAM back.
@@ -191,7 +257,8 @@ pub(crate) fn scratch_held(lean: bool, scratch: usize) -> usize {
 /// What the expert cache of a GPU pair's rank keeps free for the tower's scratch at the largest
 /// image (#1489). For a Pixtral tower (NemoChonk's) with `--mmproj-mode ram` nothing, so the
 /// experts have the VRAM they have without a tower: an image takes what the steps leave free when
-/// it comes ([`CacheSteps`]) and host memory for the rest. Other towers keep their room.
+/// it comes ([`CacheSteps`]), VRAM of the cache's slots ([`Desk`], #1527) and host memory for the
+/// rest. Other towers keep their room.
 pub(crate) fn cache_scratch(
     pair: bool,
     tower: Option<Projector>,
