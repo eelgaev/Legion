@@ -47,6 +47,7 @@ Supported devices: `cpu` or `cuda`.
 | `--itl-target` | - | off | Model engine: inter-token latency target in ms. While sequences decode, each step takes only the prompt tokens a step-time model (fitted online) puts under the target. See [Latency targets](#latency-targets). |
 | `--ttft-target` | - | off | Model engine: time-to-first-token target in ms. Prompts that would miss it read first; with `--itl-target`, a step may take more prompt tokens to save one. See [Latency targets](#latency-targets). |
 | `--decode-floor` | - | off | Model engine: while a prompt is read, writing chats get steps of their own between its steps until each is back at this many tokens/s, for about half the time at most; a prompt that needs the time for its `--ttft-target` goes first. See [Latency targets](#latency-targets). |
+| `--long-prompt-pause` | - | `1000` (`0` over a layer split, with `--itl-target` or `--deterministic`) | Model engine, while a long prompt borrows the VRAM expert cache: about how long, in ms, the writing chats wait for one of its steps. The tokens per step follow the measured steps. `0`: no limit, steps of up to `--long-batch-tokens`. See [Latency targets](#latency-targets). |
 | `--max-seqs` | - | `16` | Model engine: sequences generated at once (continuous batching). |
 | `--pipeline-groups` | - | `0` (off) | Model engine, several GPUs as a layer split: the decoding sequences as this many groups whose steps are in flight at once, each GPU running one group's step while the next GPU runs another's (#415). Prompts drain the groups first. Qwen3.8-Flash-Next UD-Q4_K_XL on four V100s, `--deterministic`, 8 fixed prompts (#752), `4` against off: MTP k=2 C=4 88 -> 110 tok/s, C=8 107 -> 155; without MTP C=8 133 -> 155; C=1 and 8K prefill unchanged. |
 | `--pipeline-min-group` | - | `2` | With `--pipeline-groups`: the fewest sequences per group; fewer sequences make fewer groups, below two whole steps run. `1`: each sequence may be a group of its own. Same setup (#752), `1` against `2`: MTP C=3 79 -> 95 tok/s (three groups instead of whole steps), C=4 equal, C=2 -4%; without MTP C=4 7% below whole steps, because each round's fixed host time outweighs the stages it fills. |
@@ -517,6 +518,7 @@ through the same tiles). What does change the output:
 | `--spec-draft-tree`: how many rows a round verifies, and as a tree or a line, is picked from measured step times. | off | refused |
 | A positive `--spec-draft-temperature`: the stochastic drafts of all requests draw from one RNG. | `0` | refused |
 | `--itl-target` / `--ttft-target` / `--decode-floor`: measured times and deadlines move prompt cuts and the order. | off | refused |
+| `--long-prompt-pause`: measured times size a long prompt's steps over the borrowed expert cache while others write. | `1000` (one stage) | off (a pause above `0` is refused) |
 
 `--deterministic` sets the first five and refuses the settings above that it cannot make
 repeatable. With the GLM pair balance or split it makes each step wait for the expert cache's
@@ -990,6 +992,14 @@ steps without prompt tokens between (all off by default; `src/engine/lm/slo.rs`,
   `--ttft-target`, a prompt that can still make its target, but not on half the time, goes
   first and the floor waits. `--itl-target` sets the longest gap, `--decode-floor` the speed; a
   short `--itl-target` makes a long prompt crawl.
+- **`--long-prompt-pause`** (1000 ms by default; off over a layer split, where every step also
+  fills and drains the pipeline). A prompt that borrows the VRAM expert cache
+  copies the experts of every layer once per step, so its steps are big: without a limit one step
+  holds the writing chats for the whole prompt. With it, the prompt is read in equal steps that
+  each take about that long at most, and every chat writes a token (or a verified draft) in each.
+  The copies set a floor: where they alone take longer than the pause, smaller steps shorten
+  little, and a step takes up to about twice as long as they do. A prompt nobody writes beside is
+  read as before (`src/engine/lm/lent_pause.rs`, #1486).
 - **`--ttft-target`.** Deadline: arrival plus the target. A prompt is at risk when, read in
   arrival order at the planned pace, it would finish after its deadline. Prompts at risk read
   first, the fewest tokens left first, within their `--scheduling-policy priority` class (classes

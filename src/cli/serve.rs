@@ -1785,6 +1785,17 @@ struct EngineArgs {
     /// Model engine: tokens per forward pass while a long prompt borrows the cache.
     #[arg(long, default_value_t = LongPrompts::default().batch_tokens)]
     long_batch_tokens: usize,
+    /// Model engine: about how long, in ms, the writing chats wait for one step of a long prompt
+    /// that borrowed the expert cache (default 1000, over a layer split 0; 0: no limit,
+    /// steps of up to --long-batch-tokens). Such a step copies the experts of every layer into VRAM, so a
+    /// prompt read in several of them takes somewhat longer, but the chats go on between. The
+    /// tokens per step follow the measured steps; where the copies alone take longer than
+    /// this, a step takes up to about twice as long as they do. A prompt that nobody writes
+    /// beside is read as before. Over a layer split every step also fills and drains the
+    /// pipeline, so prompts read much more slowly with it. Other step sizes can move greedy
+    /// replies by rounding. --itl-target and --deterministic turn the default off.
+    #[arg(long, value_name = "MS")]
+    long_prompt_pause: Option<u32>,
     /// Model engine: tokens per forward pass while a long prompt borrows the cache and no
     /// sequence is decoding (a prompt alone is read in as few passes as possible; set it to
     /// --long-batch-tokens for the earlier behaviour).
@@ -2029,8 +2040,8 @@ struct EngineArgs {
     /// changes the sums (#49), so it also admits requests in waves (see
     /// --deterministic-gather-ms): requests sent together give the same bytes every run, and
     /// a request sent while others run waits for them to finish. Refuses a positive
-    /// --spec-draft-temperature, --qsa-topk-ggml, --itl-target, --ttft-target and
-    /// --decode-floor. Keeps --conv-disk's revives exact (see there).
+    /// --spec-draft-temperature, --qsa-topk-ggml, --itl-target, --ttft-target,
+    /// --decode-floor and --long-prompt-pause (off without being asked). Keeps --conv-disk's revives exact (see there).
     #[arg(long)]
     deterministic: bool,
     /// With --deterministic: an idle server gathers requests until none has arrived for this
@@ -2234,6 +2245,10 @@ impl EngineArgs {
                     && self.decode_floor.is_none()),
             "--deterministic cannot use --itl-target, --ttft-target or --decode-floor: SLO scheduling \
              changes steps using measured times"
+        );
+        anyhow::ensure!(
+            !self.deterministic || self.long_prompt_pause.unwrap_or(0) == 0,
+            "--deterministic cannot use --long-prompt-pause: it sizes steps from measured times"
         );
         Ok(())
     }
@@ -3060,6 +3075,7 @@ pub async fn run(
                     dataflow_peer: e.long_dataflow_peer,
                     dataflow_async: e.long_dataflow_async,
                     lent_step_cap: usize::MAX,
+                    pause_ms: e.long_prompt_pause.or(e.itl_target.map(|_| 0)),
                 },
                 switches,
             };

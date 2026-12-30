@@ -816,6 +816,7 @@ fn deterministic_rejects_shared_draft_rng_qsa_and_slo_settings_only() {
         vec!["--itl-target", "50"],
         vec!["--ttft-target", "500"],
         vec!["--decode-floor", "10"],
+        vec!["--long-prompt-pause", "500"],
         vec!["--itl-target", "50", "--ttft-target", "500"],
     ] {
         assert!(check(&args).is_ok(), "ordinary serving: {args:?}");
@@ -827,6 +828,7 @@ fn deterministic_rejects_shared_draft_rng_qsa_and_slo_settings_only() {
         assert!(check(&[on, vec!["--deterministic-gather-ms", "0"]].concat()).is_err());
     }
     assert!(check(&["--deterministic"]).is_ok());
+    assert!(check(&["--deterministic", "--long-prompt-pause", "0"]).is_ok());
     assert!(check(&["--deterministic", "--spec-draft-temperature", "0"]).is_ok());
 }
 

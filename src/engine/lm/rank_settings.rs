@@ -272,6 +272,7 @@ pub const FREE: &[(&str, &str)] = &[
         "compared by the hello's answer (`same_router_cell`)",
     ),
     ("--max-batch-tokens", CHUNKS),
+    ("--long-prompt-pause", CHUNKS),
     ("--compute-headroom", CHUNKS),
     ("--prefill-slots", CHUNKS),
     ("--prompt-fold-min", CHUNKS),
