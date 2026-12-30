@@ -437,7 +437,7 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
         legion::model::qwen4::qsa_reads_types(types),
         "--cache-type: f16, q8_0 or q4_0"
     );
-    // Over a quantized cache only the auto, gw and gw-pass choices reach attn_gw_kernel, always at
+    // Over a quantized cache only auto and gw reach attn_gw_kernel (gw-pass does not), always at
     // full precision; the other names would time the m8n8k4 kernel under the wrong label.
     if !types.is_f16() {
         for ((kernel, _, half), name) in kernels.iter().zip(&args.kernels) {
@@ -448,12 +448,9 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
             anyhow::ensure!(
                 matches!(
                     kernel,
-                    PromptKernel::Auto
-                        | PromptKernel::Mma
-                        | PromptKernel::Gw
-                        | PromptKernel::GwPass
+                    PromptKernel::Auto | PromptKernel::Mma | PromptKernel::Gw
                 ),
-                "--kernels: {name} needs --cache-type f16 (a quantized cache: auto, mma, gw, gw-pass)"
+                "--kernels: {name} needs --cache-type f16 (a quantized cache: auto, mma, gw)"
             );
         }
     }
@@ -520,7 +517,7 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
                 let same_order = match r.kernel {
                     _ if types.is_f16() => true,
                     PromptKernel::Gw => true,
-                    PromptKernel::Auto | PromptKernel::GwPass => auto_gw,
+                    PromptKernel::Auto => auto_gw,
                     _ => false,
                 };
                 r.half == QsaAttnHalf::Off && same_order
