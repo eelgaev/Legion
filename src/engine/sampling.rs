@@ -200,6 +200,25 @@ impl Sampler {
         Some(Dist::Probs(candidates))
     }
 
+    /// Whether tokens are drawn (temperature above 0), not picked.
+    pub fn draws(&self) -> bool {
+        self.params.temperature > 0.0
+    }
+
+    /// Random numbers for this sequence's drawn drafts (`--spec-draft-temperature`), apart from
+    /// the sampler's own: a draft must not know the draws that judge it. The request's seed
+    /// gives them, with the length `at` of the sequence so far, so a sequence that starts again
+    /// after a preemption does not draw from the numbers its tokens already followed.
+    pub fn draft_rng(&self, at: usize) -> Rng {
+        match self.params.seed {
+            Some(seed) => {
+                let mixed = Rng::new(!seed).next_u64() ^ at as u64;
+                Rng::new(Rng::new(mixed).next_u64())
+            }
+            None => Rng::from_entropy(),
+        }
+    }
+
     /// A uniform draw in `[0, 1)` from this sampler's RNG.
     pub fn uniform(&mut self) -> f64 {
         self.rng.next_f64()

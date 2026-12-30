@@ -87,6 +87,7 @@ pub mod draft_vocab;
 pub mod dspark;
 pub mod dspark_ds41;
 pub mod eagle3;
+pub mod mtp_draw;
 pub mod mtp_ngram;
 pub mod ngram;
 pub(crate) mod q4_head;
@@ -162,7 +163,9 @@ pub struct Draft {
     /// `confidence[i]`: the drafter's probability for `tokens[i]`, when it reports one (MTP
     /// heads; the depth policy calibrates its confidence floor on them, [`depth`]). Of drafts
     /// drawn from `probs`, a chance that does not depend on any of the draws (DFlash 2: its
-    /// greedy path's), as drafts are dropped by it.
+    /// greedy path's), as drafts are dropped by it. An MTP head's depends on the draws before
+    /// `i`, never on draft `i` or a later one: enough for a chain ended draft by draft, not for a
+    /// cut picked from the whole block ([`depth::DepthModel::draft_window`], block drafters only).
     pub confidence: Vec<f32>,
     /// The same block's candidates as a tree ([`tree`], `--spec-draft-tree`), when asked for. In
     /// a verify step's drafts: `tokens` are its nodes, not a line.
@@ -522,7 +525,8 @@ pub struct SpecConfig {
     /// MTP: stop a sequence's drafting at the first draft the head gives less than this
     /// probability (`--spec-p-min`; 0 drafts `k` every step).
     pub p_min: f32,
-    /// DFlash/DSpark draft temperature (`--spec-draft-temperature`; 0: greedy point masses).
+    /// DFlash/DSpark/MTP draft temperature (`--spec-draft-temperature`; 0: greedy point masses).
+    /// An MTP head draws only for requests that sample ([`mtp_draw`]).
     pub draft_temperature: f32,
     /// DFlash 2: the most rows of a draft tree a sequence verifies (`--spec-draft-tree`,
     /// [`tree`]; 0: lines only).

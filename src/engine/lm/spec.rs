@@ -7,13 +7,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::engine::sampling::{Dist, NO_TOKEN, Sampler};
-use crate::model::core::{Executor, Group, Logits, Media, PassRow, SeqInput};
+use crate::model::core::{Executor, Group, Logits, Media, MtpOutput, PassRow, SeqInput};
 use crate::spec::accept::Target;
 use crate::spec::depth::ChainStop;
 use crate::spec::dflash::{DflashDrafter, DflashOptions, TpShare};
 use crate::spec::draft::DraftModel;
 use crate::spec::dspark::{DsparkDrafter, DsparkOptions};
 use crate::spec::eagle3::{Eagle3Drafter, Eagle3Options};
+use crate::spec::mtp_draw::MtpDraws;
 use crate::spec::{DeviceHidden, DraftRequest, SeqId, keeps_draft};
 use crate::spec::{
     ModelDrafter, SpecConfig, SpecKind, TargetInfo, TokenDrafter, TokenDrafterFactory,
@@ -78,7 +79,10 @@ impl Drafting {
             return Ok(Drafting::Tokens(f));
         }
         if cfg.kind == SpecKind::Mtp {
-            return Ok(Drafting::Mtp(MtpDrafter::new(cfg.p_min)));
+            return Ok(Drafting::Mtp(MtpDrafter::new(
+                cfg.p_min,
+                cfg.draft_temperature,
+            )));
         }
         if cfg.kind == SpecKind::Dflash {
             let mut opts = DflashOptions {
@@ -394,6 +398,23 @@ fn take_in_sorted() -> bool {
 /// pass per further draft, feeding back the head's own residual. A sequence stops drafting at a
 /// draft the head gives less than `p_min`. Draft positions past the kept ones are rewritten by
 /// the next step's take-in, so a rejection needs no rollback.
+/// Why an MTP head cannot draw its drafts (`--spec-draft-temperature`), if it cannot: drawing
+/// reads each pass's whole row of logits on this process, one column per token.
+pub(super) fn undrawn(node: bool, glm_parallel_mtp: bool, vocab_conv: usize) -> Option<String> {
+    let with = if node {
+        "--node-rank (the head drafts on the other machine)"
+    } else if glm_parallel_mtp {
+        "--glm-parallel-mtp (every GPU scores a share of the tokens)"
+    } else if vocab_conv > 0 {
+        "--spec-draft-vocab-conv (its columns' tokens change per chat)"
+    } else {
+        return None;
+    };
+    Some(format!(
+        "--spec mtp cannot use --spec-draft-temperature with {with}"
+    ))
+}
+
 pub(super) struct MtpDrafter {
     /// The head confidence below which a sequence stops drafting (`--spec-p-min`, or what the
     /// depth policy lowers it to, [`Self::set_p_min`]).
@@ -418,10 +439,12 @@ pub(super) struct MtpDrafter {
     /// score (`--spec-draft-vocab-conv`, #1394; made at the first step where the model has
     /// those rows).
     conv: Option<crate::spec::draft_vocab::ConvVocab>,
+    /// The sequences whose drafts are drawn (`--spec-draft-temperature`, #1504).
+    draws: MtpDraws,
 }
 
 impl MtpDrafter {
-    pub(super) fn new(p_min: f32) -> Self {
+    pub(super) fn new(p_min: f32, temperature: f32) -> Self {
         Self {
             p_min,
             first_p_min: p_min,
@@ -430,6 +453,7 @@ impl MtpDrafter {
             verify_rows: 0,
             chain: None,
             conv: None,
+            draws: MtpDraws::new(temperature),
         }
     }
 
@@ -470,9 +494,53 @@ impl MtpDrafter {
         self.media.insert(seq, media);
     }
 
+    /// `seq` starts, its tokens picked by `sampler`: one that draws them has its drafts drawn
+    /// too (`--spec-draft-temperature`); `len`: its tokens so far.
+    pub(super) fn set_sampler(&mut self, seq: SeqId, sampler: &Sampler, len: usize) {
+        if self.draws.on() && sampler.draws() {
+            self.draws.add(seq, sampler.draft_rng(len));
+        }
+    }
+
+    /// A sequence that samples has its drafts drawn, after a preemption too.
+    #[cfg(test)]
+    pub(super) fn assert_sampler(&self, seq: SeqId, sampler: &Sampler) {
+        let drawn = self.draws.on() && sampler.draws();
+        assert_eq!(self.draws.draws(seq), drawn, "sequence {seq}");
+    }
+
+    /// Request `r`'s next draft, output row `k` of the pass `out`: the head's pick, or a draw
+    /// from its row for a sequence that samples. The caller has decided by `out.pmax` alone that
+    /// this position is drafted, and no draft pushed here is dropped for what it is (#1495).
+    fn push_draft(
+        draws: &mut MtpDraws,
+        exec: &Executor,
+        r: &mut DraftRequest<'_>,
+        out: &MtpOutput,
+        k: usize,
+    ) -> u32 {
+        let best = out.argmax[k];
+        let token = if draws.draws(r.seq) {
+            let columns = out.logits.len() / out.argmax.len();
+            let row = &out.logits[k * columns..(k + 1) * columns];
+            let model = exec.model();
+            let ids = model.draft_ids().filter(|ids| ids.len() == columns);
+            let n_vocab = model.hp.n_vocab as usize;
+            let (token, q) = draws.draft(r.seq, row, ids, n_vocab, best);
+            r.out.probs.push(q);
+            token
+        } else {
+            best
+        };
+        r.out.tokens.push(token);
+        r.out.confidence.push(out.pmax[k]);
+        token
+    }
+
     pub(super) fn release(&mut self, seq: SeqId) {
         self.pending.remove(&seq);
         self.media.remove(&seq);
+        self.draws.release(seq);
         if let Some(c) = &mut self.conv {
             c.release(seq);
         }
@@ -550,6 +618,9 @@ impl MtpDrafter {
         rings: &[usize],
         dev: Option<&DeviceHidden<'_>>,
     ) -> Result<usize, String> {
+        // Drafts are drawn on the host, from the passes' logits.
+        let drawing = (batch.iter()).any(|r| r.max > 0 && self.draws.draws(r.seq));
+        exec.read_mtp_logits(drawing);
         if exec.mtp_shares_kv() {
             return self.step_shared(exec, batch, blocks, rings);
         }
@@ -662,7 +733,10 @@ impl MtpDrafter {
         }
         // The bonus tokens' n-gram rows, read while the head runs: in one batch for a round
         // run as a chain (#1176).
-        if exec.mtp_chains() || exec.mtp_ahead() {
+        // A round run as a chain feeds each pass the last one's picks: not one that draws.
+        let tp_chain = exec.mtp_chains() && !drawing;
+        let chained = tp_chain || (exec.mtp_ahead() && !drawing);
+        if chained {
             let alls: Vec<Vec<u32>> = (batch.iter().filter(|r| r.max > 0))
                 .map(|r| {
                     let fed = &r.tokens[..r.start + r.ran + 1];
@@ -687,8 +761,6 @@ impl MtpDrafter {
         // batch order gives other drafts than this order, #858). `--mtp-ahead` keeps this
         // order (its further passes go in batch order, as below); a round sent to other
         // machines (`--tp-mtp-chain`) keeps the batch's.
-        let tp_chain = exec.mtp_chains();
-        let chained = tp_chain || exec.mtp_ahead();
         let rows_of = |i: usize| batch[i].ran - skip[i] + usize::from(batch[i].max > 0);
         let mut order: Vec<usize> = (0..batch.len()).collect();
         if take_in_sorted() && !tp_chain {
@@ -787,8 +859,7 @@ impl MtpDrafter {
             let k = out_row[i];
             let (chance, pays) = self.chain_pays(1.0, true, out.pmax[k]);
             if keeps_draft(out.argmax[k], out.pmax[k], self.first_p_min) && pays {
-                r.out.tokens.push(out.argmax[k]);
-                r.out.confidence.push(out.pmax[k]);
+                Self::push_draft(&mut self.draws, exec, r, &out, k);
                 Self::prefetch_rows(exec, r);
                 if r.max > 1 {
                     live.push((i, out.hidden[k * w..(k + 1) * w].to_vec(), chance));
@@ -837,8 +908,7 @@ impl MtpDrafter {
                     continue;
                 }
                 let r = &mut batch[i];
-                r.out.tokens.push(out.argmax[k]);
-                r.out.confidence.push(out.pmax[k]);
+                Self::push_draft(&mut self.draws, exec, r, &out, k);
                 Self::prefetch_rows(exec, r);
                 if r.out.tokens.len() < r.max {
                     next.push((i, out.hidden[k * w..(k + 1) * w].to_vec(), chance));
@@ -1034,10 +1104,9 @@ impl MtpDrafter {
                     continue;
                 }
                 let r = &mut batch[i];
-                r.out.tokens.push(out.argmax[k]);
-                r.out.confidence.push(out.pmax[k]);
+                let token = Self::push_draft(&mut self.draws, exec, r, &out, k);
                 if r.out.tokens.len() < r.max {
-                    next.push((i, out.argmax[k], out.hidden[k * w..(k + 1) * w].to_vec()));
+                    next.push((i, token, out.hidden[k * w..(k + 1) * w].to_vec()));
                 }
             }
             live = next;

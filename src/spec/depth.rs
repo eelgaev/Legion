@@ -206,6 +206,20 @@ pub struct ChainStop {
 }
 
 impl ChainStop {
+    /// A stop whose drafts are accepted as often as `rate` says of their confidence (tests).
+    #[cfg(test)]
+    pub(crate) fn of_rates(rate: impl Fn(f32) -> f32, floor: f32) -> Self {
+        let mut later = [0.0; BUCKETS];
+        for c in (0..=1000).map(|i| i as f32 / 1000.0) {
+            later[Calibration::bucket(c)] = rate(c);
+        }
+        Self {
+            first: later,
+            later,
+            floor,
+        }
+    }
+
     /// The chance that a draft at `confidence` is accepted where every draft before it was:
     /// from the head's first drafts for the `first`, from its further ones otherwise.
     pub fn acceptance(&self, first: bool, confidence: f32) -> f32 {

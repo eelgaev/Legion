@@ -44,6 +44,10 @@ pub struct MtpOutput {
     pub pmax: Vec<f32>,
     /// The head's output residual, `[rows][hidden width]`: the input for the next draft.
     pub hidden: Vec<f32>,
+    /// With [`Executor::read_mtp_logits`](super::Executor::read_mtp_logits): the head's logits,
+    /// `[rows][columns]`, a column per token it drafts over ([`Model::draft_ids`], or the
+    /// vocabulary's first ones).
+    pub logits: Vec<f32>,
 }
 
 /// The tensors of a built MTP pass.
@@ -125,6 +129,13 @@ impl Model {
         rec: &'a StatePool,
         shape: &'a [GroupShape],
     ) -> Result<(Graph<'a>, MtpGraph<'a>), ModelError> {
-        self.hp.arch.build_mtp(self, ctx, kv, rec, shape)
+        let (graph, g) = self.hp.arch.build_mtp(self, ctx, kv, rec, shape)?;
+        // Read back after the pass: their memory is no later op's.
+        if self.mtp_logits
+            && let Some(logits) = g.inputs.logits
+        {
+            logits.as_output();
+        }
+        Ok((graph, g))
     }
 }

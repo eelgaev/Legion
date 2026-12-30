@@ -230,7 +230,7 @@ fn rank_1_drafts_as_one_machine_does() {
     };
     // One machine.
     let mut one = exec(dir.path(), None);
-    let mut mtp = MtpDrafter::new(0.0);
+    let mut mtp = MtpDrafter::new(0.0, 0.0);
     let mut local =
         |e: &mut Executor, tokens: &[u32], start: usize, ran: usize, rows: &[f32], max: usize| {
             let w = e.mtp_width();
@@ -256,7 +256,7 @@ fn rank_1_drafts_as_one_machine_does() {
     let rank1 = std::thread::spawn(move || {
         let e = exec(&path, Some(SPLIT..usize::MAX));
         let n = e.model().hp.n_layer;
-        let mut f = Follower::new(e, Some(MtpDrafter::new(0.0)), (n, SPLIT), 16);
+        let mut f = Follower::new(e, Some(MtpDrafter::new(0.0, 0.0)), (n, SPLIT), 16);
         let (stream, _) = listener.accept().unwrap();
         crate::node::serve_one(stream, &mut |req| {
             f.handle(req).unwrap_or_else(Reply::Error)
@@ -266,7 +266,7 @@ fn rank_1_drafts_as_one_machine_does() {
     let mut rank0 = exec(dir.path(), Some(0..SPLIT));
     let link = crate::node::Link::connect(&addr, std::time::Duration::from_secs(30)).unwrap();
     rank0.set_remote(Remote::new(link));
-    let mut mtp = MtpDrafter::new(0.0);
+    let mut mtp = MtpDrafter::new(0.0, 0.0);
     let mut remote =
         |e: &mut Executor, tokens: &[u32], start: usize, ran: usize, rows: &[f32], max: usize| {
             assert!(rows.is_empty(), "rank 0 captures nothing");

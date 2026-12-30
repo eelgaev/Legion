@@ -389,6 +389,17 @@ impl Executor {
         self.mtp_conv = rows;
     }
 
+    /// Whether MTP passes from now on also return their logits ([`MtpOutput::logits`]), for
+    /// drafts drawn from them (`--spec-draft-temperature`); graphs built since
+    /// [`Model::keep_mtp_logits`] have them. Not a pass on every GPU (`--glm-parallel-mtp`), nor
+    /// the passes of [`Self::mtp_chain`].
+    ///
+    /// [`MtpOutput::logits`]: crate::model::core::MtpOutput::logits
+    /// [`Model::keep_mtp_logits`]: crate::model::core::Model::keep_mtp_logits
+    pub fn read_mtp_logits(&mut self, on: bool) {
+        self.mtp_read_logits = on;
+    }
+
     /// See [`Self::mtp_ahead`].
     pub fn set_mtp_ahead(&mut self, on: bool) {
         self.mtp_ahead = on;

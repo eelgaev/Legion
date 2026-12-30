@@ -1127,6 +1127,8 @@ pub struct Executor {
     /// Per output row of the next MTP pass, the conversation tokens it also scores
     /// ([`Self::set_mtp_conv`], `--spec-draft-vocab-conv`).
     mtp_conv: Vec<Vec<u32>>,
+    /// See [`Self::read_mtp_logits`].
+    mtp_read_logits: bool,
     /// The inputs the last MTP pass queued for the next one ([`mtp_ahead`]), until the next
     /// pass.
     mtp_staged: Option<Staged>,
@@ -1435,6 +1437,7 @@ impl Executor {
             ngram_ahead: Vec::new(),
             mtp_ahead: false,
             mtp_conv: Vec::new(),
+            mtp_read_logits: false,
             mtp_staged: None,
             mtp_pipe_rows: 0,
             mtp_enabled: false,
@@ -2959,6 +2962,7 @@ impl Executor {
             out.argmax.extend(o.argmax);
             out.pmax.extend(o.pmax);
             out.hidden.extend(o.hidden);
+            out.logits.extend(o.logits);
         }
         Ok(out)
     }
@@ -3569,6 +3573,10 @@ impl Executor {
             let argmax = inputs.argmax.expect("argmax");
             [argmax, kept.tensor(n_in + 1), kept.tensor(n_in + 2)].map(|t| mtp_io.read(backend, t))
         });
+        // The rows drafts are drawn from ([`Self::read_mtp_logits`]).
+        let logits = (inputs.logits)
+            .filter(|_| n_out > 0 && self.mtp_read_logits && self.model.mtp_logits)
+            .map(|t| mtp_io.read(backend, t));
         // The next pass's inputs, behind the reads (`mtp_ahead`): its graph built already, and
         // this pass's outputs read on the stream (not after it, over the copies).
         let mut staged_next = None;
@@ -3715,6 +3723,9 @@ impl Executor {
                 .collect();
             out.pmax = mtp_io.take_f32(pmax);
             out.hidden = mtp_io.take_f32(hidden);
+        }
+        if let Some(logits) = logits {
+            out.logits = mtp_io.take_f32(logits);
         }
         if let Some(mut s) = staged_next {
             s.tokens.clone_from(&out.argmax);

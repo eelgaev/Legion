@@ -293,3 +293,180 @@ fn a_pass_reads_its_new_drafts_and_the_padding_of_rows_done() {
     assert_eq!((all, n), (vec![3, 4, 5, 6, 7, 8, 9, 10, 50, 10], 2));
     assert_eq!(pass_tokens(&[], &row(&[], false, true), 3, true).1, 0);
 }
+
+#[test]
+fn draws_are_refused_by_name() {
+    assert_eq!(undrawn(false, false, 0), None);
+    for (args, name) in [
+        ((true, false, 0), "--node-rank"),
+        ((false, true, 0), "--glm-parallel-mtp"),
+        ((false, false, 256), "--spec-draft-vocab-conv"),
+    ] {
+        let why = undrawn(args.0, args.1, args.2).unwrap();
+        assert!(why.contains(name) && why.contains("--spec-draft-temperature"));
+    }
+}
+
+/// `--spec-draft-temperature` with an MTP head through the whole engine (#1504), on a tiny
+/// model with random weights.
+mod drawn {
+    use std::collections::BTreeMap;
+
+    use futures::StreamExt;
+
+    use crate::engine::lm::{DeviceChoice, KvAdmission, LmConfig, LmEngine};
+    use crate::engine::{Engine, GenerateRequest, Prompt, SamplingParams, TokenEvent, Usage};
+    use crate::model::qwen35::tiny::{self, TinyConfig};
+    use crate::spec::{SpecConfig, SpecKind};
+
+    fn load(dir: &std::path::Path, spec: SpecConfig) -> LmEngine {
+        load_with(dir, spec, |_| {})
+    }
+
+    fn load_with(
+        dir: &std::path::Path,
+        spec: SpecConfig,
+        set: impl FnOnce(&mut LmConfig),
+    ) -> LmEngine {
+        let path = dir.join("tiny.gguf");
+        let cfg = TinyConfig {
+            seed: 7,
+            mtp: true,
+            ..Default::default()
+        };
+        tiny::write(&path, &cfg).unwrap();
+        let mut cfg = LmConfig {
+            model_name: Some("tiny".into()),
+            ctx_size: 256,
+            threads: 1,
+            max_seqs: 4,
+            use_ref: true,
+            spec,
+            ..LmConfig::new(path, DeviceChoice::Cpu)
+        };
+        set(&mut cfg);
+        LmEngine::load(cfg).unwrap()
+    }
+
+    fn mtp(draft_temperature: f32, p_min: f32) -> SpecConfig {
+        SpecConfig {
+            kind: SpecKind::Mtp,
+            k: 3,
+            fixed: true,
+            p_min,
+            draft_temperature,
+            ..Default::default()
+        }
+    }
+
+    async fn run(e: &LmEngine, sampling: SamplingParams, max_tokens: u32) -> (String, Usage) {
+        let mut s = e
+            .generate(GenerateRequest {
+                model: "tiny".into(),
+                prompt: Prompt::Text("the lazy dog".into()),
+                sampling,
+                max_tokens,
+                stop: vec![],
+                ignore_eos: true,
+                min_tokens: 0,
+                thinking: None,
+                response_format: None,
+                template_kwargs: Default::default(),
+                cancel: Default::default(),
+                scheduling: Default::default(),
+            })
+            .unwrap();
+        let mut text = String::new();
+        loop {
+            match s.next().await.expect("a finish") {
+                TokenEvent::Text(t) => text += &t,
+                TokenEvent::Finished { usage, .. } => return (text, usage),
+                TokenEvent::Error(e) => panic!("{e}"),
+                _ => {}
+            }
+        }
+    }
+
+    fn at(temperature: f32, seed: u64) -> SamplingParams {
+        SamplingParams {
+            temperature,
+            seed: Some(seed),
+            ..Default::default()
+        }
+    }
+
+    /// Greedy requests draft and answer as without the switch; a seed gives its text again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn greedy_requests_keep_their_drafts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut seen = Vec::new();
+        for t in [0.0, 1.0] {
+            let e = load(dir.path(), mtp(t, 0.0));
+            let (text, usage) = run(&e, at(0.0, 1), 48).await;
+            let c = usage.spec.unwrap();
+            seen.push((text, c.drafted, c.accepted));
+            let (a, _) = run(&e, at(1.0, 3), 48).await;
+            let (b, _) = run(&e, at(1.0, 3), 48).await;
+            assert_eq!(a, b, "draft temperature {t}");
+        }
+        assert_eq!(seen[0], seen[1]);
+        assert!(seen[0].1 > 0, "nothing drafted");
+    }
+
+    /// A preempted sequence goes on with drawn drafts under its new id
+    /// (`MtpDrafter::assert_sampler` looks at every step).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn preempted_requests_keep_drawing_drafts() {
+        let dir = tempfile::tempdir().unwrap();
+        // Four requests of about four blocks each on eight blocks.
+        let e = load_with(dir.path(), mtp(1.0, 0.0), |cfg| {
+            cfg.kv_cache_tokens = Some(512);
+            cfg.kv_admission = KvAdmission::OnDemand;
+        });
+        let replies = futures::future::join_all((0..4).map(|n| run(&e, at(1.0, n), 200))).await;
+        for (_, usage) in &replies {
+            assert_eq!(usage.completion_tokens, 200);
+        }
+        assert!(e.stats().preemptions > 0, "nothing was preempted");
+    }
+
+    /// The same first tokens as often with drawn drafts, with and without a confidence floor
+    /// that ends chains, as without drafting.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn drawn_drafts_keep_the_text_distribution() {
+        const N: u64 = 3000;
+        let dir = tempfile::tempdir().unwrap();
+        let mut counts: Vec<BTreeMap<String, f64>> = Vec::new();
+        for (i, spec) in [SpecConfig::default(), mtp(1.0, 0.0), mtp(1.0, 0.02)]
+            .into_iter()
+            .enumerate()
+        {
+            let e = load(dir.path(), spec);
+            let (mut seen, mut accepted) = (BTreeMap::new(), 0);
+            for n in 0..N {
+                let params = SamplingParams {
+                    top_k: 2,
+                    ..at(1.0, n + 10_000 * i as u64)
+                };
+                let (text, usage) = run(&e, params, 4).await;
+                *seen.entry(text).or_insert(0.0) += 1.0;
+                accepted += usage.spec.map_or(0, |c| c.accepted);
+            }
+            assert_eq!(accepted > 0, i > 0);
+            counts.push(seen);
+        }
+        for drawn in &counts[1..] {
+            let texts: std::collections::BTreeSet<&String> =
+                counts[0].keys().chain(drawn.keys()).collect();
+            for t in texts {
+                let (a, b) = (
+                    counts[0].get(t).copied().unwrap_or(0.0),
+                    drawn.get(t).copied().unwrap_or(0.0),
+                );
+                // Two samples of one distribution: the difference's variance is about a + b.
+                let sd = (a + b).sqrt().max(1.0);
+                assert!((a - b).abs() < 5.0 * sd, "{t:?}: {a} plain, {b} drawn");
+            }
+        }
+    }
+}

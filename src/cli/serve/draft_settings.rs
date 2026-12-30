@@ -1,8 +1,14 @@
-//! CLI settings for DFlash and DSpark draft selection.
+//! CLI settings for draft selection: DFlash and DSpark, and the MTP heads' draft temperature.
 
 #[derive(clap::Args)]
 pub(super) struct DraftSettings {
-    /// DFlash/DSpark draft temperature, at least 0 (0: greedy point-mass drafts).
+    /// DFlash/DSpark and MTP heads (--spec mtp): draft temperature, at least 0 (0: greedy
+    /// point-mass drafts). Above 0 a draft is drawn from the drafter's softmax at this
+    /// temperature, whatever the request's; the text keeps the model's own distribution.
+    /// With an MTP head only requests that sample (temperature above 0) draw, over the head's
+    /// 256 likeliest tokens at most; greedy ones draft as without it. MTP refuses it with
+    /// --node-rank, --glm-parallel-mtp and --spec-draft-vocab-conv; a round that draws runs
+    /// pass by pass even with --tp-mtp-chain or --mtp-ahead.
     /// Must be 0 with --deterministic: stochastic draft randomness is shared across requests.
     #[arg(
         long,

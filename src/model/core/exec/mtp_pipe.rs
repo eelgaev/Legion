@@ -116,6 +116,7 @@ impl Executor {
                 .collect(),
             pmax: io.take_f32(pmax),
             hidden: io.take_f32(hidden),
+            logits: Vec::new(),
         };
         self.mtp_pass_after(credit, n)?;
         // Model bytes (#391), as `mtp_pass` counts them.

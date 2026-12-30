@@ -341,6 +341,7 @@ impl Worker {
         // A fresh id: model drafters dropped the old one's state.
         seq.id = self.next_id;
         self.next_id += 1;
+        self.drafter_takes(&seq);
         if let Ok(mut s) = self.stats.lock() {
             s.prefix_cache_hit_tokens += p.resumed as u64;
         }

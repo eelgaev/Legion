@@ -7050,6 +7050,13 @@ impl LmEngine {
         // Rank 0 of a model over two nodes: the MTP head runs on rank 1 (#560), which loads it,
         // keeps its cache and drafts there; this rank drafts through the link.
         let head_on_peer = layout.node.as_ref().is_some_and(|s| s.head_on_peer());
+        if mtp && cfg.spec.draft_temperature > 0.0 {
+            let par = cfg.glm_parallel_mtp;
+            if let Some(why) = spec::undrawn(layout.node.is_some(), par, cfg.draft_vocab_conv) {
+                return Err(LoadError::Device(why));
+            }
+            model.keep_mtp_logits();
+        }
         if cfg.mtp_window.is_some_and(|n| n > 0) && !mtp {
             tracing::warn!(
                 mtp_window = cfg.mtp_window,
@@ -11896,10 +11903,7 @@ impl Worker {
         if self.drafting.is_on() {
             seq.active.spec = Some(SpecCounters::default());
         }
-        // The MTP head takes in an image's rows at its positions, as the target does (#1195).
-        if let (Drafting::Mtp(d), Some(media)) = (&mut self.drafting, &seq.media) {
-            d.set_media(seq.id, media.clone());
-        }
+        self.drafter_takes(&seq);
         seq.active.cached = resumed as u32;
         if let Ok(mut s) = self.stats.lock() {
             s.prefix_cache_hit_tokens += resumed as u64;
@@ -11908,6 +11912,20 @@ impl Worker {
             prompt_tokens: len as u32,
         });
         Admission::Admitted(Box::new(seq))
+    }
+
+    /// Tells the MTP drafter what it must know of `seq` under its id, before the first step with
+    /// it: at its admission, and again after a preemption, which gives it a fresh id.
+    fn drafter_takes(&mut self, seq: &Seq<'_>) {
+        let Drafting::Mtp(d) = &mut self.drafting else {
+            return;
+        };
+        // The head takes in an image's rows at its positions, as the target does (#1195).
+        if let Some(media) = &seq.media {
+            d.set_media(seq.id, media.clone());
+        }
+        // Its drafts are drawn where its tokens are (`--spec-draft-temperature`, #1504).
+        d.set_sampler(seq.id, &seq.active.sampler, seq.prompt.len());
     }
 
     /// Retire a live hydration: stop its producer, return every parked pool block,
@@ -15807,6 +15825,10 @@ impl Worker {
                 blocks.push(&seq.blocks);
                 rings.push(seq.ring);
                 offs.push(off);
+                #[cfg(test)]
+                if let Drafting::Mtp(d) = &self.drafting {
+                    d.assert_sampler(seq.id, &seq.active.sampler);
+                }
                 batch.push(DraftRequest {
                     seq: seq.id,
                     tokens: &seq.history,
