@@ -373,6 +373,7 @@ pub const PLAIN: &[&str] = &[
     "prefix-cache-states",
     "prefix-cache-drop",
     "prefix-cache-interval",
+    "tokenizer-cache-mib",
     "ring-checkpoints",
     "ring-checkpoint-every",
     "ring-checkpoint-span",

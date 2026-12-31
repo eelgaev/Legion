@@ -295,6 +295,8 @@ HTTP clients ──► src/server ──► src/engine (trait Engine) ──► 
 | `src/spec/dspark.rs` | DSpark drafter (`--spec dspark`): DFlash plus a Markov head, an optional confidence head and attention sinks; the code is the shared block drafter in `dflash/`. |
 | `src/spec/dspark_ds41.rs` | DSpark for a DeepSeek-V4.1-Flash target (#1408): llama.cpp's `graph_dsv41` drafter (DeepSeek-V4.1 blocks: hyper-connections, MLA latent rings, MXFP4 experts through the expert matvec, the Markov chain over the target's head), fed the stream means the target captures; on rank 0 under tensor parallelism. |
 | `src/tokenizer.rs` | BPE tokenizer (`tokenizer.ggml.model = gpt2` or `gemma4`) built from GGUF metadata; the pre-tokenizer regex by `tokenizer.ggml.pre` (llama.cpp's, e.g. `tekken` for Nemotron 3.5 Bolt 74B-A9B, `tekken-num3` for NemoChonk). |
+| `src/tokenizer/recent.rs` | The text and ids of recent prompts in chunks (`--tokenizer-cache-mib`), so a long chat's next turn tokenizes only its new part; where text can be cut without changing an id, per pre-tokenizer (#1509). |
+| `src/tokenizer/present.rs` | Which special tokens a text holds; a long list of them is looked for in one pass. |
 | `src/tokenizer/ascii.rs` | The Qwen pre-tokenizer patterns on plain ASCII text without the regex engine; asks the regex wherever a few bytes don't decide (#1375). |
 | `src/tokenizer/gemma4.rs` | Gemma 4's SPM-style BPE rules, ported from llama.cpp. |
 | `src/vision/` | Vision for Qwen3-VL mmproj files (`--mmproj`, #146), Gemma 4's (#1217), GLM-5.3-Flash's (`glm5v`, #1219) and NemoChonk Nano's (`pixtral`, #1489): preprocessing and the vision towers, on the CPU (ggml, the oracle) and on the GPU (`src/vision/gpu.rs`, `src/cuda/vision.cu`). |

@@ -22,6 +22,10 @@ use crate::gguf::{GgufFile, Value};
 mod ascii;
 mod gemma4;
 mod parallel;
+mod present;
+mod recent;
+
+pub use recent::{Context, RecentPrompts, Seen};
 
 #[derive(Debug, thiserror::Error)]
 pub enum TokenizerError {
@@ -133,8 +137,13 @@ fn pre_regex(pre: &str) -> Option<(&'static str, bool)> {
 
 /// Byte ranges of `text` after cutting it with each expression in turn: every piece, on its own
 /// (look-arounds see the piece's ends as the text's), becomes its matches and the text between
-/// them. A regex error (a backtracking limit) leaves the rest of that piece whole.
-fn split_pieces<'a>(res: impl Iterator<Item = &'a Regex>, text: &str) -> Vec<(usize, usize)> {
+/// them. A regex error (a backtracking limit) leaves the rest of that piece whole and sets
+/// `gave_up`.
+fn split_pieces<'a>(
+    res: impl Iterator<Item = &'a Regex>,
+    text: &str,
+    gave_up: &mut bool,
+) -> Vec<(usize, usize)> {
     if text.is_empty() {
         return Vec::new();
     }
@@ -144,7 +153,10 @@ fn split_pieces<'a>(res: impl Iterator<Item = &'a Regex>, text: &str) -> Vec<(us
         for &(start, end) in &pieces {
             let mut pos = start;
             for m in re.find_iter(&text[start..end]) {
-                let Ok(m) = m else { break };
+                let Ok(m) = m else {
+                    *gave_up = true;
+                    break;
+                };
                 let (s, e) = (start + m.start(), start + m.end());
                 if s == e {
                     continue;
@@ -162,6 +174,17 @@ fn split_pieces<'a>(res: impl Iterator<Item = &'a Regex>, text: &str) -> Vec<(us
         pieces = next;
     }
     pieces
+}
+
+/// Where text for the pre-tokenizer expression `re` can be cut ([`recent::Cuts`]): only for the
+/// expressions it was checked for.
+fn cuts(re: &str, gemma4: bool) -> Option<recent::Cuts> {
+    match re {
+        _ if gemma4 => Some(recent::Cuts::Lines),
+        RE_QWEN2 | RE_QWEN35 | RE_LLAMA3 | RE_GPT4O | RE_TEKKEN | RE_TEKKEN_NUM3 | RE_KIMI
+        | RE_DEEPSEEK3 => Some(recent::Cuts::Words),
+        _ => None,
+    }
 }
 
 /// GPT-2 `bytes_to_unicode`: printable bytes map to themselves, the rest to U+0100 and up in order.
@@ -208,10 +231,14 @@ pub struct Tokenizer {
     ignore_merges: bool,
     /// `regex` is a pattern [`ascii::word_end`] knows.
     ascii_words: bool,
+    /// Where [`recent`] may cut text; `None`: every prompt is read whole.
+    cuts: Option<recent::Cuts>,
     gemma4: bool,
     byte_to_char: [char; 256],
     /// Special-token candidates for `parse_special`, longest text first (llama.cpp's special cache).
     specials: Vec<u32>,
+    /// Finds which of `specials` a text holds.
+    starts: present::Starts,
     bos: Option<u32>,
     eos: Option<u32>,
     eot: Option<u32>,
@@ -347,6 +374,9 @@ impl Tokenizer {
             .collect();
         specials.sort_by_key(|&i| Reverse(token_text[i as usize].len()));
 
+        let starts =
+            present::Starts::new((specials.iter()).map(|&i| token_text[i as usize].as_str()));
+
         Ok(Tokenizer {
             token_text,
             pieces,
@@ -357,9 +387,11 @@ impl Tokenizer {
             splits,
             ignore_merges,
             ascii_words: re == RE_QWEN2 || re == RE_QWEN35,
+            cuts: cuts(re, gemma4),
             gemma4,
             byte_to_char,
             specials,
+            starts,
             bos,
             eos,
             eot,
@@ -502,7 +534,11 @@ impl Tokenizer {
     /// ([`Rendered::plain`](crate::chat_template::Rendered)): those are read as text, merged with
     /// the text around them.
     pub fn encode_chat_text(&self, text: &str, plain: &[Range<usize>]) -> Vec<u32> {
-        let mut out = self.encode_plain(text, false, true, plain);
+        self.chat_ends(self.encode_plain(text, false, true, plain))
+    }
+
+    /// A rendered chat's ids with the BOS it has not and an EOS where the model asks for one.
+    fn chat_ends(&self, mut out: Vec<u32>) -> Vec<u32> {
         // By its id: a vocabulary without token types reads the BOS's spelling as plain text.
         if let Some(bos) = self.bos.filter(|b| self.add_bos && out.first() != Some(b)) {
             out.insert(0, bos);
@@ -524,6 +560,35 @@ impl Tokenizer {
         })
     }
 
+    /// A request's prompt: [`Self::encode_chat_text`]'s ids for a rendered chat, else
+    /// [`Self::encode_with`]'s with BOS, EOS and special tokens; no special token over a range of
+    /// `plain` either way. With `recent`, what an earlier
+    /// prompt starts with too is not tokenized again; [`Seen::keep`] is for the caller to call
+    /// once the request is taken.
+    pub fn encode_prompt(
+        &self,
+        text: &str,
+        chat: bool,
+        plain: &[Range<usize>],
+        recent: Option<&std::sync::Arc<RecentPrompts>>,
+        context: Context<'_>,
+    ) -> (Vec<u32>, Option<Seen>) {
+        match recent.and_then(|r| self.encode_recent(text, plain, r, context)) {
+            Some((ids, seen)) if chat => (self.chat_ends(ids), Some(seen)),
+            Some((mut ids, seen)) => {
+                if let Some(bos) = self.bos.filter(|_| self.add_bos) {
+                    ids.insert(0, bos);
+                }
+                if self.add_eos {
+                    ids.extend(self.eos);
+                }
+                (ids, Some(seen))
+            }
+            None if chat => (self.encode_chat_text(text, plain), None),
+            None => (self.encode_plain(text, true, true, plain), None),
+        }
+    }
+
     /// Port of `tokenizer_st_partition`: cut the text at special tokens, longest token first.
     /// Control and unknown tokens only match when `parse_special` is on, and no token does over
     /// a range of `plain` (in order), or across an empty one.
@@ -535,15 +600,14 @@ impl Tokenizer {
         if self.specials.is_empty() || text.is_empty() {
             return frags;
         }
-        for &id in &self.specials {
+        let of = |i: u32| self.token_text[self.specials[i as usize] as usize].as_str();
+        for i in self.starts.present(text, of) {
+            let id = self.specials[i as usize];
             let kind = self.kinds[id as usize];
             if !parse_special && matches!(kind, TokenKind::Control | TokenKind::Unknown) {
                 continue;
             }
             let needle = self.token_text[id as usize].as_str();
-            if !text.contains(needle) {
-                continue;
-            }
             let mut next = Vec::with_capacity(frags.len() + 2);
             for frag in frags {
                 let Fragment::Text(start, end) = frag else {
@@ -584,14 +648,12 @@ impl Tokenizer {
             self.encode_split(text, scratch, out);
             return;
         }
-        if text.len() >= parallel::MIN_BYTES {
-            let threads = std::thread::available_parallelism()
-                .map_or(1, |n| n.get())
-                .min(parallel::MAX_THREADS);
-            if let Some(ids) = self.encode_text_parallel(text, threads, parallel::CHUNK_BYTES) {
-                out.extend(ids);
-                return;
-            }
+        let threads = parallel::threads(text.len());
+        if threads > 1
+            && let Some(ids) = self.encode_text_parallel(text, threads, parallel::CHUNK_BYTES)
+        {
+            out.extend(ids);
+            return;
         }
         if self.ascii_words {
             let (mut from, start) = (0, out.len());
@@ -621,6 +683,7 @@ impl Tokenizer {
                 Ok(m) => (m.as_str(), false),
                 Err(_) => (text, true),
             };
+            scratch.gave_up |= last;
             self.encode_word(word, scratch, out);
             if last {
                 break;
@@ -633,14 +696,8 @@ impl Tokenizer {
     /// cuts every piece on its own into its matches and the text between them, and the pieces
     /// left at the end are the pre-tokens. Long texts merge their pre-tokens on several threads.
     fn encode_split(&self, text: &str, scratch: &mut Scratch, out: &mut Vec<u32>) {
-        let words = self.split_words(text);
-        let threads = if text.len() >= parallel::MIN_BYTES {
-            std::thread::available_parallelism()
-                .map_or(1, |n| n.get())
-                .min(parallel::MAX_THREADS)
-        } else {
-            1
-        };
+        let words = self.split_words(text, &mut scratch.gave_up);
+        let threads = parallel::threads(text.len());
         if threads < 2 {
             for &(s, e) in &words {
                 self.encode_word(&text[s..e], scratch, out);
@@ -672,8 +729,8 @@ impl Tokenizer {
     }
 
     /// The byte ranges of `encode_split`'s pre-tokens.
-    fn split_words(&self, text: &str) -> Vec<(usize, usize)> {
-        split_pieces(self.splits.iter().chain([&self.regex]), text)
+    fn split_words(&self, text: &str, gave_up: &mut bool) -> Vec<(usize, usize)> {
+        split_pieces(self.splits.iter().chain([&self.regex]), text, gave_up)
     }
 
     /// The ids of one pre-token: the whole-word token when merges are skipped for it, else BPE.
@@ -845,6 +902,8 @@ struct Scratch {
     key: String,
     symbols: Vec<Symbol>,
     queue: Queue,
+    /// A pre-tokenizer regex reached its backtracking limit.
+    gave_up: bool,
 }
 
 /// Turns token ids into valid UTF-8 text a few at a time. A multi-byte character that is split

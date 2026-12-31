@@ -114,7 +114,7 @@ use crate::spec::accept;
 use crate::spec::{
     DeviceHidden, Draft, DraftRequest, SeqId, SpecConfig, SpecCounters, TargetInfo, TokenDrafter,
 };
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{Context, RecentPrompts, Seen, Tokenizer};
 use crate::vision::hold::MmprojMode;
 pub use pipe::DEFAULT_MIN_GROUP as DEFAULT_PIPELINE_MIN_GROUP;
 pub use preempt::KvAdmission;
@@ -150,6 +150,10 @@ pub const RING_CHECKPOINT_EVERY: usize = 1024;
 
 /// `--ring-checkpoint-span` by default.
 pub const RING_CHECKPOINT_SPAN: usize = 8192;
+
+/// Bytes of recent prompts the tokenizer keeps (`--tokenizer-cache-mib`) by default: some sixty
+/// chats of 128K tokens.
+pub const TOKENIZER_CACHE: usize = 64 << 20;
 
 /// Tokens per forward pass (`--max-batch-tokens`) by default.
 pub const MAX_BATCH_TOKENS: usize = 1024;
@@ -2217,6 +2221,10 @@ pub struct LmConfig {
     /// many prompt tokens (`--prefix-cache-interval`, [`super::saved_states::save_points`]);
     /// 0: only at branch points and ends.
     pub prefix_cache_interval: usize,
+    /// With prefix caching: bytes of recent prompts' text and ids kept, so a chat's next turn
+    /// tokenizes only its new part (`--tokenizer-cache-mib`, [`crate::tokenizer::RecentPrompts`]);
+    /// 0: off.
+    pub tokenizer_cache: usize,
     /// With prefix caching on a model with sliding-window rings (Gemma 4): copies of rings
     /// kept in pinned host memory for the warm sequences ([`RingCheckpoints`]); `None`:
     /// [`ring_checkpoint_slots`]'s default.
@@ -2846,6 +2854,7 @@ impl LmConfig {
             prefix_cache_states: 8,
             prefix_cache_drop: DropRule::default(),
             prefix_cache_interval: 0,
+            tokenizer_cache: TOKENIZER_CACHE,
             ring_checkpoints: None,
             ring_checkpoint_every: RING_CHECKPOINT_EVERY,
             ring_checkpoint_span: RING_CHECKPOINT_SPAN,
@@ -2978,6 +2987,8 @@ pub struct LmEngine {
     deterministic_waves: bool,
     info: ModelInfo,
     tokenizer: Arc<Tokenizer>,
+    /// [`LmConfig::tokenizer_cache`]; `None`: off.
+    recent: Option<Arc<RecentPrompts>>,
     /// `--mmproj`: what turns a request's images into tokens and rows.
     vision: Option<Arc<vision::Vision>>,
     template: Option<ChatTemplate>,
@@ -10205,6 +10216,11 @@ impl LmEngine {
             chat_format,
             effort_switch,
             saves_messages: message_slots > 0,
+            // Not without prefix caching: it could tell of other clients' prompts what nothing
+            // else does.
+            recent: (cfg.prefix_cache_states > 0)
+                .then(|| RecentPrompts::new(cfg.tokenizer_cache))
+                .flatten(),
             grammars: Mutex::new(GrammarCache::default()),
             undeclared_tool_calls: cfg.undeclared_tool_calls,
             tool_grammar: cfg.tool_grammar,
@@ -10265,6 +10281,11 @@ impl LmEngine {
         sum.fail_copy[rank].store(true, Ordering::Release);
     }
 
+    #[cfg(test)]
+    pub(crate) fn recent_prompts(&self) -> Option<&RecentPrompts> {
+        self.recent.as_deref()
+    }
+
     /// `--pipeline-mtp-split` (#765): what the decoding groups' rounds measured so far and the
     /// layer split it suggests ([`pipe_split::Probe::hint`]); `None` when not measuring or
     /// before enough rounds.
@@ -10279,12 +10300,22 @@ impl LmEngine {
 
     /// The request's prompt tokens (what `generate` runs and reports as `prompt_tokens`), for
     /// chats how the reply starts ([`ReplyStart`]), and its images, placed in the tokens but
-    /// not yet encoded ([`vision`]); last [`Self::message_start`].
+    /// not yet encoded ([`vision`]); then [`Self::message_start`], and what to keep of the prompt
+    /// once the request is queued ([`RecentPrompts`]).
     #[allow(clippy::type_complexity)]
     fn prompt(
         &self,
         req: &GenerateRequest,
-    ) -> Result<(Vec<u32>, ReplyStart, Vec<vision::Pending>, usize), EngineError> {
+    ) -> Result<
+        (
+            Vec<u32>,
+            ReplyStart,
+            Vec<vision::Pending>,
+            usize,
+            Option<Seen>,
+        ),
+        EngineError,
+    > {
         if req.model != self.info.id {
             return Err(EngineError::ModelNotFound(req.model.clone()));
         }
@@ -10300,23 +10331,32 @@ impl LmEngine {
                 && (self.chat_format.trims_content(&rendered.without_spelled())
                     || (self.engine_off(req) && close_space())),
         };
-        let tokens = match &req.prompt {
-            Prompt::Chat { .. } => self.tokenizer.encode_chat_text(text, &rendered.plain),
-            Prompt::Text(_) => self.tokenizer.encode_with(text, true, true),
-        };
         let images: Vec<&super::ImageInput> = match &req.prompt {
             Prompt::Chat { messages, .. } => messages.iter().flat_map(|m| &m.images).collect(),
             Prompt::Text(_) => Vec::new(),
         };
+        let hashes: Vec<u64> = images.iter().map(|i| vision::image_hash(i)).collect();
+        let salt = self.steering(req).unwrap_or_default().words();
+        let context = Context {
+            salt: &salt,
+            pictures: self.vision.as_ref().map(|v| (v.pad(), &hashes[..])),
+        };
+        let (tokens, seen) = self.tokenizer.encode_prompt(
+            text,
+            matches!(req.prompt, Prompt::Chat { .. }),
+            &rendered.plain,
+            self.recent.as_ref(),
+            context,
+        );
         if images.is_empty() {
             let message = self.message_start(req, text, &tokens);
-            return Ok((tokens, start, Vec::new(), message));
+            return Ok((tokens, start, Vec::new(), message, seen));
         }
         let vision = self.vision.as_ref().ok_or_else(|| {
             EngineError::InvalidRequest("this model does not take images (no --mmproj)".into())
         })?;
-        let (tokens, pending) = vision.expand(tokens, &images)?;
-        Ok((tokens, start, pending, 0))
+        let (tokens, pending) = vision.expand(tokens, &images, &hashes)?;
+        Ok((tokens, start, pending, 0, seen))
     }
 
     /// The prompt text, and for chats whether generation starts inside reasoning.
@@ -10402,6 +10442,14 @@ impl LmEngine {
         Ok((template, messages, kwargs))
     }
 
+    /// The request's control vector setting.
+    fn steering(&self, req: &GenerateRequest) -> Result<steering::Steering, String> {
+        steering::resolve(
+            self.control_vector.as_ref(),
+            req.template_kwargs.get(super::CONTROL_VECTOR_KWARG),
+        )
+    }
+
     /// Whether the request says no thinking and the template has no off, so the engine ends
     /// the reasoning (#1454). Never under a response format, which has none.
     fn engine_off(&self, req: &GenerateRequest) -> bool {
@@ -10470,12 +10518,8 @@ impl LmEngine {
             req.thinking = Some(false);
         }
         let budget = self.thinking_budget(&req)?;
-        let steering = steering::resolve(
-            self.control_vector.as_ref(),
-            req.template_kwargs.get(super::CONTROL_VECTOR_KWARG),
-        )
-        .map_err(EngineError::InvalidRequest)?;
-        let (prompt, start, images, message) = self.prompt(&req)?;
+        let steering = self.steering(&req).map_err(EngineError::InvalidRequest)?;
+        let (prompt, start, images, message, seen) = self.prompt(&req)?;
         if prompt.is_empty() {
             return Err(EngineError::InvalidRequest("the prompt is empty".into()));
         }
@@ -10538,6 +10582,7 @@ impl LmEngine {
             grammar,
             tool_grammar,
             prompt,
+            seen,
             message,
             media,
             key,
@@ -10614,6 +10659,9 @@ impl LmEngine {
             })?;
         drop(arriving);
         self.arrived.sent();
+        if let Some(seen) = p.seen {
+            seen.keep();
+        }
         Ok(Box::pin(dead_thread::Reply::new(rx, self.died.clone())))
     }
 }
@@ -10627,6 +10675,8 @@ pub struct Prepared {
     grammar: Option<crate::grammar::Grammar>,
     tool_grammar: Option<crate::grammar::Grammar>,
     prompt: Vec<u32>,
+    /// What the tokenizer keeps of the prompt once the request is queued.
+    seen: Option<Seen>,
     /// [`Job::message`].
     message: usize,
     media: Option<Arc<Media>>,

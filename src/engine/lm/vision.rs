@@ -620,12 +620,19 @@ impl Vision {
         self.tower().whole_leaves()
     }
 
+    /// The token each image is one of in the rendered prompt.
+    pub(super) fn pad(&self) -> u32 {
+        self.marks.pad
+    }
+
     /// Expands each image placeholder of `tokens` (one per image, in order) to its image's
     /// tokens (with Gemma 4's `<|image>` and `<image|>` around them, or Pixtral's row breaks).
+    /// `hashes`: each image's [`image_hash`].
     pub(super) fn expand(
         &self,
         tokens: Vec<u32>,
         images: &[&ImageInput],
+        hashes: &[u64],
     ) -> Result<(Vec<u32>, Vec<Pending>), EngineError> {
         let pads = tokens.iter().filter(|&&t| t == self.marks.pad).count();
         if pads != images.len() {
@@ -638,7 +645,7 @@ impl Vision {
         let merge = hp.spatial_merge_size as usize;
         let mut pending = Vec::with_capacity(images.len());
         let mut grids = Vec::with_capacity(images.len());
-        for img in images {
+        for (img, &hash) in images.iter().zip(hashes) {
             let pixels = crate::vision::preprocess(hp, &img.bytes)
                 .map_err(|e| EngineError::InvalidRequest(format!("image: {e}")))?;
             let (nx, ny) = (
@@ -657,14 +664,12 @@ impl Vision {
             }
             grids.push((nx, ny));
             let (nx, ny) = hp.rows_of(nx, ny);
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            img.bytes.hash(&mut h);
             pending.push(Pending {
                 start: 0,
                 nx,
                 ny,
                 pixels,
-                hash: h.finish(),
+                hash,
             });
         }
         let (out, starts) = expand_tokens(&tokens, &self.marks, &grids);
@@ -817,6 +822,13 @@ fn rows_hash(rows: &[f32]) -> u64 {
     rows.iter().fold(0xcbf2_9ce4_8422_2325, |h, v| {
         (h ^ u64::from(v.to_bits())).wrapping_mul(0x0000_0100_0000_01b3)
     })
+}
+
+/// What tells `img` from another one in the caches.
+pub(super) fn image_hash(img: &ImageInput) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    img.bytes.hash(&mut h);
+    h.finish()
 }
 
 /// The prefix-cache key of token `i` of an image hashed `hash`: above `u32::MAX / 2`, which no

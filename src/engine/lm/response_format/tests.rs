@@ -141,6 +141,7 @@ pub(in crate::engine::lm) fn engine_over(
         chat_format: super::super::chat_format::ChatFormat::detect(&tokenizer).for_arch(arch),
         effort_switch: super::super::think_budget::Switch::None,
         saves_messages: false,
+        recent: None,
         undeclared_tool_calls: false,
         tool_grammar: false,
         tokenizer,

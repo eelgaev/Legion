@@ -166,6 +166,11 @@ pub(super) struct Steering {
 }
 
 impl Steering {
+    /// What sets the prompt apart in the tokenizer's cache, as [`Self::salt`] does in the KV's.
+    pub(super) fn words(&self) -> Vec<u64> {
+        self.salt.iter().flatten().map(|&w| w.into()).collect()
+    }
+
     /// Mixes the setting into the first tokens of `key` (plain tokens from position 0); nothing
     /// when not steered. Each token maps to one above any vocabulary (as an image's stand-ins,
     /// `vision::image_key`), different tokens to different ones.

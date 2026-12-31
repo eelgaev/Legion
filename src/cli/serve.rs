@@ -1966,6 +1966,11 @@ struct EngineArgs {
     /// prompt ends and reply ends. Try 2048-4096 for many requests sharing a system prompt.
     #[arg(long, value_name = "N", default_value_t = 0)]
     prefix_cache_interval: usize,
+    /// Model engine, with prefix caching on: MiB of recent prompts' text and token ids kept in
+    /// host memory, so the next turn of a long chat tokenizes only its new part. The ids are
+    /// the same either way. A 128K-token chat takes about 1 MiB. 0: off.
+    #[arg(long, value_name = "MIB", default_value_t = legion::engine::lm::TOKENIZER_CACHE >> 20)]
+    tokenizer_cache_mib: usize,
     /// Model engine, prefix caching on a model with sliding-window rings (Gemma 4): copies of
     /// sequences' rings (context checkpoints) kept in pinned host memory, so a new prompt
     /// resumes a cached conversation where it leaves it, not only near the end of its last
@@ -2931,6 +2936,7 @@ pub async fn run(
                 prefix_cache_states,
                 prefix_cache_drop: e.prefix_cache_drop,
                 prefix_cache_interval: e.prefix_cache_interval,
+                tokenizer_cache: e.tokenizer_cache_mib.saturating_mul(1 << 20),
                 ring_checkpoints: e.ring_checkpoints,
                 ring_checkpoint_every: e.ring_checkpoint_every,
                 ring_checkpoint_span: e.ring_checkpoint_span,

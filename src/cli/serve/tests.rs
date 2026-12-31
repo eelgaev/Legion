@@ -1033,6 +1033,13 @@ fn prefix_cache_interval_flag() {
 }
 
 #[test]
+fn tokenizer_cache_flag() {
+    assert_eq!(serve_args(&[]).engine.tokenizer_cache_mib, 64);
+    let a = serve_args(&["--tokenizer-cache-mib", "0"]);
+    assert_eq!(a.engine.tokenizer_cache_mib, 0);
+}
+
+#[test]
 fn prefix_debug_flags_default_off() {
     let a = serve_args(&[]);
     assert!(!a.engine.prefix_capture_cut && !a.engine.prefix_state_digests);

@@ -21,6 +21,16 @@ pub(super) const CHUNK_BYTES: usize = 16 << 10;
 /// Most threads one text uses.
 pub(super) const MAX_THREADS: usize = 16;
 
+/// Threads for `bytes` of text.
+pub(super) fn threads(bytes: usize) -> usize {
+    if bytes < MIN_BYTES {
+        return 1;
+    }
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(MAX_THREADS)
+}
+
 impl Tokenizer {
     /// `encode_text`'s ids for `text` from up to `threads` threads of at least `chunk` bytes each,
     /// or `None` when the text does not cut into at least two exact parts.

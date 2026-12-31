@@ -129,7 +129,7 @@ fn deepseek3_pre_tokens() {
         .map(|re| Regex::new(re).unwrap())
         .collect();
     let split = |t: &str| -> Vec<String> {
-        split_pieces(res.iter(), t)
+        split_pieces(res.iter(), t, &mut false)
             .into_iter()
             .map(|(s, e)| t[s..e].to_string())
             .collect()
