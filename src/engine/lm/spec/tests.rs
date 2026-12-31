@@ -78,7 +78,9 @@ fn greedy_target<'s>(
 ) -> SeqTarget<'s> {
     SeqTarget {
         sampler,
-        rows,
+        rows: (rows.into_iter())
+            .map(|(t, row)| (t, row, Vec::new()))
+            .collect(),
         keep_raw: false,
         device_picks,
         raw: Vec::new(),
@@ -160,6 +162,45 @@ fn device_picks_equal_the_masked_host_argmax() {
         };
         assert_eq!(fast.dist(0), want);
     }
+}
+
+/// Verify rows of which only what min-p can keep came back give the distributions of the whole
+/// rows, also below `min_tokens` (#1537).
+#[test]
+fn kept_rows_give_the_whole_rows_distributions() {
+    use crate::model::core::kept_rows::keep_on_cpu;
+    let mut rng = crate::engine::sampling::Rng::new(1537);
+    let mut s = Sampler::new(&crate::engine::SamplingParams {
+        temperature: 0.7,
+        min_p: 0.02,
+        ..Default::default()
+    });
+    let keep = s.keep().unwrap();
+    let mut fell_back = 0;
+    for _ in 0..500 {
+        let row: Vec<f32> = (0..64)
+            .map(|_| (rng.next_u64() % 90) as f32 * 0.1)
+            .collect();
+        let rows = vec![(argmax(&row), row.clone()), (argmax(&row), row.clone())];
+        let mut whole = greedy_target(&mut s, rows, false);
+        let want = [whole.dist(0), whole.dist(1)];
+        // Row 0 is below `min_tokens`, where token 9 may not come.
+        for (i, want) in want.iter().enumerate() {
+            let Some((ids, kept)) = keep_on_cpu(&row, keep, i == 0, &[9]) else {
+                fell_back += 1;
+                assert!(i == 0 && argmax(&row) == 9);
+                continue;
+            };
+            let mut t = greedy_target(&mut s, Vec::new(), false);
+            t.rows = vec![(argmax(&row), kept, ids); 2];
+            assert_eq!(t.dist(i), *want);
+        }
+    }
+    assert!((1..50).contains(&fell_back), "{fell_back}");
+}
+
+fn argmax(row: &[f32]) -> u32 {
+    crate::engine::sampling::argmax(row) as u32
 }
 
 #[test]

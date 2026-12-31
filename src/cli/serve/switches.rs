@@ -440,6 +440,12 @@ pub(in crate::cli) struct SwitchArgs {
     /// For comparisons.
     #[arg(long, help_heading = HEADING)]
     no_cluster_select: bool,
+    /// CUDA: bring the whole vocabulary's logits back for every token drawn with a min_p, and
+    /// look for the tokens it keeps on the host. By default the GPU looks for them and only
+    /// those come back (#1537), where nothing else needs the row: no top_k, penalties, grammar
+    /// or log probabilities. The same tokens either way. For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_device_min_p: bool,
     /// CUDA, compute capability 9.0+ (GB10, Hopper, RTX 50): F32 matmuls of 4-16 tokens (the
     /// MoE router of a decode step) on Legion's dense matmul op instead of ggml's
     /// mul_mat_f<float>: ggml's bits (TF32 products in ggml's order) with the weights' loads in
@@ -2220,6 +2226,7 @@ impl SwitchArgs {
                 self.dense_mv_small.then_some(true)
             },
             cluster_select: self.no_cluster_select.then_some(false),
+            device_min_p: self.no_device_min_p.then_some(false),
             dense_mv_f32: self.dense_mv_f32.then_some(true),
             dense_mv_ab: self.no_dense_mv_ab.then_some(false),
             dense_mv_split: self.dense_mv_split.then_some(true),

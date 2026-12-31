@@ -571,6 +571,7 @@ impl Executor {
                 exact,
                 split: p.shape.first().is_some_and(|g| g.head_half != 0),
                 cpu: backend.device().kind() == crate::ggml::DeviceKind::Cpu,
+                gpu: None,
             };
             let o = inputs.output_with(&groups, n_vocab, ids, picks, |t| {
                 read_rows(bounce, bounce_small, spare, backend, t)

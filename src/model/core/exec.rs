@@ -6047,6 +6047,8 @@ impl Executor {
             exact,
             split: shape.first().is_some_and(|g| g.head_half != 0),
             cpu: backend.device().kind() == crate::ggml::DeviceKind::Cpu,
+            // A long scored tail opens places among the rows below: none are kept beside one.
+            gpu: (!shape.iter().any(|g| g.tail_apart)).then_some(&*backend),
         };
         // Every captured layer an F32 matrix on that device, or all are read back.
         let on_device = stay_on.and_then(|dev| {
@@ -6216,6 +6218,8 @@ impl Executor {
                 self.tails
                     .push(tail_head::leave_room(shape, first_row, x, out));
             }
+            out.kept.extend(o.kept);
+            out.kept.resize(out.rows.len(), Vec::new());
         }
     }
 

@@ -183,8 +183,9 @@ pub(super) fn draft_cap(
 /// at each row, with the penalty counts of the tokens accepted before it.
 pub(super) struct SeqTarget<'s> {
     pub sampler: &'s mut Sampler,
-    /// Per row: the device argmax, and the logits (empty for argmax-only rows).
-    pub rows: Vec<(u32, Vec<f32>)>,
+    /// Per row: the device argmax, and the logits (empty for argmax-only rows), all of them or
+    /// those of the tokens min-p can keep ([`crate::model::core::StepOutput::kept`]).
+    pub rows: Vec<super::Row>,
     /// Keep each used row's raw logits (for log probabilities).
     pub keep_raw: bool,
     /// A full row's device argmax is the greedy pick unless it is a masked stop token, so the
@@ -199,11 +200,16 @@ pub(super) struct SeqTarget<'s> {
 
 impl Target for SeqTarget<'_> {
     fn dist(&mut self, i: usize) -> Option<Dist> {
-        let (argmax, row) = &mut self.rows[i];
+        let (argmax, row, kept) = &mut self.rows[i];
         let masked = i < self.mask_rows && self.stop_tokens.contains(argmax);
         if row.is_empty() || (self.device_picks && !masked) {
             self.raw.push(None);
             return (*argmax != NO_TOKEN).then_some(Dist::Greedy(*argmax));
+        }
+        if !kept.is_empty() {
+            // Without the masked stop tokens; nobody asked for its raw logits.
+            self.raw.push(None);
+            return self.sampler.dist_kept(kept, row);
         }
         self.raw.push(self.keep_raw.then(|| row.clone()));
         if i < self.mask_rows {

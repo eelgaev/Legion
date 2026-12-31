@@ -162,6 +162,9 @@ pub struct Switches {
     /// Decode-sized top-k and argmax on thread-block clusters
     /// ([`crate::model::cluster_select::set_cluster_select`]).
     pub cluster_select: Option<bool>,
+    /// Only what min-p can keep of a sampled row comes back from the GPU
+    /// ([`crate::model::core::kept_rows::set_device_min_p`]).
+    pub device_min_p: Option<bool>,
     /// F32 matmuls of 4-16 tokens on Legion's dense matvec op
     /// ([`crate::model::dense_mv::set_f32`]).
     pub dense_mv_f32: Option<bool>,
@@ -891,6 +894,7 @@ impl Switches {
             self.cluster_select,
             crate::model::cluster_select::set_cluster_select,
         );
+        set(self.device_min_p, core::kept_rows::set_device_min_p);
         self.apply_meta_co_init();
         set(
             self.meta_argmax,

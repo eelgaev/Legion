@@ -43,6 +43,7 @@ const STOP: [u32; 2] = [7, 300];
 
 fn picks(exact: bool) -> Picks<'static> {
     Picks {
+        gpu: None,
         stop: &STOP,
         exact,
         split: false,
@@ -219,6 +220,7 @@ fn picks_match_the_host_on_rows_full_of_ties() {
         let t = device(&row);
         for exact in [false, true] {
             let p = Picks {
+                gpu: None,
                 stop: &stop,
                 exact,
                 split: false,

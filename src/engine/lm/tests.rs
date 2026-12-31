@@ -1934,12 +1934,24 @@ fn long_step_buffer_grows_with_the_past_up_to_its_measurement() {
 fn greedy_rows_below_min_tokens_are_picks() {
     // Sampled rows come back whole; greedy ones as argmaxes, below `min_tokens` as picks with
     // the stop tokens masked (#1176), so a stop token argmax is never taken there.
-    assert_eq!(logits_kind(false, 0, 8), Logits::Last);
-    assert_eq!(logits_kind(false, 9, 8), Logits::Last);
-    assert_eq!(logits_kind(true, 0, 0), Logits::Greedy);
-    assert_eq!(logits_kind(true, 8, 8), Logits::Greedy);
-    assert_eq!(logits_kind(true, 7, 8), Logits::Pick);
-    assert_eq!(logits_kind(true, 0, 8), Logits::Pick);
+    assert_eq!(logits_kind(false, None, 0, 8), Logits::Last);
+    assert_eq!(logits_kind(false, None, 9, 8), Logits::Last);
+    assert_eq!(logits_kind(true, None, 0, 0), Logits::Greedy);
+    assert_eq!(logits_kind(true, None, 8, 8), Logits::Greedy);
+    assert_eq!(logits_kind(true, None, 7, 8), Logits::Pick);
+    assert_eq!(logits_kind(true, None, 0, 8), Logits::Pick);
+    // Sampled with a min-p: what it can keep, a stop token masked below `min_tokens` (#1537).
+    let k = Keep::new(0.7, 0.005).unwrap();
+    assert_eq!(logits_kind(false, Some(k), 7, 8), Logits::Kept(k, true));
+    assert_eq!(logits_kind(false, Some(k), 8, 8), Logits::Kept(k, false));
+    assert_eq!(
+        verify_logits(Logits::Kept(k, true), 3, 7, 8),
+        Logits::FirstKept(3, 1, k)
+    );
+    assert_eq!(
+        verify_logits(Logits::Kept(k, false), 3, 8, 8),
+        Logits::FirstKept(3, 0, k)
+    );
 }
 
 #[test]

@@ -465,6 +465,7 @@ pub const PLAIN: &[&str] = &[
     "dense-mv-small",
     "no-dense-mv-small",
     "no-cluster-select",
+    "no-device-min-p",
     "dense-mv-f32",
     "no-dense-mv-ab",
     "dense-mv-split",

@@ -105,6 +105,7 @@ use crate::chat_template::{ChatTemplate, Markup, Rendered};
 use crate::gguf::GgufFile;
 use crate::kv::radix::{PrefixMatch, RadixCache};
 use crate::kv::{BlockId, BlockPool, BlockTable};
+use crate::model::core::kept_rows::Keep;
 use crate::model::core::{
     Executor, Group, KV_BLOCK, KvPool, KvRing, Logits, Media, Model, PROMPT_GRAPHS, Pool,
     PromptNext, SeqInput, SpecPool, StatePool,
@@ -15146,7 +15147,9 @@ impl Worker {
         let n_vocab = self.exec.model().hp.n_vocab as usize;
         let mut rows = (out.argmax.into_iter())
             .map(|t| super::sampling::device_token(t, n_vocab))
-            .zip(out.rows);
+            .zip(out.rows)
+            .zip(out.kept.into_iter().chain(std::iter::repeat(Vec::new())))
+            .map(|((t, row), kept)| (t, row, kept));
         let mut copies = Vec::new();
         let mut commits = Vec::new();
         let mut done = Vec::new();
@@ -15201,13 +15204,13 @@ impl Worker {
             let mut path = Vec::new();
             if !verify || seq.active.constrained() {
                 seq.n_past += 1;
-                let (t, mut row) = rows.next().expect("a logits row per decoding sequence");
+                let mut row = rows.next().expect("a logits row per decoding sequence");
                 if verify {
                     for _ in 1..n_tok {
                         rows.next();
                     }
                 }
-                let row = seq.active.row(t, &mut row, exact, &self.stop_tokens);
+                let row = seq.active.row(&mut row, exact, &self.stop_tokens);
                 match seq
                     .active
                     .advance(row, seq.n_past, &self.stop_tokens, &mut self.outbox)
@@ -15370,7 +15373,7 @@ impl Worker {
                 let mut read = scores.iter().flat_map(|s| s.from(row_at));
                 let scored: Vec<_> = (rows.by_ref().take(n))
                     .enumerate()
-                    .filter_map(|(j, (_, row))| {
+                    .filter_map(|(j, (_, row, _))| {
                         let read = read.next().flatten();
                         let pos = first + j + 1;
                         if row.is_empty() {
@@ -15383,7 +15386,7 @@ impl Worker {
                 row_at += all;
                 // The row its first output token is sampled from: part of the tail too.
                 last = (all > n).then(|| rows.next()).flatten();
-                let no_last = last.as_ref().is_some_and(|(_, row)| row.is_empty());
+                let no_last = last.as_ref().is_some_and(|(_, row, _)| row.is_empty());
                 // Not computed: this request ends with the error, the others go on.
                 if scored.len() < n || no_last {
                     seq.n_past += len;
@@ -15533,14 +15536,14 @@ impl Worker {
                 continue;
             }
             let row = last.or_else(|| rows.next());
-            let (t, mut row) = row.expect("a logits row per finished prompt");
+            let mut row = row.expect("a logits row per finished prompt");
             if seq.resuming {
                 // Read again after a preemption: `next` was sampled before it.
                 seq.resuming = false;
                 joined.push(i);
                 rejoined += 1;
             } else {
-                let row = seq.active.row(t, &mut row, exact, &self.stop_tokens);
+                let row = seq.active.row(&mut row, exact, &self.stop_tokens);
                 match seq
                     .active
                     .advance(row, seq.n_past, &self.stop_tokens, &mut self.outbox)
@@ -16473,6 +16476,9 @@ fn done_timings(
 enum StepRow<'a> {
     /// The row and its device argmax ([`super::sampling::device_token`]).
     Logits(&'a mut [f32], u32),
+    /// The tokens min-p can keep, and their logits ([`crate::model::core::StepOutput::kept`]):
+    /// without the stop tokens below `min_tokens`.
+    Kept(&'a [u32], &'a mut [f32]),
     /// The argmax, for sequences that sample greedily ([`Active::logits_kind`]).
     Argmax(u32),
     /// A token speculative acceptance picked (and recorded in the sampler), with its row's raw
@@ -16482,14 +16488,18 @@ enum StepRow<'a> {
     Poisoned,
 }
 
+/// A row of a step: its device argmax, its logits, and the tokens they are of when not all came
+/// back.
+type Row = (u32, Vec<f32>, Vec<u32>);
+
 /// What a step returns for a sequence that has `generated` of its `min_tokens` tokens:
 /// `greedy` (no grammar, greedy sampling, no log probabilities) only its greedy pick, the
 /// device argmax ([`Logits::Greedy`]), or below `min_tokens` the pick with the stop tokens
 /// masked ([`Logits::Pick`]: the executor reads back only what that needs, often nothing, #1176);
-/// otherwise the full row.
-fn logits_kind(greedy: bool, generated: u32, min_tokens: u32) -> Logits {
+/// otherwise the full row, or with `keep` only what min-p can keep of it ([`Logits::Kept`]).
+fn logits_kind(greedy: bool, keep: Option<Keep>, generated: u32, min_tokens: u32) -> Logits {
     if !greedy {
-        Logits::Last
+        keep.map_or(Logits::Last, |k| Logits::Kept(k, generated < min_tokens))
     } else if generated >= min_tokens {
         Logits::Greedy
     } else {
@@ -16498,13 +16508,14 @@ fn logits_kind(greedy: bool, generated: u32, min_tokens: u32) -> Logits {
 }
 
 /// What a verify step returns for `n` rows of a sequence whose [`logits_kind`] is `kind`: rows
-/// `0..min_tokens - generated` of a [`Logits::Pick`] sequence are below `min_tokens`.
+/// `0..min_tokens - generated` of a [`Logits::Pick`] or [`Logits::Kept`] sequence are below
+/// `min_tokens`.
 fn verify_logits(kind: Logits, n: usize, generated: u32, min_tokens: u32) -> Logits {
+    let masked = (min_tokens.saturating_sub(generated) as usize).min(n);
     match kind {
         Logits::Greedy => Logits::FirstGreedy(n),
-        Logits::Pick => {
-            Logits::FirstPick(n, (min_tokens.saturating_sub(generated) as usize).min(n))
-        }
+        Logits::Pick => Logits::FirstPick(n, masked),
+        Logits::Kept(k, _) => Logits::FirstKept(n, masked, k),
         _ => Logits::First(n),
     }
 }
@@ -16548,7 +16559,7 @@ struct Verified {
 /// sequences of a step may be verified before any of them advances.
 fn verify_drafts(
     seq: &mut Seq<'_>,
-    rows: &mut impl Iterator<Item = (u32, Vec<f32>)>,
+    rows: &mut impl Iterator<Item = Row>,
     n_tok: usize,
     exact: bool,
     stop_tokens: &[u32],
@@ -16740,8 +16751,10 @@ impl<'t> Active<'t> {
 
     /// What the step must return for this sequence ([`logits_kind`]).
     fn logits_kind(&self) -> Logits {
+        let plain = !self.constrained() && self.logprobs.is_none();
         logits_kind(
-            !self.constrained() && self.sampler.is_greedy() && self.logprobs.is_none(),
+            plain && self.sampler.is_greedy(),
+            plain.then(|| self.sampler.keep()).flatten(),
             self.generated,
             self.min_tokens,
         )
@@ -16756,12 +16769,14 @@ impl<'t> Active<'t> {
     /// host time on an AC922.
     fn row<'r>(
         &self,
-        t: u32,
-        logits: &'r mut [f32],
+        (t, logits, kept): &'r mut Row,
         exact: bool,
         stop_tokens: &[u32],
     ) -> StepRow<'r> {
-        if logits.is_empty() || (exact && self.device_pick(t, stop_tokens)) {
+        let t = *t;
+        if !kept.is_empty() {
+            StepRow::Kept(kept, logits)
+        } else if logits.is_empty() || (exact && self.device_pick(t, stop_tokens)) {
             StepRow::Argmax(t)
         } else {
             StepRow::Logits(logits, t)
@@ -16888,6 +16903,17 @@ impl<'t> Active<'t> {
                     return None;
                 }
                 (t, self.logprobs.map(|_| logits.to_vec()))
+            }
+            (StepRow::Kept(ids, logits), forced) => {
+                let token = match forced {
+                    Some(t) => best_token(logits).map(|_| t),
+                    None => self.sampler.sample_kept(ids, logits),
+                };
+                let Some(token) = token else {
+                    self.poison(outbox, n_past);
+                    return None;
+                };
+                (token, None)
             }
             (StepRow::Logits(logits, argmax), None) => {
                 let raw = self.logprobs.map(|_| logits.to_vec());

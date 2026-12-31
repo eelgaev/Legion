@@ -34,10 +34,11 @@ fn link_err(e: String) -> ModelError {
 pub fn logits_tag(l: Logits) -> (u8, u32) {
     match l {
         Logits::None => (0, 0),
-        Logits::Last => (1, 0),
+        // Another machine's rows come back whole.
+        Logits::Last | Logits::Kept(..) => (1, 0),
         Logits::Greedy => (2, 0),
         Logits::All => (3, 0),
-        Logits::First(n) => (4, n as u32),
+        Logits::First(n) | Logits::FirstKept(n, ..) => (4, n as u32),
         Logits::FirstGreedy(n) => (5, n as u32),
         Logits::Pick => (6, 0),
         Logits::FirstPick(n, m) => {

@@ -23,7 +23,7 @@ use crate::engine::sampling::NO_TOKEN;
 
 /// What [`Need`] and [`pick`] need besides a row: the stop tokens a masked row may not pick and
 /// whether the device argmax is the first of ties.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Picks<'s> {
     pub stop: &'s [u32],
     pub exact: bool,
@@ -34,6 +34,9 @@ pub(crate) struct Picks<'s> {
     /// (`[NaN, -inf, NaN]`: 1), where CUDA's say -1. So every pick's row is looked at, which on
     /// the CPU is a copy in host memory.
     pub cpu: bool,
+    /// Where the step's logits are, for the rows min-p samples ([`super::kept_rows`]); `None`
+    /// brings those back whole.
+    pub gpu: Option<&'s crate::ggml::Backend>,
 }
 
 impl Picks<'_> {

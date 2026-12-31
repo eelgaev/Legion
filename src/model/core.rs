@@ -37,6 +37,8 @@ pub(crate) mod gdn_mma;
 pub(crate) mod gdn_scan;
 pub(crate) mod graph_size;
 pub(crate) mod grid_y;
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub mod kept_rows;
 pub(crate) mod kernel_preload;
 #[cfg(feature = "cuda")]
 pub use gdn::bench as gdn_bench;
@@ -675,6 +677,12 @@ pub enum Logits {
     /// Only the greedy picks of the first `n` tokens' (a greedy verify step below `min_tokens`,
     /// [`picks`]), the first `m` with the stop tokens masked.
     FirstPick(usize, usize),
+    /// The last token's, to sample with this temperature and min-p: only the tokens min-p can
+    /// keep where the GPU can tell ([`kept_rows`]), whole otherwise. `true`: below `min_tokens`,
+    /// where the stop tokens are masked.
+    Kept(kept_rows::Keep, bool),
+    /// The first `n` tokens' as [`Self::Kept`] (a verify step), the first `m` below `min_tokens`.
+    FirstKept(usize, usize, kept_rows::Keep),
     /// The last `n` tokens' (prompt log probabilities: the chunk's rows of the scored tail).
     Tail(usize),
 }
@@ -684,21 +692,27 @@ impl Logits {
     pub(crate) fn rows(self, n_tok: usize) -> usize {
         match self {
             Logits::None => 0,
-            Logits::Last | Logits::Greedy | Logits::Pick => 1,
+            Logits::Last | Logits::Greedy | Logits::Pick | Logits::Kept(..) => 1,
             Logits::All => n_tok,
             Logits::First(n)
             | Logits::FirstGreedy(n)
             | Logits::FirstPick(n, _)
+            | Logits::FirstKept(n, ..)
             | Logits::Tail(n) => n.min(n_tok),
         }
     }
 
-    /// Whether the rows come back whole (for the engine to sample from), not as argmaxes or
+    /// Whether the rows may come back whole (for the engine to sample from), not as argmaxes or
     /// picks.
     fn sampled(self) -> bool {
         matches!(
             self,
-            Logits::Last | Logits::All | Logits::First(_) | Logits::Tail(_)
+            Logits::Last
+                | Logits::All
+                | Logits::First(_)
+                | Logits::Tail(_)
+                | Logits::Kept(..)
+                | Logits::FirstKept(..)
         )
     }
 
@@ -706,7 +720,10 @@ impl Logits {
     fn leading(self) -> bool {
         matches!(
             self,
-            Logits::First(_) | Logits::FirstGreedy(_) | Logits::FirstPick(..)
+            Logits::First(_)
+                | Logits::FirstGreedy(_)
+                | Logits::FirstPick(..)
+                | Logits::FirstKept(..)
         )
     }
 
@@ -714,7 +731,7 @@ impl Logits {
     fn last_only(self) -> bool {
         matches!(
             self,
-            Logits::None | Logits::Last | Logits::Greedy | Logits::Pick
+            Logits::None | Logits::Last | Logits::Greedy | Logits::Pick | Logits::Kept(..)
         )
     }
 }
@@ -1161,6 +1178,9 @@ pub struct StepOutput {
     pub argmax: Vec<u32>,
     /// The full row (`n_vocab` floats), or empty for [`Logits::Greedy`] rows.
     pub rows: Vec<Vec<f32>>,
+    /// Per row, the tokens its floats belong to where only those came back ([`kept_rows`]);
+    /// empty for every other row. May end before the rows do.
+    pub kept: Vec<Vec<u32>>,
     /// Per captured layer ([`Executor::capture_hidden`]): its output for every token of the
     /// step, `[tokens][n_embd]` in the order of groups, sequences, tokens. The last layer's for
     /// an MTP head that reads the target's cache ([`Arch::mtp_shares_kv`]) may hold zeros for
@@ -1448,6 +1468,8 @@ impl<'a> Inputs<'a> {
     /// [`Tensor::with_f32_range_via`]) when it has room for them ([`Self::out_pin_bytes`]).
     /// Of a greedy pick row ([`Logits::Pick`], [`Logits::FirstPick`]) only what `picks` needs comes
     /// back ([`picks::Need`]): the pick then stands in its argmax's place and its row stays empty.
+    /// Of a row min-p samples only what it can keep comes back, where [`Picks::gpu`] finds it
+    /// ([`kept_rows`]).
     /// Rows next to each other come back in one read when they fit ([`picks::spans`]: one DMA,
     /// not one per row).
     fn output_with(
@@ -1478,6 +1500,17 @@ impl<'a> Inputs<'a> {
             }
         }
         let mut rows = vec![Vec::new(); needs.len()];
+        let mut kept = vec![Vec::new(); needs.len()];
+        if let Some(gpu) = picks.gpu {
+            let asked = (self.head_groups(groups).flat_map(|g| &g.seqs))
+                .flat_map(|s| (0..s.logits.rows(s.tokens.len())).map(|i| (s.logits, i)))
+                .zip(&argmax)
+                .map(|((l, i), &t)| (l, i, t));
+            for (r, (of, values)) in kept_rows::take(gpu, logits, ids, asked, picks.stop) {
+                needs[r] = Need::Nothing;
+                (kept[r], rows[r]) = (of, values);
+            }
+        }
         let wanted: Vec<usize> = (0..needs.len())
             .filter(|&r| needs[r].len(n_vocab) > 0)
             .collect();
@@ -1539,6 +1572,7 @@ impl<'a> Inputs<'a> {
         StepOutput {
             argmax,
             rows,
+            kept,
             hidden,
             ..Default::default()
         }

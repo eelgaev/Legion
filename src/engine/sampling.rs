@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 
 use super::SamplingParams;
+use crate::model::core::kept_rows::Keep;
 
 /// A small, fast, seedable RNG: SplitMix64 (Steele, Lea, Flood 2014, public domain reference
 /// code). Deterministic for a given seed on every platform.
@@ -135,6 +136,18 @@ impl Sampler {
             && p.repetition_penalty == 1.0
     }
 
+    /// How the next token is drawn when min-p alone tells which tokens can be drawn from the
+    /// model's logits (no penalties, no top-k; top-p only takes from those): then
+    /// [`Self::sample_kept`] and [`Self::dist_kept`] do with these.
+    pub fn keep(&self) -> Option<Keep> {
+        let p = &self.params;
+        let plain =
+            p.presence_penalty == 0.0 && p.frequency_penalty == 0.0 && p.repetition_penalty == 1.0;
+        (plain && p.top_k == 0 && p.temperature > MIN_TEMPERATURE)
+            .then(|| Keep::new(p.temperature, p.min_p))
+            .flatten()
+    }
+
     /// Records a generated token for the penalties.
     pub fn accept(&mut self, token: u32) {
         let count = self.counts.entry(token).or_default();
@@ -157,10 +170,7 @@ impl Sampler {
         if p.temperature <= MIN_TEMPERATURE {
             return best_token(logits);
         }
-        if p.temperature != 1.0 {
-            let inv = 1.0 / p.temperature;
-            logits.iter_mut().for_each(|l| *l *= inv);
-        }
+        self.temper(logits);
         // The filters do not use the RNG, so drawing first takes the same number.
         let u = self.rng.next_f64();
         if self.whole_vocab(logits.len())
@@ -169,6 +179,37 @@ impl Sampler {
             return Some(id);
         }
         draw(&self.candidates(logits)?, u)
+    }
+
+    /// [`Self::sample`] of a row of which only tokens `ids` (ascending) with their `logits` came
+    /// back, all that min-p can keep among them ([`crate::model::core::kept_rows`]): the same
+    /// token, and the same number drawn for it.
+    pub fn sample_kept(&mut self, ids: &[u32], logits: &mut [f32]) -> Option<u32> {
+        let u = self.rng.next_f64();
+        draw(&self.kept_candidates(ids, logits)?, u)
+    }
+
+    /// [`Self::dist`] of such a row.
+    pub fn dist_kept(&self, ids: &[u32], logits: &mut [f32]) -> Option<Dist> {
+        self.kept_candidates(ids, logits).map(normalized)
+    }
+
+    /// [`Self::candidates`] of such a row. The general path takes the tokens in ascending order
+    /// and looks at the logits only, so the others' places in the row do not matter.
+    fn kept_candidates(&self, ids: &[u32], logits: &mut [f32]) -> Option<Vec<(u32, f64)>> {
+        self.temper(logits);
+        let mut c = self.general_candidates(logits)?;
+        c.iter_mut().for_each(|c| c.0 = ids[c.0 as usize]);
+        Some(c)
+    }
+
+    /// Applies the temperature.
+    fn temper(&self, logits: &mut [f32]) {
+        let t = self.params.temperature;
+        if t != 1.0 {
+            let inv = 1.0 / t;
+            logits.iter_mut().for_each(|l| *l *= inv);
+        }
     }
 
     /// Whether [`Self::candidates`] keeps every token (no top-k below the vocabulary, top-p 1,
@@ -190,14 +231,8 @@ impl Sampler {
         if p.temperature <= MIN_TEMPERATURE {
             return best_token(logits).map(Dist::Greedy);
         }
-        if p.temperature != 1.0 {
-            let inv = 1.0 / p.temperature;
-            logits.iter_mut().for_each(|l| *l *= inv);
-        }
-        let mut candidates = self.candidates(logits)?;
-        let total: f64 = candidates.iter().map(|&(_, p)| p).sum();
-        candidates.iter_mut().for_each(|c| c.1 /= total);
-        Some(Dist::Probs(candidates))
+        self.temper(logits);
+        self.candidates(logits).map(normalized)
     }
 
     /// Whether tokens are drawn (temperature above 0), not picked.
@@ -419,6 +454,13 @@ fn top_p_candidates(logits: &[f32], top_p: f64) -> Option<Vec<(u32, f64)>> {
         }
     }
     None
+}
+
+/// `candidates` as probabilities that sum to 1.
+fn normalized(mut candidates: Vec<(u32, f64)>) -> Dist {
+    let total: f64 = candidates.iter().map(|&(_, p)| p).sum();
+    candidates.iter_mut().for_each(|c| c.1 /= total);
+    Dist::Probs(candidates)
 }
 
 /// The draw of [`Sampler::sample`]: `u` (uniform in `[0, 1)`) times the candidates' total,
