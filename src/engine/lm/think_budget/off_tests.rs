@@ -27,14 +27,15 @@ const LEVELS_ONLY: &str = "{% set e = reasoning_effort | default('high', true) %
     ({{ e }}){% for m in messages %}{% if m.role == 'assistant' %}[THINK][/THINK]{{ m.content }}\
     {% else %}({{ m.role }}){{ m.content }}{% endif %}{% endfor %}[THINK]";
 /// Always opens `<think>`, reads nothing.
-const NO_SWITCH: &str = "{% for m in messages %}({{ m.role }}){{ m.content }}{% endfor %}<think>\n";
+pub(super) const NO_SWITCH: &str =
+    "{% for m in messages %}({{ m.role }}){{ m.content }}{% endfor %}<think>\n";
 /// Qwen3.5's switch.
-const OWN_OFF: &str = "{% for m in messages %}({{ m.role }}){{ m.content }}{% endfor %}\
+pub(super) const OWN_OFF: &str = "{% for m in messages %}({{ m.role }}){{ m.content }}{% endfor %}\
     {% if enable_thinking is defined and enable_thinking is false %}<think>\n\n</think>\n\n\
     {% else %}<think>\n{% endif %}";
 
-const MISTRAL: [&str; 4] = ["[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]"];
-const QWEN: [&str; 4] = ["<think>", "</think>", "<tool_call>", "</tool_call>"];
+pub(super) const MISTRAL: [&str; 4] = ["[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]"];
+pub(super) const QWEN: [&str; 4] = ["<think>", "</think>", "<tool_call>", "</tool_call>"];
 
 fn template(name: &str) -> ChatTemplate {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -43,7 +44,7 @@ fn template(name: &str) -> ChatTemplate {
     ChatTemplate::new(&std::fs::read_to_string(path).unwrap(), "", "").unwrap()
 }
 
-fn user(text: &str) -> Message {
+pub(super) fn user(text: &str) -> Message {
     Message {
         role: Some(Role::User),
         content: text.into(),
@@ -181,7 +182,7 @@ fn capabilities_say_who_turns_thinking_off() {
 }
 
 /// The tiny model with an MTP head, `markup` in its vocabulary and `template`.
-fn load(
+pub(super) fn load(
     dir: &Path,
     markup: &'static [&'static str],
     template: &'static str,
@@ -220,7 +221,7 @@ fn load(
 }
 
 /// A greedy chat; `kwargs`: what the server hands the engine for the request.
-fn request(messages: Vec<Message>, kwargs: Value) -> GenerateRequest {
+pub(super) fn request(messages: Vec<Message>, kwargs: Value) -> GenerateRequest {
     let template_kwargs = kwargs.as_object().unwrap().clone();
     GenerateRequest {
         model: "tiny".into(),

@@ -650,6 +650,14 @@ accept a free name, which is why the behaviour is opt in. The free name is never
 declared strict tool keeps its schema) and is one the parser reads back as written: not empty, no
 `<`, `>` or newline, no whitespace at either end. Its parameters are unconstrained.
 
+**Required calls (`tool_choice`).** A [`tool_choice`](api.md#tool-choice) of `required` / `any`, or one
+that names a tool, uses the same call grammar for all of the request's tools (or the named one), with
+declared names only. Until the first call the reply is also held to it: outside the reasoning only a
+few characters of whitespace and `<tool_call>` can be sampled, and an end of the reply sampled inside
+the reasoning closes the reasoning instead. Drafts stop at the end of the reasoning too. Where a
+strict tool would go unconstrained in a normal request (a schema or a call format without a grammar),
+a required call is an HTTP 400.
+
 **Every call (`--tool-grammar`).** With this opt-in flag, a request with tools (and a `tool_choice`
 other than `none`) has all its calls constrained as above, not only those of strict tools, as
 llama.cpp's lazy tool grammars do: after the `<tool_call>` token only a declared name (any name with

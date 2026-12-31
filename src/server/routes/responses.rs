@@ -175,11 +175,18 @@ struct Base {
     top_p: Option<f32>,
     effort: Option<String>,
     tools: Vec<Value>,
+    /// The request's `tool_choice` when it requires a call, else `auto`.
+    tool_choice: Value,
+    parallel_tool_calls: bool,
     text_format: Value,
 }
 
 impl Base {
     fn new(req: &ResponsesRequest, model: String) -> Self {
+        let forced = req
+            .tool_choice
+            .as_ref()
+            .filter(|c| convert::requires_call(c));
         Self {
             id: new_id("resp_"),
             created_at: unix_now(),
@@ -190,6 +197,8 @@ impl Base {
             top_p: req.top_p,
             effort: req.reasoning.as_ref().and_then(|r| r.effort.clone()),
             tools: req.tools.clone(),
+            tool_choice: forced.cloned().unwrap_or_else(|| "auto".into()),
+            parallel_tool_calls: forced.is_none() || req.parallel_tool_calls != Some(false),
             text_format: req
                 .text
                 .as_ref()
@@ -218,7 +227,7 @@ impl Base {
             max_output_tokens: self.max_output_tokens,
             model: self.model.clone(),
             output,
-            parallel_tool_calls: true,
+            parallel_tool_calls: self.parallel_tool_calls,
             previous_response_id: None,
             reasoning: ReasoningOut {
                 effort: self.effort.clone(),
@@ -227,7 +236,7 @@ impl Base {
             store: false,
             temperature: self.temperature,
             text: json!({"format": self.text_format}),
-            tool_choice: "auto",
+            tool_choice: self.tool_choice.clone(),
             tools: self.tools.clone(),
             top_p: self.top_p,
             truncation: "disabled",

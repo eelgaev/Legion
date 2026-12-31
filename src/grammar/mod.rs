@@ -306,6 +306,18 @@ impl GrammarCompiler {
         self.finish_with(&node, vec![end], &options)
     }
 
+    /// Up to [`Options::max_whitespace`] characters of whitespace, then one of the tokens
+    /// `end`: what may come before a call the request requires.
+    pub fn compile_blank(&self, end: Vec<u32>) -> Result<Grammar, GrammarError> {
+        let space = schema::alt(
+            [" ", "\n", "\t", "\r"]
+                .map(|s| schema::Node::Lit(s.into()))
+                .into(),
+        );
+        let spaces = vec![schema::Node::Opt(Box::new(space)); self.options.max_whitespace];
+        self.finish_with(&schema::Node::Seq(spaces), end, &self.options)
+    }
+
     /// Whether [`Self::compile_tool_calls`] can follow `schema` as a tool's parameters
     /// (`--tool-grammar` for tools that are not strict).
     pub fn expresses_tool_params(&self, schema: &Value) -> bool {

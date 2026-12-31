@@ -44,7 +44,7 @@ pub(super) fn unsupported(
 }
 
 /// Whether a tree keeps the node at the end of `path`: not `open`, the token that opens a strict
-/// tool call. A tree's nodes are picked from the drafter's scores, never drawn, so as with a
+/// tool call (or ends the reasoning before a required one). A tree's nodes are picked from the drafter's scores, never drawn, so as with a
 /// line's point masses ([`cut_at_opener`]) the row above picks the opener as often as the model
 /// has it, and the step ends there ([`ends_step`]).
 pub(super) fn before_opener(path: &[u32], open: Option<u32>) -> bool {
@@ -62,12 +62,16 @@ impl Seq<'_> {
         if cap == 0 || a.constrained() || a.generated < a.min_tokens {
             return;
         }
-        let trigger = a.constraint.as_ref().and_then(Constraint::trigger);
+        let c = a.constraint.as_ref();
+        let ends = [
+            c.and_then(Constraint::trigger),
+            c.and_then(Constraint::reasoning_end),
+        ];
         tree.retain(cap, |path| {
             // The ones above passed: only the last token is new.
             let mut line = path.to_vec();
             a.cut_at_budget(&mut line);
-            line.len() == path.len() && before_opener(path, trigger)
+            line.len() == path.len() && ends.iter().all(|&t| before_opener(path, t))
         });
         self.draft.tree = (!tree.is_empty()).then_some(tree);
     }

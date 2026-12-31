@@ -403,6 +403,19 @@ fn tool_grammar_constrains_tools_that_are_not_strict() {
     assert!(fits(&names_only, missing));
     assert!(fits(&names_only, other_param));
     assert!(!fits(&names_only, undeclared));
+    // A required call follows the same schemas, and is refused rather than leave a strict one out.
+    let required = cache.compile_required_tools(vocab(), &tools, end).unwrap();
+    assert!(fits(&required, full) && !fits(&required, missing));
+    assert!(fits(&required, free) && !fits(&required, undeclared));
+    let [remember, mut note] = tools;
+    note.strict = true;
+    let tools = [remember, note];
+    assert!(cache.compile_required_tools(vocab(), &tools, end).is_err());
+    assert!(
+        cache
+            .compile_tools(vocab(), &tools, end, false, true)
+            .is_ok()
+    );
 }
 
 /// `--tool-grammar` follows a non-strict schema only when the grammar keeps every one of its
@@ -781,5 +794,87 @@ fn a_tree_keeps_a_tool_call_openers_chance_and_ends_there() {
                 "{what}: {seen:?}, {off:.1} standard deviations off"
             );
         }
+    }
+}
+
+/// Until its first call, a reply that has to make one can only write whitespace and the call's
+/// opener outside the reasoning, and is free inside it.
+#[test]
+fn a_required_call_constrains_the_reply_until_it_is_made() {
+    let [open, end, close] =
+        ["<|endoftext|>", "<|im_start|>", "<|im_end|>"].map(|t| vocab().token_id(t).unwrap());
+    let schema = serde_json::json!({"type": "object", "properties": {}});
+    let calls = compiler()
+        .compile_tool_calls(
+            &[crate::grammar::ToolSpec {
+                name: "w",
+                strict: Some(&schema),
+            }],
+            end,
+            false,
+        )
+        .unwrap();
+    let first = |one| FirstCall {
+        call: compiler().compile_blank(vec![open]).unwrap(),
+        think: None,
+        close: Some(close),
+        one,
+        at: None,
+    };
+    let n = vocab().vocab_size();
+    let body = vocab().encode("\n<function=w>\n</function>\n", false);
+    let space = vocab().encode("\n", false)[0];
+    for one in [true, false] {
+        let mut c = Constraint::tools(&calls, open, false, &MaskPool::new(0));
+        assert!(!c.owes_call() && c.reasoning_end().is_none());
+        c = c.requiring(&first(one), true);
+        // Its reasoning is free, up to the close a draft must stop at; an opener there is text.
+        assert!(c.owes_call() && !c.active());
+        assert_eq!(c.reasoning_end(), Some(close));
+        for id in [space, open, body[1], close] {
+            assert_eq!(c.accept(id, true), Ok(false));
+            assert!(!c.active());
+        }
+        c.wait_for_call(false);
+        assert!(c.active() && !c.in_call());
+        let at_start = kept(&mut c, n);
+        assert!(at_start.contains(&open) && at_start.contains(&space));
+        assert!(!at_start.contains(&body[1]) && !at_start.contains(&end));
+        assert!(
+            at_start
+                .iter()
+                .all(|&t| t == open || vocab().decode(&[t]).chars().all(char::is_whitespace))
+        );
+        // The whitespace has an end.
+        for _ in 0..4 {
+            c.accept(space, false).unwrap();
+            c.wait_for_call(false);
+        }
+        assert_eq!(kept(&mut c, n), [open]);
+        c.accept(open, false).unwrap();
+        assert!(c.in_call() && c.owes_call() && c.reasoning_end().is_none());
+        for &id in &body {
+            c.accept(id, false).unwrap();
+            c.wait_for_call(false);
+        }
+        assert_eq!(kept(&mut c, n), [end]);
+        assert_eq!(c.accept(end, false), Ok(false));
+        assert!(!c.owes_call() && !c.active());
+        assert_eq!(c.done(), one);
+    }
+}
+
+/// `auto` is a request without a choice, and neither it nor `none` owes a call.
+#[test]
+fn only_a_forced_choice_owes_a_call() {
+    let e = engine(None);
+    for choice in [None, Some("none")] {
+        let mut req = request();
+        req.response_format = None;
+        if let Some(c) = choice {
+            (req.template_kwargs).insert(crate::engine::TOOL_CHOICE_KWARG.into(), c.into());
+        }
+        let p = e.prepare(req).unwrap();
+        assert!(p.first_call.is_none() && p.tool_grammar.is_none());
     }
 }

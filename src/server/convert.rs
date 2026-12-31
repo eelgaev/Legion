@@ -15,9 +15,12 @@ use crate::engine::sampling_defaults::SamplingDefaults;
 use crate::engine::{
     BUDGET_KWARG, CONTROL_VECTOR_KWARG, EFFORT_KWARG, GenerateRequest, ImageInput,
     LOADED_TOOLS_KWARG, MAX_LOGPROBS, MAX_PROMPT_LOGPROBS_LAST, MAX_PROMPT_LOGPROBS_TOP, Message,
-    OFF_KWARG, Prompt, PromptLogprobs, REST_OF_CONTEXT, Role, SamplingParams, TOOL_CHOICE_KWARG,
-    Tool, ToolCall,
+    OFF_KWARG, Prompt, PromptLogprobs, REST_OF_CONTEXT, Role, SamplingParams, Tool, ToolCall,
 };
+
+mod tool_choice;
+
+pub(super) use tool_choice::requires_call;
 
 /// The penalty parameters of a request; `None` keeps the engine default.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -341,7 +344,7 @@ pub fn chat_request(
         messages.push(openai_message(i, m)?);
     }
     check_images(state, &req.model, &messages)?;
-    let tools = req
+    let tools: Vec<Tool> = req
         .tools
         .iter()
         .map(|t| Tool {
@@ -363,9 +366,13 @@ pub fn chat_request(
     if let Some(budget) = req.thinking_budget_tokens {
         template_kwargs.insert(BUDGET_KWARG.into(), budget.into());
     }
-    if req.tool_choice.as_ref().and_then(|c| c.as_str()) == Some("none") {
-        template_kwargs.insert(TOOL_CHOICE_KWARG.into(), "none".into());
-    }
+    tool_choice::set(
+        &mut template_kwargs,
+        req.tool_choice.as_ref(),
+        &tools,
+        req.parallel_tool_calls,
+        req.response_format.as_ref(),
+    )?;
     let thinking = thinking(&mut template_kwargs, req.reasoning_effort.as_deref())?;
     Ok(GenerateRequest {
         model: state.resolve_model(&req.model)?.engine_id,
@@ -726,16 +733,8 @@ pub fn messages_request(
         template_kwargs.insert(EFFORT_KWARG.into(), effort.as_str().into());
     }
     set_off(&mut template_kwargs, thinking == Some(false));
-    // `tool_choice: {"type": "none"}`.
-    if req
-        .tool_choice
-        .as_ref()
-        .and_then(|c| c.get("type"))
-        .and_then(|t| t.as_str())
-        == Some("none")
-    {
-        template_kwargs.insert(TOOL_CHOICE_KWARG.into(), "none".into());
-    }
+    let choice = req.tool_choice.as_ref();
+    tool_choice::set(&mut template_kwargs, choice, &tools, None, None)?;
     Ok(GenerateRequest {
         model: state.resolve_model(&req.model)?.engine_id,
         prompt: Prompt::Chat {
@@ -1106,6 +1105,18 @@ fn responses_finish_with_system(
     let tools = agent_items.tools(&mut template_kwargs, &mut messages)?;
     let effort = req.reasoning.as_ref().and_then(|r| r.effort.as_deref());
     let thinking = thinking(&mut template_kwargs, effort)?;
+    // `none` has no effect here, as before.
+    let choice = (req.tool_choice.as_ref()).filter(|c| tool_choice::kind(c) != Some("none"));
+    if let Some(choice) = choice {
+        tool_choice::check_member(choice, &agent_items::CallNames::read(req))?;
+    }
+    tool_choice::set(
+        &mut template_kwargs,
+        choice,
+        &tools,
+        req.parallel_tool_calls,
+        req.text.as_ref().and_then(|t| t.get("format")),
+    )?;
     Ok(GenerateRequest {
         model: state.resolve_model(&req.model)?.engine_id,
         prompt: Prompt::Chat {
@@ -1158,6 +1169,8 @@ mod prompt_logprobs_tests;
 
 #[cfg(test)]
 mod strict_tools_tests;
+#[cfg(test)]
+mod tool_choice_tests;
 
 #[cfg(test)]
 mod tests {

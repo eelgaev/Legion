@@ -39,6 +39,8 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub tools: Vec<ToolDef>,
     pub tool_choice: Option<serde_json::Value>,
+    /// `false`: one call at most, when `tool_choice` requires one.
+    pub parallel_tool_calls: Option<bool>,
     /// `"low" | "medium" | "high"`; any value turns reasoning output on.
     pub reasoning_effort: Option<String>,
     /// Not in the OpenAI spec (llama.cpp's name; Strata's `reasoning_budget_tokens` works

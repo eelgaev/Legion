@@ -79,7 +79,7 @@ mod vram;
 mod vram_trace;
 mod waves;
 use chat_format::ChatFormat;
-use response_format::{Constraint, GrammarCache, MaskPool};
+use response_format::{Constraint, FirstCall, GrammarCache, MaskPool};
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -3070,6 +3070,8 @@ struct Job {
     grammar: Option<crate::grammar::Grammar>,
     /// The call grammar of strict tools ([`LmEngine::compile_strict_tools`]).
     tool_grammar: Option<crate::grammar::Grammar>,
+    /// `tool_choice` asks for a call ([`LmEngine::compile_required`]).
+    first_call: Option<FirstCall>,
     prompt: Vec<u32>,
     /// Its tokens before the latest user message's text; 0 where nothing is saved there
     /// ([`LmEngine::message_start`]).
@@ -10350,6 +10352,7 @@ impl LmEngine {
             trim_content: matches!(req.prompt, Prompt::Chat { .. })
                 && (self.chat_format.trims_content(&rendered.without_spelled())
                     || (self.engine_off(req) && close_space())),
+            may_think: self.chat_format.may_think(&rendered.without_spelled()),
         };
         let images: Vec<&super::ImageInput> = match &req.prompt {
             Prompt::Chat { messages, .. } => messages.iter().flat_map(|m| &m.images).collect(),
@@ -10585,22 +10588,29 @@ impl LmEngine {
             .deterministic_waves
             .then(|| Box::new(waves::RequestKey::new(&req, start, budget)));
         // `tool_choice: "none"`: no `--tool-grammar` (strict tools stay as they were).
-        let all_tools = self.tool_grammar
-            && req.template_kwargs.get(super::TOOL_CHOICE_KWARG) != Some(&Value::from("none"));
+        let choice = super::ToolChoice::of(&req.template_kwargs);
+        let all_tools = self.tool_grammar && choice != Some(super::ToolChoice::None);
         let tools = match req.prompt {
             Prompt::Chat { tools, .. } => tools,
             Prompt::Text(_) => Vec::new(),
         };
         // A response format already decides every token.
-        let tool_grammar = grammar
-            .is_none()
-            .then(|| self.compile_strict_tools(&tools, all_tools))
-            .flatten();
+        let (tool_grammar, first_call) = match choice.filter(super::ToolChoice::forces) {
+            _ if grammar.is_some() => (None, None),
+            Some(choice) => {
+                let (calls, first) = self
+                    .compile_required(&tools, &choice, start.may_think)
+                    .map_err(EngineError::InvalidRequest)?;
+                (Some(calls), Some(first))
+            }
+            None => (self.compile_strict_tools(&tools, all_tools), None),
+        };
         Ok(Prepared {
             arriving: None,
             wave_key,
             grammar,
             tool_grammar,
+            first_call,
             prompt,
             seen,
             message,
@@ -10650,6 +10660,7 @@ impl LmEngine {
                 wave_key: p.wave_key,
                 grammar: p.grammar,
                 tool_grammar: p.tool_grammar,
+                first_call: p.first_call,
                 prompt: p.prompt,
                 message: p.message,
                 media: p.media,
@@ -10694,6 +10705,7 @@ pub struct Prepared {
     wave_key: Option<Box<waves::RequestKey>>,
     grammar: Option<crate::grammar::Grammar>,
     tool_grammar: Option<crate::grammar::Grammar>,
+    first_call: Option<FirstCall>,
     prompt: Vec<u32>,
     /// What the tokenizer keeps of the prompt once the request is queued.
     seen: Option<Seen>,
@@ -10724,6 +10736,8 @@ struct ReplyStart {
     reasoning: Option<bool>,
     /// The content's leading whitespace is trimmed ([`ChatFormat::trims_content`]).
     trim_content: bool,
+    /// The model may open its reasoning itself ([`ChatFormat::may_think`]).
+    may_think: bool,
 }
 
 impl super::replicas::Replica for LmEngine {
@@ -16508,14 +16522,15 @@ fn cut_at_opener(draft: &mut Draft, open: u32) {
 
 /// Whether an accepted token ends its verify step: a stop token, unless ignored, or the opener
 /// of a strict tool call ([`cut_at_opener`]), whose next token is sampled under the call's
-/// grammar.
+/// grammar, or the end of the reasoning before a required call.
 fn ends_step(
     constraint: Option<&Constraint>,
     ignore_eos: bool,
     stop_tokens: &[u32],
 ) -> impl Fn(u32) -> bool {
     let open = constraint.and_then(Constraint::trigger);
-    move |t| (!ignore_eos && stop_tokens.contains(&t)) || open == Some(t)
+    let close = constraint.and_then(Constraint::reasoning_end);
+    move |t| (!ignore_eos && stop_tokens.contains(&t)) || open == Some(t) || close == Some(t)
 }
 
 /// A sequence's drafts verified against its rows of a verify step ([`verify_drafts`]).
@@ -16635,6 +16650,10 @@ impl<'t> Active<'t> {
             )),
             _ => None,
         };
+        let constraint = match (constraint, &job.first_call) {
+            (Some(c), Some(first)) => Some(c.requiring(first, job.start.reasoning == Some(true))),
+            (c, _) => c,
+        };
         let spec = stream::TextSpec {
             grammar: constraint.is_some(),
             reasoning: job.start.reasoning.map(|inside| {
@@ -16671,9 +16690,11 @@ impl<'t> Active<'t> {
             out: job.out.clone(),
         };
         let (text, live) = outbox.text(tokenizer, id, spec);
-        // Not under a response format: its grammar decides every token.
+        // Not under a response format: its grammar decides every token. A reply that owes a call
+        // may have to close its reasoning ([`Self::instead_of_end`]): a budget it never spends.
         let budget = job
             .budget
+            .or(job.first_call.as_ref().map(|_| u32::MAX))
             .filter(|_| job.grammar.is_none())
             .zip(chat_format.think_marks())
             .map(|(n, marks)| {
@@ -16764,10 +16785,36 @@ impl<'t> Active<'t> {
     }
 
     /// Drafts stop at the token that opens a strict tool call, so the call's tokens are
-    /// sampled under its grammar ([`cut_at_opener`]).
+    /// sampled under its grammar ([`cut_at_opener`]), and at the end of the reasoning before a
+    /// required call.
     fn cut_at_trigger(&self, draft: &mut Draft) {
-        if let Some(open) = self.constraint.as_ref().and_then(Constraint::trigger) {
-            cut_at_opener(draft, open);
+        if let Some(c) = &self.constraint {
+            for t in [c.trigger(), c.reasoning_end()].into_iter().flatten() {
+                cut_at_opener(draft, t);
+            }
+        }
+    }
+
+    /// Whether the reply still owes the call its request requires.
+    fn owes_call(&self) -> bool {
+        self.constraint.as_ref().is_some_and(Constraint::owes_call)
+    }
+
+    /// Whether the reply is inside its reasoning, for its tool calls' grammar (whose text is on
+    /// the engine thread). One that owes a call goes by the reasoning's tokens too, so markup
+    /// the text does not show cannot keep it there.
+    fn inside_reasoning(&self) -> bool {
+        self.text.inside_reasoning()
+            && !(self.owes_call() && self.budget.as_ref().is_some_and(|b| !b.inside()))
+    }
+
+    /// The token a reply that owes a call takes instead of its end: the close of its
+    /// reasoning, else the call's opener.
+    fn instead_of_end(&mut self) -> Option<u32> {
+        let inside = self.inside_reasoning();
+        match &mut self.budget {
+            Some(b) if inside => Some(b.close()),
+            _ => self.constraint.as_ref().and_then(Constraint::trigger),
         }
     }
 
@@ -16822,9 +16869,9 @@ impl<'t> Active<'t> {
         // The thinking budget's close, in place of the model's token; none while a tool call's
         // grammar decides the token (a call opened inside the reasoning), whose tokens do not
         // count either.
-        let constrained = self.constrained();
+        let in_call = self.constraint.as_ref().is_some_and(Constraint::in_call);
         if let Some(b) = &mut self.budget {
-            b.pause(constrained);
+            b.pause(in_call);
         }
         let forced = self.budget.as_ref().and_then(|b| b.forced());
         let (token, raw) = match (out, forced) {
@@ -16876,9 +16923,18 @@ impl<'t> Active<'t> {
             (StepRow::Picked(token, raw), forced) => (forced.unwrap_or(token), raw),
         };
         self.first.get_or_insert_with(Instant::now);
+        // `tool_choice` requires a call that is still to come: the reply does not end here.
+        let instead = (forced.is_none()
+            && !self.ignore_eos
+            && stop_tokens.contains(&token)
+            && self.owes_call())
+        .then(|| self.instead_of_end())
+        .flatten();
+        let forced = forced.or(instead);
+        let token = instead.unwrap_or(token);
+        // A sequence with a grammar keeps its text on the engine thread for this.
+        let reasoning = self.constraint.is_some() && self.inside_reasoning();
         if let Some(constraint) = &mut self.constraint {
-            // A sequence with a grammar keeps its text on the engine thread for this.
-            let reasoning = self.text.inside_reasoning();
             match constraint.accept(token, reasoning) {
                 Ok(false) => {}
                 Ok(true) => {
@@ -16912,23 +16968,29 @@ impl<'t> Active<'t> {
         }
         self.generated += 1;
         self.first_token.get_or_insert_with(Instant::now);
-        let constrained = self.constrained();
+        let in_call = self.constraint.as_ref().is_some_and(Constraint::in_call);
         if let Some(b) = &mut self.budget {
             b.accept(token);
             // The pause follows the call from the token that opens or closes it, so the next
             // step's drafts are cut at the right limit (`cut_at_budget`, before the next
             // `advance`): drafts past it would reach the sampler's penalties and be dropped.
-            b.pause(constrained);
+            b.pause(in_call);
         }
         if let Some(r) = &mut self.reasoning_stop {
             r.accept(token);
         }
 
         // Stop strings are not checked until `min_tokens` tokens exist, nor on the thinking
-        // budget's close: its `\n\n` is the engine's text, not the model's.
-        let checking = self.generated >= self.min_tokens && forced.is_none();
+        // budget's close: its `\n\n` is the engine's text, not the model's. Nor on the whitespace
+        // before a required call.
+        let checking = self.generated >= self.min_tokens && forced.is_none() && !self.owes_call();
         if let Some(stop) = self.text.token(outbox, token, raw, checking) {
             self.finish(outbox, FinishReason::StopSequence, Some(stop));
+            return None;
+        }
+        // The one call the request asked for is complete.
+        if self.constraint.as_ref().is_some_and(Constraint::done) {
+            self.end(outbox, FinishReason::Stop, true);
             return None;
         }
         // The fed-back token needs a cache slot: stop when the context is full. The same test
@@ -16936,6 +16998,13 @@ impl<'t> Active<'t> {
         if early_commit::at_limit(self.generated, self.max_tokens, n_past, self.max_ctx) {
             self.end(outbox, FinishReason::Length, false);
             return None;
+        }
+        // Once its reasoning is over (and its close written), a required call comes next.
+        if self.owes_call() && self.budget.as_ref().and_then(|b| b.forced()).is_none() {
+            let inside = self.inside_reasoning();
+            if let Some(constraint) = &mut self.constraint {
+                constraint.wait_for_call(inside);
+            }
         }
         Some(token)
     }

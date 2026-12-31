@@ -76,10 +76,15 @@ fn list<'a>(param: &str, o: &'a Map<String, Value>, key: &str) -> Result<&'a [Va
 
 /// The one name a tool has in the prompt, the parser and the grammar.
 pub(super) fn flat_name(namespace: Option<&str>, name: &str) -> String {
-    match namespace.filter(|ns| !ns.is_empty() && *ns != NO_NAMESPACE) {
+    match real_namespace(namespace) {
         Some(ns) => format!("{ns}__{name}"),
         None => name.to_string(),
     }
+}
+
+/// `namespace`, unless it is one that stands for none.
+pub(super) fn real_namespace(namespace: Option<&str>) -> Option<&str> {
+    namespace.filter(|ns| !ns.is_empty() && *ns != NO_NAMESPACE)
 }
 
 /// What a flat name stands for.

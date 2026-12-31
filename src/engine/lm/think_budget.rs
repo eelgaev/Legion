@@ -196,8 +196,13 @@ impl<'t> ThinkBudget<'t> {
         self.used
     }
 
+    /// Closes the reasoning now, whatever is left of the budget: the token to take next.
+    pub(super) fn close(&mut self) -> u32 {
+        self.state = State::Closing(0);
+        self.marks.inject[0]
+    }
+
     /// Whether the sequence is in its reasoning (or closing it).
-    #[cfg(test)]
     pub(super) fn inside(&self) -> bool {
         matches!(self.state, State::Inside | State::Closing(_))
     }
@@ -502,5 +507,7 @@ pub(super) fn effort_budget(effort: &str) -> Option<u32> {
 
 #[cfg(test)]
 mod off_tests;
+#[cfg(test)]
+mod required_tests;
 #[cfg(test)]
 mod tests;

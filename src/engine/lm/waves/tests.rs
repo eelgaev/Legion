@@ -51,6 +51,10 @@ fn generation_fields_break_old_ties_independent_of_arrival() {
                 serde_json::json!({"type": "string"}),
             ))
         },
+        |r| {
+            let choice = serde_json::json!({"named": "look"});
+            (r.template_kwargs).insert(crate::engine::TOOL_CHOICE_KWARG.into(), choice);
+        },
         |r| r.scheduling.priority = 1,
     ];
     let base = request_key(&request());
@@ -80,14 +84,17 @@ fn resolved_reasoning_tools_and_schema_order_are_in_the_key() {
         ReplyStart {
             reasoning: Some(false),
             trim_content: false,
+            ..Default::default()
         },
         ReplyStart {
             reasoning: Some(true),
             trim_content: false,
+            ..Default::default()
         },
         ReplyStart {
             reasoning: None,
             trim_content: true,
+            ..Default::default()
         },
     ] {
         assert_ne!(base, RequestKey::new(&req, start, None));

@@ -326,3 +326,56 @@ async fn blank_user_message_gets_the_greeting() {
         }
     }
 }
+
+/// `tool_choice` on each endpoint: a required call is made (streamed or not), `/v1/responses`
+/// says what it did, and a choice that cannot be met is a 400.
+#[tokio::test]
+async fn a_required_tool_choice_gets_a_call() {
+    let hi = json!([{"role": "user", "content": "hi"}]);
+    let named = json!({"type": "function", "function": {"name": "get_weather"}});
+    for choice in [json!("required"), named] {
+        let (status, v) = json_of(post(
+            "/v1/chat/completions",
+            chat(json!({"tools": openai_tools(), "messages": hi, "tool_choice": choice})),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let reply = &v["choices"][0];
+        assert_eq!(reply["finish_reason"], "tool_calls", "{v}");
+        let call = &reply["message"]["tool_calls"][0];
+        assert_eq!(call["function"]["name"], "get_weather", "{v}");
+    }
+    for (tools, choice) in [
+        (json!([]), json!("required")),
+        (
+            openai_tools(),
+            json!({"type": "function", "function": {"name": "other"}}),
+        ),
+    ] {
+        let (status, v) = json_of(post(
+            "/v1/chat/completions",
+            chat(json!({"tools": tools, "messages": hi, "tool_choice": choice, "stream": true})),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert_eq!(v["error"]["param"], "tool_choice", "{v}");
+    }
+
+    let tool = json!([{"type": "function", "name": "get_weather"}]);
+    for (choice, called) in [(json!("required"), true), (json!("auto"), false)] {
+        let (status, v) = json_of(post(
+            "/v1/responses",
+            json!({
+                "model": "mock", "input": "hi", "tools": tool,
+                "tool_choice": choice, "parallel_tool_calls": false,
+            }),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["tool_choice"], choice, "{v}");
+        assert_eq!(v["parallel_tool_calls"], !called, "{v}");
+        let calls = v["output"].as_array().unwrap().iter();
+        let calls = calls.filter(|o| o["type"] == "function_call").count();
+        assert_eq!(calls, usize::from(called), "{v}");
+    }
+}

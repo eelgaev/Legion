@@ -400,6 +400,13 @@ impl ChatFormat {
         self.strict_tools
     }
 
+    /// Whether the reply to `prompt` (the rendered chat) may open its reasoning itself: the
+    /// prompt neither opened it nor closed it right before the reply (thinking off).
+    pub(super) fn may_think(&self, prompt: &str) -> bool {
+        self.prompt_reasoning(prompt) == Some(false)
+            && !prompt.trim_end().ends_with(self.reasoning.1)
+    }
+
     pub(super) fn prompt_reasoning(&self, text: &str) -> Option<bool> {
         match self.prompt_reasoning {
             PromptReasoning::Disabled => None,

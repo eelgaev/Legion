@@ -31,7 +31,8 @@ Sampling fields a request leaves out (`temperature`, `top_p`, `top_k`, `min_p`, 
 | `stream` | boolean | Default `false`. |
 | `stream_options` | object | Optional. |
 | `tools` | array | Default `[]`. |
-| `tool_choice` | any | Optional. |
+| `tool_choice` | string or object | `auto` (default), `none`, `required`, or `{"type": "function", "function": {"name": "..."}}`; see [Tool choice](#tool-choice). |
+| `parallel_tool_calls` | boolean | `false`: a single call when `tool_choice` requires one; no effect otherwise. |
 | `reasoning_effort` | string | Optional. See [Thinking budget](#thinking-budget). |
 | `thinking_budget_tokens` | integer | Optional (not an OpenAI field; `reasoning_budget_tokens` works too). At most this many reasoning tokens; see [Thinking budget](#thinking-budget). |
 | `chat_template_kwargs` | object | Optional. |
@@ -278,7 +279,7 @@ curl -s localhost:8090/v1/completions -H 'content-type: application/json' \
 | `stream` | boolean | Default `false`. |
 | `metadata` | any | Optional. `metadata.user_id` is the client under `--fair-share user`. |
 | `tools` | array | Default `[]`. `defer_loading: true` changes nothing by default; with `--deferred-tools chat` or `tool-list` the tool stays out of the prompt until a `tool_reference` names it; see [Tool search](#tool-search). |
-| `tool_choice` | any | Optional. |
+| `tool_choice` | object | `{"type": "auto"}` (default), `none`, `any`, or `{"type": "tool", "name": "..."}`; `disable_parallel_tool_use: true` beside `any` for a single call. See [Tool choice](#tool-choice). |
 | `thinking` | object | Optional. `{"type": "enabled", "budget_tokens": N}` caps the reasoning at N tokens; see [Thinking budget](#thinking-budget). |
 | `output_config` | object | Optional. `effort` is the reasoning effort, as `reasoning_effort` on chat completions (the levels are in `/v1/models`); see [Thinking budget](#thinking-budget). |
 | `priority` | integer | Default `0`. Queue order under `--scheduling-policy priority`, lower first (not an Anthropic field). |
@@ -371,7 +372,7 @@ streaming it comes with `message_delta`.
 | `stream` | boolean | Default `false`. |
 | `metadata` | any | Optional. |
 | `tools` | array | Default `[]`. |
-| `tool_choice` | any | Optional. |
+| `tool_choice` | object | Optional. Checked as on `/v1/messages`. |
 | `thinking` | object | Optional. |
 
 ### Example
@@ -425,6 +426,8 @@ curl -s localhost:8090/v1/messages/count_tokens -H 'content-type: application/js
 | `input` | string | array | Required. Items: `message`, `function_call`, `function_call_output`, `reasoning`, [`agent_message`](#agent-messages), [`tool_search_call` and `tool_search_output`](#tool-search). |
 | `instructions` | string | Optional. |
 | `tools` | array | Default `[]`. Types: `function`, [`namespace`](#namespaces), [`tool_search`](#tool-search). Any other type is a 400. |
+| `tool_choice` | string or object | `auto` (default), `required`, or `{"type": "function", "name": "..."}`; `none` has no effect here. See [Tool choice](#tool-choice). |
+| `parallel_tool_calls` | boolean | `false`: a single call when `tool_choice` requires one; no effect otherwise. |
 | `max_output_tokens` | integer | Optional. Without it the reply may use the rest of the context (or `--default-max-tokens`, if the server sets it; 4096 was the default before). |
 | `temperature` | float | Optional. |
 | `top_p` | float | Optional. |
@@ -912,6 +915,28 @@ constrained, the supported schemas and `--grammar-threads`.
 
 The mock only proves request plumbing: it emits `{}` for JSON object mode and object schemas
 without required properties, and its usual text otherwise. The Anthropic API is unchanged.
+
+## Tool choice
+
+| Chat completions | Messages | Responses | The reply |
+|---|---|---|---|
+| `"auto"` or left out | `{"type": "auto"}` | `"auto"` | the model decides |
+| `"none"` | `{"type": "none"}` | - | the model decides, without `--tool-grammar` |
+| `"required"` | `{"type": "any"}` | `"required"` | at least one call |
+| `{"type": "function", "function": {"name": N}}` | `{"type": "tool", "name": N}` | `{"type": "function", "name": N}`, with `"namespace"` for a namespace's tool | one call, of the tool N |
+
+A required call comes after the reasoning, if there is any, with no text before it, and is written
+under the grammar of [strict tool calls](serving.md#constrained-output-json-and-strict-tool-calls),
+whether the tool is `strict` or not. The reply cannot end before it; when `max_tokens` runs out first,
+the finish reason is `length` and there is no call. With `parallel_tool_calls: false`
+(`disable_parallel_tool_use` on messages), and always with a named tool, the reply ends after that
+one call; otherwise text or more calls may follow it.
+
+These are a 400: a required call without `tools`, a name that is not in `tools` (or of a deferred tool
+no search has [loaded](#tool-search) yet), a required call with a JSON `response_format`, `allowed_tools` in mode `required`, any other unknown choice, a strict tool
+whose schema the grammar cannot express, and a required call on a model whose call format Legion has
+no grammar for. The grammar covers the Qwen3-Coder format (Qwen3.5 and later); Gemma 4, GLM, Mistral
+(NemoChonk), Muse Glimmer, Kimi-K3 and Inkling-2 only take `auto` and `none`.
 
 ## Thinking budget
 

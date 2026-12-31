@@ -16,6 +16,9 @@ pub struct ResponsesRequest {
     pub instructions: Option<String>,
     #[serde(default)]
     pub tools: Vec<serde_json::Value>,
+    pub tool_choice: Option<serde_json::Value>,
+    /// `false`: one call at most, when `tool_choice` requires one.
+    pub parallel_tool_calls: Option<bool>,
     pub max_output_tokens: Option<u32>,
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
@@ -241,7 +244,7 @@ pub struct ResponsesObject {
     pub store: bool,
     pub temperature: Option<f32>,
     pub text: serde_json::Value,
-    pub tool_choice: &'static str,
+    pub tool_choice: serde_json::Value,
     pub tools: Vec<serde_json::Value>,
     pub top_p: Option<f32>,
     pub truncation: &'static str,

@@ -11,6 +11,13 @@
 //! mask that is almost always ready, and applies it. With `--grammar-threads 0` the mask is
 //! found on the engine thread at sampling time instead.
 //!
+//! # Required calls
+//!
+//! A `tool_choice` that asks for a call uses the same call grammar, and until its first call is
+//! written ([`FirstCall`]) the reply cannot be anything else: outside the reasoning only a little
+//! whitespace and the token that opens a call are allowed, and an end of the reply that comes
+//! up inside the reasoning closes it instead (`Active::advance`).
+//!
 //! A request with neither a response format nor strict tools has no `Constraint`: its steps
 //! run exactly as before.
 
@@ -19,7 +26,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use super::LmEngine;
-use crate::engine::{ResponseFormat, Tool};
+use crate::engine::{ResponseFormat, Tool, ToolChoice};
 use crate::grammar::{Grammar, GrammarCompiler, GrammarError, Matcher, Rejected, ToolSpec};
 use crate::tokenizer::Tokenizer;
 
@@ -73,6 +80,62 @@ impl LmEngine {
             }
         }
     }
+
+    /// The call grammar of a request whose `tool_choice` asks for a call, and what holds until
+    /// that call; `may_think`: the model may open its reasoning first. Unlike strict tools, a
+    /// request this model's format or the grammar cannot serve is an error.
+    pub(super) fn compile_required(
+        &self,
+        tools: &[Tool],
+        choice: &ToolChoice,
+        may_think: bool,
+    ) -> Result<(Grammar, FirstCall), String> {
+        let Some((open, end)) = self.chat_format.strict_tools() else {
+            return Err(
+                "tool_choice can't require a call with this model: Legion has no call grammar \
+                 for its tool-call format, use \"auto\" or \"none\""
+                    .into(),
+            );
+        };
+        let tools: Vec<Tool> = (tools.iter())
+            .filter(|t| choice.allows(&t.name))
+            .cloned()
+            .collect();
+        let think = self.chat_format.think_marks().map(|m| m.open_close());
+        let mut cache = self.grammars.lock().unwrap_or_else(|e| e.into_inner());
+        let mut compile = || -> Result<_, GrammarError> {
+            let calls = cache.compile_required_tools(&self.tokenizer, &tools, end)?;
+            let first = FirstCall {
+                call: cache.compile_blank(&self.tokenizer, vec![open])?,
+                think: match think.filter(|_| may_think) {
+                    Some((think, _)) => {
+                        Some(cache.compile_blank(&self.tokenizer, vec![open, think])?)
+                    }
+                    None => None,
+                },
+                close: think.map(|(_, close)| close),
+                one: !matches!(choice, ToolChoice::Required { one: false }),
+                at: None,
+            };
+            Ok((calls, first))
+        };
+        compile().map_err(|e| format!("tool_choice can't require a call to these tools: {e}"))
+    }
+}
+
+/// What holds until the first call of a reply that has to make one ([`ToolChoice::forces`]).
+#[derive(Clone)]
+pub(super) struct FirstCall {
+    /// What may come before the call outside the reasoning: whitespace, then the call's opener.
+    call: Grammar,
+    /// The same, or the token that opens the reasoning, while the model has not reasoned yet.
+    think: Option<Grammar>,
+    /// The token that ends the reasoning: a step's drafts stop there.
+    close: Option<u32>,
+    /// The reply ends after the call.
+    one: bool,
+    /// Where the text before the call is; `None` inside the reasoning.
+    at: Option<Matcher>,
 }
 
 #[derive(Default)]
@@ -103,7 +166,8 @@ impl GrammarCache {
     }
 
     /// The call grammar of `tools` (strict ones follow their schema), ending at `end`. `all`
-    /// (`--tool-grammar`): the others follow theirs too where the grammar can express it.
+    /// (`--tool-grammar`): the others follow theirs too where the grammar can express it; where
+    /// that fails only the strict ones do, then none.
     pub fn compile_tools(
         &mut self,
         tokenizer: &Tokenizer,
@@ -116,30 +180,66 @@ impl GrammarCache {
         if !all {
             return self.compile_tool_specs(tokenizer, tools, &strict, end, undeclared_names);
         }
+        let by_name = vec![false; tools.len()];
+        self.compile_first(tokenizer, tools, &[strict, by_name], end, undeclared_names)
+    }
+
+    /// The call grammar of a required call to one of `tools`: declared names only, every schema
+    /// the grammar can express, and never without a strict tool's.
+    pub fn compile_required_tools(
+        &mut self,
+        tokenizer: &Tokenizer,
+        tools: &[Tool],
+        end: u32,
+    ) -> Result<Grammar, GrammarError> {
+        let strict = tools.iter().map(|t| t.strict).collect();
+        self.compile_first(tokenizer, tools, &[strict], end, false)
+    }
+
+    /// The call grammar that follows every schema of `tools` it can express or, where that one
+    /// fails (too many states, say), the first of `fallbacks` (which tools follow theirs) that
+    /// compiles: it still constrains the calls.
+    fn compile_first(
+        &mut self,
+        tokenizer: &Tokenizer,
+        tools: &[Tool],
+        fallbacks: &[Vec<bool>],
+        end: u32,
+        undeclared_names: bool,
+    ) -> Result<Grammar, GrammarError> {
         let compiler = self
             .compiler
             .get_or_insert_with(|| GrammarCompiler::new(tokenizer));
         let follows: Vec<bool> = (tools.iter())
             .map(|t| t.strict || compiler.expresses_tool_params(&t.parameters))
             .collect();
-        // A grammar that fails for the followed schemas (too many states, say) still
-        // constrains the calls: then with only strict tools' schemas, then by name only.
-        let mut tried: Vec<Vec<bool>> = Vec::new();
+        let mut tried: Vec<&Vec<bool>> = Vec::new();
         let mut last = None;
-        for pick in [follows, strict, vec![false; tools.len()]] {
+        for pick in std::iter::once(&follows).chain(fallbacks) {
             if tried.contains(&pick) {
                 continue;
             }
-            match self.compile_tool_specs(tokenizer, tools, &pick, end, undeclared_names) {
+            match self.compile_tool_specs(tokenizer, tools, pick, end, undeclared_names) {
                 Ok(g) => return Ok(g),
                 Err(e) => {
-                    tracing::warn!(%e, "--tool-grammar: the call grammar leaves more schemas free");
+                    tracing::warn!(%e, "the call grammar can't follow these tools' schemas");
                     last = Some(e);
                 }
             }
             tried.push(pick);
         }
         Err(last.expect("one grammar was tried"))
+    }
+
+    /// [`GrammarCompiler::compile_blank`].
+    fn compile_blank(
+        &mut self,
+        tokenizer: &Tokenizer,
+        end: Vec<u32>,
+    ) -> Result<Grammar, GrammarError> {
+        self.get_or_compile(format!("blank:{end:?}"), tokenizer, |c| {
+            c.compile_blank(end)
+        })
     }
 
     /// [`Self::compile_tools`] with the tools `follow` marks following their schema.
@@ -205,6 +305,8 @@ pub(super) struct Constraint {
     /// The current state's mask, being found by a mask thread since the last token.
     pending: Option<Arc<Slot>>,
     pool: Arc<MaskPool>,
+    /// The reply is complete with the token accepted last ([`Self::done`]).
+    done: bool,
 }
 
 enum Kind {
@@ -219,6 +321,8 @@ enum Kind {
         /// A call opened inside the reasoning is constrained too (Fara1.5, whose calls often
         /// come before its reasoning closes, [`crate::engine::tool_parser::ToolQuirks`]).
         in_reasoning: bool,
+        /// The request requires a call and none was written yet.
+        first: Option<FirstCall>,
     },
 }
 
@@ -229,6 +333,7 @@ impl Constraint {
             kind: Kind::Format(grammar.matcher()),
             pending: None,
             pool: pool.clone(),
+            done: false,
         };
         c.prefetch();
         c
@@ -248,9 +353,56 @@ impl Constraint {
                 open,
                 call: None,
                 in_reasoning,
+                first: None,
             },
             pending: None,
             pool: pool.clone(),
+            done: false,
+        }
+    }
+
+    /// Strict tool calls of a reply that has to make one; `inside`: it starts in its reasoning.
+    pub fn requiring(mut self, required: &FirstCall, inside: bool) -> Self {
+        if let Kind::Tools { first, .. } = &mut self.kind {
+            *first = Some(required.clone());
+        }
+        self.wait_for_call(inside);
+        self
+    }
+
+    /// Whether the reply still owes the call its request requires: it cannot end.
+    pub fn owes_call(&self) -> bool {
+        matches!(&self.kind, Kind::Tools { first: Some(_), .. })
+    }
+
+    /// Whether the reply ends after the token accepted last: its one call is complete.
+    pub fn done(&self) -> bool {
+        self.done
+    }
+
+    /// Whether a tool call is being written.
+    pub fn in_call(&self) -> bool {
+        matches!(&self.kind, Kind::Tools { call: Some(_), .. })
+    }
+
+    /// A reply that still owes its call goes on, `inside` its reasoning or not: outside, the
+    /// next token is constrained to the call's start.
+    pub fn wait_for_call(&mut self, inside: bool) {
+        let Kind::Tools {
+            call: None,
+            first: Some(first),
+            ..
+        } = &mut self.kind
+        else {
+            return;
+        };
+        if inside {
+            // It reasons once.
+            first.think = None;
+            first.at = None;
+        } else if first.at.is_none() {
+            first.at = Some(first.think.as_ref().unwrap_or(&first.call).matcher());
+            self.prefetch();
         }
     }
 
@@ -258,7 +410,7 @@ impl Constraint {
     pub fn active(&self) -> bool {
         match &self.kind {
             Kind::Format(_) => true,
-            Kind::Tools { call, .. } => call.is_some(),
+            Kind::Tools { .. } => self.matcher().is_some(),
         }
     }
 
@@ -273,10 +425,25 @@ impl Constraint {
         }
     }
 
+    /// The token that ends the reasoning of a reply that still owes its call, which is
+    /// constrained from there on: drafts stop there as at [`Self::trigger`].
+    pub fn reasoning_end(&self) -> Option<u32> {
+        match &self.kind {
+            Kind::Tools {
+                call: None,
+                first: Some(first),
+                ..
+            } => first.close,
+            _ => None,
+        }
+    }
+
     fn matcher(&self) -> Option<&Matcher> {
         match &self.kind {
             Kind::Format(m) => Some(m),
-            Kind::Tools { call, .. } => call.as_ref(),
+            Kind::Tools { call, first, .. } => {
+                (call.as_ref()).or_else(|| first.as_ref().and_then(|f| f.at.as_ref()))
+            }
         }
     }
 
@@ -307,11 +474,17 @@ impl Constraint {
                 open,
                 call,
                 in_reasoning,
+                first,
             } => match call {
                 Some(m) => {
                     m.accept_token(token)?;
                     if m.is_finished() {
                         *call = None;
+                        // A required call inside the reasoning is one only at the reply's end
+                        // ([`crate::engine::reasoning::ReasoningParser::with_calls`]).
+                        if let Some(first) = first.take() {
+                            self.done = first.one || reasoning;
+                        }
                         return Ok(false);
                     }
                 }
@@ -323,7 +496,22 @@ impl Constraint {
                     tracing::info!("tool grammar: a call opened inside the reasoning, left free");
                     return Ok(false);
                 }
-                None => return Ok(false),
+                None => {
+                    let Some(first) = first else {
+                        return Ok(false);
+                    };
+                    // A draft judged before the wait began may be off its grammar: it stays,
+                    // and `wait_for_call` starts the wait again after it.
+                    if let Some(m) = &mut first.at
+                        && (m.accept_token(token).is_err() || m.is_finished())
+                    {
+                        // Finished without a call: the reasoning opened.
+                        if m.is_finished() {
+                            first.think = None;
+                        }
+                        first.at = None;
+                    }
+                }
             },
         }
         self.prefetch();

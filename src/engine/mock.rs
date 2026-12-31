@@ -262,6 +262,21 @@ impl Engine for MockEngine {
             }
             _ => None,
         };
+        // A `tool_choice` that requires a call gets one, without arguments unless asked for.
+        let choice = super::ToolChoice::of(&req.template_kwargs).filter(super::ToolChoice::forces);
+        let tool_call = match (choice, &req.prompt) {
+            (Some(choice), Prompt::Chat { tools, .. }) => {
+                tool_call.filter(|c| choice.allows(&c.name)).or_else(|| {
+                    let tool = tools.iter().find(|t| choice.allows(&t.name))?;
+                    Some(ToolCall {
+                        id: "call_0".into(),
+                        name: tool.name.clone(),
+                        arguments: "{}".into(),
+                    })
+                })
+            }
+            _ => tool_call,
+        };
         // Each image in the last user message is announced before the echoed text.
         let announced: String = last_images
             .iter()

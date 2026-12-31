@@ -219,9 +219,39 @@ pub const BUDGET_KWARG: &str = "legion.thinking_budget";
 /// template without one the engine closes the reasoning as soon as it opens (a budget of 0).
 pub const OFF_KWARG: &str = "legion.thinking_off";
 
-/// The request's `tool_choice` when it is `"none"`, carried like [`BUDGET_KWARG`] and taken out
-/// before rendering: `--tool-grammar` then leaves the calls unconstrained.
+/// The request's [`ToolChoice`] as JSON, carried like [`BUDGET_KWARG`] and taken out before
+/// rendering; absent for `auto`.
 pub const TOOL_CHOICE_KWARG: &str = "legion.tool_choice";
+
+/// A request's `tool_choice` other than `auto` ([`TOOL_CHOICE_KWARG`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolChoice {
+    /// `--tool-grammar` leaves the calls unconstrained.
+    None,
+    /// The reply calls at least one of the tools, exactly one with `one`
+    /// (`parallel_tool_calls: false`).
+    Required { one: bool },
+    /// The reply is one call of this tool.
+    Named(String),
+}
+
+impl ToolChoice {
+    /// The choice among a request's `template_kwargs`.
+    pub fn of(kwargs: &serde_json::Map<String, serde_json::Value>) -> Option<Self> {
+        serde_json::from_value(kwargs.get(TOOL_CHOICE_KWARG)?.clone()).ok()
+    }
+
+    /// Whether the reply has to call a tool.
+    pub fn forces(&self) -> bool {
+        *self != Self::None
+    }
+
+    /// Whether the reply may call the tool `name`.
+    pub fn allows(&self, name: &str) -> bool {
+        !matches!(self, Self::Named(n) if n != name)
+    }
+}
 
 /// The request's `control_vector` (`true`, `false` or a factor), carried like [`BUDGET_KWARG`]
 /// and taken out before rendering: how strongly the server's control vector steers it.

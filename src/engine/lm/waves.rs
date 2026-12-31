@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use super::ReplyStart;
 use super::arrivals::Take;
 use crate::engine::queue::ShareKey;
-use crate::engine::{GenerateRequest, Prompt, ResponseFormat, SamplingParams};
+use crate::engine::{GenerateRequest, Prompt, ResponseFormat, SamplingParams, ToolChoice};
 
 /// The fields missing from the original prompt-and-limits key. Built only for deterministic
 /// waves, after template rendering resolves the effective inputs. The prompt (with its
@@ -30,6 +30,8 @@ pub(super) struct RequestKey {
     trim_content: bool,
     budget: Option<u32>,
     tools: Vec<(String, Option<String>, Vec<u8>, bool)>,
+    /// A [`ToolChoice`] that asks for a call, as JSON.
+    tool_choice: Option<String>,
     priority: i32,
 }
 
@@ -60,7 +62,7 @@ fn float_key(value: f32) -> u32 {
 impl RequestKey {
     pub(super) fn new(req: &GenerateRequest, start: ReplyStart, budget: Option<u32>) -> Self {
         // Exhaustive: new request or sampling fields must be considered here too. The
-        // template's effects are in the prompt (WaveKey's), start and budget, the model is
+        // template's effects are in the prompt (WaveKey's), start, budget and tool choice, the model is
         // fixed by this worker, and cancellation is external state. Limits precede this key in WaveKey; fair-share
         // membership is compared by order, without comparing randomized identity hashes.
         let GenerateRequest {
@@ -73,7 +75,7 @@ impl RequestKey {
             min_tokens: _,
             thinking: _,
             response_format,
-            template_kwargs: _,
+            template_kwargs,
             cancel: _,
             scheduling,
         } = req;
@@ -127,6 +129,9 @@ impl RequestKey {
             trim_content: start.trim_content,
             budget,
             tools,
+            tool_choice: ToolChoice::of(template_kwargs)
+                .filter(ToolChoice::forces)
+                .map(|c| serde_json::to_string(&c).expect("JSON value")),
             priority: scheduling.priority,
         }
     }
