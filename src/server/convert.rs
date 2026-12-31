@@ -3,7 +3,8 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use tokio_util::sync::CancellationToken;
 
-use agent_items::{Found, ToolBlock, ToolPlace};
+use agent_items::{ToolBlock, ToolPlace};
+use tool_block::Native;
 
 use super::AppState;
 use super::config::DeferredTools;
@@ -13,9 +14,9 @@ use crate::api::{anthropic, openai};
 use crate::engine::queue::Scheduling;
 use crate::engine::sampling_defaults::SamplingDefaults;
 use crate::engine::{
-    BUDGET_KWARG, CONTROL_VECTOR_KWARG, EFFORT_KWARG, GenerateRequest, ImageInput,
-    LOADED_TOOLS_KWARG, MAX_LOGPROBS, MAX_PROMPT_LOGPROBS_LAST, MAX_PROMPT_LOGPROBS_TOP, Message,
-    OFF_KWARG, Prompt, PromptLogprobs, REST_OF_CONTEXT, Role, SamplingParams, Tool, ToolCall,
+    BUDGET_KWARG, CONTROL_VECTOR_KWARG, EFFORT_KWARG, GenerateRequest, ImageInput, MAX_LOGPROBS,
+    MAX_PROMPT_LOGPROBS_LAST, MAX_PROMPT_LOGPROBS_TOP, Message, OFF_KWARG, Prompt, PromptLogprobs,
+    REST_OF_CONTEXT, Role, SamplingParams, ToolCall,
 };
 
 mod tool_choice;
@@ -286,31 +287,30 @@ fn check_images(state: &AppState, requested: &str, messages: &[Message]) -> Resu
 
 /// Where the prompt shows the tools that a search finds: `--deferred-tools`, else `default`.
 fn tool_place(state: &AppState, requested: &str, default: DeferredTools) -> ToolPlace {
+    let (block, native) = tool_block(state, requested);
     ToolPlace {
         deferred: state.config.deferred_tools.unwrap_or(default),
         chosen: state.config.deferred_tools.is_some(),
-        block: tool_block(state, requested),
+        block,
+        native,
     }
 }
 
-/// What the model's chat template can show in the conversation.
-fn tool_block(state: &AppState, requested: &str) -> ToolBlock {
+/// What the model's chat template can show in the conversation, and its own text for found tools.
+fn tool_block(state: &AppState, requested: &str) -> (ToolBlock, Option<Native>) {
     let Ok(resolved) = state.resolve_model(requested) else {
-        return ToolBlock::default(); // refused where the request resolves its model
+        return Default::default(); // refused where the request resolves its model
     };
     let models = state.engine.models();
     let model = models.iter().find(|m| m.id == resolved.engine_id);
     let Some(meta) = model.map(|m| &m.meta) else {
-        return ToolBlock::default();
+        return Default::default();
     };
-    // A text of the template's own (GLM-5.3's `tool_reference` parts) comes first.
-    if (meta.chat_template.as_deref()).is_some_and(|t| t.contains("tool_reference")) {
-        ToolBlock::Bare
-    } else if (meta.template_caps.as_ref()).is_some_and(|c| c.system_after_result) {
-        ToolBlock::SystemTurn
-    } else {
-        ToolBlock::Announced
-    }
+    let block = match &meta.template_caps {
+        Some(c) if c.system_after_result => ToolBlock::SystemTurn,
+        _ => ToolBlock::Announced,
+    };
+    (block, Native::of(meta.chat_template.as_deref()))
 }
 
 pub fn chat_request(
@@ -340,22 +340,19 @@ pub fn chat_request(
         "max_tokens",
     )?;
     let mut messages = Vec::with_capacity(req.messages.len());
+    // As on `/v1/messages`, but a result always names what it found: no client of this endpoint
+    // could send references before.
+    let mut place = tool_place(state, &req.model, DeferredTools::Upfront);
+    place.chosen = true;
+    let mut shelf = tool_refs::chat_shelf(&req.tools, place);
+    let mut first = true;
     for (i, m) in req.messages.iter().enumerate() {
-        messages.push(openai_message(i, m)?);
+        let at = messages.len();
+        messages.extend(openai_message(i, m, at, &mut shelf, &mut first)?);
     }
     check_images(state, &req.model, &messages)?;
-    let tools: Vec<Tool> = req
-        .tools
-        .iter()
-        .map(|t| Tool {
-            name: t.function.name.clone(),
-            description: t.function.description.clone(),
-            parameters: t.function.parameters.clone(),
-            strict: t.function.strict == Some(true),
-        })
-        .collect();
     let mut template_kwargs = req.chat_template_kwargs.clone().unwrap_or_default();
-    template_kwargs.remove(LOADED_TOOLS_KWARG); // the server's own mark
+    let tools = shelf.finish(&mut template_kwargs, &mut messages);
     // The effort as sent, for the templates that read it themselves (no default here).
     if let Some(effort) = &req.reasoning_effort {
         template_kwargs.insert(
@@ -552,7 +549,16 @@ fn check_logprobs(n: u32, param: &str) -> Result<u32, ApiError> {
     Ok(n)
 }
 
-fn openai_message(i: usize, m: &openai::ChatMessage) -> Result<Message, ApiError> {
+/// The message will be number `at`. `first`: nothing but system messages so far. Tools a system
+/// message brings then join the prompt's tool list, and the message is left out if it has nothing
+/// else.
+fn openai_message(
+    i: usize,
+    m: &openai::ChatMessage,
+    at: usize,
+    shelf: &mut tool_refs::Shelf,
+    first: &mut bool,
+) -> Result<Option<Message>, ApiError> {
     let param = || format!("messages[{i}]");
     let role = match m.role.as_str() {
         "system" | "developer" => Role::System,
@@ -566,15 +572,49 @@ fn openai_message(i: usize, m: &openai::ChatMessage) -> Result<Message, ApiError
             ));
         }
     };
+    *first &= role == Role::System;
+    let mut later = Vec::new();
+    if let Some(tools) = m
+        .tools
+        .as_ref()
+        .filter(|t| role == Role::System && !t.is_null())
+    {
+        later = tool_refs::message_tools(&param(), tools)?;
+        if *first {
+            for (tool, deferred) in later.drain(..) {
+                shelf.list(tool, deferred);
+            }
+            if m.content.is_none() {
+                return Ok(None);
+            }
+        }
+    }
     let mut images = Vec::new();
-    let content = match &m.content {
-        None => String::new(),
-        Some(openai::MessageContent::Text(t)) => t.clone(),
+    let mut text = match role {
+        Role::System => tool_refs::Parts::system(shelf, "", at),
+        _ => tool_refs::Parts::result(shelf, "", at),
+    };
+    for (tool, deferred) in later {
+        text.define(&param(), tool, deferred)?;
+    }
+    match &m.content {
+        None => {}
+        Some(openai::MessageContent::Text(t)) => text.text(t),
         Some(openai::MessageContent::Parts(parts)) => {
-            let mut text = String::new();
             for (j, p) in parts.iter().enumerate() {
                 match p {
-                    openai::ContentPart::Text { text: t } => text.push_str(t),
+                    openai::ContentPart::Text { text: t } => text.text(t),
+                    openai::ContentPart::ToolReference { name, tool_name } => {
+                        let cparam = format!("messages[{i}].content[{j}]");
+                        let name = name.as_ref().or(tool_name.as_ref());
+                        let Some(name) = name.filter(|_| role == Role::Tool) else {
+                            return Err(ApiError::invalid_param(
+                                &cparam,
+                                "a `tool_reference` belongs in a `tool` message and needs a `name`",
+                            ));
+                        };
+                        text.reference(&cparam, name)?;
+                    }
                     openai::ContentPart::ImageUrl { image_url } => {
                         let cparam = format!("messages[{i}].content[{j}]");
                         images.push(openai_image_url(&cparam, image_url)?);
@@ -587,12 +627,11 @@ fn openai_message(i: usize, m: &openai::ChatMessage) -> Result<Message, ApiError
                     }
                 }
             }
-            text
         }
-    };
-    Ok(Message {
+    }
+    let shown = text.finish();
+    Ok(Some(Message {
         role: Some(role),
-        content,
         images,
         reasoning: m.reasoning_content.clone(),
         tool_calls: m
@@ -605,8 +644,8 @@ fn openai_message(i: usize, m: &openai::ChatMessage) -> Result<Message, ApiError
             })
             .collect(),
         tool_call_id: m.tool_call_id.clone(),
-        ..Default::default()
-    })
+        ..shown
+    }))
 }
 
 pub fn completion_request(
@@ -705,14 +744,13 @@ pub fn messages_request(
     let mut messages = Vec::new();
     // The request holds the deferred tools too, and clients defer them without being asked to.
     let place = tool_place(state, &req.model, DeferredTools::Upfront);
-    let mut found = Found::new(place);
+    let mut shelf = tool_refs::anthropic_shelf(req, place)?;
     for (i, m) in req.messages.iter().enumerate() {
-        anthropic_message(i, m, &req.tools, &mut found, &mut messages)?;
+        anthropic_message(i, m, &mut shelf, &mut messages)?;
     }
-    found.add_turns(&mut messages);
     check_images(state, &req.model, &messages)?;
     let mut template_kwargs = serde_json::Map::new();
-    let tools = tool_refs::tools(req, place, &mut template_kwargs)?;
+    let tools = shelf.finish(&mut template_kwargs, &mut messages);
     // `thinking` decides; without it an effort of `none` (or `off`) is off too.
     let effort = req.output_config.as_ref().and_then(|c| c.effort.as_ref());
     let thinking = match &req.thinking {
@@ -766,13 +804,12 @@ pub fn messages_request(
 
 /// One Anthropic message can become several neutral ones: each `tool_result` block becomes a
 /// `Role::Tool` message, placed before the user's remaining text. A `system` turn (sent by
-/// Claude Code) stays one `Role::System` message at its position; only text blocks are allowed
-/// in it.
+/// Claude Code) stays one `Role::System` message at its position; only text and tool changes are
+/// allowed in it.
 fn anthropic_message(
     i: usize,
     m: &anthropic::InputMessage,
-    tools: &[anthropic::ToolDef],
-    found: &mut Found,
+    shelf: &mut tool_refs::Shelf,
     out: &mut Vec<Message>,
 ) -> Result<(), ApiError> {
     let role = match m.role.as_str() {
@@ -787,29 +824,21 @@ fn anthropic_message(
         }
     };
     if role == Role::System {
-        // Join text blocks with "\n" exactly like the top-level `system` field.
-        let content = match &m.content {
-            anthropic::InputContent::Text(t) => t.clone(),
-            anthropic::InputContent::Blocks(blocks) => {
-                let mut parts = Vec::with_capacity(blocks.len());
-                for b in blocks {
-                    match b {
-                        anthropic::InputBlock::Text { text } => parts.push(text.as_str()),
-                        _ => {
-                            return Err(ApiError::invalid_param(
-                                &format!("messages[{i}].content"),
-                                "system messages may only contain text",
-                            ));
-                        }
-                    }
-                }
-                parts.join("\n")
-            }
+        let message = match &m.content {
+            anthropic::InputContent::Text(t) => Message {
+                content: t.clone(),
+                ..Default::default()
+            },
+            anthropic::InputContent::Blocks(blocks) => tool_refs::system_message(
+                &format!("messages[{i}].content"),
+                blocks,
+                shelf,
+                out.len(),
+            )?,
         };
         out.push(Message {
             role: Some(Role::System),
-            content,
-            ..Default::default()
+            ..message
         });
         return Ok(());
     }
@@ -850,7 +879,7 @@ fn anthropic_message(
                     Some(anthropic::ToolResultContent::Text(t)) => t.clone(),
                     Some(anthropic::ToolResultContent::Blocks(bs)) => {
                         let param = format!("messages[{i}].content[{j}].content");
-                        tool_refs::result_text(&param, bs, tools, found, out.len())?
+                        tool_refs::result_text(&param, bs, shelf, out.len())?
                     }
                 };
                 if *is_error {
@@ -873,6 +902,13 @@ fn anthropic_message(
                 return Err(ApiError::invalid_param(
                     &format!("messages[{i}].content[{j}]"),
                     "a `tool_reference` belongs in a `tool_result`'s content",
+                ));
+            }
+            anthropic::InputBlock::ToolAddition { .. }
+            | anthropic::InputBlock::ToolRemoval { .. } => {
+                return Err(ApiError::invalid_param(
+                    &format!("messages[{i}].content[{j}]"),
+                    "`tool_addition` and `tool_removal` belong in a `system` message",
                 ));
             }
             anthropic::InputBlock::RedactedThinking { .. } | anthropic::InputBlock::Unknown => {}
@@ -1043,6 +1079,14 @@ pub fn responses_request(
             }
             InputItem::Agent(v) => {
                 match agent_items.item(&param, messages.len() + usize::from(open.is_some()), v)? {
+                    agent_items::Read::Nothing => {}
+                    // What follows is a message of its own, but parallel calls stay together: the
+                    // turn comes after their results.
+                    agent_items::Read::Turn => {
+                        if open.as_ref().is_some_and(|m| m.tool_calls.is_empty()) {
+                            flush(&mut open, &mut messages);
+                        }
+                    }
                     agent_items::Read::Call(call) => {
                         open.get_or_insert_with(assistant).tool_calls.push(call)
                     }
@@ -1055,7 +1099,7 @@ pub fn responses_request(
             InputItem::Unknown => {
                 return Err(ApiError::invalid_param(
                     &format!("{param}.type"),
-                    "unsupported input item type; supported: message, function_call, function_call_output, reasoning, agent_message, tool_search_call, tool_search_output",
+                    "unsupported input item type; supported: message, function_call, function_call_output, reasoning, agent_message, tool_search_call, tool_search_output, additional_tools, custom_tool_call, custom_tool_call_output",
                 ));
             }
         }
@@ -1151,6 +1195,7 @@ fn responses_finish_with_system(
 }
 
 pub(super) mod agent_items;
+mod tool_block;
 mod tool_refs;
 
 #[cfg(test)]
@@ -1580,7 +1625,10 @@ mod tests {
         .err()
         .unwrap();
         assert_eq!(e.param.as_deref(), Some("messages[1].content"));
-        assert_eq!(e.message, "system messages may only contain text");
+        assert_eq!(
+            e.message,
+            "system messages may only contain text, tool_addition and tool_removal"
+        );
     }
 
     #[tokio::test]

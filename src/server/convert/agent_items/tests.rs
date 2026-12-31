@@ -11,18 +11,18 @@ use super::{CallNames, CallTarget};
 use crate::chat_template::{ChatTemplate, Markup, tool_json};
 use crate::engine::mock::{MockConfig, MockEngine};
 use crate::engine::tool_parser::{Qwen3CoderParser, ToolParser};
-use crate::engine::{LOADED_TOOLS_KWARG, TokenEvent, later_system_turns, listed_tools};
+use crate::engine::{LOADED_TOOLS_KWARG, TokenEvent, Tool, later_system_turns, listed_tools};
 use crate::gguf::GgufFile;
 use crate::grammar::{GrammarCompiler, ToolSpec};
 use crate::server::config::ServerConfig;
 use crate::tokenizer::Tokenizer;
 
 /// A server with `--deferred-tools chat`.
-fn state() -> AppState {
+pub(in crate::server::convert) fn state() -> AppState {
     in_chat(MockConfig::default())
 }
 
-fn in_chat(engine: MockConfig) -> AppState {
+pub(in crate::server::convert) fn in_chat(engine: MockConfig) -> AppState {
     let mut state = AppState::new(Arc::new(MockEngine::new(engine)));
     let config = ServerConfig {
         deferred_tools: Some(DeferredTools::Chat),
@@ -32,16 +32,16 @@ fn in_chat(engine: MockConfig) -> AppState {
     state
 }
 
-fn wire(v: &Value) -> openai::ResponsesRequest {
+pub(in crate::server::convert) fn wire(v: &Value) -> openai::ResponsesRequest {
     serde_json::from_value(v.clone()).unwrap()
 }
 
-fn convert(v: &Value) -> Result<GenerateRequest, ApiError> {
+pub(in crate::server::convert) fn convert(v: &Value) -> Result<GenerateRequest, ApiError> {
     responses_request(&state(), &wire(v))
 }
 
 /// The same, and its model has the chat template `name`.
-fn state_with(name: &str) -> AppState {
+pub(in crate::server::convert) fn state_with(name: &str) -> AppState {
     in_chat(MockConfig {
         chat_template: Some(template_source(name)),
         ..Default::default()
@@ -49,37 +49,37 @@ fn state_with(name: &str) -> AppState {
 }
 
 /// The same without `--deferred-tools`.
-fn state_by_default(name: &str) -> AppState {
+pub(in crate::server::convert) fn state_by_default(name: &str) -> AppState {
     let mut state = state_with(name);
     state.config = Arc::new(ServerConfig::default());
     state
 }
 
-fn messages(req: &GenerateRequest) -> &[Message] {
+pub(in crate::server::convert) fn messages(req: &GenerateRequest) -> &[Message] {
     match &req.prompt {
         Prompt::Chat { messages, .. } => messages,
         Prompt::Text(_) => panic!("not a chat"),
     }
 }
 
-fn tools(req: &GenerateRequest) -> &[Tool] {
+pub(in crate::server::convert) fn tools(req: &GenerateRequest) -> &[Tool] {
     match &req.prompt {
         Prompt::Chat { tools, .. } => tools,
         Prompt::Text(_) => panic!("not a chat"),
     }
 }
 
-fn names(tools: &[Tool]) -> Vec<&str> {
+pub(in crate::server::convert) fn names(tools: &[Tool]) -> Vec<&str> {
     tools.iter().map(|t| t.name.as_str()).collect()
 }
 
-fn listed(req: &GenerateRequest) -> Vec<String> {
+pub(in crate::server::convert) fn listed(req: &GenerateRequest) -> Vec<String> {
     let listed = listed_tools(tools(req), &req.template_kwargs);
     listed.iter().map(|t| t.name.clone()).collect()
 }
 
 /// The prompt, as the model engine renders it.
-fn render(tpl: &ChatTemplate, req: &GenerateRequest) -> String {
+pub(in crate::server::convert) fn render(tpl: &ChatTemplate, req: &GenerateRequest) -> String {
     let Prompt::Chat {
         system,
         messages,
@@ -100,13 +100,13 @@ fn template_source(name: &str) -> String {
     std::fs::read_to_string(path).unwrap()
 }
 
-fn template(name: &str) -> ChatTemplate {
+pub(in crate::server::convert) fn template(name: &str) -> ChatTemplate {
     ChatTemplate::new(&template_source(name), "<bos>", "<eos>").unwrap()
 }
 
 /// A Codex request: base instructions in a developer message, a plain function, the
 /// multi-agent namespace and tool search, then `more` input.
-fn codex(more: Value) -> Value {
+pub(in crate::server::convert) fn codex(more: Value) -> Value {
     let mut input = json!([
         {"type": "message", "role": "developer",
          "content": [{"type": "input_text", "text": "You are Codex."}]},
@@ -153,7 +153,7 @@ fn codex(more: Value) -> Value {
     })
 }
 
-fn create_event() -> Value {
+pub(in crate::server::convert) fn create_event() -> Value {
     json!({
         "type": "function",
         "name": "create_event",
@@ -173,7 +173,7 @@ fn create_event() -> Value {
 }
 
 /// The search and its result, as Codex sends them back.
-fn search() -> Value {
+pub(in crate::server::convert) fn search() -> Value {
     json!([
         {"type": "tool_search_call", "call_id": "search-1", "status": "completed",
          "execution": "client", "arguments": {"query": "calendar create", "limit": 1}},
@@ -186,18 +186,27 @@ fn search() -> Value {
 }
 
 /// `list` with `v` at its end.
-fn and(mut list: Value, v: Value) -> Value {
+pub(in crate::server::convert) fn and(mut list: Value, v: Value) -> Value {
     list.as_array_mut().unwrap().push(v);
     list
 }
 
-const EVENT: &str = "mcp__calendar__create_event";
-const EVENT_LINE: &str = r#"{"name": "mcp__calendar__create_event", "description": "Create a calendar event.", "parameters": {"type": "object", "properties": {"starts_at": {"type": "string"}, "title": {"type": "string"}}, "required": ["title", "starts_at"], "additionalProperties": false}}"#;
+pub(in crate::server::convert) const EVENT: &str = "mcp__calendar__create_event";
+pub(in crate::server::convert) const EVENT_LINE: &str = r#"{"name": "mcp__calendar__create_event", "description": "Create a calendar event.", "parameters": {"type": "object", "properties": {"starts_at": {"type": "string"}, "title": {"type": "string"}}, "required": ["title", "starts_at"], "additionalProperties": false}}"#;
 
 /// The found tool with this definition, as models without a text of their own for it read it.
-fn announced(line: &str) -> String {
+pub(in crate::server::convert) fn announced(line: &str) -> String {
     format!(
         "These tools are loaded now. Call them like the ones above:\n\
+         <tools>\n{{\"type\": \"function\", \"function\": {line}}}\n</tools>"
+    )
+}
+
+/// The text of the turn that shows this one tool.
+pub(in crate::server::convert) fn turned(name: &str, line: &str) -> String {
+    format!(
+        "Your function list now also has this function. You can call it directly in your next \
+         function call, by its full name: {name}.\n\
          <tools>\n{{\"type\": \"function\", \"function\": {line}}}\n</tools>"
     )
 }
@@ -729,7 +738,7 @@ async fn mistakes_name_their_field() {
             with(
                 output.clone(),
                 "tools",
-                json!([{"type": "custom", "name": "x"}]),
+                json!([{"type": "web_search", "name": "x"}]),
             ),
             "input[2].tools[0]",
         ),
@@ -738,7 +747,7 @@ async fn mistakes_name_their_field() {
                 output.clone(),
                 "tools",
                 json!([{"type": "namespace", "name": "functions",
-                "description": "", "tools": [{"type": "custom", "name": "x"}]}]),
+                "description": "", "tools": [{"type": "web_search", "name": "x"}]}]),
             ),
             "input[2].tools[0].tools[0]",
         ),
@@ -810,9 +819,24 @@ async fn tool_mistakes_name_their_field() {
         (json!([space("", json!([]))]), "tools[0].name"),
         (json!([space("a", Value::Null)]), "tools[0].tools"),
         (
-            json!([space("a", json!([{"type": "custom", "name": "b"}]))]),
+            json!([space("a", json!([{"type": "web_search", "name": "b"}]))]),
             "tools[0].tools[0]",
         ),
+        (json!([{"type": "custom"}]), "tools[0].name"),
+        (
+            json!([{"type": "custom", "name": "a", "parameters": {}}]),
+            "tools[0].parameters",
+        ),
+        (
+            json!([{"type": "custom", "name": "a", "format": {"type": "xml"}}]),
+            "tools[0].format.type",
+        ),
+        (
+            json!([{"type": "custom", "name": "a", "format": {"type": "grammar", "syntax": "lark"}}]),
+            "tools[0].format.definition",
+        ),
+        // One name, two kinds of tool.
+        (json!([f("a"), {"type": "custom", "name": "a"}]), "tools[1]"),
         (
             json!([{"type": "namespace", "name": "a", "tools": [], "x": 1}]),
             "tools[0].x",
@@ -831,7 +855,7 @@ async fn tool_mistakes_name_their_field() {
 
 /// An Anthropic conversation with two tools, one deferred, and a custom search whose result
 /// holds `found`.
-fn anthropic_body(found: Value) -> Value {
+pub(in crate::server::convert) fn anthropic_body(found: Value) -> Value {
     let schema = json!({"type": "object", "properties": {"query": {"type": "string"}}});
     json!({
         "model": "mock",
@@ -853,11 +877,13 @@ fn anthropic_body(found: Value) -> Value {
     })
 }
 
-fn convert_anthropic(v: &Value) -> Result<GenerateRequest, ApiError> {
+pub(in crate::server::convert) fn convert_anthropic(
+    v: &Value,
+) -> Result<GenerateRequest, ApiError> {
     messages_request(&state(), &serde_json::from_value(v.clone()).unwrap())
 }
 
-const WEATHER_LINE: &str = r#"{"name": "get_weather", "description": "Weather", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}}}"#;
+pub(in crate::server::convert) const WEATHER_LINE: &str = r#"{"name": "get_weather", "description": "Weather", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}}}"#;
 
 /// A found tool reads like the listed ones: the same line the Qwen templates write in the list.
 #[tokio::test]
@@ -1100,7 +1126,7 @@ fn only_the_servers_system_turns_stay() {
 }
 
 /// A server with `--deferred-tools` whose model has the chat template `name`.
-fn state_that(deferred: DeferredTools, name: &str) -> AppState {
+pub(in crate::server::convert) fn state_that(deferred: DeferredTools, name: &str) -> AppState {
     let mut state = state_with(name);
     let config = ServerConfig {
         deferred_tools: Some(deferred),

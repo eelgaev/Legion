@@ -19,7 +19,7 @@ use crate::engine::{FinishReason, TokenEvent, ToolCall, Usage};
 use crate::server::AppState;
 use crate::server::collect::collect;
 use crate::server::convert;
-use crate::server::convert::agent_items::{CallNames, CallTarget};
+use crate::server::convert::agent_items::{CallNames, CallTarget, custom_input};
 use crate::server::error::{ApiError, ErrorKind, OpenAiError};
 use crate::server::fair_share::{self, CallerKey};
 use crate::server::json_body::{JsonBody, JsonBodyError};
@@ -127,6 +127,14 @@ fn call_item(names: &CallNames, c: ToolCall) -> OutputItem {
             },
             status: "completed",
         },
+        CallTarget::Custom { namespace, name } => OutputItem::CustomToolCall {
+            id: new_id("ctc_"),
+            call_id: c.id,
+            namespace,
+            name,
+            input: custom_input(c.arguments),
+            status: "completed",
+        },
     }
 }
 
@@ -158,6 +166,22 @@ fn started(item: &OutputItem) -> Value {
             "id": id, "type": "tool_search_call", "call_id": call_id, "execution": execution,
             "arguments": {}, "status": "in_progress",
         }),
+        OutputItem::CustomToolCall {
+            id,
+            call_id,
+            namespace,
+            name,
+            ..
+        } => {
+            let mut item = json!({
+                "id": id, "type": "custom_tool_call", "call_id": call_id, "name": name,
+                "input": "", "status": "in_progress",
+            });
+            if let Some(namespace) = namespace {
+                item["namespace"] = namespace.as_str().into();
+            }
+            item
+        }
         OutputItem::Reasoning { .. } | OutputItem::Message { .. } => {
             unreachable!("call_item builds calls")
         }
@@ -421,6 +445,16 @@ impl ResponsesStream {
                     out.push(self.event(
                         "response.function_call_arguments.done",
                         json!({"item_id": id, "output_index": index, "arguments": arguments}),
+                    ));
+                }
+                if let OutputItem::CustomToolCall { id, input, .. } = &item {
+                    out.push(self.event(
+                        "response.custom_tool_call_input.delta",
+                        json!({"item_id": id, "output_index": index, "delta": input}),
+                    ));
+                    out.push(self.event(
+                        "response.custom_tool_call_input.done",
+                        json!({"item_id": id, "output_index": index, "input": input}),
                     ));
                 }
                 out.push(self.event(

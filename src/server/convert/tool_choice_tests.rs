@@ -222,3 +222,37 @@ async fn a_namespace_and_name_are_checked_as_a_pair() {
         assert_eq!(ask(none, "x__y"), Ok(Some(json!({"named": "x__y"}))));
     }
 }
+
+/// A custom tool can be named like a function, alone or in a namespace.
+#[tokio::test]
+async fn a_custom_tool_can_be_named() {
+    let state = AppState::new(Arc::new(MockEngine::new(MockConfig::default())));
+    let ask = |tool_choice: Value| {
+        let body = json!({
+            "model": "mock",
+            "input": "hi",
+            "tools": [
+                {"type": "custom", "name": "patch"},
+                {"type": "namespace", "name": "git", "tools": [{"type": "custom", "name": "apply"}]},
+            ],
+            "tool_choice": tool_choice,
+        });
+        responses_request(&state, &serde_json::from_value(body).unwrap())
+            .map(|r| r.template_kwargs.get(TOOL_CHOICE_KWARG).cloned())
+            .map_err(|e| e.param)
+    };
+    for kind in ["custom", "function"] {
+        assert_eq!(
+            ask(json!({"type": kind, "name": "patch"})),
+            Ok(Some(json!({"named": "patch"})))
+        );
+        assert_eq!(
+            ask(json!({"type": kind, "namespace": "git", "name": "apply"})),
+            Ok(Some(json!({"named": "git__apply"})))
+        );
+    }
+    assert_eq!(
+        ask(json!({"type": "custom", "name": "other"})),
+        Err(Some("tool_choice".to_string()))
+    );
+}

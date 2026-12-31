@@ -71,6 +71,8 @@ pub struct ChatMessage {
     pub tool_calls: Vec<ToolCall>,
     pub tool_call_id: Option<String>,
     pub reasoning_content: Option<String>,
+    /// Not in the OpenAI spec. On a system message: tools the model has from here on.
+    pub tools: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -98,6 +100,12 @@ pub enum ContentPart {
     File {
         file: serde_json::Value,
     },
+    /// Not in the OpenAI spec. In a `tool` message: a deferred tool the client's search found,
+    /// by its `name` (or `tool_name`, as Anthropic calls it).
+    ToolReference {
+        name: Option<String>,
+        tool_name: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -105,6 +113,9 @@ pub struct ToolDef {
     #[serde(rename = "type")]
     pub kind: String,
     pub function: FunctionDef,
+    /// Not in the OpenAI spec: `true` here or in `function` keeps the tool out of the prompt
+    /// until a `tool_reference` names it.
+    pub defer_loading: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -116,6 +127,7 @@ pub struct FunctionDef {
     /// Calls must follow `parameters` exactly (grammar-constrained).
     #[serde(default)]
     pub strict: Option<bool>,
+    pub defer_loading: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

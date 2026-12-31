@@ -211,3 +211,42 @@ async fn odd_search_arguments_can_go_back() {
         assert_eq!(status, StatusCode::OK, "{v}");
     }
 }
+
+/// A `custom` tool's call streams as its own item, with the text it carries.
+#[tokio::test]
+async fn a_custom_tool_call_streams_its_text() {
+    let mut b = body(r#"/tool notes__write {"input": "a \"b\""}"#, false, true);
+    b["tools"].as_array_mut().unwrap().push(
+        json!({"type": "namespace", "name": "notes", "tools": [{"type": "custom", "name": "write"}]}),
+    );
+    let events = events(b.clone()).await;
+    assert_eq!(
+        kinds(&events),
+        [
+            "response.created",
+            "response.in_progress",
+            "response.output_item.added",
+            "response.custom_tool_call_input.delta",
+            "response.custom_tool_call_input.done",
+            "response.output_item.done",
+            "response.completed",
+        ]
+    );
+    let (added, done) = (&events[2]["item"], &events[5]["item"]);
+    assert_eq!(added["input"], "");
+    assert_eq!(events[3]["delta"], "a \"b\"");
+    assert_eq!(events[4]["input"], "a \"b\"");
+    assert_eq!(
+        done,
+        &json!({"type": "custom_tool_call", "id": added["id"], "call_id": "call_0",
+                "namespace": "notes", "name": "write", "input": "a \"b\"", "status": "completed"})
+    );
+    // It goes back as it came, followed by its output.
+    let output =
+        json!({"type": "custom_tool_call_output", "call_id": done["call_id"], "output": "ok"});
+    let input = b["input"].as_array_mut().unwrap();
+    input.extend([done.clone(), output]);
+    b["stream"] = false.into();
+    let (status, v) = json_of(post("/v1/responses", b)).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+}

@@ -97,6 +97,15 @@ pub enum InputBlock {
     ToolReference {
         tool_name: String,
     },
+    /// In a `system` message: offers a tool from here on, named by a `tool_reference` or given
+    /// with its `tool_definition`.
+    ToolAddition {
+        tool: serde_json::Value,
+    },
+    /// In a `system` message: takes the tool a `tool_reference` names away.
+    ToolRemoval {
+        tool: serde_json::Value,
+    },
     #[serde(other)]
     Unknown,
 }

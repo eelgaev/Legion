@@ -30,7 +30,7 @@ Sampling fields a request leaves out (`temperature`, `top_p`, `top_k`, `min_p`, 
 | `stop` | string | array | Optional. |
 | `stream` | boolean | Default `false`. |
 | `stream_options` | object | Optional. |
-| `tools` | array | Default `[]`. |
+| `tools` | array | Default `[]`. `defer_loading: true` on a tool (not an OpenAI field) counts if the server runs with `--deferred-tools chat` or `tool-list`: the tool then waits for a `tool_reference`; see [Tool search](#tool-search). |
 | `tool_choice` | string or object | `auto` (default), `none`, `required`, or `{"type": "function", "function": {"name": "..."}}`; see [Tool choice](#tool-choice). |
 | `parallel_tool_calls` | boolean | `false`: a single call when `tool_choice` requires one; no effect otherwise. |
 | `reasoning_effort` | string | Optional. See [Thinking budget](#thinking-budget). |
@@ -423,9 +423,9 @@ curl -s localhost:8090/v1/messages/count_tokens -H 'content-type: application/js
 | Field | Type | Notes |
 |---|---|---|
 | `model` | string | Required. |
-| `input` | string | array | Required. Items: `message`, `function_call`, `function_call_output`, `reasoning`, [`agent_message`](#agent-messages), [`tool_search_call` and `tool_search_output`](#tool-search). |
+| `input` | string | array | Required. Items: `message`, `function_call`, `function_call_output`, `reasoning`, [`agent_message`](#agent-messages), [`tool_search_call` and `tool_search_output`](#tool-search), [`custom_tool_call` and `custom_tool_call_output`](#custom-tools), [`additional_tools`](#tools-that-come-later). |
 | `instructions` | string | Optional. |
-| `tools` | array | Default `[]`. Types: `function`, [`namespace`](#namespaces), [`tool_search`](#tool-search). Any other type is a 400. |
+| `tools` | array | Default `[]`. Types: `function`, [`custom`](#custom-tools), [`namespace`](#namespaces), [`tool_search`](#tool-search). Any other type is a 400. |
 | `tool_choice` | string or object | `auto` (default), `required`, or `{"type": "function", "name": "..."}`; `none` has no effect here. See [Tool choice](#tool-choice). |
 | `parallel_tool_calls` | boolean | `false`: a single call when `tool_choice` requires one; no effect otherwise. |
 | `max_output_tokens` | integer | Optional. Without it the reply may use the rest of the context (or `--default-max-tokens`, if the server sets it; 4096 was the default before). |
@@ -467,6 +467,14 @@ A tool of type `namespace` groups functions. The model sees each member as one f
 namespace's own description is not shown to the model. Two tools that end up with the same name are
 a 400 (only a plain function may be there twice, as before).
 
+### Custom tools
+
+A `custom` tool takes one text instead of JSON arguments. Chat formats only know functions, so the
+model sees a function with the string parameter `input`; the call comes back as a `custom_tool_call`
+with that text in `input` (streamed as `response.custom_tool_call_input.delta` and `.done`), and
+`custom_tool_call` and `custom_tool_call_output` items are accepted in `input`. A `format` of type
+`grammar` is shown to the model in the description; Legion does not enforce it.
+
 ### Tool search
 
 With hundreds of tools, the client can leave their definitions out and let the model ask. The client
@@ -481,7 +489,7 @@ runs the search; Legion passes the items on.
    streaming, that is `response.output_item.added` and `response.output_item.done`; there are no
    events for the arguments.
 3. Send that item back, followed by a `tool_search_output` with the same `call_id` and the definitions
-   found in `tools` (types `function` and `namespace`):
+   found in `tools` (types `function`, `custom` and `namespace`):
 
 ```json
 {"type": "tool_search_output", "call_id": "call_0", "execution": "client", "status": "completed",
@@ -494,14 +502,14 @@ From then on the model can call them, and `strict` and `--tool-grammar` cover th
 tool. Keep the output in `input`: a tool is loaded for as long as the conversation holds the item that
 brought it.
 
-Tool search run by the server (`execution` missing on the tool, or `server`) and `custom` tools are a
-400. So is a field Legion doesn't know on any of these items and tools (an unknown field on a plain
-function is still ignored).
+Tool search run by the server (`execution` missing on the tool, or `server`) is a 400. So is a field
+Legion doesn't know on any of these items and tools (an unknown field on a plain function is still
+ignored).
 
 A search may also return a tool that is in `tools` without `defer_loading`. It keeps the definition it
 has there.
 
-Without a `tool_search` tool, `defer_loading` on a function is ignored and the function is listed, as
+Without a `tool_search` tool, `defer_loading` on a `function` or `custom` tool is ignored and the tool is listed, as
 before. If the server runs with `--deferred-tools chat` or `tool-list`, that is a 400.
 
 On `/v1/messages` this is Anthropic's custom tool search: put the tools in `tools` with
@@ -510,6 +518,11 @@ holds `{"type": "tool_reference", "tool_name": "..."}` blocks. Start the server 
 for this: by default every tool is in the prompt and `tool_reference` blocks in a result are ignored.
 With `chat` and `tool-list`, at least one tool must not be deferred. Anthropic's
 `tool_search_tool_regex_*` and `tool_search_tool_bm25_*` run on the server and are a 400.
+
+`/v1/chat/completions` has no tool search in OpenAI's API. Legion takes the shape some chat templates
+use: `defer_loading: true` on the tool or in its `function`, and a `tool` message whose `content` list
+holds `{"type": "tool_reference", "name": "..."}` parts. By default every tool is listed, as with
+`upfront`, and the result names the tools found.
 
 #### Where found tools go
 
@@ -529,10 +542,37 @@ do, so with those `chat` is worth a try for long conversations with many searche
 
 - **`chat` and `tool-list`:** the search's result has the names, and a system turn that Legion adds right after it has the
   definitions. If the chat template takes no system turn there (Qwen3.6's, Gemma 3's), the definitions
-  are in the result. GLM-5.3 gets the text its own template writes for them.
+  are in the result. A chat template that knows `tool_reference` parts, such as GLM-5.3's, writes its
+  own text for them there, if Legion finds that it writes whole definitions.
+- **`chat` with an empty tool list** (no tools sent, or all of them deferred): the tools that come go
+  into the list, as with `tool-list`. Templates explain how to write a call only next to that list.
 - **`upfront`:** the result only names the tools.
 - **`upfront` needs the tools in the request.** `/v1/messages` clients always send them. Codex keeps them
   to itself and sends only what a search found, so there `upfront` does the same as `tool-list`.
+
+### Tools that come later
+
+A client can also bring tools without a search, at any point of the conversation:
+
+- `/v1/responses`: an `additional_tools` item, `{"type": "additional_tools", "role": "developer",
+  "tools": [...]}`, with any tool `tools` takes.
+- `/v1/messages`: a `tool_addition` block in a `system` message, with a `tool_reference` to a tool in
+  `tools` or with the whole `tool_definition` (type `custom` only). `tool_removal` takes a tool away.
+- `/v1/chat/completions`: `tools` on a `system` message (not an OpenAI field).
+
+The model reads the definitions at that place; if they come between a call and its results (parallel
+calls count as one), after the results, together with the rest of a system message that brings them.
+With `--deferred-tools chat` that is the only place, so the prompt before it stays cached. With
+`tool-list` and `upfront`, and without the option, the tools also go to the end of the tool list, and
+the conversation is read again once. Ahead of the first message, `additional_tools` and a system
+message's `tools` just join the tool list.
+
+A tool that was in the list from the start keeps the definition it has there, and after a
+`tool_removal` it stays in the list: the model is told not to call it any more, but Legion does not
+refuse the call.
+
+Legion stores nothing about tools: a loaded tool lasts as long as the client sends the item or message
+that brought it.
 
 ### Example
 
@@ -923,7 +963,7 @@ without required properties, and its usual text otherwise. The Anthropic API is 
 | `"auto"` or left out | `{"type": "auto"}` | `"auto"` | the model decides |
 | `"none"` | `{"type": "none"}` | - | the model decides, without `--tool-grammar` |
 | `"required"` | `{"type": "any"}` | `"required"` | at least one call |
-| `{"type": "function", "function": {"name": N}}` | `{"type": "tool", "name": N}` | `{"type": "function", "name": N}`, with `"namespace"` for a namespace's tool | one call, of the tool N |
+| `{"type": "function", "function": {"name": N}}` | `{"type": "tool", "name": N}` | `{"type": "function", "name": N}` (or `"custom"`), with `"namespace"` for a namespace's tool | one call, of the tool N |
 
 A required call comes after the reasoning, if there is any, with no text before it, and is written
 under the grammar of [strict tool calls](serving.md#constrained-output-json-and-strict-tool-calls),

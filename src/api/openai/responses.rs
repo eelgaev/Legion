@@ -113,6 +113,16 @@ pub enum ResponsesInput {
     Items(Vec<InputItem>),
 }
 
+/// The items agents send beyond messages, reasoning and function calls.
+const AGENT_ITEMS: [&str; 6] = [
+    "agent_message",
+    "tool_search_call",
+    "tool_search_output",
+    "additional_tools",
+    "custom_tool_call",
+    "custom_tool_call_output",
+];
+
 /// One element of an `input` list. `message` is the default when `type` is absent.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(try_from = "serde_json::Value")]
@@ -132,8 +142,8 @@ pub enum InputItem {
         content: Vec<ReasoningPart>,
         summary: Vec<ReasoningPart>,
     },
-    /// `agent_message`, `tool_search_call` or `tool_search_output`, as sent: the server reads
-    /// it, so that an error can say which field is wrong.
+    /// One of [`AGENT_ITEMS`], as sent: the server reads it, so that an error can say which
+    /// field is wrong.
     Agent(serde_json::Value),
     Unknown,
 }
@@ -143,10 +153,7 @@ impl TryFrom<serde_json::Value> for InputItem {
 
     fn try_from(mut v: serde_json::Value) -> Result<Self, Self::Error> {
         let kind = v.get("type").and_then(|t| t.as_str()).unwrap_or("message");
-        if matches!(
-            kind,
-            "agent_message" | "tool_search_call" | "tool_search_output"
-        ) {
+        if AGENT_ITEMS.contains(&kind) {
             return Ok(Self::Agent(v));
         }
         if !matches!(
@@ -316,6 +323,16 @@ pub enum OutputItem {
         execution: &'static str,
         /// The arguments' JSON object (their text, should the model write something else).
         arguments: serde_json::Value,
+        status: &'static str,
+    },
+    /// A call of a `custom` tool, which takes one text.
+    CustomToolCall {
+        id: String,
+        call_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        namespace: Option<String>,
+        name: String,
+        input: String,
         status: &'static str,
     },
 }

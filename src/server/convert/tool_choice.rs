@@ -3,13 +3,13 @@
 use serde_json::Value;
 
 use super::ApiError;
-use super::agent_items::{CallNames, CallTarget, flat_name, real_namespace};
+use super::agent_items::{CallNames, flat_name, real_namespace};
 use crate::engine::{TOOL_CHOICE_KWARG, Tool, ToolChoice};
 
 /// Puts the request's `tool_choice` into the engine's `kwargs`; only the field sets it, never a
 /// template variable of that name. Each endpoint's spelling is read everywhere: `"required"` or
 /// `{"type": "any"}`; `{"type": "function", "function": {"name": N}}`, `{"type": "function",
-/// "name": N}` or `{"type": "tool", "name": N}`. `parallel` is `parallel_tool_calls`, which
+/// "name": N}`, `{"type": "custom", "name": N}` or `{"type": "tool", "name": N}`. `parallel` is `parallel_tool_calls`, which
 /// counts only when a call is required (Anthropic's `disable_parallel_tool_use` is in the
 /// choice). `format` is the request's response format, whose JSON reply cannot be a call.
 pub(super) fn set(
@@ -47,7 +47,7 @@ fn unknown(name: &str) -> ApiError {
 /// Refuses a choice that names a `namespace` and a `name` no tool was declared with, though
 /// together they spell another tool's flat name (`a` and `b__c` for `c` of `a__b`).
 pub(super) fn check_member(choice: &Value, names: &CallNames) -> Result<(), ApiError> {
-    if !matches!(kind(choice), Some("function" | "tool")) {
+    if !matches!(kind(choice), Some("function" | "custom" | "tool")) {
         return Ok(());
     }
     let field = |key: &str| choice.get(key).and_then(Value::as_str);
@@ -55,11 +55,7 @@ pub(super) fn check_member(choice: &Value, names: &CallNames) -> Result<(), ApiE
         return Ok(());
     };
     let flat = flat_name(Some(ns), name);
-    let declared = CallTarget::Function {
-        namespace: Some(ns.into()),
-        name: name.into(),
-    };
-    if names.target(flat.clone()) == declared {
+    if names.member(&flat) == Some((ns, name)) {
         Ok(())
     } else {
         Err(unknown(&flat))
@@ -86,7 +82,7 @@ fn parse(
             "tool_choice requires a tool call, but the request has no tools",
         )),
         Some("required" | "any") => Ok(Some(ToolChoice::Required { one })),
-        Some("function" | "tool") => {
+        Some("function" | "custom" | "tool") => {
             let name = (v.pointer("/function/name"))
                 .or_else(|| v.get("name"))
                 .and_then(Value::as_str)
@@ -107,7 +103,10 @@ fn parse(
 
 /// Whether the `tool_choice` `v` of a request that was accepted requires a call.
 pub(crate) fn requires_call(v: &Value) -> bool {
-    matches!(kind(v), Some("required" | "any" | "function" | "tool"))
+    matches!(
+        kind(v),
+        Some("required" | "any" | "function" | "custom" | "tool")
+    )
 }
 
 /// What a choice asks for, in either spelling: the string or the object's `type`.

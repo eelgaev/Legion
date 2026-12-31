@@ -53,7 +53,7 @@ async fn inline_system_image_block_rejected() {
     assert_eq!(v["error"]["param"], "messages[1].content");
     assert_eq!(
         v["error"]["message"],
-        "system messages may only contain text"
+        "system messages may only contain text, tool_addition and tool_removal"
     );
 }
 

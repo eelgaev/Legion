@@ -1,6 +1,6 @@
-//! What agents send `/v1/responses` beyond plain functions (#1505): `agent_message` items,
-//! `namespace` tools, and tool search run by the client (`tool_search`, `tool_search_call`,
-//! `tool_search_output`).
+//! What agents send `/v1/responses` beyond plain functions (#1505, #1519): `agent_message` items,
+//! `namespace` and `custom` tools, tool search run by the client (`tool_search`,
+//! `tool_search_call`, `tool_search_output`) and tools that come later (`additional_tools`).
 //!
 //! A tool with `defer_loading` is in neither the prompt, the tool-call parser nor the grammar
 //! until a search result brings it in. From then on it can be called, but the prompt shows it
@@ -10,10 +10,12 @@
 //!
 //! These shapes are read strictly: a field that isn't known is a 400, not ignored.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde_json::{Map, Value, json};
 
+use super::tool_block::Native;
 use super::{ApiError, image_from_data_url, user_message};
 use crate::api::openai::{InputItem, ResponsesInput, ResponsesRequest};
 use crate::chat_template::tool_json;
@@ -91,7 +93,12 @@ pub(super) fn real_namespace(namespace: Option<&str>) -> Option<&str> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Origin {
     Function,
-    Member { namespace: String, name: String },
+    Custom,
+    Member {
+        namespace: String,
+        name: String,
+        custom: bool,
+    },
     Search,
 }
 
@@ -109,6 +116,10 @@ pub(super) enum Read {
     Message(Message),
     /// A call of the assistant's.
     Call(ToolCall),
+    /// Tools that a turn after the messages so far will show ([`Found::add_turns`]).
+    Turn,
+    /// Nothing the prompt shows at this place.
+    Nothing,
 }
 
 /// Reads a request's agent items in order, and collects the tools its searches found.
@@ -121,30 +132,90 @@ pub(super) struct Reader {
     /// Ids made up for searches that came without one.
     made: usize,
     found: Vec<Entry>,
+    /// From `additional_tools`: those that belong in the tool list, and deferred ones.
+    more: Vec<Entry>,
+    /// Whether `defer_loading` counts ([`read_tools`]).
+    defers: bool,
 }
 
 impl Reader {
     pub(super) fn new(place: ToolPlace, tools: &[Value]) -> Result<Self, ApiError> {
-        let mut declared = read_declared(tools, place.chosen)?;
-        if place.upfront() {
-            declared.iter_mut().for_each(|e| e.deferred = false);
-        }
+        let mut defers = place.chosen;
+        let mut declared = read_tools("tools", tools, &mut defers)?;
+        (declared.iter_mut()).for_each(|e| e.deferred = place.waits(e.deferred));
         Ok(Self {
             shows: Found::new(place),
             declared,
             waiting: VecDeque::new(),
             made: 0,
             found: Vec::new(),
+            more: Vec::new(),
+            defers,
         })
     }
 
     /// Reads the item `v`. A message it makes will be message `at`.
     pub(super) fn item(&mut self, param: &str, at: usize, v: &Value) -> Result<Read, ApiError> {
         match v.get("type").and_then(Value::as_str) {
+            Some("additional_tools") => self.additional(param, at, v),
+            Some("custom_tool_call") => custom_call(param, v).map(Read::Call),
+            Some("custom_tool_call_output") => custom_output(param, v).map(Read::Message),
             Some("agent_message") => agent_message(param, v).map(Read::Message),
             Some("tool_search_call") => self.search_call(param, v).map(Read::Call),
             _ => self.search_output(param, at, v).map(Read::Message),
         }
+    }
+
+    /// Tools from here on. Ahead of the first message they join the tool list, which nothing
+    /// cached follows yet; later, a turn shows them where they came.
+    fn additional(&mut self, param: &str, at: usize, v: &Value) -> Result<Read, ApiError> {
+        let known = [
+            "type",
+            "id",
+            "role",
+            "tools",
+            "status",
+            "agent",
+            "internal_chat_message_metadata_passthrough",
+        ];
+        let o = object(param, v, &known)?;
+        if !matches!(text(param, o, "role")?, None | Some("developer" | "system")) {
+            let param = format!("{param}.role");
+            return Err(bad(&param, "the role of `additional_tools` is `developer`"));
+        }
+        let tools = list(param, o, "tools")?;
+        let mut tools = read_tools(&format!("{param}.tools"), tools, &mut self.defers)?;
+        let place = self.shows.place();
+        (tools.iter_mut()).for_each(|e| e.deferred = place.waits(e.deferred));
+        let Some(before) = at.checked_sub(1) else {
+            self.more.extend(tools);
+            return Ok(Read::Nothing);
+        };
+        let (deferred, mut loaded): (Vec<Entry>, Vec<Entry>) =
+            tools.into_iter().partition(|e| e.deferred);
+        self.more.extend(deferred);
+        if loaded.is_empty() {
+            return Ok(Read::Nothing);
+        }
+        self.as_listed(&mut loaded);
+        let tools = loaded.iter().map(|e| e.tool.clone()).collect();
+        self.shows.turns.push((before, tools));
+        self.found.extend(loaded);
+        Ok(Read::Turn)
+    }
+
+    /// A tool the prompt lists keeps the definition it has there, wherever it comes again: the
+    /// model reads the one that the parser and the grammar go by. Returns whether all are listed.
+    fn as_listed(&self, tools: &mut [Entry]) -> bool {
+        let mut all = true;
+        for e in tools {
+            let listed = |d: &&Entry| !d.deferred && d.tool.name == e.tool.name;
+            match self.declared.iter().chain(&self.more).find(listed) {
+                Some(d) => e.tool = d.tool.clone(),
+                None => all = false,
+            }
+        }
+        all
     }
 
     fn search_call(&mut self, param: &str, v: &Value) -> Result<ToolCall, ApiError> {
@@ -194,25 +265,17 @@ impl Reader {
             let param = format!("{param}.tools[{j}]");
             match t.get("type").and_then(Value::as_str) {
                 Some("function") => found.push(function(&param, t, None)?),
+                Some("custom") => found.push(custom(&param, t, None)?),
                 Some("namespace") => namespace(&param, t, &mut found)?,
                 _ => {
                     return Err(bad(
                         &param,
-                        "a search can only find tools of type `function` or `namespace`",
+                        "a search can only find tools of type `function`, `custom` or `namespace`",
                     ));
                 }
             }
         }
-        // A tool the prompt lists keeps the definition it has there, in the result too: the model
-        // reads the one that the parser and the grammar go by.
-        let mut all_listed = true;
-        for e in &mut found {
-            let listed = |d: &&Entry| !d.deferred && d.tool.name == e.tool.name;
-            match self.declared.iter().find(listed) {
-                Some(d) => e.tool = d.tool.clone(),
-                None => all_listed = false,
-            }
-        }
+        let all_listed = self.as_listed(&mut found);
         let tools = found.iter().map(|e| e.tool.clone()).collect();
         let content = self.shows.text(at, tools, all_listed);
         self.found.extend(found);
@@ -232,11 +295,20 @@ impl Reader {
         kwargs: &mut Map<String, Value>,
         messages: &mut Vec<Message>,
     ) -> Result<Vec<Tool>, ApiError> {
-        let place = self.shows.place;
-        self.shows.add_turns(messages);
-        let declared = self.declared;
+        let mut shows = self.shows;
+        shows.add_turns(messages);
+        let mut declared = self.declared;
+        // One that is listed already is the same tool, or an error below.
+        let mut known: Vec<Entry> = Vec::new();
+        for m in self.more {
+            let listed = |e: &Entry| !e.deferred && e.tool.name == m.tool.name;
+            match declared.iter().any(listed) {
+                true => known.push(m),
+                false => declared.push(m),
+            }
+        }
         let mut origins: HashMap<String, Origin> = HashMap::new();
-        for e in declared.iter().chain(&self.found) {
+        for e in declared.iter().chain(&known).chain(&self.found) {
             let origin = origins
                 .entry(e.tool.name.clone())
                 .or_insert_with(|| e.origin.clone());
@@ -249,7 +321,7 @@ impl Reader {
             }
         }
         if let Some(e) = declared.iter().find(|e| e.deferred)
-            && !declared.iter().any(|e| e.origin == Origin::Search)
+            && !(declared.iter().chain(&self.found)).any(|e| e.origin == Origin::Search)
         {
             return Err(bad(
                 &format!("{}.defer_loading", e.param),
@@ -276,22 +348,29 @@ impl Reader {
                 }
             }
         }
-        set_loaded(kwargs, place, &tools[first..]);
+        set_loaded(kwargs, shows.place(), &tools, first);
         Ok(tools)
     }
 }
 
-/// Lists `loaded` in `kwargs`, if there are any and the prompt's tool list is not to have them.
-pub(super) fn set_loaded(kwargs: &mut Map<String, Value>, place: ToolPlace, loaded: &[Tool]) {
+/// Lists the tools from `first` on, which came during the conversation, in `kwargs` if the
+/// prompt's tool list is not to have them. It has them if it would be empty: templates say how to
+/// write a call only beside that list, and without it models write calls as text.
+pub(super) fn set_loaded(
+    kwargs: &mut Map<String, Value>,
+    place: &ToolPlace,
+    tools: &[Tool],
+    first: usize,
+) {
     kwargs.remove(LOADED_TOOLS_KWARG); // the client's own `chat_template_kwargs` don't hide tools
-    if !loaded.is_empty() && place.deferred == DeferredTools::Chat {
+    let loaded = &tools[first..];
+    if first > 0 && !loaded.is_empty() && place.deferred == DeferredTools::Chat {
         let names: Vec<&str> = loaded.iter().map(|t| t.name.as_str()).collect();
         kwargs.insert(LOADED_TOOLS_KWARG.into(), names.into());
     }
 }
 
 /// Where the prompt shows a request's deferred tools.
-#[derive(Debug, Clone, Copy)]
 pub(super) struct ToolPlace {
     /// `--deferred-tools`: when they are in the prompt's tool list.
     pub(super) deferred: DeferredTools,
@@ -300,12 +379,20 @@ pub(super) struct ToolPlace {
     pub(super) chosen: bool,
     /// Where the conversation shows the ones a search found.
     pub(super) block: ToolBlock,
+    /// The chat template's own text for them, which comes first.
+    pub(super) native: Option<Native>,
 }
 
 impl ToolPlace {
     /// Whether the tool list has every tool of the request from the start.
-    pub(super) fn upfront(self) -> bool {
+    pub(super) fn upfront(&self) -> bool {
         self.deferred == DeferredTools::Upfront
+    }
+
+    /// Whether a tool with this `defer_loading` waits for a search: none does with
+    /// [`Self::upfront`], wherever the request brings it.
+    pub(super) fn waits(&self, defer_loading: bool) -> bool {
+        defer_loading && !self.upfront()
     }
 }
 
@@ -319,9 +406,6 @@ pub(super) enum ToolBlock {
     /// system turn there.
     #[default]
     Announced,
-    /// In the result, the bare definitions: what GLM-5.3's own template writes for a tool that
-    /// loads later.
-    Bare,
 }
 
 /// `tools` as most templates list them: OpenAI's tool objects, one a line.
@@ -334,16 +418,29 @@ fn listing<'a>(tools: impl IntoIterator<Item = &'a Tool>) -> String {
     format!("<tools>\n{lines}</tools>")
 }
 
-fn names<'a>(tools: impl IntoIterator<Item = &'a Tool>) -> String {
+pub(super) fn names<'a>(tools: impl IntoIterator<Item = &'a Tool>) -> String {
     let names: Vec<&str> = tools.into_iter().map(|t| t.name.as_str()).collect();
     names.join(", ")
 }
 
-/// Shows the model the tools that searches found.
+/// Adds `more` to `tools`. One that is there already gets the later definition, as everywhere.
+pub(super) fn merge(tools: &mut Vec<Tool>, more: impl IntoIterator<Item = Tool>) {
+    for t in more {
+        match tools.iter_mut().find(|o| o.name == t.name) {
+            Some(o) => *o = t,
+            None => tools.push(t),
+        }
+    }
+}
+
+/// Shows the model the tools that came in during the conversation.
 pub(super) struct Found {
     place: ToolPlace,
-    /// For [`ToolBlock::SystemTurn`]: a result's place among the messages, and its tools.
+    /// The tools that turns of their own will show, each with the message they come after: a
+    /// result ([`ToolBlock::SystemTurn`]), or the last one before an `additional_tools` item.
     turns: Vec<(usize, Vec<Tool>)>,
+    /// The client's own system messages that bring tools or take them away.
+    changes: HashSet<usize>,
 }
 
 impl Found {
@@ -351,7 +448,17 @@ impl Found {
         Self {
             place,
             turns: Vec::new(),
+            changes: HashSet::new(),
         }
+    }
+
+    /// Message `at` is a system message that shows tools: [`Self::add_turns`] places it.
+    pub(super) fn change(&mut self, at: usize) {
+        self.changes.insert(at);
+    }
+
+    pub(super) fn place(&self) -> &ToolPlace {
+        &self.place
     }
 
     pub(super) fn upfront(&self) -> bool {
@@ -363,6 +470,11 @@ impl Found {
         self.place.chosen
     }
 
+    /// Whether a system turn that shows tools stays one ([`Message::shows_tools`]).
+    pub(super) fn system_turns(&self) -> bool {
+        self.place.block == ToolBlock::SystemTurn
+    }
+
     /// The text that stands for the found `tools` in the result, which is message `at`.
     /// `all_listed`: the request holds each of them, not deferred ([`ToolPlace::upfront`]).
     pub(super) fn text(&mut self, at: usize, tools: Vec<Tool>, all_listed: bool) -> String {
@@ -372,14 +484,13 @@ impl Found {
         if self.upfront() && all_listed {
             return format!("Found and loaded: {}", names(&tools));
         }
+        if let Some(text) = self.place.native.as_ref().and_then(|n| n.write(&tools)) {
+            return text;
+        }
         match self.place.block {
             ToolBlock::Announced => {
                 let list = listing(&tools);
                 format!("These tools are loaded now. Call them like the ones above:\n{list}")
-            }
-            ToolBlock::Bare => {
-                let lines: String = tools.iter().map(|t| tool_json(t) + "\n").collect();
-                format!("<tools>\n{lines}</tools>")
             }
             ToolBlock::SystemTurn => {
                 let text = format!("Found and loaded: {}", names(&tools));
@@ -390,52 +501,68 @@ impl Found {
     }
 
     /// Adds the system turns: each after the last of the results that stand together, so that
-    /// the results of parallel calls stay together. A turn depends on nothing after it: the next
-    /// request has it again at the same place, and the prefix cache goes on matching.
-    pub(super) fn add_turns(self, messages: &mut Vec<Message>) {
-        if self.turns.is_empty() {
+    /// the results of parallel calls stay together. The client's own system messages that show
+    /// tools ([`Self::change`]) wait for those results too. A turn depends on nothing after it: the
+    /// next request has it again at the same place, and the prefix cache goes on matching.
+    pub(super) fn add_turns(&mut self, messages: &mut Vec<Message>) {
+        if self.turns.is_empty() && self.changes.is_empty() {
             return;
         }
-        let mut turns = self.turns.into_iter().peekable();
-        let mut tools: Vec<Tool> = Vec::new();
-        let mut old = std::mem::take(messages).into_iter().enumerate().peekable();
-        while let Some((i, m)) = old.next() {
-            messages.push(m);
-            while let Some((_, found)) = turns.next_if(|(at, _)| *at == i) {
-                for t in found {
-                    // Found by two of them: the later definition counts, as everywhere.
-                    match tools.iter_mut().find(|o| o.name == t.name) {
-                        Some(o) => *o = t,
-                        None => tools.push(t),
-                    }
+        let system_turns = self.system_turns();
+        let show = |tools: &mut Vec<Tool>| {
+            (!tools.is_empty()).then(|| Message {
+                role: Some(Role::System),
+                content: turn(&std::mem::take(tools)),
+                shows_tools: system_turns,
+                ..Default::default()
+            })
+        };
+        // For each message, whether a result is the next one that isn't a system message.
+        let mut result = false;
+        let mut results_follow: Vec<bool> = (messages.iter().rev())
+            .map(|m| {
+                let follows = result;
+                if m.role != Some(Role::System) {
+                    result = m.role == Some(Role::Tool);
                 }
+                follows
+            })
+            .collect();
+        results_follow.reverse();
+        let mut turns = std::mem::take(&mut self.turns).into_iter().peekable();
+        let mut tools: Vec<Tool> = Vec::new();
+        let mut held: Vec<Message> = Vec::new();
+        let old = std::mem::take(messages);
+        for ((i, m), more) in old.into_iter().enumerate().zip(results_follow) {
+            if self.changes.contains(&i) {
+                held.extend(show(&mut tools));
+                held.push(m);
+            } else {
+                messages.push(m);
             }
-            let more = old.peek().is_some_and(|(_, m)| m.role == Some(Role::Tool));
-            if !more && !tools.is_empty() {
-                messages.push(turn(&tools));
-                tools.clear();
+            while let Some((_, found)) = turns.next_if(|(at, _)| *at == i) {
+                merge(&mut tools, found);
+            }
+            if !more {
+                held.extend(show(&mut tools));
+                messages.append(&mut held);
             }
         }
     }
 }
 
-/// The system turn that shows `tools`. Its wording counts: Qwen4-35B-A3B called a found tool far
+/// The text of a system turn that shows `tools`. Its wording counts: Qwen4-35B-A3B called a found tool far
 /// less often with a "# Tools" heading like its template's, or with the names after the list.
-fn turn(tools: &[Tool]) -> Message {
+pub(super) fn turn(tools: &[Tool]) -> String {
     let (list, names) = (listing(tools), names(tools));
     let (these, each) = match tools.len() {
         1 => ("this function".into(), "it"),
         n => (format!("these {n} functions"), "each of them"),
     };
-    Message {
-        role: Some(Role::System),
-        content: format!(
-            "Your function list now also has {these}. You can call {each} directly in your next \
-             function call, by its full name: {names}.\n{list}"
-        ),
-        shows_tools: true,
-        ..Default::default()
-    }
+    format!(
+        "Your function list now also has {these}. You can call {each} directly in your next \
+         function call, by its full name: {names}.\n{list}"
+    )
 }
 
 /// The fields of a `tool_search_call` or `tool_search_output`, which carries `payload`.
@@ -539,24 +666,30 @@ fn names_sender(body: &str, author: &str) -> bool {
         && senders.next().is_none()
 }
 
-/// The request's `tools`. No two members of namespaces may share a name; a plain function sent
-/// twice always worked and still does. So did a plain function with `defer_loading` and no search
-/// to find it: the field is ignored there unless `--deferred-tools` was `chosen`.
-fn read_declared(tools: &[Value], chosen: bool) -> Result<Vec<Entry>, ApiError> {
+/// The tools of a request or an `additional_tools` item. No two members of namespaces may share a
+/// name; a plain function sent twice always worked and still does. So did a plain function with
+/// `defer_loading` and no search to find it: the field is ignored there. `defers`: a search tool
+/// came before, or `--deferred-tools` was given; set if one is in `tools`.
+fn read_tools(param: &str, tools: &[Value], defers: &mut bool) -> Result<Vec<Entry>, ApiError> {
     let search = |t: &Value| t.get("type").and_then(Value::as_str) == Some(TOOL_SEARCH);
-    let defers = chosen || tools.iter().any(search);
+    *defers |= tools.iter().any(search);
     let mut out = Vec::with_capacity(tools.len());
     for (i, t) in tools.iter().enumerate() {
-        let param = format!("tools[{i}]");
+        let param = format!("{param}[{i}]");
         match t.get("type").and_then(Value::as_str) {
-            Some("function") if !defers && t.get("defer_loading").is_some() => {
-                let mut t = t.clone();
-                if let Some(o) = t.as_object_mut() {
+            Some(kind @ ("function" | "custom")) => {
+                let mut t = Cow::Borrowed(t);
+                if !*defers
+                    && t.get("defer_loading").is_some()
+                    && let Some(o) = t.to_mut().as_object_mut()
+                {
                     o.remove("defer_loading");
                 }
-                out.push(function(&param, &t, None)?);
+                out.push(match kind {
+                    "custom" => custom(&param, &t, None)?,
+                    _ => function(&param, &t, None)?,
+                });
             }
-            Some("function") => out.push(function(&param, t, None)?),
             Some("namespace") => namespace(&param, t, &mut out)?,
             Some(TOOL_SEARCH) => {
                 if out.iter().any(|e: &Entry| e.origin == Origin::Search) {
@@ -570,7 +703,8 @@ fn read_declared(tools: &[Value], chosen: bool) -> Result<Vec<Entry>, ApiError> 
             _ => {
                 return Err(bad(
                     &param,
-                    "only tools of type `function`, `namespace` and `tool_search` are supported",
+                    "only tools of type `function`, `custom`, `namespace` and `tool_search` are \
+                     supported",
                 ));
             }
         }
@@ -620,28 +754,162 @@ fn namespace(param: &str, v: &Value, out: &mut Vec<Entry>) -> Result<(), ApiErro
     let ns = required(param, o, "name")?;
     for (j, t) in list(param, o, "tools")?.iter().enumerate() {
         let param = format!("{param}.tools[{j}]");
-        if t.get("type").and_then(Value::as_str) != Some("function") {
-            return Err(bad(
-                &param,
-                "a namespace can only hold tools of type `function`",
-            ));
-        }
-        out.push(function(&param, t, Some(ns))?);
+        out.push(match t.get("type").and_then(Value::as_str) {
+            Some("function") => function(&param, t, Some(ns))?,
+            Some("custom") => custom(&param, t, Some(ns))?,
+            _ => {
+                return Err(bad(
+                    &param,
+                    "a namespace can only hold tools of type `function` and `custom`",
+                ));
+            }
+        });
     }
     Ok(())
+}
+
+fn deferred(param: &str, v: &Value) -> Result<bool, ApiError> {
+    match v.get("defer_loading") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => {
+            let param = format!("{param}.defer_loading");
+            Err(bad(&param, "`defer_loading` must be true or false"))
+        }
+    }
+}
+
+/// What the tool `name`, alone or in `ns`, is to the client.
+fn origin(ns: Option<&str>, name: &str, custom: bool) -> Origin {
+    match ns.filter(|ns| flat_name(Some(ns), name) != name) {
+        Some(ns) => Origin::Member {
+            namespace: ns.into(),
+            name: name.into(),
+            custom,
+        },
+        None if custom => Origin::Custom,
+        None => Origin::Function,
+    }
+}
+
+/// A `custom` tool, alone or in `ns`: it takes one text instead of JSON arguments. Chat formats
+/// only know functions, so the model sees one with the parameter `input`. Its grammar is only
+/// described, not enforced.
+fn custom(param: &str, v: &Value, ns: Option<&str>) -> Result<Entry, ApiError> {
+    let known = ["type", "name", "description", "format", "defer_loading"];
+    let o = object(param, v, &known)?;
+    let name = required(param, o, "name")?;
+    let mut description = text(param, o, "description")?
+        .unwrap_or_default()
+        .to_string();
+    if let Some(format) = o.get("format").filter(|f| !f.is_null()) {
+        let param = format!("{param}.format");
+        let f = object(&param, format, &["type", "syntax", "definition"])?;
+        match required(&param, f, "type")? {
+            "text" => {}
+            "grammar" => {
+                let syntax = required(&param, f, "syntax")?;
+                let definition = required(&param, f, "definition")?;
+                if !description.is_empty() {
+                    description += "\n\n";
+                }
+                description +=
+                    &format!("`input` must follow this grammar ({syntax}):\n{definition}");
+            }
+            _ => {
+                let param = format!("{param}.type");
+                return Err(bad(&param, "a format is `text` or `grammar`"));
+            }
+        }
+    }
+    Ok(Entry {
+        param: param.into(),
+        tool: Tool {
+            name: flat_name(ns, name),
+            description: (!description.is_empty()).then_some(description),
+            parameters: json!({
+                "type": "object",
+                "properties": {"input": {
+                    "type": "string",
+                    "description": "The whole input of the tool, as plain text.",
+                }},
+                "required": ["input"],
+            }),
+            strict: false,
+        },
+        origin: origin(ns, name, true),
+        deferred: deferred(param, v)?,
+    })
+}
+
+/// The text a call of a `custom` tool carries, from the arguments the model wrote.
+pub(crate) fn custom_input(arguments: String) -> String {
+    match serde_json::from_str::<Value>(&arguments) {
+        Ok(Value::Object(mut o)) => match o.remove("input") {
+            Some(Value::String(s)) => s,
+            Some(v) => v.to_string(),
+            None => arguments,
+        },
+        _ => arguments,
+    }
+}
+
+fn custom_call(param: &str, v: &Value) -> Result<ToolCall, ApiError> {
+    let known = [
+        "type",
+        "id",
+        "call_id",
+        "status",
+        "namespace",
+        "name",
+        "input",
+        "agent",
+        "caller",
+        "encrypted_content",
+        "internal_chat_message_metadata_passthrough",
+    ];
+    let o = object(param, v, &known)?;
+    let input = text(param, o, "input")?;
+    let input = input.ok_or_else(|| bad(&format!("{param}.input"), "`input` is required"))?;
+    Ok(ToolCall {
+        id: required(param, o, "call_id")?.into(),
+        name: flat_name(text(param, o, "namespace")?, required(param, o, "name")?),
+        arguments: json!({"input": input}).to_string(),
+    })
+}
+
+fn custom_output(param: &str, v: &Value) -> Result<Message, ApiError> {
+    let known = [
+        "type",
+        "id",
+        "call_id",
+        "status",
+        "name",
+        "output",
+        "agent",
+        "caller",
+        "internal_chat_message_metadata_passthrough",
+    ];
+    let o = object(param, v, &known)?;
+    let content = match o.get("output") {
+        None | Some(Value::Null) => {
+            return Err(bad(&format!("{param}.output"), "`output` is required"));
+        }
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => other.to_string(),
+    };
+    Ok(Message {
+        role: Some(Role::Tool),
+        content,
+        tool_call_id: Some(required(param, o, "call_id")?.into()),
+        ..Default::default()
+    })
 }
 
 /// A function, alone or in `ns`. Unknown fields are ignored on a plain one, as always; the
 /// members of a namespace and deferred tools are new here and read strictly.
 fn function(param: &str, v: &Value, ns: Option<&str>) -> Result<Entry, ApiError> {
-    let deferred = match v.get("defer_loading") {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(_) => {
-            let param = format!("{param}.defer_loading");
-            return Err(bad(&param, "`defer_loading` must be true or false"));
-        }
-    };
+    let deferred = deferred(param, v)?;
     if ns.is_some() || deferred {
         let known = [
             "type",
@@ -665,17 +933,10 @@ fn function(param: &str, v: &Value, ns: Option<&str>) -> Result<Entry, ApiError>
         // Only an explicit `strict: true` constrains the calls.
         strict: v.get("strict").and_then(Value::as_bool) == Some(true),
     };
-    let origin = match ns.filter(|_| tool.name != name) {
-        Some(ns) => Origin::Member {
-            namespace: ns.into(),
-            name: name.into(),
-        },
-        None => Origin::Function,
-    };
     Ok(Entry {
         param: param.into(),
         tool,
-        origin,
+        origin: origin(ns, name, false),
         deferred,
     })
 }
@@ -684,6 +945,8 @@ fn function(param: &str, v: &Value, ns: Option<&str>) -> Result<Entry, ApiError>
 pub(crate) struct CallNames {
     /// Flat name -> namespace and name.
     members: HashMap<String, (String, String)>,
+    /// Flat names of the `custom` tools.
+    custom: HashSet<String>,
     search: bool,
 }
 
@@ -692,6 +955,10 @@ pub(crate) struct CallNames {
 pub(crate) enum CallTarget {
     Search,
     Function {
+        namespace: Option<String>,
+        name: String,
+    },
+    Custom {
         namespace: Option<String>,
         name: String,
     },
@@ -704,58 +971,70 @@ impl CallNames {
             ResponsesInput::Items(items) => items,
             ResponsesInput::Text(_) => &[],
         };
-        let found = items.iter().filter_map(|i| match i {
+        let later = items.iter().filter_map(|i| match i {
             InputItem::Agent(v) => v.get("tools")?.as_array(),
             _ => None,
         });
+        let tools: Vec<&Value> = later.flatten().chain(&req.tools).collect();
         let is = |t: &Value, kind: &str| t.get("type").and_then(Value::as_str) == Some(kind);
         let mut members = HashMap::new();
-        for t in found
-            .flatten()
-            .chain(&req.tools)
-            .filter(|t| is(t, "namespace"))
-        {
+        let mut custom = HashSet::new();
+        for t in &tools {
             let Some(ns) = t.get("name").and_then(Value::as_str) else {
                 continue;
             };
+            if is(t, "custom") {
+                custom.insert(ns.to_string());
+            }
+            if !is(t, "namespace") {
+                continue;
+            }
             for m in t
                 .get("tools")
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
             {
-                if let Some(name) = m.get("name").and_then(Value::as_str)
-                    && flat_name(Some(ns), name) != name
-                {
-                    members.insert(
-                        flat_name(Some(ns), name),
-                        (ns.to_string(), name.to_string()),
-                    );
+                let Some(name) = m.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                let flat = flat_name(Some(ns), name);
+                if is(m, "custom") {
+                    custom.insert(flat.clone());
+                }
+                if flat != name {
+                    members.insert(flat, (ns.to_string(), name.to_string()));
                 }
             }
         }
         Self {
             members,
-            search: req.tools.iter().any(|t| is(t, TOOL_SEARCH)),
+            custom,
+            search: tools.iter().any(|t| is(t, TOOL_SEARCH)),
         }
+    }
+
+    /// The namespace and name of the member with the flat name `flat`.
+    pub(super) fn member(&self, flat: &str) -> Option<(&str, &str)> {
+        let (namespace, name) = self.members.get(flat)?;
+        Some((namespace, name))
     }
 
     pub(crate) fn target(&self, called: String) -> CallTarget {
         if self.search && called == TOOL_SEARCH {
             return CallTarget::Search;
         }
-        match self.members.get(&called) {
-            Some((namespace, name)) => CallTarget::Function {
-                namespace: Some(namespace.clone()),
-                name: name.clone(),
-            },
-            None => CallTarget::Function {
-                namespace: None,
-                name: called,
-            },
+        let custom = self.custom.contains(&called);
+        let (namespace, name) = match self.members.get(&called) {
+            Some((namespace, name)) => (Some(namespace.clone()), name.clone()),
+            None => (None, called),
+        };
+        match custom {
+            true => CallTarget::Custom { namespace, name },
+            false => CallTarget::Function { namespace, name },
         }
     }
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

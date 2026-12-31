@@ -56,7 +56,7 @@ pub struct ServerConfig {
     /// What the prompt does with tools that wait for a tool search (`--deferred-tools`). `None`:
     /// `ToolList` on `/v1/responses` and `Upfront` on `/v1/messages`, but `tool_reference`
     /// blocks add no text, and `defer_loading` is ignored in requests without a `tool_search`
-    /// tool, as before tool search.
+    /// tool, as before tool search. `Upfront` on `/v1/chat/completions`.
     pub deferred_tools: Option<DeferredTools>,
     /// Seconds to let in-flight requests finish after SIGINT/SIGTERM before exiting anyway
     /// (`--shutdown-timeout-secs`).

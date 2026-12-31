@@ -152,7 +152,7 @@ async fn chat_malformed_body() {
         .body(Body::from("{}"))
         .unwrap();
     let (status, v) = json_of(req).await;
-    assert_openai_error(status, &v, StatusCode::BAD_REQUEST);
+    assert_openai_error(status, &v, StatusCode::UNSUPPORTED_MEDIA_TYPE);
 }
 
 // --- completions ---

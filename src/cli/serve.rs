@@ -2499,7 +2499,8 @@ struct ServerArgs {
     /// the tools more reliably. `upfront`: all in the tool list from the start, as if not deferred; tools
     /// that the client keeps to itself until a search finds them (Codex) go as with `tool-list`.
     /// Default: `tool-list` on /v1/responses; on /v1/messages all are in the tool list as with
-    /// `upfront`, but a search's result doesn't name the tools it found.
+    /// `upfront`, but a search's result doesn't name the tools it found; `upfront` on
+    /// /v1/chat/completions.
     #[arg(long, value_enum)]
     deferred_tools: Option<DeferredTools>,
     /// On SIGINT/SIGTERM, wait this many seconds for in-flight requests, then end the responses
