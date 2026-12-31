@@ -380,6 +380,7 @@ fn replies_round_trip() {
         },
         Reply::Done,
         Reply::RingRoom { slots: 5 },
+        Reply::Backed { blocks: 1 << 33 },
         Reply::Step {
             argmax: vec![4, 5],
             rows: vec![vec![1.0, 2.0], vec![], vec![-3.5]],

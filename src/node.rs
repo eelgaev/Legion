@@ -446,6 +446,11 @@ pub enum Reply {
     RingRoom {
         slots: u32,
     },
+    /// The answer to a [`Request::TpKvBack`]: the KV blocks from the first on that have memory on
+    /// this rank, at least those asked for.
+    Backed {
+        blocks: u64,
+    },
     Error(String),
 }
 
@@ -482,6 +487,7 @@ const R_STEP: u32 = 103;
 const R_ERROR: u32 = 104;
 const R_DRAFTS: u32 = 105;
 const R_RING_ROOM: u32 = 106;
+const R_BACKED: u32 = 107;
 
 /// A frame being built: its kind, a header and an optional bulk of floats sent as is.
 pub struct Frame {
@@ -1059,6 +1065,10 @@ impl Reply {
                 put_u32(&mut head, slots);
                 R_RING_ROOM
             }
+            Reply::Backed { blocks } => {
+                head.extend_from_slice(&blocks.to_le_bytes());
+                R_BACKED
+            }
             Reply::Step { argmax, rows, ms } => {
                 put_u32s(&mut head, &argmax);
                 head.extend_from_slice(&ms.to_le_bytes());
@@ -1109,6 +1119,7 @@ impl Reply {
             }
             R_DONE => Reply::Done,
             R_RING_ROOM => Reply::RingRoom { slots: r.u32()? },
+            R_BACKED => Reply::Backed { blocks: r.u64()? },
             R_STEP => {
                 let argmax = r.u32s()?;
                 let ms = f32::from_le_bytes(r.take(4)?.try_into().expect("4 bytes"));

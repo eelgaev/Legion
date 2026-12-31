@@ -432,13 +432,13 @@ impl TpLead {
     /// [`Self::call`] for a change of the KV pools' blocks or a lend for whole experts, which this
     /// rank makes (or uses) only once the others have. A pair's rank 1 that does not answer within [`KV_WAIT`] stops the pair, and
     /// nothing asks it again.
-    fn call_kv(&mut self, req: &Request) -> Result<(), ModelError> {
+    fn call_kv(&mut self, req: &Request) -> Result<Vec<Reply>, ModelError> {
         self.failed()?;
         let (LeadComm::Pair(sum), [RankLink::Local(l)]) = (&self.comm, &mut self.links[..]) else {
-            return self.call(req).map(|_| ());
+            return self.call(req);
         };
         self.since_run += 1;
-        l.call_within(req.clone(), KV_WAIT).map_err(|e| {
+        let r = l.call_within(req.clone(), KV_WAIT).map_err(|e| {
             if l.owed() > 0 {
                 sum.abort(format!(
                     "rank 1, at a change of its KV pool or expert cache: {e}"
@@ -446,7 +446,7 @@ impl TpLead {
             }
             err(format!("rank 1: {e}"))
         })?;
-        Ok(())
+        Ok(vec![r])
     }
 
     /// Queues a state change the others mirror; its answers are read with a later step's.
@@ -848,11 +848,20 @@ impl Executor {
     }
 
     /// Before this rank pins more of its KV host tier: the other ranks do, waited for, since the
-    /// next step writes blocks there.
+    /// next step writes blocks there. Keeps the fewest blocks any of them has memory for
+    /// ([`Self::kv_backed_blocks`]): their pieces end at other blocks than this rank's. An error
+    /// leaves that number as it was.
     pub(super) fn tp_kv_back(&mut self, blocks: usize) -> Result<(), String> {
-        self.tp_call_all(&Request::TpKvBack {
+        let Some(lead) = self.tp.as_mut() else {
+            return Ok(());
+        };
+        let blocks = blocks.min(self.stages.first().map_or(0, |s| s.kv.n_blocks()));
+        let req = Request::TpKvBack {
             blocks: blocks as u64,
-        })
+        };
+        let got = lead.call_kv(&req).map_err(|e| e.to_string())?;
+        self.kv_ranks.backed = Some(least_backed(&got, blocks)?);
+        Ok(())
     }
 
     /// Before this rank gives that tail back: the other ranks do, their pieces with blocks
@@ -881,7 +890,7 @@ impl Executor {
 
     fn tp_call_all(&mut self, req: &Request) -> Result<(), String> {
         match self.tp.as_mut() {
-            Some(lead) => lead.call_kv(req).map_err(|e| e.to_string()),
+            Some(lead) => lead.call_kv(req).map(|_| ()).map_err(|e| e.to_string()),
             None => Ok(()),
         }
     }
@@ -951,6 +960,25 @@ impl Executor {
             None => Ok(slots),
         }
     }
+}
+
+/// The fewest KV blocks with memory of the ranks' answers to a [`Request::TpKvBack`] of `asked`
+/// blocks. An error where one has fewer than asked, or does not say.
+fn least_backed(answers: &[Reply], asked: usize) -> Result<usize, String> {
+    let mut least = usize::MAX;
+    for (r, rank) in answers.iter().zip(1..) {
+        match r {
+            Reply::Backed { blocks } if *blocks as usize >= asked => {
+                least = least.min(*blocks as usize);
+            }
+            r => {
+                return Err(format!(
+                    "rank {rank}: asked for memory for {asked} KV blocks, it answered {r:?}"
+                ));
+            }
+        }
+    }
+    Ok(least)
 }
 
 /// Of `slots` copies of rings, those every rank `call` asks has room for: agreed on before any

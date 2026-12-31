@@ -297,6 +297,25 @@ impl KeyGrow {
     }
 }
 
+/// The range of `total` bytes at `va` as `(start, end, mapped)`, cut where `maps` (offset and
+/// bytes of what is mapped, disjoint) start and end.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn parts_of(va: usize, total: usize, mut maps: Vec<(usize, usize)>) -> Vec<(usize, usize, bool)> {
+    maps.sort_unstable();
+    let (mut out, mut end) = (Vec::new(), 0);
+    for (at, n) in maps {
+        if at > end {
+            out.push((va + end, va + at, false));
+        }
+        out.push((va + at, va + at + n, true));
+        end = at + n;
+    }
+    if end < total {
+        out.push((va + end, va + total, false));
+    }
+    out
+}
+
 /// The host blocks of a piece of a tier that grows by about `want` of them: as few times more,
 /// doubling, as make every cache's piece whole granules of `grain` bytes (`rows`: the bytes of
 /// a cell in each). `None` where a piece would be the whole tier of `host_blocks`.
@@ -1881,10 +1900,40 @@ impl KvPool {
         Ok(())
     }
 
-    /// Blocks from the first on that have memory: all of them, but for a host tier pinned as
-    /// it is needed.
+    /// Blocks from the first on that have memory, their index keys too: all of them, but for a
+    /// host tier pinned as it is needed.
     pub fn backed_blocks(&self) -> usize {
-        (self.grow.as_ref()).map_or(self.n_blocks, |g| self.hbm_blocks + g.backed)
+        let rows = (self.grow.as_ref()).map_or(self.n_blocks, |g| self.hbm_blocks + g.backed);
+        let keys = (self.keys.as_ref()).map_or(self.n_blocks, |k| self.hbm_blocks + k.backed);
+        rows.min(keys)
+    }
+
+    /// The address ranges `(what, start, end)` of the pool's buffers, those of a host tier's parts
+    /// that have no memory yet named so.
+    pub(crate) fn addresses(&self) -> Vec<(&'static str, usize, usize)> {
+        let mut out = Vec::new();
+        for ctx in self.tiers.iter().chain([&self.ctx]) {
+            for (name, a, b) in ctx.placed_tensors() {
+                let (what, bare) = match name.as_str() {
+                    n if n.starts_with("stage_") => ("staging", "staging without memory"),
+                    n if n.contains("idx") || n.contains("pkey") => {
+                        ("index keys", "index keys without memory")
+                    }
+                    _ => ("KV", "KV without memory"),
+                };
+                #[cfg(feature = "cuda")]
+                if let Some((va, total, maps)) =
+                    (ctx.tensor(&name)).and_then(crate::residency::cuda::grown_maps)
+                {
+                    let named = |(at, end, has)| (if has { what } else { bare }, at, end);
+                    out.extend(parts_of(va, total, maps).into_iter().map(named));
+                    continue;
+                }
+                let _ = bare;
+                out.push((what, a, b));
+            }
+        }
+        out
     }
 
     /// Pins host blocks until the first `blocks` blocks of the pool have memory, whole pieces

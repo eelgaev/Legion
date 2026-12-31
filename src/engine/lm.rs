@@ -10261,6 +10261,7 @@ impl LmEngine {
             }
         }
         let exec_backed = exec.kv_backed_blocks();
+        exec.log_addresses("loaded");
         let worker = Worker {
             exec,
             tokenizer: tokenizer.clone(),

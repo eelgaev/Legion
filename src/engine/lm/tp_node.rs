@@ -662,6 +662,9 @@ pub(super) fn lead(
             ))
         })?;
     }
+    // Before rank 0 hands out a block: each rank's KV host tier has its own share in VRAM.
+    exec.level_kv()
+        .map_err(|e| device(format!("the ranks' KV pools: {e}")))?;
     tracing::info!(
         ranks = n,
         kv_cache_tokens = blocks * crate::model::core::KV_BLOCK,
@@ -708,6 +711,8 @@ pub(super) fn follow(
     gpus: usize,
 ) -> LoadError {
     let rank = start.rank;
+    exec.set_rank(rank);
+    exec.log_addresses("loaded");
     // Rank 0's steps run beside this thread's in a pair's one process.
     crate::ggml::stage_graph::own_small_step();
     tracing::info!(
@@ -1494,7 +1499,9 @@ fn handle(
         }
         Request::TpKvBack { blocks } => {
             exec.back_kv_host(blocks as usize)?;
-            Reply::Done
+            Reply::Backed {
+                blocks: exec.kv_backed_blocks() as u64,
+            }
         }
         Request::TpKvShrink { held } => {
             let lend = kv.as_mut().ok_or(NO_KV_TAIL)?;

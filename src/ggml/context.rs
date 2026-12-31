@@ -253,6 +253,25 @@ impl Context {
         })
     }
 
+    /// This context's tensors that have memory of their own (no views): name, first address and
+    /// the one after the last.
+    pub(crate) fn placed_tensors(&self) -> Vec<(String, usize, usize)> {
+        let mut out = Vec::new();
+        // SAFETY: walks a live context's tensors.
+        unsafe {
+            let mut t = ffi::ggml_get_first_tensor(self.raw());
+            while !t.is_null() {
+                if (*t).view_src.is_null() && !(*t).data.is_null() {
+                    let (at, n) = ((*t).data as usize, ffi::ggml_nbytes(t));
+                    let name = std::ffi::CStr::from_ptr((*t).name.as_ptr());
+                    out.push((name.to_string_lossy().into_owned(), at, at + n));
+                }
+                t = ffi::ggml_get_next_tensor(self.raw(), t);
+            }
+        }
+        out
+    }
+
     /// Makes [`Self::tensor`] a hash lookup from now on, for a context whose tensors are all
     /// made and named (weight copies, cache and state pools, which every graph build looks up
     /// by name). It finds what ggml's search finds (the first tensor of a name); once a tensor
@@ -1744,6 +1763,28 @@ impl KeptGraph {
         self.stage
             .mtp
             .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The address ranges of the buffers its own tensors (intermediates and inputs) are in.
+    pub(crate) fn buffers(&self) -> Vec<(usize, usize)> {
+        let mut seen: Vec<ffi::ggml_backend_buffer_t> = Vec::new();
+        // SAFETY: walks the live context's tensors and reads their live buffers.
+        unsafe {
+            let mut t = ffi::ggml_get_first_tensor(self.ctx.raw());
+            while !t.is_null() {
+                let b = (*t).buffer;
+                if (*t).view_src.is_null() && !b.is_null() && !seen.contains(&b) {
+                    seen.push(b);
+                }
+                t = ffi::ggml_get_next_tensor(self.ctx.raw(), t);
+            }
+            (seen.into_iter())
+                .map(|b| {
+                    let at = ffi::ggml_backend_buffer_get_base(b) as usize;
+                    (at, at + ffi::ggml_backend_buffer_get_size(b))
+                })
+                .collect()
+        }
     }
 
     /// See the field.

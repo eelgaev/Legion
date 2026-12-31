@@ -3163,6 +3163,18 @@ pub fn tiered_gran(t: Tensor<'_>) -> Option<usize> {
     unsafe { Some((*b).gran) }
 }
 
+/// The range of `t` ([`tiered_rows_grown`]): its address, its bytes and what of it is mapped
+/// (offset and bytes each). `None`: not such a tensor.
+#[allow(clippy::type_complexity)]
+pub fn grown_maps(t: Tensor<'_>) -> Option<(usize, usize, Vec<(usize, usize)>)> {
+    let b = tiered_of(t)?;
+    // SAFETY: reading the fields of the tensor's live tiered buffer.
+    let b = unsafe { &*b };
+    let mut maps = b.grown.clone()?;
+    maps.push((0, b.vram_bytes));
+    Some((b.va as usize, b.vram_bytes + b.host_bytes, maps))
+}
+
 /// The mapping state of the tiered tensor `t`'s range (the lend audit, `--lend-audit`): where the
 /// tensor starts in it, the slot part's bytes, where its tail starts, and which of its parts
 /// are not mapped (`hole`: all; `tail_hole`: from `split`; `cut`: the last `cut` bytes).

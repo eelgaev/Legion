@@ -131,3 +131,22 @@ fn view_room_pad_gives_the_views_asked_for() {
     let overhead = unsafe { crate::ggml::ffi::ggml_tensor_overhead() };
     assert_eq!(100 * META_VIEWS_PER_TENSOR * overhead, 588_800);
 }
+
+/// A growing tier's range: the pieces mapped so far and the gaps between them (#1528).
+#[test]
+fn a_growing_range_is_cut_where_its_memory_ends() {
+    let maps = vec![(48, 16), (16, 8), (0, 16)];
+    assert_eq!(
+        parts_of(1000, 64, maps),
+        vec![
+            (1000, 1016, true),
+            (1016, 1024, true),
+            (1024, 1048, false),
+            (1048, 1064, true)
+        ]
+    );
+    assert_eq!(
+        parts_of(0, 8, vec![(0, 4)]),
+        vec![(0, 4, true), (4, 8, false)]
+    );
+}

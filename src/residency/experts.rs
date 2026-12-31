@@ -5643,6 +5643,31 @@ impl ExpertResidency {
         self.refill_room = room;
     }
 
+    /// The address ranges `(what, start, end)` of the tensors of the layers `layers`: slots and
+    /// host part, and while lent their staged views.
+    pub(crate) fn addresses(
+        &self,
+        layers: std::ops::Range<usize>,
+    ) -> Vec<(&'static str, usize, usize)> {
+        let mut out = Vec::new();
+        for l in self
+            .layers
+            .iter()
+            .take(layers.end)
+            .skip(layers.start)
+            .flatten()
+        {
+            let of = |c: &[Context], what| {
+                let all = c.iter().flat_map(Context::placed_tensors);
+                all.map(move |(_, a, b)| (what, a, b)).collect::<Vec<_>>()
+            };
+            out.extend(of(&l.tensors, "expert cache"));
+            #[cfg(feature = "cuda")]
+            out.extend(of(&l.staged, "expert staging"));
+        }
+        out
+    }
+
     /// The slots without VRAM since [`Self::give_tails`] or a refill that had no room for them.
     pub fn given_slots(&self) -> usize {
         let without = |l: &Layer| match l {

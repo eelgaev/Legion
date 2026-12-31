@@ -46,6 +46,7 @@ mod freeing;
 mod headroom;
 mod launch_ahead;
 mod lend_decode;
+mod mapped;
 mod mtp_ahead;
 mod mtp_chain;
 mod mtp_graphs;
@@ -1025,6 +1026,8 @@ pub struct Executor {
     /// Per stage: the buffer type its KV pool goes in when it has no host tier, in place of
     /// the backend's ([`Self::set_kv_bufts`]).
     kv_bufts: Vec<Option<BufferType>>,
+    /// The ranks' blocks with memory ([`Self::kv_backed_blocks`]).
+    kv_ranks: mapped::Ranks,
     /// Mixed graphs each stage keeps: [`Self::prompt_kept`], or [`LENT_MIXED_KEPT`] while a
     /// long prompt borrows the expert cache ([`Self::cache_lent`]).
     mixed_kept: usize,
@@ -1413,6 +1416,7 @@ impl Executor {
             prompt_fold: 0,
             kv_tiers: Vec::new(),
             kv_bufts: Vec::new(),
+            kv_ranks: Default::default(),
             mixed_kept: MIXED_KEPT,
             prompt_kept: MIXED_KEPT,
             cache_lent: false,
@@ -2034,16 +2038,7 @@ impl Executor {
             )?);
         }
         self.max_seq_blocks = self.max_seq_blocks.clamp(1, n_blocks.max(1));
-        Ok(())
-    }
-
-    /// Blocks from the first on that have memory in every pool ([`KvPool::backed_blocks`]): the
-    /// scheduler hands out none past them.
-    pub fn kv_backed_blocks(&self) -> usize {
-        (self.stages.iter().map(|s| &s.kv).chain(&self.mtp_kv))
-            .map(KvPool::backed_blocks)
-            .min()
-            .unwrap_or(0)
+        self.level_kv().map_err(ModelError::Node)
     }
 
     /// Pins host memory until the first `blocks` KV blocks have it in every pool, on every rank
@@ -2060,6 +2055,7 @@ impl Executor {
         for kv in (self.stages.iter_mut().map(|s| &mut s.kv)).chain(&mut self.mtp_kv) {
             kv.back_host(blocks).map_err(|e| e.to_string())?;
         }
+        self.log_addresses("KV blocks got memory");
         Ok(())
     }
 
@@ -3085,6 +3081,7 @@ impl Executor {
         parts: &[&[f32]],
     ) -> Result<MtpOutput, ModelError> {
         self.slots_mapped()?;
+        self.blocks_mapped(groups)?;
         if self.tp.is_some() {
             return self.tp_mtp(groups, parts);
         }
@@ -3103,6 +3100,7 @@ impl Executor {
         rows: crate::ggml::RowsAt,
     ) -> Result<MtpOutput, ModelError> {
         self.slots_mapped()?;
+        self.blocks_mapped(groups)?;
         let one = !self.mtp_runs_par(groups) && self.budget_chunks(groups).len() <= 1;
         if one && self.tp.is_some() {
             // Over machines: every rank copies its own rows on the device (#1176).
@@ -4401,6 +4399,7 @@ impl Executor {
     /// micro-chunk.
     pub fn step(&mut self, groups: &[Group<'_>]) -> Result<StepOutput, ModelError> {
         self.slots_mapped()?;
+        self.blocks_mapped(groups)?;
         self.applied.clear();
         // The last draft pass's read-ahead, before this step's fill asks for its rows.
         self.issue_ngram_ahead();
