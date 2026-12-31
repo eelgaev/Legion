@@ -523,3 +523,33 @@ fn frees_allocatable_follows_the_slow_limit() {
     assert!(!pool.frees_allocatable(BlockId(2)));
     assert!(BlockPool::slotted(2, 4, 16).frees_allocatable(BlockId(7)));
 }
+
+/// #1528: no memory for the blocks past the slow limit: they stop counting as free until there is.
+#[test]
+fn a_closed_pool_promises_nothing_past_its_limit() {
+    let mut pool = BlockPool::with_fast(8, 16, 2);
+    pool.set_slow_limit(5);
+    assert_eq!((pool.free_blocks(), pool.allocatable()), (8, 5));
+    assert_eq!(pool.close_past_limit(), 5);
+    assert_eq!((pool.free_blocks(), pool.allocatable()), (5, 5));
+    let held: Vec<BlockId> = (0..5).map(|_| pool.allocate().unwrap()).collect();
+    assert!(pool.allocate().is_none());
+    assert!(pool.decref(held[4]));
+    assert_eq!((pool.free_blocks(), pool.allocatable()), (1, 1));
+    pool.open_past_limit();
+    assert_eq!((pool.free_blocks(), pool.allocatable()), (4, 1));
+}
+
+#[test]
+fn a_moved_block_takes_the_free_one_it_was_copied_to() {
+    let mut pool = BlockPool::with_fast(6, 16, 3);
+    let held: Vec<BlockId> = (0..4).map(|_| pool.allocate().unwrap()).collect();
+    assert!(pool.fast_free().is_empty() && !pool.take_fast(BlockId(1)));
+    assert!(pool.decref(held[1]));
+    assert_eq!(pool.fast_free(), [1]);
+    assert!(pool.take_fast(BlockId(1)) && !pool.take_fast(BlockId(1)));
+    assert_eq!(
+        (pool.ref_count(BlockId(1)), pool.free_fast_blocks()),
+        (1, 0)
+    );
+}

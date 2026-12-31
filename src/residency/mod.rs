@@ -322,6 +322,10 @@ pub struct ResidencyConfig {
     /// see [`policy::LayerSlots::set_protect`]); 0: none. The load sets it for the machine
     /// (with the lower margin there).
     pub kept_bonus: f32,
+    /// The most of a layer's slots [`Self::kept_bonus`] holds, as a share (1: all a long prompt
+    /// keeps). The load lowers it to [`policy::PROTECT_SHARE`] where the KV cache's rest is in
+    /// system memory (#1528).
+    pub protect_share: f32,
     /// Per-device swap budgets (`--expert-swaps-device`, in the cache's device order),
     /// replacing [`Self::swaps`]' budget on the devices listed; empty: the same everywhere.
     pub device_swaps: Vec<usize>,
@@ -506,6 +510,7 @@ impl Default for ResidencyConfig {
             swaps_given: false,
             margin_given: false,
             kept_bonus: 0.0,
+            protect_share: 1.0,
             device_swaps: Vec::new(),
             decay: 0.95,
             heat_pass_cap: 0.0,

@@ -2037,6 +2037,50 @@ impl Executor {
         Ok(())
     }
 
+    /// Blocks from the first on that have memory in every pool ([`KvPool::backed_blocks`]): the
+    /// scheduler hands out none past them.
+    pub fn kv_backed_blocks(&self) -> usize {
+        (self.stages.iter().map(|s| &s.kv).chain(&self.mtp_kv))
+            .map(KvPool::backed_blocks)
+            .min()
+            .unwrap_or(0)
+    }
+
+    /// Pins host memory until the first `blocks` KV blocks have it in every pool, on every rank
+    /// ([`KvPool::back_host`]). No step has to end for it.
+    pub fn back_kv_host(&mut self, blocks: usize) -> Result<(), String> {
+        let keys = (self.stages.iter()).any(|s| s.kv.keys_at(blocks).0 > s.kv.keys_at(blocks).1);
+        if keys && self.cache_lent {
+            self.lend_rest().map_err(|e| e.to_string())?;
+        }
+        self.tp_kv_back(blocks)?;
+        if keys {
+            self.give_key_room(blocks).map_err(|e| e.to_string())?;
+        }
+        for kv in (self.stages.iter_mut().map(|s| &mut s.kv)).chain(&mut self.mtp_kv) {
+            kv.back_host(blocks).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// The bytes of VRAM per stage that index keys of KV blocks in system memory have yet to take
+    /// ([`KvTier::grow_keys`]).
+    pub fn kv_keys_to_come(&self) -> Vec<usize> {
+        let left = |s: &Stage| {
+            let (all, now) = s.kv.keys_at(s.kv.n_blocks());
+            all - now
+        };
+        self.stages.iter().map(left).collect()
+    }
+
+    /// All of [`Self::kv_keys_to_come`] now: for an expert cache not made yet, or none.
+    pub fn back_kv_keys(&mut self) -> Result<(), GgmlError> {
+        for s in &mut self.stages {
+            s.kv.back_keys(usize::MAX)?;
+        }
+        Ok(())
+    }
+
     /// Gives the stages' KV pools host tiers (#352), one entry per stage (`None`: all in its
     /// device's memory), from the next [`Self::resize_kv`] on. The tiers start at the same block:
     /// a step's shape counts its host blocks for all stages.
@@ -2068,11 +2112,12 @@ impl Executor {
     /// Copies KV block `from` over block `to` for each pair, in every stage's pool and the MTP
     /// head's own, once nothing queued runs any more. No block may be in two pairs. With tensor
     /// parallelism the other ranks copy theirs first ([`Self::tp_kv_copy`]). False (nothing
-    /// copied) where another process holds some of the layers, or with a host tier. An error: some
+    /// copied) where another process holds some of the layers, or with a tensor-parallel cache's
+    /// host tier. An error: some
     /// rank may have copied nothing or a part, so `from` stays the one to read on all of them.
     pub fn copy_kv_blocks(&mut self, pairs: &[(u32, u32)]) -> Result<bool, ModelError> {
-        let tiered = self.kv_tiers.iter().any(Option::is_some);
-        if self.remote.is_some() || tiered {
+        let split = (self.kv_tiers.iter().flatten()).any(|t| t.split.is_some());
+        if self.remote.is_some() || split {
             return Ok(false);
         }
         self.tp_kv_copy(pairs)?;
@@ -2123,6 +2168,23 @@ impl Executor {
         n_past: usize,
     ) -> Result<Vec<usize>, ModelError> {
         self.measure_step(1, tokens, n_past, false)
+    }
+
+    /// [`Self::measure_prompt_step`] of a step that reads the KV host tier in place, without the
+    /// VRAM to copy its blocks to first ([`GroupShape::host_copy`]): what it runs in at least.
+    pub fn measure_plain_prompt_step(
+        &mut self,
+        tokens: usize,
+        n_past: usize,
+    ) -> Result<Vec<usize>, ModelError> {
+        let tops: Vec<usize> = (self.stages.iter_mut())
+            .map(|s| s.kv.set_sparse_top(0))
+            .collect();
+        let out = self.measure_prompt_step(tokens, n_past);
+        for (s, top) in self.stages.iter_mut().zip(tops) {
+            s.kv.set_sparse_top(top);
+        }
+        out
     }
 
     /// [`Self::measure_prompt_step`] while the expert cache is lent, in exact buffers (#37: a

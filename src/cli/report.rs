@@ -478,9 +478,17 @@ pub(super) fn kv_lines(load: &LoadReport) -> Vec<String> {
     } else {
         " · no host tier".into()
     };
+    let grows = if kv.host_grows {
+        ", pinned as chats fill it"
+    } else {
+        ""
+    };
+    let chats = (kv.device_tokens + kv.host_tokens) / kv.ctx_size.max(1);
     lines.push(format!(
-        "{} tokens in device memory{host}",
-        count(kv.device_tokens)
+        "{} tokens in device memory{host}{grows} · {} of {} full-length chats fit",
+        count(kv.device_tokens),
+        chats.min(kv.max_seqs),
+        kv.max_seqs
     ));
     if let Some((sets, positions)) = kv.rings {
         lines.push(format!(

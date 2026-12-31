@@ -566,6 +566,18 @@ fn top<T>(v: &mut Vec<T>, n: usize, mut cmp: impl FnMut(&T, &T) -> std::cmp::Ord
     v.sort_unstable_by(cmp);
 }
 
+/// The most of a layer's slots that hold their experts against the chats'
+/// ([`LayerSlots::set_protect`]) where a long prompt has no KV tail to take VRAM back for and so
+/// keeps most of the slots (#1528).
+/// What it keeps with one (35% of Qwen4-35B-A3B's on 20.5 GiB of VRAM): with 73% held, one user's
+/// chat found 97.0% of its experts in VRAM instead of 98.4% and wrote 6% slower.
+pub const PROTECT_SHARE: f32 = 1.0 / 3.0;
+
+/// The slots of `n_slots` that hold their experts, of `keep` a long prompt keeps, at most `share`.
+pub fn protected(keep: usize, n_slots: usize, share: f32) -> usize {
+    keep.min((n_slots as f32 * share) as usize)
+}
+
 /// When to swap.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SwapRule {

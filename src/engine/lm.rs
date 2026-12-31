@@ -44,6 +44,7 @@ mod host_tier;
 mod host_time;
 mod image_room;
 mod kv_fit;
+mod kv_split;
 mod kv_vmm;
 mod layout;
 mod load_cache;
@@ -1032,13 +1033,13 @@ pub(crate) fn dflash_list_rows(
 
 /// Why `--spec-draft-vocab-list` cannot apply, if it cannot: it is for the qwen4exp MTP head
 /// (`mtp`) and for DFlash drafters that borrow the target's head (`dflash`, #1394), on one
-/// machine (`one_machine`: no `--tp-rank`, no model split over nodes, whose heads are cut or
+/// machine (`splittable`: no `--tp-rank`, no model split over nodes, whose heads are cut or
 /// run on another rank).
 pub(crate) fn draft_vocab_list_unused(
     mtp: bool,
     dflash: bool,
     arch: &str,
-    one_machine: bool,
+    splittable: bool,
 ) -> Option<String> {
     if !dflash && (!mtp || arch != "qwen4exp") {
         Some(format!(
@@ -1050,7 +1051,7 @@ pub(crate) fn draft_vocab_list_unused(
                 " without --spec mtp or dflash"
             }
         ))
-    } else if !one_machine {
+    } else if !splittable {
         Some(
             "--spec-draft-vocab-list runs on one machine only (not over ranks or nodes): ignored"
                 .into(),
@@ -1435,6 +1436,14 @@ pub(crate) fn saved_states_host(
     cache && discrete && saved_slots > 0 && slot_state && tp <= 1 && vram != Some(true)
 }
 
+/// The saved states for `max_seqs` chats that all stay in the KV cache (#1528), `given` at least:
+/// a chat leaves two a turn (its prompt's end, its reply's), and with room for two each the
+/// chats in between took the oldest one's: it was read again, 17 s for 112K tokens, although
+/// its KV was there. At most 32 (62 MiB each with Qwen4-35B).
+pub(crate) fn chat_states(given: usize, max_seqs: usize) -> usize {
+    given.max((4 * max_seqs).min(32))
+}
+
 /// Whether prefix caching's saved states go to pinned host memory to make room for a context
 /// (#1263): `eligible` (discrete GPUs, a model with recurrent state, no tensor parallelism, no
 /// prompt-step state captures, not already on the host), some `saved_slots`, not kept in VRAM
@@ -1505,11 +1514,16 @@ const UMA_STEP_CHUNKED_PER_1K: usize = 394 << 20;
 /// ([`lean_prompt_graphs`]): the GB10's default step, whose memory stays as it was.
 pub const LEAN_STEP_TOKENS: usize = MAX_BATCH_TOKENS_INTEGRATED;
 
+/// The blocks a move of cached chats out of VRAM takes at least ([`Worker::kv_to_host`]): 2,048
+/// tokens, about what a short chat's turn fills.
+const KV_MOVE_LEAST: usize = 2048 / KV_BLOCK;
+
 /// On such a GPU the automatic pool also holds at most this many tokens (or `--ctx-size`, if
 /// more): the default `max_seqs x ctx_size` would take all of the memory (#301).
 pub(crate) const UMA_KV_TOKENS: usize = 262_144;
 
-/// The automatic KV pool's size before the memory check, in blocks: one context per
+/// The automatic KV pool's size before the memory check without a part in system memory
+/// ([`kv_split`]), in blocks: one context per
 /// sequence, at most the larger of a context and [`CACHE_KV_TOKENS`] with the expert cache
 /// (`cache`), or of a context and [`UMA_KV_TOKENS`] on a GPU sharing the host's memory.
 pub(crate) fn auto_kv_want(max_seqs: usize, ctx_blocks: usize, cache: bool, shared: bool) -> usize {
@@ -2215,6 +2229,9 @@ pub struct LmConfig {
     pub prefix_cache_states: usize,
     /// Which saved state goes when they are all taken (`--prefix-cache-drop`).
     pub prefix_cache_drop: DropRule,
+    /// [`Self::prefix_cache_states`] was not given: more of them where they live in system memory
+    /// beside a KV cache that holds every chat ([`chat_states`], #1528).
+    pub prefix_cache_states_auto: bool,
     /// With prefix caching on a model with recurrent state: also save the state every this
     /// many prompt tokens (`--prefix-cache-interval`, [`super::saved_states::save_points`]);
     /// 0: only at branch points and ends.
@@ -2847,6 +2864,7 @@ impl LmConfig {
             kv_lend_dry: None,
             prefix_cache_states: 8,
             prefix_cache_drop: DropRule::default(),
+            prefix_cache_states_auto: false,
             prefix_cache_interval: 0,
             ring_checkpoints: None,
             ring_checkpoint_every: RING_CHECKPOINT_EVERY,
@@ -4083,12 +4101,13 @@ fn managed_tp_cache(
 /// the first `hbm_blocks` blocks in device memory. A tensor-parallel cache's one tier, over a
 /// meta device, keeps the first `slot.0` blocks of each `slot.1`-block sequence slot in VRAM
 /// (`slot.1` 0: no slots, the first `slot.0` of the whole cache), backed as they fill with
-/// `slot.2`, sharing `slot.3` more VRAM blocks (#1159).
+/// `slot.2`, sharing `slot.3` more VRAM blocks (#1159). Elsewhere the host blocks are pinned
+/// about `grow_blocks` at a time as they are needed (0: all at once).
 fn kv_tiers(
     layout: &layout::Layout,
     hp: &crate::model::core::Hparams,
     hbm_blocks: usize,
-    stage_blocks: usize,
+    (stage_blocks, grow_blocks, grow_keys): (usize, usize, bool),
     slot: (usize, usize, bool, usize),
 ) -> Result<Vec<Option<crate::model::core::KvTier>>, String> {
     if !layout.tp_devices.is_empty() {
@@ -4105,7 +4124,8 @@ fn kv_tiers(
         .map(|(d, _)| {
             let d = d.ok_or("--kv-host-tokens needs a GPU")?;
             let device = cuda_index(d).ok_or("--kv-host-tokens needs CUDA GPUs")?;
-            tier_for(device, hbm_blocks, stage_blocks).map(Some)
+            let tier = tier_for(device, hbm_blocks, stage_blocks, grow_blocks)?;
+            Ok(Some(crate::model::core::KvTier { grow_keys, ..tier }))
         })
         .collect()
 }
@@ -4115,6 +4135,7 @@ fn tier_for(
     device: usize,
     hbm_blocks: usize,
     stage_blocks: usize,
+    grow_blocks: usize,
 ) -> Result<crate::model::core::KvTier, String> {
     let caps = crate::residency::cuda::caps(device).ok_or("cannot query the GPU")?;
     // A GPU with no host NUMA node: host memory of no node (`Caps::host_node`).
@@ -4128,13 +4149,15 @@ fn tier_for(
         node,
         hbm_blocks,
         stage_blocks,
+        grow_blocks,
+        grow_keys: false,
         split: None,
         alias: None,
     })
 }
 
 #[cfg(not(feature = "cuda"))]
-fn tier_for(_: usize, _: usize, _: usize) -> Result<crate::model::core::KvTier, String> {
+fn tier_for(_: usize, _: usize, _: usize, _: usize) -> Result<crate::model::core::KvTier, String> {
     Err("--kv-host-tokens needs CUDA".into())
 }
 
@@ -4174,6 +4197,8 @@ fn tp_tier_for(
         node,
         hbm_blocks,
         stage_blocks: 0,
+        grow_blocks: 0,
+        grow_keys: false,
         split: Some(split(false)?),
         // Slots: the MTP head's views through an alias (see `tp_tier_devices`).
         alias: if slot_blocks > 0 {
@@ -4194,7 +4219,49 @@ fn tp_tier_for(
     Err("--kv-host-tokens needs CUDA".into())
 }
 
-/// The automatic host tier's tokens (`--kv-host-tokens` not given): 0 unless a context does
+/// Per NUMA node of the stages' GPUs: the bytes a host block of an automatic tier takes there,
+/// and the node's memory. `None` where a stage is on no CUDA GPU or its driver cannot map host
+/// NUMA memory (`needed`: warned about, a context does not fit without it).
+fn auto_tier_nodes(
+    layout: &layout::Layout,
+    cfg: &LmConfig,
+    owner: host_tier::Owner,
+    stage_bytes: &[usize],
+    needed: bool,
+) -> Result<Option<Vec<host_tier::Node>>, LoadError> {
+    let mut nodes: Vec<host_tier::Node> = Vec::new();
+    for (si, (d, _)) in layout.stages.iter().enumerate() {
+        let Some(device) = d.and_then(cuda_index) else {
+            return Ok(None);
+        };
+        let Some(node) = tier_node(device) else {
+            if needed {
+                tracing::warn!(
+                    "the {}-token context does not fit in CUDA{device}'s memory, and its driver \
+                     cannot map host NUMA memory for a KV host tier",
+                    cfg.ctx_size
+                );
+            }
+            return Ok(None);
+        };
+        let bytes = stage_bytes.get(si).copied().unwrap_or(0) as u64;
+        // `--tp-per-gpu`: the other rank pins as much for each block, on the same node when
+        // its GPU is there.
+        let bytes = bytes * pair_ranks_on(cfg.tp_pair.as_ref(), node);
+        match nodes.iter_mut().find(|n| n.node == node) {
+            Some(n) => n.block_bytes += bytes,
+            None => nodes.push(host_tier::serve_node(owner, node, bytes).ok_or_else(|| {
+                LoadError::Device(format!(
+                    "cannot read NUMA node {node}'s memory for the KV host tier"
+                ))
+            })?),
+        }
+    }
+    Ok(Some(nodes))
+}
+
+/// The automatic host tier's tokens (`--kv-host-tokens` not given) of a load that
+/// [`kv_split`] does not size: 0 unless a context does
 /// not fit in GPU memory (`fit_full` blocks, before the expert cache's share) on a layer split
 /// or one discrete CUDA GPU with an automatic pool; then the rest of the automatic pool (`want`)
 /// past the `n_blocks` the device holds, capped by the budgets of the GPUs' NUMA nodes
@@ -4218,32 +4285,9 @@ fn auto_host_tokens(
     if cfg.tp > 1 || shared || cfg.kv_cache_tokens.is_some() || full >= ctx_blocks {
         return Ok((0, 0));
     }
-    // Per node: the bytes a host block takes over the stages whose GPU is on it.
-    let mut nodes: Vec<host_tier::Node> = Vec::new();
-    for (si, (d, _)) in layout.stages.iter().enumerate() {
-        let Some(device) = d.and_then(cuda_index) else {
-            return Ok((0, 0));
-        };
-        let Some(node) = tier_node(device) else {
-            tracing::warn!(
-                "the {}-token context does not fit in CUDA{device}'s memory, and its driver                  cannot map host NUMA memory for a KV host tier",
-                cfg.ctx_size
-            );
-            return Ok((0, 0));
-        };
-        let bytes = stage_bytes.get(si).copied().unwrap_or(0) as u64;
-        // `--tp-per-gpu`: the other rank pins as much for each block, on the same node when
-        // its GPU is there.
-        let bytes = bytes * pair_ranks_on(cfg.tp_pair.as_ref(), node);
-        match nodes.iter_mut().find(|n| n.node == node) {
-            Some(n) => n.block_bytes += bytes,
-            None => nodes.push(host_tier::serve_node(owner, node, bytes).ok_or_else(|| {
-                LoadError::Device(format!(
-                    "cannot read NUMA node {node}'s memory for the KV host tier"
-                ))
-            })?),
-        }
-    }
+    let Some(nodes) = auto_tier_nodes(layout, cfg, owner, stage_bytes, true)? else {
+        return Ok((0, 0));
+    };
     let blocks =
         host_tier::auto_host_blocks(full, ctx_blocks, want, n_blocks, &nodes).map_err(|e| {
             // What fits in VRAM alone, with the headroom and reserve this load keeps (#1396).
@@ -5192,6 +5236,8 @@ fn build_expert_cache(
         }
     }
     if cfg.lend_keep.is_empty() && !long.is_empty() {
+        // What index keys take of the slot tails later is no long step's then.
+        let keys = exec.kv_keys_to_come();
         let need: Vec<u64> = layout
             .stages
             .iter()
@@ -5206,6 +5252,7 @@ fn build_expert_cache(
                 }) as u64;
                 let beside = free.saturating_sub(budgets[i]);
                 let need = long.get(i).copied().unwrap_or(0)
+                    + keys.get(i).copied().unwrap_or(0)
                     + 2 * COMPUTE_MARGIN
                     + pinned.get(i).copied().unwrap_or(0);
                 (need as u64 + cfg.lend_reserve.unwrap_or(cfg.cache_reserve)).saturating_sub(beside)
@@ -5905,6 +5952,8 @@ fn load_report(
             host_tokens: host_blocks * KV_BLOCK,
             staging_tokens: exec.kv_stage_blocks() * KV_BLOCK,
             host_auto: f.auto_tier,
+            host_grows: exec.kv_backed_blocks() < f.hbm_blocks + host_blocks,
+            max_seqs: cfg.max_seqs.max(1),
             types: format!(
                 "{}/{}",
                 report::value_name(&types.k),
@@ -7147,9 +7196,9 @@ impl LmEngine {
         // A DFlash drafter's list (#1394): the drafter cuts the head it borrows to its rows.
         let mut dflash_list = None;
         if let Some(list) = cfg.draft_vocab_list.as_deref() {
-            let one_machine =
+            let splittable =
                 cfg.tp <= 1 && cfg.tp_pair.is_none() && tp_start.is_none() && layout.node.is_none();
-            match draft_vocab_list_unused(mtp, dflash, model.hp.arch.name(), one_machine) {
+            match draft_vocab_list_unused(mtp, dflash, model.hp.arch.name(), splittable) {
                 Some(why) => tracing::warn!(list, "{why}"),
                 // Whether the drafter borrows the target's head, which is what a list cuts,
                 // shows when it loads: a list that cannot be read fails it only then.
@@ -7377,6 +7426,21 @@ impl LmEngine {
         let early_scratch = vision.as_ref().map_or(0, |v| v.gpu_scratch_bytes());
         let max_seqs = cfg.max_seqs.max(1);
         let prefill_slots = cfg.prefill_slots.max(1);
+        // Every chat's states beside every chat's KV (#1528), where they take no VRAM.
+        if cfg.prefix_cache_states_auto
+            && cfg.prefix_cache_states > 0
+            && saved_states_host(
+                mode == ExpertMode::Cache,
+                (layout.stages.iter())
+                    .all(|(d, _)| d.is_some_and(|d| d.kind() == crate::ggml::DeviceKind::Gpu)),
+                1,
+                hp.has_slot_state(),
+                cfg.tp,
+                cfg.switches.saved_states_vram,
+            )
+        {
+            cfg.prefix_cache_states = chat_states(cfg.prefix_cache_states, max_seqs);
+        }
         // And slots for the ends of a long prompt's last steps (#1434).
         let step_slots = match cfg.prefix_cache_states {
             0 => 0,
@@ -7815,7 +7879,21 @@ impl LmEngine {
         };
         // `buffers`: the prompt graphs' compute buffers each stage is charged for, one per kept
         // graph ([`lean_prompt_graphs`]) or the shared ones (`charged`).
+        // Also what every expert in VRAM leaves for the KV pool ([`kv_split::Room`]).
+        let beside_experts = std::cell::Cell::new(usize::MAX);
+        let expert_bytes: Vec<u64> = (layout.stages.iter())
+            .map(|(_, layers)| {
+                (model.weights().sizes())
+                    .filter(|(name, _)| {
+                        name.contains("_exps.")
+                            && layout::layer_of(name).is_some_and(|il| layers.contains(&il))
+                    })
+                    .map(|(_, bytes)| bytes)
+                    .sum()
+            })
+            .collect();
         let fit_with = |ring: Option<KvRing>, log: bool, buffers: usize| {
+            beside_experts.set(usize::MAX);
             layout
                 .stages
                 .iter()
@@ -7858,6 +7936,9 @@ impl LmEngine {
                         ring.is_some(),
                         types,
                     );
+                    let beside = kv_split::beside_experts(room, expert_bytes[si]);
+                    let beside = vram::kv_fit(beside, per + mtp, vram::CacheShare::None).0;
+                    beside_experts.set(beside_experts.get().min(beside));
                     Some(vram::kv_fit(room, per + mtp, share))
                 })
                 .fold(None, |acc: Option<(usize, usize)>, (f, full)| {
@@ -7997,6 +8078,95 @@ impl LmEngine {
         }
         let fit_full = fit.map(|f| f.1);
         let fit = fit.map(|f| f.0);
+        let tier_owner = tier_owner(&cfg);
+        // Per stage: the bytes a block takes over its pools, the MTP head's with the last
+        // stage's, as the fit counts them (the host tier holds them all).
+        let tier_stage_bytes: Vec<usize> = (layout.stages.iter().enumerate())
+            .map(|(si, (_, layers))| {
+                let mtp = if si + 1 == layout.stages.len() {
+                    mtp_block
+                } else {
+                    0
+                };
+                KvPool::block_bytes_paged(pool_hp, pool_layers(layers), ring.is_some(), types) + mtp
+            })
+            .collect();
+        // One full-length context per sequence by default (#1528): the part of it in VRAM and the
+        // rest in system memory, whichever of the two is not given. As before on GPUs sharing
+        // the host's memory, over machines, with GLM's parallel steps or `--tp`'s one cache, and
+        // where flags ask for another use of the pool (`--kv-vmm`, `--compute-headroom auto`) or
+        // for a cold tier on disk, which reads the host blocks as one piece of memory. Nor with
+        // `--kv-cache-tokens` beside an expert cache sized after it: a host tier takes the
+        // experts' VRAM there, for its index keys (NemoChonk on two L40S: 104 tok/s instead of
+        // 116) or as the pool's unused tail is not lent to them (Qwen4-35B-A3B: 104 instead of
+        // 144, 262,144 tokens both).
+        let given = cache_split && cfg.kv_cache_tokens.is_some();
+        let splittable = discrete
+            && cfg.tp <= 1
+            && cfg.tp_net.is_none()
+            && layout.node.is_none()
+            && !layout.glm_par
+            && !auto_fit
+            && cfg.kv_memory == KvMemory::Device
+            && cfg.switches.kv_vmm != Some(true)
+            && cfg.switches.kv_vmm_keep.is_none()
+            && cfg.conv_disk.is_none()
+            && (cfg.kv_cache_tokens.is_none() || cfg.kv_host_tokens.is_none());
+        let splits = splittable && !given;
+        // Its line at start where that is less than a full-length context for every chat.
+        let given_short = splittable && given;
+        let split_nodes = match cfg.kv_host_tokens {
+            None if splits => auto_tier_nodes(&layout, &cfg, tier_owner, &tier_stage_bytes, false)?
+                .map(|n| {
+                    n.into_iter()
+                        .map(host_tier::Node::grown)
+                        .collect::<Vec<_>>()
+                }),
+            _ => None,
+        };
+        let split_host = match cfg.kv_host_tokens {
+            Some(t) if splits && t > 0 => Some(t.div_ceil(KV_BLOCK)),
+            _ => split_nodes.as_deref().map(host_tier::budget_blocks),
+        };
+        // The keys that blocks in system memory leave in VRAM, of the stage with the most of them.
+        let keys = (layout.stages.iter().zip(&tier_stage_bytes))
+            .map(|((_, layers), &block)| kv_split::Keys {
+                host: KvPool::host_block_vram(pool_hp, pool_layers(layers)),
+                block,
+            })
+            .max_by(|a, b| (a.host * b.block).cmp(&(b.host * a.block)))
+            .unwrap_or(kv_split::Keys { host: 0, block: 1 });
+        let chats = (max_seqs, seq_blocks);
+        let reads = cache_split.then(|| kv_split::Reads {
+            top: hp.arch.sparse_top(),
+            ctx: cfg.ctx_size,
+            experts_used: hp.n_expert_used.max(0) as usize,
+            experts: hp.n_expert.max(0) as usize,
+            copied: types.is_f16()
+                && cfg.kv_stage_tokens > 0
+                && layout.stages.iter().all(|(d, _)| {
+                    d.and_then(cuda_index).is_some_and(|d| {
+                        crate::model::qwen4::qsa_attn::host_copy::supported(&hp, d)
+                    })
+                }),
+        });
+        // An automatic part in system memory: as much of it as costs no speed, more where more
+        // chats get their full length by it. With the most blocks the cache can have in all.
+        let mut kv_reach = 0;
+        let budget = split_host.unwrap_or(0);
+        let split_host = match (&split_nodes, split_host, fit) {
+            (Some(_), Some(h), Some(fit)) => {
+                let before = auto_kv_want(max_seqs, seq_blocks, cache_split, shared);
+                let room = kv_split::Room {
+                    fit,
+                    beside_experts: if cache_split { beside_experts.get() } else { 0 },
+                };
+                let (host, reach) = kv_split::host_blocks(chats, before, room, reads, h, keys);
+                kv_reach = reach;
+                Some(host)
+            }
+            _ => split_host,
+        };
         let mut n_blocks = match cfg.kv_cache_tokens {
             // `--keep-vram-free` wins over a given pool (#1399): the fit kept it free. Refused
             // beside it, the pool is a capacity error, which a load with a GPU vision tower
@@ -8013,30 +8183,42 @@ impl LmEngine {
             }
             None => {
                 let want = auto_kv_want(max_seqs, seq_blocks, cache_split, shared);
-                fit.map_or(want, |f| want.min(f))
+                match (fit, split_host) {
+                    (Some(fit), Some(host)) => {
+                        let beside_experts = beside_experts.get();
+                        let room = kv_split::Room {
+                            fit,
+                            beside_experts,
+                        };
+                        kv_split::device_blocks(chats, want, room, reads, host, keys)
+                    }
+                    (Some(fit), None) => want.min(fit),
+                    (None, _) => want,
+                }
             }
         };
         // The host tier's tokens: as given, or automatic (a discrete GPU whose memory does not
         // hold a context, see `host_tier`), from the budgets this load shares with the
         // process's others (#1163); with the most the budgets hold.
         let auto_tier = cfg.kv_host_tokens.is_none();
-        let tier_owner = tier_owner(&cfg);
-        // Per stage: the bytes a block takes over its pools, the MTP head's with the last
-        // stage's, as the fit counts them (the host tier holds them all).
-        let tier_stage_bytes: Vec<usize> = (layout.stages.iter().enumerate())
-            .map(|(si, (_, layers))| {
-                let mtp = if si + 1 == layout.stages.len() {
-                    mtp_block
-                } else {
-                    0
-                };
-                KvPool::block_bytes_paged(pool_hp, pool_layers(layers), ring.is_some(), types) + mtp
-            })
-            .collect();
         let (mut host_tokens, tier_most_tokens) = match cfg.kv_host_tokens {
             Some(t) => (t, usize::MAX),
             // `--compute-headroom auto`: the whole context in VRAM, or an error at load.
             None if auto_fit => (0, 0),
+            None if split_nodes.is_some() => {
+                let nodes = split_nodes.as_deref().unwrap_or_default();
+                let want = max_seqs.saturating_mul(seq_blocks);
+                let most = split_host.unwrap_or(0);
+                let rest = want.saturating_sub(n_blocks);
+                // Not even one context: the error of a tier that a context needs.
+                let host = if n_blocks + rest.min(most) < ctx_blocks {
+                    host_tier::auto_host_blocks(0, ctx_blocks, want, n_blocks, nodes)
+                        .map_err(LoadError::NoRoom)?
+                } else {
+                    rest.min(most)
+                };
+                (host * KV_BLOCK, most * KV_BLOCK)
+            }
             None => auto_host_tokens(
                 &layout,
                 &cfg,
@@ -8548,6 +8730,9 @@ impl LmEngine {
         let mut tier_nodes: Vec<Option<u32>> = Vec::new();
         // An automatic tier's place in the process's plan (#1163), for as long as the tier.
         let mut tier_plan: Option<host_tier::Reservation> = None;
+        // One pinned as the chats fill it.
+        let grows = split_nodes.is_some();
+        let mut tier_grows: Option<host_tier::Growing> = None;
         // Sequence slots take the tier's buffers (and their alias) even all in VRAM.
         if host_tokens > 0 || exec.kv_slot_blocks() > 0 {
             let mut host_blocks = host_tokens.div_ceil(KV_BLOCK);
@@ -8562,6 +8747,10 @@ impl LmEngine {
             let cost = exec
                 .kv_stage_cost(stage_blocks)
                 .min(hbm_blocks.saturating_sub(1));
+            // Beside the running chats' few blocks the expert cache gives way instead: it is
+            // sized after them.
+            let beside = split_host.is_some() && cache_split && cfg.kv_cache_tokens.is_none();
+            let cost = if beside { 0 } else { cost };
             hbm_blocks -= cost;
             if auto_tier {
                 let sized = host_blocks;
@@ -8581,7 +8770,16 @@ impl LmEngine {
                 &layout,
                 &hp,
                 hbm_blocks,
-                stage_blocks,
+                (
+                    stage_blocks,
+                    if grows {
+                        host_tier::GROW_TOKENS / KV_BLOCK
+                    } else {
+                        0
+                    },
+                    // Their keys' VRAM serves the experts until then.
+                    grows && cache_split,
+                ),
                 (
                     slot_hbm,
                     slot_blocks,
@@ -8601,9 +8799,17 @@ impl LmEngine {
             if auto_tier && host_blocks > 0 {
                 // What it pins: every host block, or a lazily backed tier's budget (#1131),
                 // the latter as it fills (#1163).
-                let lazy = exec.kv_slot_host_budget().is_some() || exec.kv_slot_lend() > 0;
+                let lazy = grows || exec.kv_slot_host_budget().is_some() || exec.kv_slot_lend() > 0;
                 let backed = exec.kv_slot_host_budget().unwrap_or(host_blocks) as u64;
                 let per_node = tier_plan_bytes(&tp_tier_nodes, &tier_nodes, &tier_stage_bytes);
+                if grows {
+                    // Both ranks of a pair grow at once, on their own nodes.
+                    tier_grows = Some(host_tier::Growing(
+                        (per_node.iter())
+                            .map(|&(n, b)| (n, b * pair_ranks_on(cfg.tp_pair.as_ref(), n)))
+                            .collect(),
+                    ));
+                }
                 let per_node: Vec<(u32, u64)> =
                     per_node.into_iter().map(|(n, b)| (n, b * backed)).collect();
                 tier_plan = Some(host_tier::reserve(tier_owner, &per_node, lazy));
@@ -8644,17 +8850,36 @@ impl LmEngine {
                     );
                 } else if auto_tier {
                     let link = tier_link(&layout);
-                    tracing::warn!(
-                        "the {}-token context does not fit in GPU memory: a KV host tier of {} \
-                        tokens ({gib:.1} GiB of pinned memory on NUMA node(s) {nodes:?}) is on, \
-                        after {} tokens in GPU memory. {}. --kv-host-tokens 0 turns it off",
-                        cfg.ctx_size,
-                        host_blocks * KV_BLOCK,
-                        hbm_blocks * KV_BLOCK,
-                        host_tier::speed_note(link)
-                    );
+                    if split_nodes.is_none() || fit_full.is_some_and(|f| f < ctx_blocks) {
+                        tracing::warn!(
+                            "the {}-token context does not fit in GPU memory: a KV host tier of {} \
+                            tokens ({gib:.1} GiB of pinned memory on NUMA node(s) {nodes:?}) is on, \
+                            after {} tokens in GPU memory. {}. --kv-host-tokens 0 turns it off",
+                            cfg.ctx_size,
+                            host_blocks * KV_BLOCK,
+                            hbm_blocks * KV_BLOCK,
+                            host_tier::speed_note(link)
+                        );
+                    }
                 }
             }
+        }
+        // How many chats have their full length, where that is not all of them (#1528).
+        if splits
+            && let Some(note) = kv_split::short_note(
+                chats,
+                cfg.ctx_size,
+                (n_blocks, kv_reach.max(n_blocks)),
+                tier_stage_bytes.iter().sum::<usize>() as u64
+                    * if cfg.tp_pair.is_some() { 2 } else { 1 },
+                // System memory has more than the cache can use: their keys' VRAM is short.
+                (split_nodes.is_some() && budget > kv_reach).then_some(keys),
+            )
+        {
+            tracing::warn!("{note}");
+        }
+        if given_short && let Some(note) = kv_split::given_note(chats, cfg.ctx_size, n_blocks) {
+            tracing::info!("{note}");
         }
         // On a GPU sharing the host's memory (or the CPU) the tower loads here, after the KV
         // pool and before the expert cache takes what the GPU has left.
@@ -8704,9 +8929,20 @@ impl LmEngine {
                         LoadError::Device(format!("cannot build {what}: {e}"))
                     }
                 };
-                let prompt = exec
-                    .measure_prompt_step(tokens, n_past)
-                    .map_err(err(format!("a {tokens}-token prompt step")))?;
+                // With the KV cache's rest in system memory, a step copies what it reads of it to
+                // VRAM first (#1531): 0.5 GiB for a 262,144-token chat, which experts use better
+                // (Qwen4-35B-A3B: 266 slots). A step without the room reads in place: 280 tokens
+                // after 112K took 0.84 s instead of 0.82.
+                let in_place = splits && host_tokens > 0;
+                if in_place {
+                    cfg.residency.protect_share = crate::residency::policy::PROTECT_SHARE;
+                }
+                let prompt = if in_place {
+                    exec.measure_plain_prompt_step(tokens, n_past)
+                } else {
+                    exec.measure_prompt_step(tokens, n_past)
+                }
+                .map_err(err(format!("a {tokens}-token prompt step")))?;
                 // A full decode batch, and with speculation a full verify batch: their graphs are
                 // kept beside the prompt step's. With paged attention a batch's buffers grow
                 // with the context its sequences read together (sparse attention lists every
@@ -9062,17 +9298,41 @@ impl LmEngine {
             let free_before: Vec<Option<usize>> = (layout.stages.iter())
                 .map(|(d, _)| d.map(|d| d.memory().0))
                 .collect();
-            let budgets = build_expert_cache(
-                &mut exec,
-                &layout,
-                &cfg.residency,
-                cfg.compute_headroom,
-                cfg.keep_vram_free,
-                &cache_compute,
-                &long,
-                &pinned,
-                &[],
-            )?;
+            let build = |exec: &mut Executor| {
+                build_expert_cache(
+                    exec,
+                    &layout,
+                    &cfg.residency,
+                    cfg.compute_headroom,
+                    cfg.keep_vram_free,
+                    &cache_compute,
+                    &long,
+                    &pinned,
+                    &[],
+                )
+            };
+            let mut budgets = build(&mut exec)?;
+            // The index keys of chats in system memory take the experts' VRAM as they come, if
+            // the cache can give it (not a small one's, or a layout without lent tails).
+            let keys = exec.kv_keys_to_come();
+            let gives = (layout.stages.iter().zip(&keys)).all(|((d, _), &keys)| {
+                let cuda = d.and_then(|d| d.discrete_cuda());
+                let experts = exec.model().experts().zip(cuda);
+                keys == 0 || experts.is_some_and(|(x, c)| x.sellable(c) >= keys as u64)
+            });
+            if !gives {
+                exec.set_experts(None);
+                exec.back_kv_keys()
+                    .map_err(|e| LoadError::Device(format!("the KV index keys: {e}")))?;
+                budgets = build(&mut exec)?;
+            }
+            if keys.iter().any(|&k| k > 0) {
+                tracing::info!(
+                    keys_mib = ?keys.iter().map(|k| k >> 20).collect::<Vec<_>>(),
+                    as_chats_come = gives,
+                    "VRAM for the index keys of chats in system memory"
+                );
+            }
             if refits && (exec.model().experts()).is_some_and(|x| x.host_tier().is_none()) {
                 // A prompt step's room the cache took on GPUs whose prompt buffers may spill
                 // (`--expert-cache-fill-prompt-room`): the reserve kept it free in practice.
@@ -10000,6 +10260,7 @@ impl LmEngine {
                 None => {}
             }
         }
+        let exec_backed = exec.kv_backed_blocks();
         let worker = Worker {
             exec,
             tokenizer: tokenizer.clone(),
@@ -10024,6 +10285,8 @@ impl LmEngine {
                 // None of them is handed out before it has memory (#37).
                 if let Some(l) = &kv_lend {
                     pool.set_slow_limit(l.mapped as u32);
+                } else if tier_grows.is_some() {
+                    pool.set_slow_limit(exec_backed as u32);
                 }
                 pool
             },
@@ -10161,6 +10424,13 @@ impl LmEngine {
             work_before: 0,
             kv_tier,
             kv_tail_used: Instant::now(),
+            kv_host: tier_grows,
+            kv_moves: split_host.is_some() && n_blocks > hbm_blocks,
+            kv_top: hp.arch.sparse_top(),
+            kv_others: (false, 0),
+            kv_closed: None,
+            kv_closed_at: Instant::now(),
+            kv_short: false,
             kv_use: kv_vmm::TierUse {
                 file: kv_long_file,
                 keep: (kv_vmm::KEEP_TIER / KV_BLOCK) as u32,
@@ -11014,6 +11284,22 @@ struct Worker {
     kv_tail_used: Instant,
     /// The run's chat lengths, for the next load's lend.
     kv_use: kv_vmm::TierUse,
+    /// The KV host tier is pinned as the sequences fill it ([`Self::back_kv_host`]).
+    kv_host: Option<host_tier::Growing>,
+    /// Cached chats leave VRAM to the running ones ([`Self::kv_to_host`]) and come back when they
+    /// go on ([`Self::kv_to_vram`]).
+    kv_moves: bool,
+    /// The positions a token attends to at most (sparse attention; 0: all).
+    kv_top: usize,
+    /// While a request is admitted: whether others run, and the KV blocks the prompts among them
+    /// still take.
+    kv_others: (bool, usize),
+    /// The blocks the pool has while the host has no memory for the rest.
+    kv_closed: Option<usize>,
+    /// When that was last found ([`Self::reopen_kv`]).
+    kv_closed_at: Instant,
+    /// The step just planned lacked blocks for it: nothing ran.
+    kv_short: bool,
     /// The bounded host tier on one GPU: the device, and the bytes a prompt step took when
     /// measured at load and as lent (the first long lone prompt).
     tier_step: Option<ssd_tier::TierStep>,
@@ -11484,6 +11770,15 @@ impl Worker {
                         && prefilling.is_empty()
                         && waiting.is_empty()
                         && carried.is_empty();
+                    self.kv_others = (
+                        !decoding.is_empty() || pipe.is_active() || !prefilling.is_empty(),
+                        (prefilling.iter())
+                            .map(|s| {
+                                let all = s.prompt.len().div_ceil(KV_BLOCK);
+                                all.saturating_sub(s.table.blocks().len())
+                            })
+                            .sum(),
+                    );
                     let admitted = match item {
                         Waiting::New(job) => match self.admit(&tokenizer, job, ticket, slot) {
                             Admission::Admitted(seq) => Ok(seq),
@@ -11620,6 +11915,14 @@ impl Worker {
                 self.note_retake(t_step.elapsed(), stepped.is_ok());
             }
             if let Err(e) = stepped {
+                // The KV host tier found no memory to grow (#1528): one sequence waits, to be read
+                // again once the others leave it blocks, and the step is planned again.
+                if std::mem::take(&mut self.kv_short) && decoding.len() + prefilling.len() > 1 {
+                    let left = self.preempt_one(true, &mut decoding, &mut prefilling, &mut waiting);
+                    if left == Ok(true) {
+                        continue;
+                    }
+                }
                 // `--auto-recover-memory`: a prompt step that did not fit runs again smaller.
                 match self.smaller_steps(&e, !prefilling.is_empty()) {
                     Ok(true) => continue,
@@ -11951,6 +12254,12 @@ impl Worker {
         slot: usize,
     ) -> Admission<'t> {
         let len = job.prompt.len();
+        self.reopen_kv(kv_fit::blocks(
+            len,
+            job.max_tokens,
+            self.max_ctx,
+            self.spec_k,
+        ));
         // `LmEngine::prepare` refused a request this large already; this stays as the guard.
         let need = kv_fit::blocks(len, job.max_tokens, self.max_ctx, self.spec_k);
         if let Err(e) = kv_fit::check(
@@ -12147,6 +12456,9 @@ impl Worker {
         // What it takes over is read here.
         if let Err(e) = self.exec.mend_kv_slots() {
             return Placement::Failed(e);
+        }
+        if !self.kv_to_vram(prompt) {
+            return Placement::Wait;
         }
         let len = prompt.len();
         // Longest cached prefix with a saved state, block-aligned, leaving at least one prompt
@@ -12363,6 +12675,7 @@ impl Worker {
                 // queued transfers per stage instead of ~98 synchronizes per block, which was 0.82
                 // ms and 1.27 GB/s of the engine thread per block, measured on an AC922.
                 let mut refs: Vec<(usize, &[u8])> = Vec::with_capacity(d.blobs.len());
+                self.back_kv_host(d.blobs.len());
                 for bytes in &d.blobs {
                     st.blobs_ok.fetch_add(1, Ordering::Relaxed);
                     st.bytes_hydrated
@@ -12538,6 +12851,7 @@ impl Worker {
         let Some(&from) = table.blocks().last() else {
             return false;
         };
+        self.back_kv_host(1);
         if self.pipeline_groups > 1 || !spare || self.pool.allocatable() == 0 {
             return false;
         }
@@ -12669,7 +12983,237 @@ impl Worker {
     }
 
     fn pool_blocks(&self) -> usize {
-        self.exec.kv_blocks()
+        self.kv_closed.unwrap_or_else(|| self.exec.kv_blocks())
+    }
+
+    /// Before `need` more blocks are taken, with a KV host tier behind few blocks in VRAM: moves
+    /// cached chats' blocks to the tier until VRAM has them. A chat that only waits for its next
+    /// turn would keep the running ones from it.
+    fn kv_to_host(&mut self, need: usize) {
+        if !self.kv_moves || need <= self.pool.free_fast_blocks() as usize {
+            return;
+        }
+        let Some(radix) = &mut self.radix else { return };
+        let t = Instant::now();
+        let from = radix.held_below(&self.pool, self.pool.fast_blocks());
+        // Some more than asked, so that not every chat's step moves a few.
+        let short = need - self.pool.free_fast_blocks() as usize;
+        let n = from.len().min(short.max(KV_MOVE_LEAST));
+        if n == 0 {
+            return;
+        }
+        self.back_kv_host(self.pool.free_fast_blocks() as usize + n);
+        let Some(radix) = &mut self.radix else { return };
+        let pairs: Vec<(u32, u32)> = (from.iter().zip(self.pool.slow_free()))
+            .take(n)
+            .map(|(a, b)| (a.0, b))
+            .collect();
+        if pairs.is_empty() {
+            return;
+        }
+        match self.exec.copy_kv_blocks(&pairs) {
+            Ok(true) => {}
+            Ok(false) => {
+                self.kv_moves = false;
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "could not move a cached chat to system memory");
+                return;
+            }
+        }
+        let map = (pairs.iter())
+            .map(|&(a, b)| (BlockId(a), BlockId(b)))
+            .collect();
+        radix.rename(&map);
+        for (a, b) in map {
+            let taken = self.pool.take_slow(b);
+            debug_assert!(taken, "a free block of the host tier");
+            self.pool.decref(a);
+        }
+        tracing::debug!(
+            ms = t.elapsed().as_secs_f64() * 1e3,
+            tokens = pairs.len() * KV_BLOCK,
+            "KV cache: cached chats moved to system memory, off the running ones' VRAM"
+        );
+    }
+
+    /// Before `prompt` is placed: moves what a cached chat has of it in system memory to VRAM,
+    /// and other cached chats out of there for it ([`kv_split::come_back`]). False: it waits for
+    /// the running ones' VRAM.
+    fn kv_to_vram(&mut self, prompt: &[u32]) -> bool {
+        if !self.kv_moves {
+            return true;
+        }
+        let Some(radix) = &mut self.radix else {
+            return true;
+        };
+        let t = Instant::now();
+        let fast = self.pool.fast_blocks();
+        // Locked, so that making room does not move it.
+        let m = radix.match_prefix(prompt);
+        let far: Vec<BlockId> = (m.blocks.iter().copied())
+            .filter(|&b| b.0 >= fast && self.pool.ref_count(b) == 1)
+            .collect();
+        let near = m.blocks.iter().filter(|b| b.0 < fast).count();
+        // The reply's first tokens too.
+        let want = (prompt.len().div_ceil(KV_BLOCK) + KV_MOVE_LEAST).saturating_sub(near);
+        let idle = radix.held_below(&self.pool, fast).len();
+        let (others, ahead) = self.kv_others;
+        let room = (self.pool.free_fast_blocks() as usize + idle).saturating_sub(ahead);
+        let come = kv_split::come_back(want, far.len(), room, fast as usize, others, self.kv_top);
+        // In rounds: with little free in system memory, what comes back makes the room there for
+        // the next chats to leave VRAM.
+        let n = come.unwrap_or(0);
+        let mut moved = 0;
+        if n > self.pool.free_fast_blocks() as usize && self.kv_top == 0 {
+            // A full cache: the longest unused chat goes, as it would without system memory.
+            self.back_kv_host(n);
+            let slow = (self.pool.allocatable() - self.pool.free_fast_blocks()) as usize;
+            let short = (4 * KV_MOVE_LEAST).min(n).saturating_sub(slow);
+            if let Some(radix) = self.radix.as_mut().filter(|_| short > 0) {
+                radix.evict(&mut self.pool, short as u32);
+            }
+        }
+        while moved < n {
+            let free = self.pool.free_fast_blocks() as usize;
+            if free < n - moved {
+                self.kv_to_host(n - moved);
+            }
+            let pairs: Vec<(u32, u32)> = (far[moved..n].iter())
+                .zip(self.pool.fast_free())
+                .map(|(a, b)| (a.0, b))
+                .collect();
+            // Not block by block: the rest is read where it is.
+            if pairs.len() < KV_MOVE_LEAST.min(n - moved) {
+                break;
+            }
+            match self.exec.copy_kv_blocks(&pairs) {
+                Ok(true) => {}
+                Ok(false) => {
+                    self.kv_moves = false;
+                    break;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not move a cached chat back to VRAM");
+                    break;
+                }
+            }
+            let map = (pairs.iter())
+                .map(|&(a, b)| (BlockId(a), BlockId(b)))
+                .collect();
+            if let Some(radix) = &mut self.radix {
+                radix.rename(&map);
+            }
+            for (a, b) in map {
+                let taken = self.pool.take_fast(b);
+                debug_assert!(taken, "a free block in VRAM");
+                self.pool.decref(a);
+            }
+            moved += pairs.len();
+        }
+        if n > 0 {
+            tracing::debug!(
+                ms = t.elapsed().as_secs_f64() * 1e3,
+                tokens = moved * KV_BLOCK,
+                left = (far.len() - moved) * KV_BLOCK,
+                "KV cache: a chat that goes on moved back to VRAM"
+            );
+        }
+        if let Some(radix) = &mut self.radix {
+            radix.unlock(&m);
+        }
+        come.is_some()
+    }
+
+    /// Before `need` more blocks are taken: pins as much more of a KV host tier that grows
+    /// ([`host_tier::Growing`]) as they take. Without the memory for it the pool stays as large
+    /// as it is: the cached chats give their blocks back then, and new requests wait.
+    fn back_kv_host(&mut self, need: usize) {
+        let Some(tier) = &self.kv_host else { return };
+        if self.kv_closed.is_some() || need <= self.pool.allocatable() as usize {
+            return;
+        }
+        let (have, t) = (self.exec.kv_backed_blocks(), Instant::now());
+        let to = self.pool.limit_for(need as u32) as usize;
+        let more = to.saturating_sub(self.pool.slow_limit() as usize);
+        let short = tier.short(more, host_tier::own_file_pages(), host_tier::node_memory);
+        // What the driver refused, or VRAM for index keys, is not there a second later.
+        let again = std::time::Duration::from_secs(if short.is_some() { 0 } else { 60 });
+        let pinned = match short {
+            Some((node, m)) => Err(format!(
+                "node {node} has {:.1} GiB free, {:.1} GiB of it page cache",
+                m.free as f64 / (1u64 << 30) as f64,
+                m.cache as f64 / (1u64 << 30) as f64,
+            )),
+            None => self.exec.back_kv_host(to),
+        };
+        let backed = self.exec.kv_backed_blocks();
+        if pinned.is_ok() {
+            self.pool.set_slow_limit(backed as u32);
+            tracing::debug!(
+                ms = t.elapsed().as_secs_f64() * 1e3,
+                tokens = (backed - have) * KV_BLOCK,
+                pinned_tokens = backed * KV_BLOCK,
+                "KV host tier: pinned more memory for the chats"
+            );
+        }
+        if let Err(e) = &pinned {
+            let blocks = self.pool.close_past_limit();
+            tracing::warn!(
+                kv_tokens = blocks as usize * KV_BLOCK,
+                planned_tokens = self.exec.kv_blocks() * KV_BLOCK,
+                "KV host tier: no more memory for it ({e}): the KV cache stays at kv_tokens until \
+                 there is; the least recently used chats are read again"
+            );
+            self.kv_closed = Some(blocks as usize);
+            self.kv_closed_at = Instant::now() + again;
+            if let Ok(mut s) = self.stats.lock() {
+                s.kv_blocks_total = blocks;
+            }
+        }
+        if pinned.is_ok() && backed == self.exec.kv_blocks() {
+            self.kv_host = None;
+        }
+    }
+
+    /// Before a request of `need` blocks: a KV host tier that found no memory to grow
+    /// ([`Self::back_kv_host`]) may grow again once the host has it, looked at once a second.
+    fn reopen_kv(&mut self, need: usize) {
+        #[cfg(test)]
+        if let Some(blocks) = self.faults.tier_ends.lock().unwrap().take() {
+            let all = self.exec.kv_blocks() as u32;
+            self.pool = BlockPool::with_fast(all, KV_BLOCK as u32, blocks);
+            self.pool.set_slow_limit(blocks);
+            let node = crate::residency::fallback::NO_NODE;
+            self.kv_host = Some(host_tier::Growing(vec![(node, u64::MAX)]));
+        }
+        let (Some(tier), Some(closed)) = (&self.kv_host, self.kv_closed) else {
+            return;
+        };
+        if self.kv_closed_at.elapsed().as_secs() < 1 {
+            return;
+        }
+        self.kv_closed_at = Instant::now();
+        let more = need
+            .min(self.exec.kv_blocks().saturating_sub(closed))
+            .max(1);
+        if tier
+            .short(more, host_tier::own_file_pages(), host_tier::node_memory)
+            .is_some()
+        {
+            return;
+        }
+        self.pool.open_past_limit();
+        self.kv_closed = None;
+        let blocks = self.exec.kv_blocks();
+        if let Ok(mut s) = self.stats.lock() {
+            s.kv_blocks_total = blocks as u32;
+        }
+        tracing::info!(
+            kv_tokens = blocks * KV_BLOCK,
+            "KV host tier: there is memory for it again"
+        );
     }
 
     /// The warm sequence ([`Warm`]) to resume `prompt` from: its index, the tokens resumed
@@ -13457,6 +14001,19 @@ impl Worker {
         Ok(())
     }
 
+    /// [`Self::grow`] while a step is planned: one a KV host tier found no memory for can wait
+    /// ([`Self::kv_short`]). While that tier grows, the drafts made after the step get their blocks
+    /// here too: then none can wait any more, and every sequence would end with an error.
+    fn grow_step(&mut self, seq: &mut Seq<'_>, n: usize) -> Result<(), String> {
+        let n = match self.kv_host {
+            Some(_) => (n + self.spec_k).min(seq.need * KV_BLOCK).max(n),
+            None => n,
+        };
+        let grown = self.grow(seq, n);
+        self.kv_short = grown.is_err() && self.kv_closed.is_some();
+        grown
+    }
+
     fn grow(&mut self, seq: &mut Seq<'_>, n: usize) -> Result<(), String> {
         let have = seq.table.num_tokens() as usize;
         if n <= have {
@@ -13473,6 +14030,9 @@ impl Worker {
             let need = n.div_ceil(KV_BLOCK).saturating_sub(before);
             self.kv_make_room(need, resume)?;
         }
+        let need = n.div_ceil(KV_BLOCK).saturating_sub(before);
+        self.kv_to_host(need);
+        self.back_kv_host(need);
         if self.pool.slot_blocks() > 0 {
             seq.table
                 .append_in(&mut self.pool, (n - have) as u32, seq.kv_slot)
@@ -14853,7 +15413,7 @@ impl Worker {
             );
         }
         for seq in decoding.iter_mut() {
-            self.grow(seq, seq.n_past + n_tok)?;
+            self.grow_step(seq, seq.n_past + n_tok)?;
         }
         // A long prompt borrows the expert cache's VRAM for staging and big steps; a short one
         // (`LongPrompts::short_min_tokens`) borrows it for staging only: its steps keep the
@@ -15226,7 +15786,7 @@ impl Worker {
             if folded > 0 && end == folded_end {
                 fold = folded;
             }
-            self.grow(seq, end)?;
+            self.grow_step(seq, end)?;
             seq.stepped = true;
             budget = budget.saturating_sub(len);
             // A lead of at most a micro-chunk runs in one graph with the riders: they share it.

@@ -1006,11 +1006,27 @@ fn cuda_lend_and_restore_the_cache() {
 #[test]
 #[ignore = "needs a GPU"]
 fn cuda_give_and_take_back_the_slots() {
+    slots_given(2);
+}
+
+/// On CUDA: what the cache gives for good (#1528) stays out through lends and restores, and the
+/// kept staging buffers of a long prompt's lend, made of the slot tails, do not hold it back.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_slots_given_for_good() {
+    slots_given(12);
+}
+
+/// The two tests above: two layers' slots given and taken back, or more layers' (as many as kept
+/// staging buffers need) given for good.
+#[cfg(feature = "cuda")]
+fn slots_given(n_layers: usize) {
     use legion::ggml::types;
     use legion::ggml::{Context, DeviceKind, Tensor, device_by_kind};
     use legion::residency::cuda::{caps, host_arena};
     use legion::residency::experts::KINDS;
-    let (n_embd, n_expert, n_layers, slots) = (1024i64, 24usize, 2usize, 12usize);
+    let (n_embd, n_expert, slots) = (1024i64, 24usize, 12usize);
     let dev = device_by_kind(DeviceKind::Gpu)
         .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
         .expect("no GPU");
@@ -1055,7 +1071,7 @@ fn cuda_give_and_take_back_the_slots() {
         n_layers,
         n_expert,
         ranked: (0..n_expert as u32)
-            .flat_map(|e| [(0, e), (1, e)])
+            .flat_map(|e| (0..n_layers).map(move |il| (il, e)))
             .collect(),
     }
     .write(&profile)
@@ -1108,6 +1124,55 @@ fn cuda_give_and_take_back_the_slots() {
     };
     let all = cached(&r);
     let full: Vec<usize> = all.iter().map(Vec::len).collect();
+
+    if n_layers > 2 {
+        // More than there is: nothing goes.
+        let all = r.sellable(0);
+        assert!(r.sell_tails(0, all + 1).is_err());
+        // A long prompt's lend, which keeps its staging from then on.
+        r.lend().unwrap();
+        r.restore().unwrap();
+        refilled(&mut r, &full, "lent");
+        // An expert of every layer more each time: while lent, not lent, lent again.
+        let had: usize = full.iter().sum();
+        let left = |r: &ExpertResidency| cached(r).iter().map(Vec::len).sum::<usize>();
+        for (round, lent) in [true, false, true].into_iter().enumerate() {
+            if lent {
+                r.lend().unwrap();
+            }
+            let gives = (round + 1) * n_layers;
+            let want = all - (8 * n_layers - gives) as u64 * expert;
+            assert_eq!(r.sell_tails(0, want).unwrap(), !lent);
+            assert!(!r.sell_tails(0, want).unwrap(), "twice");
+            if !lent {
+                // Single layers' slots, which the steps' room does not bring back.
+                assert_eq!(r.given_slots(), 0);
+                r.take_tails().unwrap();
+                assert!(left(&r) < had - r.cut_slots());
+                r.lend().unwrap();
+            }
+            // From a restore on every layer has its share.
+            r.restore().unwrap();
+            r.refill_unbacked().unwrap();
+            let cut = r.cut_slots();
+            // Whole granules of VRAM: two slots each.
+            assert!(
+                cut >= gives && cut <= gives + 3 * n_layers,
+                "{cut} of {gives}"
+            );
+            assert_eq!(left(&r), had - cut);
+            let n: Vec<usize> = cached(&r).iter().map(Vec::len).collect();
+            assert!(
+                n.iter().max().unwrap() - n.iter().min().unwrap() <= 1,
+                "{n:?}"
+            );
+            // The same again: the staging stays.
+            r.lend().unwrap();
+            r.restore().unwrap();
+            refilled(&mut r, &n, "the same shares");
+        }
+        return;
+    }
 
     // One layer is enough for a byte.
     assert!(r.give_tails(0, 1).unwrap() > 0, "nothing given");
@@ -1175,6 +1240,9 @@ fn cuda_give_and_take_back_the_slots() {
     r.take_tails().unwrap();
     refilled(&mut r, &shared, "given and taken back");
     assert_eq!(r.cut_slots(), cut);
+    r.lend().unwrap();
+    r.restore().unwrap();
+    refilled(&mut r, &full, "all back");
 
     // Layers lent whole that a refill has no room for at all count the same, and come back.
     drop(r);

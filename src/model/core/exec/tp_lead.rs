@@ -847,6 +847,14 @@ impl Executor {
         })
     }
 
+    /// Before this rank pins more of its KV host tier: the other ranks do, waited for, since the
+    /// next step writes blocks there.
+    pub(super) fn tp_kv_back(&mut self, blocks: usize) -> Result<(), String> {
+        self.tp_call_all(&Request::TpKvBack {
+            blocks: blocks as u64,
+        })
+    }
+
     /// Before this rank gives that tail back: the other ranks do, their pieces with blocks
     /// `held` kept in host memory.
     pub fn tp_kv_shrink(&mut self, held: Vec<u32>) -> Result<(), String> {

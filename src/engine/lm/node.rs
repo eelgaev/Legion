@@ -664,6 +664,7 @@ impl Follower {
             | Request::TpDraftRelease { .. }
             | Request::TpExperts(_)
             | Request::TpKvGrow { .. }
+            | Request::TpKvBack { .. }
             | Request::TpKvShrink { .. }
             | Request::TpKvCopy { .. }
             | Request::TpSettings(_) => {

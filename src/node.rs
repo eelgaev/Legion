@@ -272,6 +272,10 @@ pub enum Request {
     TpKvGrow {
         reserve: u64,
     },
+    /// Pins the KV host tier's memory up to block `blocks`, as rank 0 is about to.
+    TpKvBack {
+        blocks: u64,
+    },
     /// Gives that tail back to the expert cache: the pieces holding blocks `held` stay in host
     /// memory.
     TpKvShrink {
@@ -470,6 +474,7 @@ const K_TP_KV_GROW: u32 = 22;
 const K_TP_KV_SHRINK: u32 = 23;
 const K_TP_KV_COPY: u32 = 24;
 const K_TP_SETTINGS: u32 = 25;
+const K_TP_KV_BACK: u32 = 27;
 const K_RING_ROOM: u32 = 26;
 const R_HELLO: u32 = 101;
 const R_DONE: u32 = 102;
@@ -799,6 +804,10 @@ impl Request {
                 head.extend_from_slice(&reserve.to_le_bytes());
                 K_TP_KV_GROW
             }
+            Request::TpKvBack { blocks } => {
+                head.extend_from_slice(&blocks.to_le_bytes());
+                K_TP_KV_BACK
+            }
             Request::TpKvShrink { held } => {
                 put_u32s(&mut head, &held);
                 K_TP_KV_SHRINK
@@ -968,6 +977,7 @@ impl Request {
                 r.u64()?,
             ])?),
             K_TP_KV_GROW => Request::TpKvGrow { reserve: r.u64()? },
+            K_TP_KV_BACK => Request::TpKvBack { blocks: r.u64()? },
             K_TP_KV_SHRINK => Request::TpKvShrink { held: r.u32s()? },
             K_TP_KV_COPY => {
                 let n = r.u32()? as usize;

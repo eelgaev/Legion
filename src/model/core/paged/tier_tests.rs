@@ -84,6 +84,8 @@ fn tiered_pool_reads_like_device_memory() {
     // 12 blocks, the first 4 in device memory and 8 in the host tier.
     let n_blocks = 12;
     let tier = KvTier {
+        grow_blocks: 0,
+        grow_keys: false,
         device: 0,
         node: caps.host_numa_id as u32,
         hbm_blocks: 4,
@@ -165,6 +167,8 @@ fn moved_keys_cross_the_tiers() {
     }
     let hp = hparams(256, 16, 8);
     let tier = KvTier {
+        grow_blocks: 0,
+        grow_keys: false,
         device: 0,
         node: caps.host_numa_id as u32,
         hbm_blocks: 4,
@@ -222,6 +226,8 @@ fn staged_prefill_reads_like_device_memory() {
     let plain = KvPool::new(&hp, buft, n_blocks).unwrap();
     let tiered = |stage_blocks| {
         let tier = KvTier {
+            grow_blocks: 0,
+            grow_keys: false,
             device: 0,
             node: caps.host_numa_id as u32,
             hbm_blocks: 4,
@@ -363,4 +369,182 @@ fn vmm_pool_reads_like_device_memory() {
         );
         assert_eq!(got, want, "{n_tok} tokens");
     }
+}
+
+/// #1528: a host tier pinned piece by piece: no memory at the start but its last piece's, whole
+/// pieces when asked, and the blocks keep what was written when the next piece comes.
+#[test]
+#[ignore = "needs a GPU; note: the driver must map host NUMA memory"]
+fn a_growing_tier_reads_like_device_memory() {
+    let mut backend = device_by_kind(DeviceKind::Gpu)
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    let caps = crate::residency::cuda::caps(0).expect("CUDA0");
+    if !caps.host_numa_vmm || caps.host_numa_id < 0 {
+        eprintln!("skipped: no host NUMA memory through cuMemCreate on this driver");
+        return;
+    }
+    let (d, n_head, n_head_kv) = (256, 16, 8);
+    let hp = hparams(d as i64, n_head as i64, n_head_kv as i64);
+    // 16 KiB of K a block, so 128 blocks a granule.
+    let (hbm, n_blocks) = (4, 4 + 1024);
+    let tier = KvTier {
+        grow_blocks: 128,
+        grow_keys: false,
+        device: 0,
+        node: caps.host_numa_id as u32,
+        hbm_blocks: hbm,
+        stage_blocks: 0,
+        split: None,
+        alias: None,
+    };
+    let buft = backend.buffer_type();
+    let plain = KvPool::new(&hp, buft, n_blocks).unwrap();
+    let mut tiered = KvPool::new_tiered(
+        &hp,
+        buft,
+        n_blocks,
+        &[0],
+        None,
+        Default::default(),
+        Some(tier),
+    )
+    .unwrap();
+    assert_eq!(tiered.backed_blocks(), hbm);
+    tiered.back_host(hbm + 1).unwrap();
+    let first = tiered.backed_blocks();
+    assert!(first > hbm && first < n_blocks, "{first} blocks");
+    let (last, past) = (first as u32 - 1, first as u32);
+    let fill = |kv: &KvPool, blocks: &[u32]| {
+        let (kp, vp) = kv.pools(0);
+        for (t, seed) in [(kp, 41), (vp, 42)] {
+            let bytes = t.nbytes() / n_blocks;
+            for &b in blocks {
+                let x = f16_bytes(&noise(bytes / 2, seed + 100 * b as u64));
+                t.set_bytes_at(b as usize * bytes, &x);
+            }
+        }
+    };
+    let mut check = |tiered: &KvPool, tables: &[Vec<u32>]| {
+        let n_past: Vec<usize> = tables.iter().map(|t| t.len() * KV_BLOCK - 40).collect();
+        let qv = noise(d * n_head * 37 * n_past.len(), 43);
+        let [want, got] = [&plain, tiered].map(|kv| {
+            run(
+                &mut backend,
+                kv,
+                d,
+                n_head,
+                n_head_kv,
+                37,
+                &n_past,
+                tables,
+                &qv,
+            )
+        });
+        assert_eq!(got, want);
+    };
+    fill(&plain, &[1, 5, last, past, n_blocks as u32 - 1]);
+    fill(&tiered, &[1, 5, last]);
+    check(&tiered, &[vec![last, 1], vec![5]]);
+    tiered.back_host(n_blocks).unwrap();
+    assert_eq!(tiered.backed_blocks(), n_blocks);
+    fill(&tiered, &[past, n_blocks as u32 - 1]);
+    check(
+        &tiered,
+        &[vec![past, 1, n_blocks as u32 - 1], vec![5, last]],
+    );
+}
+
+/// #1528: NemoChonk's index keys take VRAM with the blocks in system memory they are of: none at
+/// the start but the last piece's, whole pieces when asked, and what was written stays.
+#[test]
+#[ignore = "needs a GPU; note: the driver must map host NUMA memory"]
+fn index_keys_take_vram_as_the_tier_grows() {
+    let backend = device_by_kind(DeviceKind::Gpu)
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    let caps = crate::residency::cuda::caps(0).expect("CUDA0");
+    if !caps.host_numa_vmm || caps.host_numa_id < 0 {
+        eprintln!("skipped: no host NUMA memory through cuMemCreate on this driver");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let hp = crate::model::nemochonk::tests::tiny_hparams(&dir);
+    let il = (0..hp.n_layer).find(|&il| hp.arch.indexed(il)).unwrap();
+    let hbm = 4;
+    let make = |n_blocks: usize, grow_blocks: usize| {
+        let tier = KvTier {
+            grow_blocks,
+            grow_keys: true,
+            device: 0,
+            node: caps.host_numa_id as u32,
+            hbm_blocks: hbm,
+            stage_blocks: 0,
+            split: None,
+            alias: None,
+        };
+        let buft = backend.buffer_type();
+        KvPool::new_tiered(
+            &hp,
+            buft,
+            n_blocks,
+            &[il],
+            None,
+            Default::default(),
+            Some(tier),
+        )
+        .unwrap()
+    };
+    let row = 2 * hp.arch.index_dim() as usize * KV_BLOCK;
+    // Pieces of whole granules for the narrowest row.
+    let g = 2 << 20;
+    let piece = g / row.min(KvPool::layer_block_bytes(&hp, il, Default::default()) - row);
+    let n_blocks = hbm + 8 * piece;
+    let mut kv = make(n_blocks, piece);
+    let (all, now) = kv.keys_at(n_blocks);
+    assert_eq!(now, 0);
+    assert!(
+        all > 0 && all < 8 * piece * row,
+        "the last piece has its own"
+    );
+    let t = kv.idx_cache(il);
+    let bytes = |b: usize| f16_bytes(&noise(row / 2, 50 + b as u64));
+    let write = |t: crate::ggml::Tensor<'_>, b: usize| t.set_bytes_at(b * row, &bytes(b));
+    // The first block, the last and the scratch rows have memory; what is new reads as zeros.
+    write(t, 1);
+    write(t, n_blocks - 1);
+    assert!(t.bytes_at(n_blocks * row, 256).iter().all(|&x| x == 0));
+    let (one, _) = kv.keys_at(hbm + 1);
+    assert!(one > 0 && one < all);
+    kv.back_host(hbm + 1).unwrap();
+    assert_eq!(kv.keys_at(hbm + 1), (one, one));
+    let t = kv.idx_cache(il);
+    assert!(t.bytes_at(hbm * row, row).iter().all(|&x| x == 0));
+    write(t, hbm);
+    kv.back_host(n_blocks).unwrap();
+    assert_eq!(kv.keys_at(n_blocks), (all, all));
+    let t = kv.idx_cache(il);
+    write(t, n_blocks / 2);
+    for b in [1, hbm, n_blocks / 2, n_blocks - 1] {
+        assert!(t.bytes_at(b * row, row) == bytes(b), "block {b}");
+    }
+    // A tier of one piece has all of them at once.
+    let small = make(hbm + 8, piece);
+    assert_eq!(small.keys_at(hbm + 8), (0, 0));
+    write(small.idx_cache(il), hbm + 7);
+}
+
+#[test]
+fn a_piece_of_a_growing_tier_is_whole_granules() {
+    use crate::model::core::state::grow_piece;
+    let g = 2 << 20;
+    // 256 bytes a cell: 128 blocks a granule; 100 doubles past what divides, so 64 x 2.
+    assert_eq!(grow_piece(128, 1024, &[256, 256], g), Some(128));
+    assert_eq!(grow_piece(64, 1024, &[256], g), Some(128));
+    // The smallest row decides; a tier of one piece is pinned at once.
+    assert_eq!(grow_piece(128, 1024, &[256, 64], g), Some(512));
+    assert_eq!(grow_piece(128, 128, &[256], g), None);
+    assert_eq!(grow_piece(100, 1024, &[256], g), None);
 }

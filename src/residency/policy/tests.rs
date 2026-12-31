@@ -1200,3 +1200,12 @@ fn a_stand_in_gate_keeps_the_lend_plans_slots() {
     assert!(kept[0] < cut[0], "{kept:?} {cut:?}");
     assert!(cut[0] - kept[0] >= 110 * DOWN, "{kept:?} {cut:?}");
 }
+
+/// #1528: of the slots a long prompt keeps, at most the share given hold their experts.
+#[test]
+fn protected_slots_are_capped() {
+    assert_eq!(protected(63, 180, 1.0), 63);
+    assert_eq!(protected(130, 180, PROTECT_SHARE), 60);
+    assert_eq!(protected(20, 180, PROTECT_SHARE), 20);
+    assert_eq!(protected(0, 0, PROTECT_SHARE), 0);
+}

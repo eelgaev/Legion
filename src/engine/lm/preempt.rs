@@ -226,33 +226,9 @@ impl Worker {
             if want <= self.unreserved() {
                 break;
             }
-            let policy = self.scheduling;
             // Under `reserve` a request with a limit keeps what it reserved.
-            let all = self.on_demand();
-            let rank = |s: &Seq<'_>| victim_rank(policy, &s.ticket, s.n_past);
-            let victim = (decoding.iter().enumerate())
-                .map(|(i, s)| (s, true, i))
-                .chain((prefilling.iter().enumerate()).map(|(i, s)| (s, false, i)))
-                .filter(|(s, ..)| all || s.open_ended)
-                .map(|(s, was_decoding, i)| (rank(s), was_decoding, i))
-                .max_by_key(|c| c.0);
-            let Some((_, was_decoding, i)) = victim else {
+            if !self.preempt_one(self.on_demand(), decoding, prefilling, waiting)? {
                 break;
-            };
-            if !was_decoding {
-                let seq = prefilling.remove(i);
-                self.preempt(seq, false, waiting);
-                continue;
-            }
-            let seq = decoding.swap_remove(i);
-            self.preempt(seq, true, waiting);
-            // The last decode slot fills the hole, as when a sequence finishes.
-            if i < decoding.len() {
-                let last = decoding.len();
-                decoding[i].slot = i;
-                self.exec
-                    .copy_states(&[(Pool::Seq, last, Pool::Seq, i)])
-                    .map_err(|e| e.to_string())?;
             }
         }
         for seq in decoding.iter_mut() {
@@ -263,6 +239,44 @@ impl Worker {
         let all = self.on_demand();
         self.kv_keep = decoding.iter().filter(|s| all || s.open_ended).count();
         Ok(())
+    }
+
+    /// Preempts the first victim ([`victim_rank`]) of `all` sequences or those without a limit;
+    /// `false`: there is none.
+    pub(super) fn preempt_one<'t>(
+        &mut self,
+        all: bool,
+        decoding: &mut Vec<Seq<'t>>,
+        prefilling: &mut Vec<Seq<'t>>,
+        waiting: &mut WaitQueue<Waiting<'t>>,
+    ) -> Result<bool, String> {
+        let policy = self.scheduling;
+        let rank = |s: &Seq<'_>| victim_rank(policy, &s.ticket, s.n_past);
+        let victim = (decoding.iter().enumerate())
+            .map(|(i, s)| (s, true, i))
+            .chain((prefilling.iter().enumerate()).map(|(i, s)| (s, false, i)))
+            .filter(|(s, ..)| all || s.open_ended)
+            .map(|(s, was_decoding, i)| (rank(s), was_decoding, i))
+            .max_by_key(|c| c.0);
+        let Some((_, was_decoding, i)) = victim else {
+            return Ok(false);
+        };
+        if !was_decoding {
+            let seq = prefilling.remove(i);
+            self.preempt(seq, false, waiting);
+            return Ok(true);
+        }
+        let seq = decoding.swap_remove(i);
+        self.preempt(seq, true, waiting);
+        // The last decode slot fills the hole, as when a sequence finishes.
+        if i < decoding.len() {
+            let last = decoding.len();
+            decoding[i].slot = i;
+            self.exec
+                .copy_states(&[(Pool::Seq, last, Pool::Seq, i)])
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(true)
     }
 
     /// Takes `seq` out of the batch: frees its cache, ring and slot and requeues it with what

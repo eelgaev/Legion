@@ -1217,6 +1217,9 @@ struct TieredBuffer {
     shared_tail: bool,
     /// A view of a range another owns ([`StagedRange::view`]): releases nothing.
     borrowed: bool,
+    /// The host part gets its memory piece by piece ([`tiered_rows_back`]): the pieces mapped
+    /// so far, each its offset in the range and its bytes. `None`: all mapped when made.
+    grown: Option<Vec<(usize, usize)>>,
 }
 
 impl TieredBuffer {
@@ -1228,7 +1231,14 @@ impl TieredBuffer {
         // SAFETY: only what this buffer mapped and reserved.
         unsafe {
             let total = self.vram_bytes + self.host_bytes;
-            if self.hole || self.tail_hole || self.cut > 0 {
+            if let Some(maps) = &self.grown {
+                if self.vram_bytes > 0 {
+                    cuMemUnmap(self.va, self.vram_bytes);
+                }
+                for &(at, n) in maps {
+                    cuMemUnmap(self.va + at as u64, n);
+                }
+            } else if self.hole || self.tail_hole || self.cut > 0 {
                 let mapped = match (self.hole, self.tail_hole) {
                     (true, _) => 0,
                     (false, true) => self.split,
@@ -2192,6 +2202,98 @@ pub fn tiered_rows(
     Ok(ctx)
 }
 
+/// The bytes a piece of [`tiered_rows_grown`]'s host rows on NUMA node `node` must be whole
+/// multiples of, but the last one.
+pub fn tiered_grain(node: u32, devices: &[usize]) -> Result<usize, String> {
+    let t = host_arena(node, devices)?;
+    arena_of(t.raw())
+        .map(|t| t.gran)
+        .ok_or_else(|| "no host arena".into())
+}
+
+/// [`tiered_rows`] whose `host_rows` host rows have no memory yet ([`tiered_rows_back`] gives it
+/// to them): rows of `ne0` elements of `ty`, granules of `gran` bytes ([`tiered_grain`]).
+/// Nothing may read a host row before that.
+pub fn tiered_rows_grown(
+    device: usize,
+    gran: usize,
+    ty: ffi::ggml_type,
+    ne0: i64,
+    (n_rows, host_rows): (usize, usize),
+    name: &str,
+) -> Result<Context, GgmlError> {
+    let ctx = Context::new(1, 0);
+    let t = ctx
+        .new_tensor(ty, &[ne0, (n_rows + host_rows) as i64])
+        .named(name);
+    let row = t.nb()[1];
+    let host = round_up(row * host_rows, gran);
+    let (buf, offset) = tiered_range(device, gran, &[], Some(host), (row, n_rows), None, false)
+        .map_err(|e| GgmlError::Alloc {
+            bytes: n_rows * row,
+            buffer: format!("tiered rows on CUDA{device}: {}", e.msg),
+        })?;
+    // SAFETY: a live buffer, new and owned by ctx from here; the tensor fits from `offset`.
+    unsafe {
+        // Written by the graphs (a cache), not weights.
+        ffi::ggml_backend_buffer_set_usage(
+            buf.as_ptr(),
+            ffi::ggml_backend_buffer_usage_GGML_BACKEND_BUFFER_USAGE_ANY,
+        );
+        ctx.adopt_buffer(t, buf, offset)?;
+    }
+    Ok(ctx)
+}
+
+/// Gives the host rows of `t` ([`tiered_rows_grown`]) from the `from`-th on the memory of the
+/// arena tensor `host` (a piece of its own), which must outlive the range. `from` starts a
+/// granule. No step has to end first: nothing mapped changes.
+pub fn tiered_rows_back(t: Tensor<'_>, from: usize, host: Tensor<'_>) -> Result<(), String> {
+    let (_, pieces) = host_pieces(host).map_err(|e| e.msg)?;
+    let pieces: Vec<_> = pieces.iter().map(|p| (p.handle, p.size)).collect();
+    tiered_back(t, from, &pieces)
+}
+
+/// [`tiered_rows_back`] with new, zeroed VRAM for `rows` rows. The memory is the caller's to hold.
+pub fn tiered_rows_vram(t: Tensor<'_>, from: usize, rows: usize) -> Result<DeviceMem, String> {
+    let b = tiered_of(t).ok_or("not a tiered tensor")?;
+    // SAFETY: reading the fields of the tensor's live tiered buffer.
+    let (device, gran) = unsafe { ((*b).device, (*b).gran) };
+    let mem = DeviceMem::new(device, round_up(rows * t.nb()[1], gran))?;
+    tiered_back(t, from, &mem.parts)?;
+    Ok(mem)
+}
+
+/// Maps `pieces` one after another from the `from`-th row past the VRAM rows of `t` on.
+fn tiered_back(
+    t: Tensor<'_>,
+    from: usize,
+    pieces: &[(CUmemGenericAllocationHandle, usize)],
+) -> Result<(), String> {
+    let b = tiered_of(t).ok_or("not a tiered tensor")?;
+    // SAFETY: the buffer of a live tensor; its owner holds it alone while it grows.
+    let b = unsafe { &mut *b };
+    let mut at = b.vram_bytes + from * t.nb()[1];
+    let n: usize = pieces.iter().map(|p| p.1).sum();
+    let maps = b.grown.as_mut().ok_or("the host rows are mapped already")?;
+    if !at.is_multiple_of(b.gran) || at + n > b.vram_bytes + b.host_bytes {
+        return Err("the piece does not fit the host rows' granules".into());
+    }
+    use_device(b.device)?;
+    let a = access(CU_MEM_LOCATION_TYPE_DEVICE, b.device as i32);
+    for &(handle, size) in pieces {
+        let va = b.va + at as u64;
+        // SAFETY: a part of the reserved range with nothing mapped; unmapped when released.
+        unsafe {
+            cu(cuMemMap(va, size, 0, handle, 0), "cuMemMap(KV rows)")?;
+            maps.push((at, size));
+            cu(cuMemSetAccess(va, size, &a, 1), "cuMemSetAccess(KV rows)")?;
+        }
+        at += size;
+    }
+    Ok(())
+}
+
 /// A tiered buffer: `n_slots` slots of `slot_bytes` in VRAM right before the arena tensor
 /// `host`'s bytes; with the offset of the slots in it. `keep`: see [`tiered`]. `hook`: expert
 /// slots ([`create_slots`]).
@@ -2209,19 +2311,37 @@ fn tiered_buffer(
     if let Some(t) = tail {
         pieces.extend(host_pieces(t)?.1);
     }
-    let host_bytes: usize = pieces.iter().map(|p| p.size).sum();
+    let pieces: Vec<_> = pieces.iter().map(|p| (p.handle, p.size)).collect();
+    let slots = (slot_bytes, n_slots);
+    tiered_range(device, at.gran, &pieces, None, slots, keep, hook)
+}
+
+/// The range of [`tiered_buffer`] before the host pieces `(handle, bytes)` `pieces`, in granules
+/// of `gran`. With `grown` bytes of host part instead, it has none yet: [`tiered_rows_back`]
+/// maps them one by one.
+fn tiered_range(
+    device: usize,
+    gran: usize,
+    pieces: &[(CUmemGenericAllocationHandle, usize)],
+    grown: Option<usize>,
+    (slot_bytes, n_slots): (usize, usize),
+    keep: Option<usize>,
+    hook: bool,
+) -> Result<(NonNull<ffi::ggml_backend_buffer>, usize), BufError> {
+    let held: usize = pieces.iter().map(|p| p.1).sum();
+    let host_bytes = grown.unwrap_or(held);
     use_device(device)?;
     let dgran = granularity(CU_MEM_LOCATION_TYPE_DEVICE, device as i32);
-    if dgran == 0 || !at.gran.is_multiple_of(dgran) {
+    if dgran == 0 || !gran.is_multiple_of(dgran) {
         return Err("device and host mapping granules do not line up".into());
     }
     let slots = slot_bytes * n_slots;
-    let vram_bytes = round_up(slots, at.gran);
+    let vram_bytes = round_up(slots, gran);
     let total = vram_bytes + host_bytes;
     // The slots end where the host part starts.
     let first = vram_bytes - slots;
     let split = match keep {
-        Some(k) if k < n_slots => (first + k * slot_bytes) / at.gran * at.gran,
+        Some(k) if k < n_slots => (first + k * slot_bytes) / gran * gran,
         _ => vram_bytes,
     };
     let mut b = Box::new(TieredBuffer {
@@ -2235,15 +2355,16 @@ fn tiered_buffer(
         hole: false,
         tail_hole: false,
         cut: 0,
-        gran: at.gran,
+        gran,
         shared_head: false,
         shared_tail: false,
         borrowed: false,
+        grown: grown.map(|_| Vec::new()),
     });
     // SAFETY: reserves, maps and grants access within the new range; on failure releases it.
     unsafe {
         cu(
-            cuMemAddressReserve(&mut b.va, total, at.gran, 0, 0),
+            cuMemAddressReserve(&mut b.va, total, gran, 0, 0),
             "cuMemAddressReserve",
         )?;
         let mut done = || -> Result<(), BufError> {
@@ -2261,15 +2382,17 @@ fn tiered_buffer(
                 )?;
             }
             let mut at = vram_bytes as u64;
-            for p in &pieces {
-                cu(
-                    cuMemMap(b.va + at, p.size, 0, p.handle, 0),
-                    "cuMemMap(host part)",
-                )?;
-                at += p.size as u64;
+            for &(handle, n) in pieces {
+                cu(cuMemMap(b.va + at, n, 0, handle, 0), "cuMemMap(host part)")?;
+                at += n as u64;
             }
             let a = access(CU_MEM_LOCATION_TYPE_DEVICE, device as i32);
-            cu(cuMemSetAccess(b.va, total, &a, 1), "cuMemSetAccess(tiered)")?;
+            if vram_bytes + held > 0 {
+                cu(
+                    cuMemSetAccess(b.va, vram_bytes + held, &a, 1),
+                    "cuMemSetAccess(tiered)",
+                )?;
+            }
             Ok(())
         };
         if let Err(e) = done() {
@@ -3013,6 +3136,13 @@ pub fn mapped_tail(t: Tensor<'_>) -> Option<(usize, bool)> {
     Some((b.tail_bytes(), b.shared_tail))
 }
 
+/// The bytes of the tiered tensor `t`'s slot tail, mapped or lent.
+pub fn tail_size(t: Tensor<'_>) -> Option<usize> {
+    let b = tiered_of(t)?;
+    // SAFETY: reading the fields of the tensor's live tiered buffer.
+    Some(unsafe { (*b).tail_bytes() })
+}
+
 /// The bytes [`unback_keep`] would hand out for the tiered tensor `t` (its slot part's own
 /// allocations, a kept staging buffer's left out); `None` when it would hand nothing.
 pub fn mapped_slots(t: Tensor<'_>) -> Option<usize> {
@@ -3171,6 +3301,7 @@ pub fn staged(
         shared_head: false,
         shared_tail: false,
         borrowed: false,
+        grown: None,
     });
     let iface = ffi::ggml_backend_buffer_i {
         free_buffer: Some(tiered_free),
@@ -3316,6 +3447,7 @@ pub fn staged_packed(
         shared_head: false,
         shared_tail: false,
         borrowed: false,
+        grown: None,
     });
     let iface = ffi::ggml_backend_buffer_i {
         free_buffer: Some(tiered_free),
@@ -3448,6 +3580,7 @@ pub fn staged_range(
         shared_head: false,
         shared_tail: false,
         borrowed: false,
+        grown: None,
     };
     Ok(StagedRange {
         range,
@@ -3551,6 +3684,7 @@ impl StagedRange {
         }
         let view = Box::new(TieredBuffer {
             borrowed: true,
+            grown: None,
             ..r.clone()
         });
         let iface = ffi::ggml_backend_buffer_i {
@@ -3672,6 +3806,7 @@ pub fn staged_over_hole(
         shared_head: false,
         shared_tail: false,
         borrowed: false,
+        grown: None,
     });
     let iface = ffi::ggml_backend_buffer_i {
         free_buffer: Some(tiered_free),

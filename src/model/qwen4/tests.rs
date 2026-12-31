@@ -675,6 +675,8 @@ fn raw_keys_past_the_vram_blocks_live_in_the_host_tier() {
         .expect("an indexed layer");
     let (hbm_blocks, n_blocks) = (2, 6);
     let tier = KvTier {
+        grow_blocks: 0,
+        grow_keys: false,
         device: 0,
         node: caps.host_numa_id as u32,
         hbm_blocks,

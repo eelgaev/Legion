@@ -132,6 +132,7 @@ fn requests_round_trip() {
             held: vec![128, 129, 4000],
         },
         Request::TpKvShrink { held: vec![] },
+        Request::TpKvBack { blocks: 65_536 },
         Request::TpKvCopy {
             pairs: vec![(3, 600), (4, 601)],
         },

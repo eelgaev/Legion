@@ -746,6 +746,7 @@ pub(super) fn follow(
                 let handled = matches!(
                     &req,
                     Request::TpKvGrow { .. }
+                        | Request::TpKvBack { .. }
                         | Request::TpKvShrink { .. }
                         | Request::TpKvCopy { .. }
                         | Request::EnableRingSaves { .. }
@@ -1489,6 +1490,10 @@ fn handle(
         Request::TpKvGrow { reserve } => {
             let lend = kv.as_mut().ok_or(NO_KV_TAIL)?;
             lend.grow(exec, reserve as usize, usize::MAX)?;
+            Reply::Done
+        }
+        Request::TpKvBack { blocks } => {
+            exec.back_kv_host(blocks as usize)?;
             Reply::Done
         }
         Request::TpKvShrink { held } => {

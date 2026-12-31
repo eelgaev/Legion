@@ -402,6 +402,35 @@ impl Executor {
         Ok((given, slots))
     }
 
+    /// Before KV blocks up to `blocks` in system memory are pinned: the expert cache gives the VRAM
+    /// that their index keys take ([`ExpertResidency::sell_tails`]), for good.
+    ///
+    /// [`ExpertResidency::sell_tails`]: crate::residency::experts::ExpertResidency::sell_tails
+    pub(super) fn give_key_room(&mut self, blocks: usize) -> Result<(), ModelError> {
+        if self.model.experts().is_none() {
+            return Ok(());
+        }
+        self.quiesce()?;
+        for s in 0..self.stages.len() {
+            let (want, has) = self.stages[s].kv.keys_at(blocks);
+            let cuda = self.stages[s].backend.device().discrete_cuda();
+            let (Some(cuda), true) = (cuda, want > has) else {
+                continue;
+            };
+            let r = self.model.experts_mut().expect("checked above");
+            let gave = (r.sell_tails(cuda, want as u64))
+                .map_err(|e| ModelError::Ggml(GgmlError::External(e)))?;
+            // Graphs built while every expert of a layer had a slot may read slots alone.
+            if gave {
+                let st = &mut self.stages[s];
+                st.decode.clear();
+                st.mixed.clear();
+                st.verify_lanes.clear();
+            }
+        }
+        Ok(())
+    }
+
     /// Before an image is read (#1527): the expert cache gives VRAM until `want` bytes are free on
     /// the first stage's GPU, where the vision tower is. Between steps, while the cache is not
     /// lent. The bytes given; the image does without what is missing.

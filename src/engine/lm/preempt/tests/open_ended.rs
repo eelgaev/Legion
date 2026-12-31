@@ -10,9 +10,9 @@ use crate::engine::{
 use crate::model::qwen35::tiny::{self, TinyConfig};
 use crate::spec::{SpecConfig, SpecKind};
 
-const CTX: usize = 256;
+pub(super) const CTX: usize = 256;
 
-fn load(dir: &std::path::Path, spec: SpecConfig, kv_tokens: usize) -> LmEngine {
+pub(super) fn load(dir: &std::path::Path, spec: SpecConfig, kv_tokens: usize) -> LmEngine {
     let path = dir.join("tiny.gguf");
     let cfg = TinyConfig {
         seed: 7,
@@ -33,7 +33,7 @@ fn load(dir: &std::path::Path, spec: SpecConfig, kv_tokens: usize) -> LmEngine {
     .unwrap()
 }
 
-fn mtp() -> SpecConfig {
+pub(super) fn mtp() -> SpecConfig {
     SpecConfig {
         kind: SpecKind::Mtp,
         k: 3,
@@ -43,7 +43,7 @@ fn mtp() -> SpecConfig {
 }
 
 /// Greedy, never stopping by itself: the reply ends at its limit.
-async fn run(e: &LmEngine, prompt: &str, max_tokens: u32) -> (String, Usage) {
+pub(super) async fn run(e: &LmEngine, prompt: &str, max_tokens: u32) -> (String, Usage) {
     let mut s = e
         .generate(GenerateRequest {
             model: "tiny".into(),
@@ -74,7 +74,7 @@ async fn run(e: &LmEngine, prompt: &str, max_tokens: u32) -> (String, Usage) {
     }
 }
 
-const PROMPTS: [&str; 4] = ["the lazy dog", "a quick fox", "one red hen", "my old cat"];
+pub(super) const PROMPTS: [&str; 4] = ["the lazy dog", "a quick fox", "one red hen", "my old cat"];
 
 /// More replies than the pool holds, each growing past what it reserved to the end of the
 /// context: some are preempted, and every one ends with the text it has alone.

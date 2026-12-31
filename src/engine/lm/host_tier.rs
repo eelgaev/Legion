@@ -59,6 +59,8 @@ pub(crate) struct Node {
     pub free: u64,
     /// The part of `free` that is reclaimable page cache.
     pub cache: u64,
+    /// More page cache, of mapped files ([`NodeMemory::mapped`]).
+    pub mapped: u64,
     pub total: u64,
     /// The bytes the process's other loads planned on the node ([`Ledger::others`]) ...
     pub planned: u64,
@@ -78,6 +80,7 @@ impl Node {
             block_bytes,
             free: mem.free,
             cache: mem.cache,
+            mapped: mem.mapped,
             total: mem.total,
             planned: planned.0,
             planned_lazy: planned.1,
@@ -88,6 +91,20 @@ impl Node {
     /// The node for a tier backed as its sequences fill.
     pub fn backed_as_filled(self) -> Self {
         Self { lazy: true, ..self }
+    }
+
+    /// The node for a tier pinned as chats fill it, which reads the node's memory again before
+    /// each piece ([`Growing::short`]): all the page cache counts, the mapped files' too. While
+    /// the load sizes the tier that is this model's own file, which it drops afterwards
+    /// (NemoChonk-95B on a 126 GiB node: room for 1 GiB of KV during the load, 49 after it).
+    pub fn grown(self) -> Self {
+        Self {
+            free: (self.free + self.mapped).min(self.total),
+            cache: 0,
+            mapped: 0,
+            lazy: true,
+            ..self
+        }
     }
 }
 
@@ -125,10 +142,12 @@ pub(crate) fn node_budget(n: &Node) -> u64 {
 /// A NUMA node's memory as the tier sees it, from its meminfo (bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct NodeMemory {
-    /// `MemFree` plus the reclaimable page cache, at most `total`.
+    /// `MemFree`, what drivers keep for reuse and the reclaimable page cache, at most `total`.
     pub free: u64,
     /// The part of `free` that is reclaimable page cache.
     pub cache: u64,
+    /// More clean page cache, not in `free`: files a process has mapped.
+    pub mapped: u64,
     pub total: u64,
 }
 
@@ -256,7 +275,9 @@ fn node_list(nodes: &[Node]) -> String {
 /// reclaimable page cache, which the kernel gives back for the tier's pinned memory on that node
 /// (the per-node meminfo has no `MemAvailable`): the file pages (`Active(file)` +
 /// `Inactive(file)`) less the mapped ones (`Mapped`) and the ones not yet written back (`Dirty`,
-/// `Writeback`), floored at 0, the sum never more than `MemTotal`.
+/// `Writeback`), floored at 0, the sum never more than `MemTotal`. And what a driver gives back on
+/// demand, `KReclaimable` less the slabs in it: NVIDIA's (620) keeps the pinned memory of a
+/// process that ended, 78 GiB of 126 after a server with a host tier, and hands it to the next.
 pub(crate) fn parse_meminfo(text: &str) -> Option<NodeMemory> {
     let field = |name: &str| {
         text.lines().find_map(|l| {
@@ -274,12 +295,16 @@ pub(crate) fn parse_meminfo(text: &str) -> Option<NodeMemory> {
     let opt = |name: &str| field(name).unwrap_or(0);
     let mem_free = field("MemFree:")?;
     let total = field("MemTotal:")?;
-    let cache = (opt("Active(file):") + opt("Inactive(file):"))
-        .saturating_sub(opt("Mapped:") + opt("Dirty:") + opt("Writeback:"));
-    let free = mem_free.saturating_add(cache).min(total);
+    let clean = (opt("Active(file):") + opt("Inactive(file):"))
+        .saturating_sub(opt("Dirty:") + opt("Writeback:"));
+    let cache = clean.saturating_sub(opt("Mapped:"));
+    let kept = opt("KReclaimable:").saturating_sub(opt("SReclaimable:"));
+    let idle = mem_free.saturating_add(kept).min(total);
+    let free = idle.saturating_add(cache).min(total);
     Some(NodeMemory {
         free,
-        cache: free.saturating_sub(mem_free),
+        cache: free - idle,
+        mapped: clean - cache,
         total,
     })
 }
@@ -293,6 +318,20 @@ pub(crate) fn node_memory(node: u32) -> Option<NodeMemory> {
         format!("/sys/devices/system/node/node{node}/meminfo")
     };
     parse_meminfo(&std::fs::read_to_string(path).ok()?)
+}
+
+/// The file pages this process has mapped (bytes; 0 where `/proc` does not say).
+pub(crate) fn own_file_pages() -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    file_pages(&status)
+}
+
+fn file_pages(status: &str) -> u64 {
+    status
+        .lines()
+        .find_map(|l| l.strip_prefix("RssFile:"))
+        .and_then(|v| v.trim().strip_suffix("kB")?.trim().parse::<u64>().ok())
+        .map_or(0, |kb| kb << 10)
 }
 
 /// Whose tier a plan is: a load (`group`, fresh per [`LmEngine::load`](super::LmEngine::load))
@@ -467,6 +506,37 @@ pub(crate) fn reserve(owner: Owner, per_node: &[(u32, u64)], lazy: bool) -> Rese
 /// The process's planned KV host tiers per node ([`Ledger::per_node`]).
 pub(crate) fn serve_plan() -> Vec<NodePlan> {
     ledger().per_node()
+}
+
+/// The tokens an automatic tier that grows ([`Growing`]) pins at a time, about: some 90 ms for
+/// Qwen4-35B's 370 MiB on an EPYC with PCIe 4.0 (4.2 GiB/s).
+pub(crate) const GROW_TOKENS: usize = 16384;
+
+/// A tier pinned as the chats fill it: per NUMA node, the bytes a host block takes there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Growing(pub Vec<(u32, u64)>);
+
+impl Growing {
+    /// The first node, as `memory` reads it, that cannot take `blocks` more blocks now: other
+    /// programs took memory since the load sized the tier. Half the margin the load kept free
+    /// must stay. `own`: this process's mapped file pages ([`own_file_pages`]), page cache like
+    /// the rest: a server keeps its model's file mapped, all of it clean (NemoChonk-95B: 49 GiB
+    /// of a 126 GiB node, where the tier else stopped at 6% of its size).
+    pub fn short(
+        &self,
+        blocks: usize,
+        own: u64,
+        memory: impl Fn(u32) -> Option<NodeMemory>,
+    ) -> Option<(u32, NodeMemory)> {
+        self.0.iter().find_map(|&(node, block)| {
+            let m = memory(node)?;
+            let margin = MARGIN_MIN.max((m.total as f64 * MARGIN_SHARE) as u64) / 2;
+            let cache = m.cache + m.mapped.min(own);
+            let counted = m.free - m.cache + (cache as f64 * CACHE_SHARE) as u64;
+            (counted < margin.saturating_add(block.saturating_mul(blocks as u64)))
+                .then_some((node, m))
+        })
+    }
 }
 
 /// `node 0: 61.7 GiB of a 127.8 GiB cap; ...`, and where tiers are backed as they fill

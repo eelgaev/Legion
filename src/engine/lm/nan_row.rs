@@ -75,6 +75,9 @@ pub(crate) struct Faults {
     pub nan_after: std::sync::Mutex<Option<(usize, usize)>>,
     /// The next step's end waits until the other end is dropped (before the other faults are read).
     pub hold: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    /// The next request finds a KV host tier behind this many blocks, on a machine without memory
+    /// for more: set before the first one.
+    pub tier_ends: std::sync::Mutex<Option<u32>>,
     /// The next step's end panics.
     pub panic: std::sync::atomic::AtomicBool,
 }

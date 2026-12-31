@@ -287,6 +287,17 @@ impl RadixCache {
         out
     }
 
+    /// The blocks below `first` that only this cache holds, the least recently used entries'
+    /// first: what may move out of the fast memory ([`Self::rename`]) for a running sequence.
+    pub fn held_below(&self, pool: &BlockPool, first: u32) -> Vec<BlockId> {
+        let mut nodes: Vec<_> = (self.nodes.values()).filter(|n| n.locks == 0).collect();
+        nodes.sort_by_key(|n| n.last_access);
+        (nodes.iter())
+            .flat_map(|n| n.blocks.iter().copied())
+            .filter(|&b| b.0 < first && pool.ref_count(b) == 1)
+            .collect()
+    }
+
     /// Whether entry `id` holds a block from `first` on, or has longer ones that all do.
     fn needs_past(&self, id: usize, first: u32) -> bool {
         // Entries still to look at; a branch ends at the first one holding such a block.
