@@ -771,3 +771,98 @@ fn best_token_is_the_argmax_of_a_healthy_row() {
     assert_eq!(best_token(&[f32::NEG_INFINITY, -f32::MAX]), Some(1));
     assert_eq!(best_token(&[]), None);
 }
+
+/// min-p as it was before #1537: an `exp` for every token of the row.
+fn min_p_by_exp(logits: &[f32], min_p: f32) -> Vec<u32> {
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+    (0..logits.len() as u32)
+        .filter(|&id| (logits[id as usize] as f64 - max).exp() >= min_p as f64)
+        .collect()
+}
+
+#[test]
+fn the_min_p_cut_loses_no_token() {
+    let mut rng = Rng::new(1537);
+    for case in 0..60 {
+        let n = [1, 15, 64, 65, 1000, 131_072][case % 6];
+        let mut logits = row(&mut rng, n, [0.5, 3.0, 12.0][case % 3], 1 + case % 5);
+        if case % 4 == 1 {
+            logits.iter_mut().for_each(|l| *l = *l * 1e4 - 3e5);
+        }
+        for min_p in [1e-45f32, 1e-6, 0.005, 0.05, 0.5, 1.0, 2.0] {
+            // Tokens right at the threshold and a few steps of f32 on either side.
+            let max = row_max(&logits).unwrap();
+            if n >= 1000 && min_p < 1.0 {
+                let mut l = (max as f64 + (min_p as f64).ln()) as f32;
+                (0..4).for_each(|_| l = l.next_down());
+                for at in 0..8 {
+                    if logits[at * 7] != max {
+                        logits[at * 7] = l;
+                    }
+                    l = l.next_up();
+                }
+            }
+            let max = row_max(&logits).unwrap() as f64;
+            let mut got = at_least(&logits, min_p_cut(max, min_p as f64));
+            got.retain(|&id| (logits[id as usize] as f64 - max).exp() >= min_p as f64);
+            assert_eq!(got, min_p_by_exp(&logits, min_p), "n {n} min_p {min_p}");
+        }
+    }
+}
+
+#[test]
+fn min_p_keeps_its_candidates() {
+    let mut rng = Rng::new(7351);
+    for (top_k, top_p) in [(0, 1.0), (0, 0.9), (300, 1.0), (300, 0.8)] {
+        for min_p in [0.005f32, 0.05] {
+            let logits = row(&mut rng, 131_072, 2.0, 3);
+            let max = row_max(&logits).unwrap() as f64;
+            let prob = |id: u32| (logits[id as usize] as f64 - max).exp();
+            let mut want = min_p_by_exp(&logits, min_p);
+            want.sort_by(|&a, &b| logits[b as usize].total_cmp(&logits[a as usize]));
+            if top_k > 0 {
+                want.truncate(top_k);
+            }
+            let total: f64 = want.iter().map(|&id| prob(id)).sum();
+            let mut cum = 0.0;
+            let mut keep = want.len();
+            for (i, &id) in want.iter().enumerate() {
+                cum += prob(id);
+                if top_p < 1.0 && cum >= top_p as f64 * total {
+                    keep = i + 1;
+                    break;
+                }
+            }
+            want.truncate(keep);
+            let sampler = Sampler::new(&SamplingParams {
+                min_p,
+                top_p,
+                top_k: top_k as u32,
+                ..params(1.0)
+            });
+            let got = sampler.candidates(&logits).unwrap();
+            let probs: Vec<f64> = want.iter().map(|&id| prob(id)).collect();
+            assert_eq!(got.iter().map(|c| c.1).collect::<Vec<_>>(), probs);
+            assert!(
+                got.iter()
+                    .all(|&(id, p)| prob(id) == p && want.contains(&id))
+            );
+        }
+    }
+}
+
+#[test]
+fn row_max_sees_every_value() {
+    for n in [1, 15, 16, 17, 50] {
+        for at in 0..n {
+            let mut logits = vec![-5.0f32; n];
+            logits[at] = -1.0;
+            assert_eq!(row_max(&logits), Some(-1.0));
+            logits[at] = f32::NAN;
+            assert_eq!(row_max(&logits), None);
+            logits[at] = f32::INFINITY;
+            assert_eq!(row_max(&logits), None);
+        }
+        assert_eq!(row_max(&vec![f32::NEG_INFINITY; n]), None);
+    }
+}

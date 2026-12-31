@@ -265,23 +265,19 @@ impl Sampler {
     /// [`Self::candidates`] over the whole vocabulary, for any filters.
     fn general_candidates(&self, logits: &[f32]) -> Option<Vec<(u32, f64)>> {
         let p = &self.params;
-        // `f32::max` passes a NaN over: looked for in the same pass.
-        let (max, nan) = (logits.iter()).fold((f32::NEG_INFINITY, false), |(max, nan), &l| {
-            (max.max(l), nan | l.is_nan())
-        });
-        if nan || !max.is_finite() {
-            return None;
-        }
-        let max = max as f64;
+        let max = row_max(logits)? as f64;
         let prob = |l: f32| (l as f64 - max).exp();
-        let mut ids: Vec<u32> = (0..logits.len() as u32).collect();
         let by_logit = |a: &u32, b: &u32| logits[*b as usize].total_cmp(&logits[*a as usize]);
 
         // min-p: keep tokens with p >= min_p * p_max (p_max is 1 before normalization).
-        if p.min_p > 0.0 {
+        let mut ids: Vec<u32> = if p.min_p > 0.0 {
             let floor = p.min_p as f64;
+            let mut ids = at_least(logits, min_p_cut(max, floor));
             ids.retain(|&id| prob(logits[id as usize]) >= floor);
-        }
+            ids
+        } else {
+            (0..logits.len() as u32).collect()
+        };
         let k = p.top_k as usize;
         if k > 0 && k < ids.len() {
             ids.select_nth_unstable_by(k - 1, by_logit);
@@ -610,8 +606,43 @@ fn sort_by_logit(ids: &mut [u32], logits: &[f32]) {
 /// more than the general path's selection.
 const SMALL_TOP_K: usize = 256;
 
-/// Logits per chunk of [`Sampler::top_k_candidates`]'s scan.
+/// Logits per chunk of the scans of [`Sampler::top_k_candidates`] and [`at_least`].
 const SCAN_CHUNK: usize = 64;
+
+/// The largest logit of a row. `None` for a poisoned row ([`Sampler::sample`]). In lanes, so it
+/// vectorizes (`f32::max` over a row does not).
+fn row_max(logits: &[f32]) -> Option<f32> {
+    const LANES: usize = 16;
+    let mut best = [f32::NEG_INFINITY; LANES];
+    let mut nan = false;
+    for chunk in logits.chunks(LANES) {
+        for (b, &l) in best.iter_mut().zip(chunk) {
+            *b = if l > *b { l } else { *b };
+            nan |= l.is_nan();
+        }
+    }
+    let max = best.into_iter().fold(f32::NEG_INFINITY, f32::max);
+    (!nan && max.is_finite()).then_some(max)
+}
+
+/// A logit below every one that min-p keeps (`exp(l - max) >= floor`), by a margin far above
+/// what rounding can move: the exact test only has to look at the logits from here up (#1537).
+fn min_p_cut(max: f64, floor: f64) -> f32 {
+    ((max + floor.ln() - 1e-6 - max.abs() * 1e-12) as f32).next_down()
+}
+
+/// The ids whose logits are at least `cut`, ascending. The row has no NaN.
+fn at_least(logits: &[f32], cut: f32) -> Vec<u32> {
+    let mut ids = Vec::new();
+    for (c, chunk) in logits.chunks(SCAN_CHUNK).enumerate() {
+        if all_below(chunk, cut) {
+            continue;
+        }
+        let kept = chunk.iter().enumerate().filter(|&(_, &l)| l >= cut);
+        ids.extend(kept.map(|(j, _)| (c * SCAN_CHUNK + j) as u32));
+    }
+    ids
+}
 
 /// Whether every value of `chunk` is strictly below `t` (false for a NaN in either): a
 /// comparison and an OR per value, no early exit, so it vectorizes. A value strictly below `t`
