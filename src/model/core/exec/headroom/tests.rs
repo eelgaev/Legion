@@ -1,5 +1,6 @@
-use super::{NoRoom, hopeless, no_room, roomy};
+use super::{NoRoom, hopeless, lent_free, no_room, roomy};
 use crate::ggml::DeviceKind;
+use crate::model::core::LENT_SCRATCH;
 use crate::model::core::{Group, GroupShape, Logits, SeqInput, batch_shape};
 
 #[test]
@@ -69,4 +70,19 @@ fn copies_of_host_blocks_go_before_a_step_spills_or_fails() {
     }
     // A spilled buffer that found no room either.
     assert_eq!(no_room(&copies, false, true, false), NoRoom::Fail);
+}
+
+#[test]
+fn a_lent_step_leaves_what_the_pool_still_grows_by() {
+    const MIB: usize = 1 << 20;
+    // Small steps: the lend's scratch.
+    assert_eq!(lent_free(34 * MIB, 0, 0), LENT_SCRATCH);
+    // #1530: a step of 108,544 tokens after one of 4,096.
+    assert_eq!(lent_free(850 * MIB, 3 * MIB, 0), (847 + 64) * MIB);
+    // The pool holds what a step as big took before.
+    assert_eq!(lent_free(850 * MIB, 850 * MIB, 0), LENT_SCRATCH);
+    // The MTP head takes the step in beside it: past the pool's growth, within the scratch.
+    let mtp = 138 * MIB;
+    assert_eq!(lent_free(598 * MIB, 3 * MIB, mtp), (595 + 64 + 138) * MIB);
+    assert_eq!(lent_free(598 * MIB, 598 * MIB, mtp), LENT_SCRATCH);
 }

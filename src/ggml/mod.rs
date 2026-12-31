@@ -39,11 +39,11 @@ pub use backend::{
 };
 #[cfg_attr(not(feature = "cuda"), allow(unused_imports))]
 pub(crate) use context::cuda_device_of;
-pub(crate) use context::graph_buffer_size;
 pub use context::{
     ComputeAllocator, Context, Graph, KeptGraph, KeptParts, SharedAllocator, Tensor, TensorSlot,
     fresh_plans, mapped_tail_padding, set_fresh_plans,
 };
+pub(crate) use context::{graph_buffer_size, graph_pool_most};
 #[cfg(feature = "cuda")]
 pub(crate) use external::cuda::current_backend as current_cuda_backend;
 #[cfg(feature = "cuda")]
@@ -53,7 +53,7 @@ pub(crate) use external::{make_external, op_of, retarget, set_external_param};
 pub(crate) use graph_uid::leafs as graph_leafs;
 pub use ops_gemma4::ROPE_NEOX;
 pub use ops_vision::{ROPE_VISION, SCALE_ALIGN_CORNERS, SCALE_BILINEAR};
-pub use padded::PASS_PAD;
+pub use padded::{PAD_KEEPS_FREE, PASS_PAD};
 pub use plan_peak::set_report as set_plan_report;
 pub use rows_at::RowsAt;
 

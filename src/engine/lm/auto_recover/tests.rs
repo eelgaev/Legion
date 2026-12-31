@@ -67,6 +67,13 @@ fn recognizes_a_step_out_of_memory() {
     .to_string();
     assert!(is_step_oom(&e));
     assert!(!is_step_oom("could not allocate 10 bytes in `CUDA0`"));
+    // By then the step's inputs are filled: it cannot run again as it was.
+    let pool = crate::ggml::GgmlError::PoolFull {
+        device: "CUDA0".into(),
+        need_mib: 900,
+        free_mib: 300,
+    };
+    assert!(!is_step_oom(&pool.to_string()));
     let msg = smallest_step_error(&e, MIN_STEP);
     assert!(msg.contains("smallest prompt step (256 tokens)"));
     assert!(msg.ends_with(&format!("({e})")));

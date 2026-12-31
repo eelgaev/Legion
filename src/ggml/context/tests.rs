@@ -973,3 +973,62 @@ fn f16_products_by_f32_take_pool_scratch() {
     assert_eq!(mul_mat_pool_bytes(q8, f32, 32, 1000), 0);
     assert_eq!(mul_mat_pool_bytes(f32, f32, 32, 1000), 0);
 }
+
+/// `node_pool_most` of a product of a `[wide, out]` matrix of `ty` by `cols` columns of F32.
+fn product_pool_most(ty: ffi::ggml_type, wide: i64, out: i64, cols: i64) -> usize {
+    product_pool_most_on(None, ty, wide, out, cols)
+}
+
+/// [`product_pool_most`] on a GPU of compute capability `cc`.
+fn product_pool_most_on(
+    cc: Option<i32>,
+    ty: ffi::ggml_type,
+    wide: i64,
+    out: i64,
+    cols: i64,
+) -> usize {
+    let ctx = Context::new(8, 8);
+    let a = ctx.new_tensor(ty, &[wide, out]);
+    let b = ctx.new_tensor(ffi::ggml_type_GGML_TYPE_F32, &[wide, cols]);
+    let y = ctx.mul_mat(a, b);
+    // SAFETY: a tensor of the live context.
+    unsafe { super::node_pool_most(y.raw.as_ptr(), cc) }
+}
+
+#[test]
+fn a_products_scratch_at_most_grows_with_its_columns() {
+    let (f16, bf16, f32, q8) = (
+        ffi::ggml_type_GGML_TYPE_F16,
+        ffi::ggml_type_GGML_TYPE_BF16,
+        ffi::ggml_type_GGML_TYPE_F32,
+        ffi::ggml_type_GGML_TYPE_Q8_0,
+    );
+    // BF16: the F32 activations converted, two bytes a value (#1530: an aborted prompt step).
+    assert_eq!(product_pool_most(bf16, 4096, 64, 1000), 2 * 4096 * 1000);
+    assert_eq!(product_pool_most(bf16, 4096, 64, 2000), 2 * 4096 * 2000);
+    // F16: the result too, until it is F32 again.
+    assert_eq!(
+        product_pool_most(f16, 4096, 64, 1000),
+        2 * (4096 + 64) * 1000
+    );
+    // Quantized: eight-bit blocks of 32 values and a scale.
+    assert_eq!(product_pool_most(q8, 4096, 64, 1000), 4096 * 1000 / 32 * 36);
+    assert_eq!(product_pool_most(f32, 4096, 64, 1000), 0);
+    // Few columns: vector kernels, no scratch.
+    assert_eq!(product_pool_most(bf16, 4096, 64, 16), 0);
+}
+
+#[test]
+fn a_products_scratch_at_most_follows_the_gpu() {
+    let (f16, bf16) = (ffi::ggml_type_GGML_TYPE_F16, ffi::ggml_type_GGML_TYPE_BF16);
+    let most = |cc, ty| product_pool_most_on(Some(cc), ty, 4096, 64, 1000);
+    // Before Ampere a BF16 product is computed in F32: the activations stay as they are. A
+    // too large count here would stand for scratch a later step finds in the pool.
+    assert_eq!((most(70, bf16), most(75, bf16)), (0, 0));
+    assert_eq!(most(80, bf16), 2 * 4096 * 1000);
+    assert_eq!(most(121, bf16), 2 * 4096 * 1000);
+    // Volta writes an F16 product's result as F32 at once.
+    assert_eq!(most(70, f16), 2 * 4096 * 1000);
+    assert_eq!(most(75, f16), 2 * (4096 + 64) * 1000);
+    assert_eq!(most(80, f16), 2 * (4096 + 64) * 1000);
+}

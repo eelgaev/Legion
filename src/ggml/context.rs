@@ -1431,6 +1431,8 @@ pub struct KeptGraph {
     resident: Vec<usize>,
     /// What a run of it takes from ggml-cuda's memory pool at least ([`pool_floor`]).
     pool_floor: usize,
+    /// And at most ([`pool_most`]).
+    pool_most: usize,
     /// Owns the graph and tensor metadata above and the intermediates' memory.
     ctx: Context,
     /// What a run of the graph must read of the weights ([`Self::set_model_bytes`]).
@@ -1546,6 +1548,105 @@ unsafe fn pool_floor(graph: *mut ffi::ggml_cgraph) -> usize {
     most
 }
 
+/// Bytes ggml-cuda takes from its memory pool for `node` at most, as far as they grow with the
+/// step's rows (#1530): a product's `src1` converted for cuBLAS (F16, BF16) or quantized (mmq), an
+/// F16 product's result before it is F32 again, the rows of an expert product sorted by expert,
+/// a sort's copies. Not a `src0` converted to F32: ggml does at most 512 MiB of it at a time.
+/// `cc`: the compute capability it runs on (70 on a V100), as ggml chooses there: before Ampere a
+/// BF16 product is an F32 one and takes F32 activations as they are, and Volta writes an F16
+/// product's result as F32 at once. `None`: unknown, counted as on a newer GPU.
+///
+/// # Safety
+/// `node` is a node of a live graph.
+unsafe fn node_pool_most(node: *const ffi::ggml_tensor, cc: Option<i32>) -> usize {
+    // SAFETY: the caller's; srcs null-checked.
+    unsafe {
+        let n = |t: *const ffi::ggml_tensor| ffi::ggml_nelements(t) as usize;
+        let [a, b, ids, ..] = (*node).src;
+        if a.is_null() {
+            return 0;
+        }
+        let (f16, bf16) = (ffi::ggml_type_GGML_TYPE_F16, ffi::ggml_type_GGML_TYPE_BF16);
+        // Eight-bit blocks of 32 values with a scale (`block_q8_1`: 36 bytes).
+        let q8 = |values: usize| values.div_ceil(32) * 36;
+        let quantized = ffi::ggml_is_quantized((*a).type_);
+        match (*node).op {
+            ffi::ggml_op_GGML_OP_MUL_MAT if !b.is_null() && (*b).ne[1] > POOL_FREE_COLS => {
+                let converted = (*b).type_ != (*a).type_;
+                match (*a).type_ {
+                    t if t == f16 => {
+                        let result = if cc == Some(70) { 0 } else { 2 * n(node) };
+                        result + if converted { 2 * n(b) } else { 0 }
+                    }
+                    t if t == bf16 && cc.is_some_and(|cc| cc < 80) => {
+                        let f32 = (*b).type_ == ffi::ggml_type_GGML_TYPE_F32;
+                        if f32 { 0 } else { 4 * n(b) }
+                    }
+                    t if t == bf16 && converted => 2 * n(b),
+                    _ if quantized => q8(n(b)),
+                    _ => 0,
+                }
+            }
+            ffi::ggml_op_GGML_OP_MUL_MAT_ID if !b.is_null() && !ids.is_null() => {
+                let rows = n(ids);
+                let wide = (*b).ne[0] as usize;
+                let sorted = if quantized {
+                    rows * q8(wide)
+                } else {
+                    let size = ffi::ggml_type_size((*a).type_).max(4);
+                    rows * (wide * size + 4 * (*node).ne[0] as usize)
+                };
+                sorted + 8 * rows
+            }
+            // Indices, keys, sorted keys and the sort's own pair of buffers, four bytes each.
+            ffi::ggml_op_GGML_OP_ARGSORT => 20 * n(a),
+            _ => 0,
+        }
+    }
+}
+
+/// The compute capability of the GPU a matrix product runs on: its matrix's, else the one current
+/// on this thread. `None` for other nodes and where it cannot be asked.
+///
+/// # Safety
+/// `node` is a node of a live graph.
+unsafe fn node_cc(node: *const ffi::ggml_tensor) -> Option<i32> {
+    // SAFETY: the caller's; src0 null-checked.
+    unsafe {
+        let a = (*node).src[0];
+        if (*node).op != ffi::ggml_op_GGML_OP_MUL_MAT || a.is_null() {
+            return None;
+        }
+        (cuda_device_of(a).or_else(crate::hw::per_device::current))
+            .and_then(crate::hw::per_device::compute_capability)
+    }
+}
+
+/// What a run of `graph` takes from ggml-cuda's memory pool at most ([`node_pool_most`]; the
+/// pool's scratch is freed after each op). [`pool_floor`] refuses graphs, so it counts what is
+/// taken for sure; this one says how much memory a big step's buffer has to leave.
+///
+/// # Safety
+/// `graph` is a live graph.
+unsafe fn pool_most(graph: *mut ffi::ggml_cgraph) -> usize {
+    // SAFETY: the caller's.
+    unsafe {
+        (0..ffi::ggml_graph_n_nodes(graph))
+            .map(|i| {
+                let node = ffi::ggml_graph_node(graph, i);
+                node_pool_most(node, node_cc(node))
+            })
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+/// [`pool_most`] of a graph being built.
+pub(crate) fn graph_pool_most(graph: &Graph<'_>) -> usize {
+    // SAFETY: a live graph.
+    unsafe { pool_most(graph.raw()) }
+}
+
 /// What [`KeptGraph::new`] keeps of a graph, without borrowing its context (so the context
 /// can then move into the [`KeptGraph`]).
 pub struct KeptParts {
@@ -1584,6 +1685,8 @@ impl KeptGraph {
         let (used, resident) = graph_buffers(parts.graph.as_ptr(), &parts.tensors);
         // SAFETY: an allocated graph of live tensors (the caller's contract).
         let pool_floor = unsafe { pool_floor(parts.graph.as_ptr()) };
+        // SAFETY: as above.
+        let pool_most = unsafe { pool_most(parts.graph.as_ptr()) };
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut audit = super::input_audit::Registration::default();
         if super::input_audit::enabled() {
@@ -1606,6 +1709,7 @@ impl KeptGraph {
             used,
             resident,
             pool_floor,
+            pool_most,
             ctx,
             model_bytes: Default::default(),
             stage: Default::default(),
@@ -1654,6 +1758,11 @@ impl KeptGraph {
     /// Bytes a run of it takes from ggml-cuda's memory pool at least ([`pool_floor`]).
     pub fn pool_floor(&self) -> usize {
         self.pool_floor
+    }
+
+    /// Bytes a run of it takes from ggml-cuda's memory pool at most ([`pool_most`]).
+    pub fn pool_most(&self) -> usize {
+        self.pool_most
     }
 
     /// The buffers holding this graph's own per-device tensors on a meta backend:

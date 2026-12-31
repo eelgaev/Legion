@@ -4,6 +4,9 @@
 //! range of rows from [`chunks`], and tells the kernel its first row, which the kernel adds to
 //! `blockIdx.y`. Each row is computed the same way whatever launch it lands in, so the split
 //! changes no value, and a step of at most [`MAX_GRID_Y`] rows is the one launch it was before.
+//!
+//! The fused norm and gate kernels ([`super::fused`], [`super::norm_rope`]) have no such split: a
+//! step with more tokens runs ggml's single ops instead.
 
 /// CUDA's limit on a grid's y and z dimensions.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]

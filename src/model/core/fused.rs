@@ -18,6 +18,7 @@
 #[cfg(feature = "cuda")]
 use std::os::raw::c_void;
 
+use super::grid_y::MAX_GRID_Y;
 use crate::ggml::{Context, ExternalOp, Tensor, ffi, types};
 
 static CONV_SILU: ExternalOp = ExternalOp {
@@ -764,7 +765,7 @@ pub(super) fn delta_prep_fits(
     let (head_k, _, _, n_v) = heads;
     on && cfg!(feature = "cuda")
         && head_k <= 256
-        && n <= 65535
+        && n <= MAX_GRID_Y
         && [dt_bias, a].iter().all(|t| {
             t.ty() == types::F32
                 && !t.is_host()
@@ -1105,7 +1106,7 @@ pub(super) fn gated_norm_shapes(o: Tensor<'_>, w: Tensor<'_>, z: Tensor<'_>, hea
     let rows = |t: Tensor<'_>| t.ty() == types::F32 && t.nb()[0] == 4;
     cfg!(feature = "cuda")
         && head_v <= 256
-        && o.ne()[1] <= 65535
+        && o.ne()[1] <= MAX_GRID_Y
         && rows(o)
         && rows(z)
         && w.ty() == types::F32
@@ -1321,7 +1322,7 @@ pub(crate) fn gate_bf16_fits(x: Tensor<'_>, g: Tensor<'_>) -> bool {
     };
     cfg!(feature = "cuda")
         && n > NORM_BF16_MIN_N
-        && n <= 65535
+        && n <= MAX_GRID_Y
         && g2 == 1
         && g3 == 1
         && x_ok

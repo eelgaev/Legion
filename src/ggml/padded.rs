@@ -26,7 +26,7 @@ mod tests;
 /// Device memory padding leaves free: for what the backend allocates as graphs compute
 /// (ggml-cuda's pool, cuBLAS workspaces) and the smaller compute buffers allocated after a big
 /// one, as the expert cache keeps beside itself (`ResidencyConfig::cache_reserve`).
-const PAD_KEEPS_FREE: usize = 1 << 30;
+pub const PAD_KEEPS_FREE: usize = 1 << 30;
 
 /// How much a padded type adds to what it is asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

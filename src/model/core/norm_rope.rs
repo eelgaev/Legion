@@ -67,6 +67,7 @@ static IDX_APPEND: ExternalOp = ExternalOp {
 /// ggml's `GGML_ROPE_TYPE_MROPE` (sections in order); IMROPE interleaves them.
 const ROPE_MROPE: i32 = 8;
 use super::ROPE_IMROPE;
+use super::grid_y::MAX_GRID_Y;
 
 /// Most columns per row (ggml's rms_norm takes its 256-thread block below 1024).
 const MAX_COLS: i64 = 1023;
@@ -288,7 +289,7 @@ fn norm_rope_shapes(x: Tensor<'_>, w: Tensor<'_>, pos: Tensor<'_>, rope: &Rope) 
         && d % 2 == 0
         && (2..=MAX_COLS).contains(&d)
         && h >= 1
-        && (1..=65535).contains(&n)
+        && (1..=MAX_GRID_Y).contains(&n)
         && w.ty() == types::F32
         && w.is_contiguous()
         && w.elements() as i64 == d

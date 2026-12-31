@@ -592,22 +592,30 @@ pub const LENT_SCRATCH: usize = 512 << 20;
 /// [`headroom::hopeless`] for `stage`'s step graph in `ctx`, whose allocation failed asking
 /// `bytes`: while the cache is `lent` the buffer must leave [`LENT_SCRATCH`] free, which
 /// `bytes` counts only when the allocation itself succeeded (its buffer grew past `before`,
-/// [`lent_scratch`]).
-fn step_hopeless(stage: &Stage, ctx: &Context, bytes: usize, lent: bool, before: usize) -> bool {
+/// [`lent_scratch`]). `scratch`: what a lent step of its tokens leaves free
+/// ([`headroom::lent_free`]).
+fn step_hopeless(
+    stage: &Stage,
+    ctx: &Context,
+    bytes: usize,
+    lent: bool,
+    before: usize,
+    scratch: usize,
+) -> bool {
     let held = ctx.allocator_size();
-    // What dropping the kept graphs frees: not a lane (#836), whose graphs share its buffer.
-    let kept = (stage.decode.iter().chain(&stage.mixed))
+    let kept = droppable_bytes(stage);
+    let scratch = if lent && held <= before { scratch } else { 0 };
+    let free = stage.backend.device().memory().0;
+    headroom::hopeless(free, held, kept, bytes, scratch)
+}
+
+/// What dropping `stage`'s kept graphs frees: not a lane (#836), whose graphs share its buffer.
+fn droppable_bytes(stage: &Stage) -> usize {
+    (stage.decode.iter().chain(&stage.mixed))
         .map(|(_, g)| stage.graph_bytes(g))
         .sum::<usize>()
         // The verify graphs' shared buffers go with them.
-        + stage.verify_lanes.bytes();
-    let scratch = if lent && held <= before {
-        LENT_SCRATCH
-    } else {
-        0
-    };
-    let free = stage.backend.device().memory().0;
-    headroom::hopeless(free, held, kept, bytes, scratch)
+        + stage.verify_lanes.bytes()
 }
 
 /// The tokens of a step's largest prompt chunk (a group of more than one token per sequence,
@@ -808,12 +816,17 @@ fn tier_unlend(_: usize) -> usize {
     0
 }
 
-fn lent_scratch(device: Device, held: usize, buffer: String) -> Result<(), GgmlError> {
-    if device.memory().0 >= LENT_SCRATCH {
+fn lent_scratch(
+    device: Device,
+    held: usize,
+    buffer: String,
+    scratch: usize,
+) -> Result<(), GgmlError> {
+    if device.memory().0 >= scratch {
         Ok(())
     } else {
         Err(GgmlError::Alloc {
-            bytes: held + LENT_SCRATCH,
+            bytes: held + scratch,
             buffer,
         })
     }
@@ -1180,6 +1193,11 @@ pub struct Executor {
     freeing: Freeing,
     /// See [`Self::set_spill_max_tokens`]: `usize::MAX` (every step may spill) by default.
     spill_max_tokens: usize,
+    /// Per stage: the most a graph that ran took from its backend's pool
+    /// ([`KeptGraph::pool_most`]), which the pool still holds.
+    pool_ran: [usize; MAX_STAGES],
+    /// What the MTP head allocates to take in the step planned last ([`Self::prompt_step_room`]).
+    take_in_after: usize,
     /// See [`Self::set_tp_spill`].
     tp_spill: Option<TpSpill>,
     /// The step running ([`Self::step_here`]) ran some of its micro-chunks already: see
@@ -1462,6 +1480,8 @@ impl Executor {
             verify_shared: false,
             freeing: Freeing::default(),
             spill_max_tokens: usize::MAX,
+            pool_ran: [0; MAX_STAGES],
+            take_in_after: 0,
             tp_spill: None,
             step_partial: false,
             remote: None,
@@ -2324,6 +2344,12 @@ impl Executor {
     /// The compute buffer of the first stage's step of `parts`, planned without allocating it:
     /// a step that need not fit in VRAM (an image's, #1488) is measured where VRAM is short.
     pub fn plan_groups(&mut self, parts: &[StepPart]) -> Result<usize, ModelError> {
+        Ok(self.plan_step_graph(parts)?.0)
+    }
+
+    /// [`Self::plan_groups`], and what a run of the graph takes from the backend's pool at most
+    /// ([`KeptGraph::pool_most`]).
+    fn plan_step_graph(&mut self, parts: &[StepPart]) -> Result<(usize, usize), ModelError> {
         self.wait_commit();
         let shape = self.fake_shape(parts);
         let stage = &self.stages[0];
@@ -2346,10 +2372,83 @@ impl Executor {
             Traced::Nothing,
             stage.layers.clone(),
         )?;
-        Ok(crate::ggml::graph_buffer_size(
-            stage.backend.buffer_type(),
-            &graph,
-        ))
+        let buffer = crate::ggml::graph_buffer_size(stage.backend.buffer_type(), &graph);
+        Ok((buffer, crate::ggml::graph_pool_most(&graph)))
+    }
+
+    /// Whether every step of this executor is one graph on one discrete GPU: no pipeline, no
+    /// tensor parallelism, no other machine. A step that does not fit there fails before any of
+    /// it ran, and [`Self::prompt_step_room`] can tell beforehand.
+    pub fn one_plain_gpu(&self) -> bool {
+        let b = &self.stages[0].backend;
+        self.stages.len() == 1
+            && self.remote.is_none()
+            && self.tp.is_none()
+            && !b.is_meta()
+            && b.device().kind() == crate::ggml::DeviceKind::Gpu
+    }
+
+    /// The free memory of stage `s`'s device now.
+    pub fn stage_free(&self, s: usize) -> usize {
+        self.stages[s].backend.device().memory().0
+    }
+
+    /// On [`Self::one_plain_gpu`] with the expert cache lent: the bytes a step of `parts` needs,
+    /// its compute buffer (planned, not allocated) and the scratch its run and the MTP head's
+    /// take-in after it take ([`headroom::lent_free`]), and the bytes it can have: what is free
+    /// now and the prompt graph kept before it, whose buffer it takes. Not the decode graphs': a
+    /// step that needs those few MiB gets them only after allocations failed, 0.6 s each at
+    /// 30 GiB. `piece`: the head takes a prompt in by pieces of so many tokens (0: no MTP head).
+    pub fn prompt_step_room(
+        &mut self,
+        parts: &[StepPart],
+        piece: usize,
+    ) -> Result<(usize, usize), ModelError> {
+        let (buffer, pool) = self.plan_step_graph(parts)?;
+        self.take_in_after = self.plan_take_in(parts, piece)?;
+        let need = buffer + headroom::lent_free(pool, self.pool_ran[0], self.take_in_after);
+        let stage = &self.stages[0];
+        // A buffer in unified memory gives no VRAM back.
+        let own = stage.backend.buffer_type();
+        let mixed = (stage.mixed.iter())
+            .filter(|(_, g)| g.allocator_type().is_none_or(|t| t == own))
+            .map(|(_, g)| stage.graph_bytes(g))
+            .sum::<usize>();
+        Ok((need, stage.backend.device().memory().0 + mixed))
+    }
+
+    /// Bytes the MTP head's take-in buffer has yet to get after a step of `parts`: that of its
+    /// biggest pass, `piece` tokens at the end of one of the prompts, planned without allocating,
+    /// less what the take-in passes hold already (freed before it grows). 0 where the head takes
+    /// nothing in: none, or one that reads the target's cache.
+    pub(crate) fn plan_take_in(
+        &self,
+        parts: &[StepPart],
+        piece: usize,
+    ) -> Result<usize, ModelError> {
+        if piece == 0 || !self.mtp_enabled || self.model.hp.arch.mtp_shares_kv() {
+            return Ok(0);
+        }
+        let own = self.last().backend.buffer_type();
+        // The longest prompt may end the step with a few tokens, a shorter one with a whole piece.
+        let mut buffer = 0;
+        for p in parts.iter().filter(|p| p.n_tok > 1) {
+            let n_tok = p.n_tok.min(piece);
+            let pass = [StepPart {
+                n_seqs: 1,
+                n_tok,
+                n_past: p.n_past + p.n_tok - n_tok,
+                verify: false,
+            }];
+            buffer = buffer.max(self.with_mtp_graph(&pass, Logits::None, |_, graph| {
+                Ok(crate::ggml::graph_buffer_size(own, graph))
+            })?);
+        }
+        // A buffer in unified memory gives no VRAM back.
+        let held = (self.mtp_mixed.buffer_type())
+            .filter(|t| *t == own)
+            .map_or(0, |_| self.mtp_mixed.buffer_size());
+        Ok(buffer.saturating_sub(held))
     }
 
     /// The graph key of a step of `parts` over made-up blocks and tokens.
@@ -2402,27 +2501,44 @@ impl Executor {
         n_past: usize,
     ) -> Result<usize, ModelError> {
         self.wait_commit();
-        let parts = [StepPart {
+        let pass = [StepPart {
             n_seqs,
             n_tok,
             n_past,
             verify: false,
         }];
-        let blocks = self.fake_blocks(&parts);
-        let toks = vec![0u32; n_tok];
-        let groups = fake_groups(&parts, &blocks, &toks);
+        let own = self.last().backend.buffer_type();
+        self.with_mtp_graph(&pass, Logits::Last, |ctx, graph| {
+            ctx.alloc_graph(graph, ComputeAllocator::new(own))?;
+            Ok(ctx.allocator_size())
+        })
+    }
+
+    /// `f` of the MTP head's graph for a pass of `parts` over made-up blocks and tokens, with the
+    /// output rows `logits` (a take-in piece has none), built and dropped. Needs
+    /// [`Self::enable_mtp`].
+    fn with_mtp_graph<R>(
+        &self,
+        parts: &[StepPart],
+        logits: Logits,
+        f: impl FnOnce(&Context, &crate::ggml::Graph<'_>) -> Result<R, ModelError>,
+    ) -> Result<R, ModelError> {
+        let blocks = self.fake_blocks(parts);
+        let toks = vec![0u32; parts.iter().map(|p| p.n_tok).max().unwrap_or(0)];
+        let mut groups = fake_groups(parts, &blocks, &toks);
+        let seqs = groups.iter_mut().flat_map(|g| &mut g.seqs);
+        seqs.for_each(|s| s.logits = logits);
         let shape = self.mtp_shape(&groups);
         let stage = self.stages.last().expect("at least one stage");
         let kv = match &self.mtp_kv {
             _ if self.model.hp.arch.mtp_shares_kv() => &stage.kv,
             Some(kv) => kv,
-            None => panic!("measure_mtp without Executor::enable_mtp"),
+            None => panic!("an MTP pass without Executor::enable_mtp"),
         };
         let size = graph_size(shape.len());
         let ctx = Context::new(size, size);
         let (graph, _) = self.model.build_mtp(&ctx, kv, &stage.rec, &shape)?;
-        ctx.alloc_graph(&graph, ComputeAllocator::new(stage.backend.buffer_type()))?;
-        Ok(ctx.allocator_size())
+        f(&ctx, &graph)
     }
 
     /// Block lists for [`fake_groups`]: `ceil((n_past + n_tok) / KV_BLOCK)` blocks per
@@ -4831,6 +4947,20 @@ impl Executor {
                         self.launch_stage(s, &shapes[k], sync)?;
                     }
                 }
+                for &(s, k) in &active {
+                    let most = (self.stages[s].kept(&shapes[k])).map_or(0, KeptGraph::pool_most);
+                    let ran = &mut self.pool_ran[s.min(MAX_STAGES - 1)];
+                    if most > *ran {
+                        *ran = most;
+                        tracing::debug!(
+                            stage = s,
+                            tokens = n_tok,
+                            pool_mib = most >> 20,
+                            free_mib = self.stages[s].backend.device().memory().0 >> 20,
+                            "the most a graph took from ggml-cuda's pool yet"
+                        );
+                    }
+                }
                 front.done();
                 if tail_log && launched_at.is_none() {
                     launched_at = Some(std::time::Instant::now());
@@ -5333,9 +5463,19 @@ impl Executor {
         let lent = self.cache_lent;
         // New buffers: padded while lent (as staged passes under the bounded host tier),
         // exact for a measurement.
-        let (padded, passes) = (lent && !self.exact_steps, self.tier_passes);
+        let (mut padded, passes) = (lent && !self.exact_steps, self.tier_passes);
+        // What a big step on one GPU leaves its pool (#1530); the host tier's passes and several
+        // stages' micro-chunks are small: the lend's scratch.
+        let pool_ran = (lent && !passes && self.one_plain_gpu()).then(|| self.pool_ran[0]);
         let verify_budget = self.verify_budget.get(s).copied().unwrap_or(0);
         let (spill_max_tokens, step_partial) = (self.spill_max_tokens, self.step_partial);
+        // Room for the take-in after it only where the step can run again smaller: one that
+        // may spill keeps the VRAM for its own buffer.
+        let after = if prompt_chunk(shape) > spill_max_tokens {
+            self.take_in_after
+        } else {
+            0
+        };
         // A verify graph in the buffer its kind shares ([`verify_lane`]).
         let share = self.verify_shared
             && self.stages.len() == 1
@@ -5537,6 +5677,9 @@ impl Executor {
                     Traced::Nothing,
                     stage.layers.clone(),
                 )?;
+                let scratch = pool_ran.map_or(LENT_SCRATCH, |ran| {
+                    headroom::lent_free(crate::ggml::graph_pool_most(&graph), ran, after)
+                });
                 match (&shared, allocator.take()) {
                     _ if vlane.is_some() => {
                         let class = vlane.expect("checked");
@@ -5604,7 +5747,12 @@ impl Executor {
                         // Only an allocation of its own (the buffer grew): a graph that fits
                         // the buffer it was given allocates nothing.
                         if lent && !spilled && ctx.allocator_size() > before {
-                            lent_scratch(stage.backend.device(), ctx.allocator_size(), buft.name())
+                            lent_scratch(
+                                stage.backend.device(),
+                                ctx.allocator_size(),
+                                buft.name(),
+                                scratch,
+                            )
                         } else if !lent && !spilled {
                             // #1194: room for ggml-cuda's pool to grow as the new graph runs.
                             pool_backstop(stage, &ctx, step_tokens(shape), buft.name())
@@ -5629,7 +5777,14 @@ impl Executor {
                         // Not when even that memory could not make it fit.
                         Err(GgmlError::Alloc { bytes, .. })
                             if self.freeing.wait()
-                                && !step_hopeless(stage, &ctx, bytes, lent && !spilled, before) =>
+                                && !step_hopeless(
+                                    stage,
+                                    &ctx,
+                                    bytes,
+                                    lent && !spilled,
+                                    before,
+                                    scratch,
+                                ) =>
                         {
                             tracing::debug!(
                                 stage = s,
@@ -5640,13 +5795,28 @@ impl Executor {
                                 Some(headroom::step_allocator(buft, padded, roomy, passes, floor));
                             continue;
                         }
+                        // The padding leaves less than this step's scratch: without it.
+                        Err(GgmlError::Alloc { .. })
+                            if scratch > crate::ggml::PAD_KEEPS_FREE
+                                && std::mem::take(&mut padded) =>
+                        {
+                            allocator =
+                                Some(headroom::step_allocator(buft, padded, roomy, passes, floor));
+                            continue;
+                        }
                         Err(GgmlError::Alloc { bytes, .. }) => {
                             let tokens = shape.iter().map(GroupShape::tokens).sum::<usize>();
                             // When even free memory, this attempt's buffer and every kept
                             // graph's fall short, dropping kept graphs and allocating again
                             // cannot fit: to unified memory now (#37).
-                            let hopeless =
-                                step_hopeless(stage, &ctx, bytes, lent && !spilled, before);
+                            let hopeless = step_hopeless(
+                                stage,
+                                &ctx,
+                                bytes,
+                                lent && !spilled,
+                                before,
+                                scratch,
+                            );
                             // The oldest other kept graph first, mixed before decode (the
                             // smaller, hotter ones): its buffer grows for this graph, the rest
                             // stay (a mixed step beside four decoding sequences is a new shape

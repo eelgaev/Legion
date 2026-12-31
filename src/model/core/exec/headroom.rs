@@ -10,7 +10,8 @@
 //! cache's), except while the cache is lent ([`ComputeAllocator::padded`]). The headroom only
 //! changes the buffer's size: the allocator plans each graph the same way.
 
-use super::GroupShape;
+use super::{GroupShape, LENT_SCRATCH};
+use crate::ggml::pool_room::GROWTH_ROOM_MIN;
 use crate::ggml::{BufferType, ComputeAllocator, DeviceKind};
 
 /// Whether a new step graph's compute buffer gets headroom ([`ComputeAllocator::headroom`]):
@@ -41,6 +42,18 @@ pub(super) fn step_allocator(
     } else {
         ComputeAllocator::new(buft)
     }
+}
+
+/// What a step graph leaves free beside its compute buffer while the expert cache is lent: what
+/// ggml-cuda's pool grows by as it runs, from the most a graph before took (`ran`) to the most this
+/// one takes (`pool`; [`crate::ggml::KeptGraph::pool_most`]), and never less than [`LENT_SCRATCH`]
+/// (#1530: a step of 108,544 tokens of Qwen4-35B-A3B takes 0.9 GiB, its wide BF16 product's
+/// activations converted from F32). Beside that growth stays what any step leaves free
+/// ([`GROWTH_ROOM_MIN`]): a step cut to the growth alone ran with 1 MiB left. `after`: what the
+/// MTP head allocates to take the step in while the step's buffer still stands (its 138 MiB
+/// found those 64 MiB, and its passes ran in system memory).
+pub(super) fn lent_free(pool: usize, ran: usize, after: usize) -> usize {
+    (pool.saturating_sub(ran) + GROWTH_ROOM_MIN + after).max(LENT_SCRATCH)
 }
 
 /// What the free memory a failed step buffer allocation reckons with may miss (each buffer's

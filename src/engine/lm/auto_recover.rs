@@ -21,6 +21,9 @@ pub(crate) const MIN_STEP: usize = 256;
 /// buffer did not fit.
 const STEP_OOM: &str = "out of GPU memory on ";
 
+/// What it says further on, unlike [`crate::ggml::GgmlError::PoolFull`], which starts the same.
+const STEP_BUFFER: &str = "MiB compute buffer";
+
 /// The engine's `--auto-recover-memory` state.
 #[derive(Debug)]
 pub(crate) struct AutoRecover {
@@ -112,9 +115,11 @@ pub(crate) fn capped(tokens: usize, cap: usize) -> usize {
 }
 
 /// Whether a step's error is a compute buffer that did not fit
-/// ([`crate::model::core::ModelError::StepOutOfMemory`]).
+/// ([`crate::model::core::ModelError::StepOutOfMemory`]). Not a full pool: by then the step's
+/// inputs are filled, and with them a Qwen4 sequence's token history has moved on, so the same
+/// tokens would not run again as if for the first time.
 pub(crate) fn is_step_oom(error: &str) -> bool {
-    error.starts_with(STEP_OOM)
+    error.starts_with(STEP_OOM) && error.contains(STEP_BUFFER)
 }
 
 /// The error of a prompt step of `tokens` tokens that did not fit and cannot be made smaller

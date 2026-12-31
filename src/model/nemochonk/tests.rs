@@ -845,6 +845,43 @@ fn mtp_exec(dir: &tempfile::TempDir) -> crate::model::core::Executor {
     e
 }
 
+/// A long prompt's step leaves room for the MTP head's take-in after it (#1530): what the plan
+/// says is what the pass then allocates and keeps.
+#[test]
+fn a_step_plans_the_mtp_heads_take_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = mtp_exec(&dir);
+    let part = |n_tok, n_past| crate::model::core::StepPart {
+        n_seqs: 1,
+        n_tok,
+        n_past,
+        verify: false,
+    };
+    // The last piece of the longest prompt, not of the first or the biggest chunk.
+    let parts = [part(48, 0), part(40, 24)];
+    let need = e.plan_take_in(&parts, 16).unwrap();
+    let bigger = e.plan_take_in(&parts, 32).unwrap();
+    assert!(need > 0 && bigger > need);
+    assert_eq!(need, e.plan_take_in(&[part(16, 48)], 16).unwrap());
+    // A chunk smaller than a piece is taken in whole.
+    let small = e.plan_take_in(&[part(8, 0)], 16).unwrap();
+    assert!(small > 0 && small < need);
+    // The longest prompt ends with two tokens, another one with a whole piece.
+    let last_small = [part(48, 0), part(2, 48)];
+    let whole = e.plan_take_in(&[part(48, 0)], 16).unwrap();
+    assert!(e.plan_take_in(&last_small, 16).unwrap() >= whole);
+    // No head drafts, or no prompt is read.
+    assert_eq!(e.plan_take_in(&parts, 0).unwrap(), 0);
+    assert_eq!(e.plan_take_in(&[part(1, 30)], 16).unwrap(), 0);
+    // The pass runs: its buffer is as big as planned, and stays.
+    let blocks: Vec<u32> = (0..4).collect();
+    let (toks, w) = ([1u32; 16], e.mtp_width());
+    let group = mtp_group(&toks, 48, &blocks, crate::model::core::Logits::None);
+    e.mtp_step(&[group], &vec![0.0; 16 * w]).unwrap();
+    assert_eq!(e.plan_take_in(&parts, 16).unwrap(), 0);
+    assert_eq!(e.plan_take_in(&parts, 32).unwrap(), bigger - need);
+}
+
 /// An MTP group of the tokens `tokens` at `n_past` in slot 0.
 fn mtp_group<'a>(
     tokens: &'a [u32],

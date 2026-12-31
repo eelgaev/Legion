@@ -47,6 +47,7 @@ mod kv_fit;
 mod kv_vmm;
 mod layout;
 mod load_cache;
+mod long_fit;
 mod mtp_ngram;
 mod nan_row;
 mod node;
@@ -10142,6 +10143,7 @@ impl LmEngine {
             keep_vram_free: cfg.keep_vram_free,
             auto_recover,
             last_prompt_step: 0,
+            big_steps: Default::default(),
             work_before: 0,
             kv_tier,
             kv_tail_used: Instant::now(),
@@ -10976,6 +10978,8 @@ struct Worker {
     /// The largest prompt chunk of the last step whose target forward pass failed (0: none, or
     /// the pass ran), for [`auto_recover::AutoRecover::shrink`].
     last_prompt_step: usize,
+    /// The size of a long prompt's steps on one GPU ([`long_fit`], #1530).
+    big_steps: long_fit::BigSteps,
     /// [`crate::ggml::stage_graph::stats::step_work`] before the last step: whether that step built or
     /// captured a graph, for the depth policy.
     work_before: u64,
@@ -11767,11 +11771,115 @@ impl Worker {
         );
     }
 
+    /// The token budget of a step over the lent cache on one GPU, `max_batch` or what fits
+    /// ([`long_fit`], #1530), and whether such a step fails rather than spill. Not `big`, the
+    /// host tier's passes (sized by [`Self::size_tier_pass`]), rings (small steps), several stages
+    /// (micro-chunks, [`Self::long_micro_cap`]) and tensor parallelism: as they are.
+    fn fit_big_step(
+        &mut self,
+        big: bool,
+        max_batch: usize,
+        decoding: &[Seq<'_>],
+        prefilling: &[Seq<'_>],
+    ) -> usize {
+        let on = big && self.exec.one_plain_gpu() && self.exec.kv_ring().is_none();
+        if on != self.big_steps.on {
+            self.big_steps.on = on;
+            // `--auto-recover-memory` has a cap of its own for every step.
+            let steps = self.auto_recover.as_ref().is_some_and(|a| a.smaller_steps);
+            let most = if steps {
+                auto_recover::MIN_STEP
+            } else if on {
+                // An image that runs whole cannot run again smaller: it may spill.
+                long_fit::MIN_FIT.max(self.image_step)
+            } else {
+                usize::MAX
+            };
+            self.exec.set_spill_max_tokens(most);
+        }
+        if !on || prefilling.is_empty() {
+            return max_batch;
+        }
+        let prompts: Vec<_> = (prefilling.iter())
+            .map(|s| (s.n_past, s.prompt.len() - s.n_past))
+            .collect();
+        let left: usize = prompts.iter().map(|p| p.1).sum();
+        let cap = auto_recover::capped(max_batch, self.big_steps.cap());
+        let want = (left + decoding.len()).min(cap);
+        let writing = decoding.iter().map(|s| s.n_past).max();
+        let writing = writing.map(|n_past| (decoding.len(), n_past));
+        let free = self.exec.stage_free(0);
+        if want <= long_fit::MIN_FIT || self.big_steps.surely_fits(want, free) {
+            return max_batch;
+        }
+        let t = Instant::now();
+        // The MTP head takes the step in before the step's buffer goes. A drafter of its own
+        // keeps the buffers it made at load.
+        let piece = match self.drafting {
+            Drafting::Mtp(_) => spec::TAKE_IN_PIECE,
+            _ => 0,
+        };
+        let (exec, steps) = (&mut self.exec, &mut self.big_steps);
+        let mut asked = None;
+        let fit = long_fit::fit_step(want, |tokens| {
+            let parts = long_fit::parts(tokens, writing, &prompts);
+            match exec.prompt_step_room(&parts, piece) {
+                Ok((need, room)) => {
+                    steps.note_plan(tokens, need);
+                    asked.get_or_insert((need, room));
+                    Some((need, room))
+                }
+                Err(e) => {
+                    tracing::debug!(error = %e, tokens, "a long prompt's step cannot be planned");
+                    None
+                }
+            }
+        });
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        let (need, room) = asked.unwrap_or_default();
+        let (need_mib, room_mib) = (need >> 20, room >> 20);
+        if fit == want {
+            tracing::debug!(
+                tokens = want,
+                need_mib,
+                room_mib,
+                ms,
+                "a long prompt's step fits"
+            );
+            return max_batch;
+        }
+        tracing::info!(
+            tokens = want,
+            need_mib,
+            room_mib,
+            step_tokens = fit,
+            ms,
+            "a long prompt's step cut to what fits the free VRAM"
+        );
+        fit
+    }
+
     /// `--auto-recover-memory` (#1397): whether a step that failed with `error` runs again in
     /// smaller prompt steps (its compute buffer did not fit; [`auto_recover`]). `Err`: the
     /// error to fail the requests with instead, when even the smallest step does not fit.
     fn smaller_steps(&mut self, error: &str, prompts: bool) -> Result<bool, String> {
         let tokens = self.last_prompt_step;
+        // A long prompt's step on one GPU (#1530): in half, until the cache is restored.
+        if self.big_steps.on
+            && prompts
+            && tokens > 0
+            && auto_recover::is_step_oom(error)
+            && !self.exec.step_partial()
+            && let Some(cap) = self.big_steps.shrink(tokens)
+        {
+            tracing::warn!(
+                tokens,
+                step_tokens = cap,
+                error,
+                "a long prompt's step did not get its memory: running it again in smaller steps"
+            );
+            return Ok(true);
+        }
         let Some(a) = self.auto_recover.as_mut() else {
             return Ok(false);
         };
@@ -14068,6 +14176,7 @@ impl Worker {
         self.long_reserve = 0;
         self.tier_cap = Default::default();
         self.tier_fresh = false;
+        self.big_steps.restored();
         self.exec.set_pipeline_micro(self.micro);
         self.exec.set_micro_taper(0);
         tracing::info!(
@@ -14771,6 +14880,8 @@ impl Worker {
             }
             _ => max_batch,
         };
+        // On one GPU a big step is one graph: no bigger than fits the VRAM free now (#1530).
+        let max_batch = self.fit_big_step(big && !tier_pass, max_batch, decoding, prefilling);
         // A big step over several stages that holds more than the first prompt's chunk (#707):
         // the first prompt leads, as many tokens as it would take alone, run as micro-chunks;
         // the decoding sequences and the other prompts ride ahead of it as one micro-chunk of
@@ -14854,6 +14965,9 @@ impl Worker {
         let oom_cap = self.auto_recover.as_ref().map_or(0, |a| a.cap());
         let chunk = auto_recover::capped(chunk, oom_cap);
         budget = auto_recover::capped(budget, oom_cap);
+        // And a big step on one GPU that did not get its buffer, until the cache is restored.
+        let chunk = auto_recover::capped(chunk, self.big_steps.cap());
+        budget = auto_recover::capped(budget, self.big_steps.cap());
         // `--itl-target` / `--ttft-target`: the budget the targets allow, prompts at risk first,
         // judged at the steps they get (within the cap above).
         if self.slo.is_some() {

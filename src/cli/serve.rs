@@ -1789,7 +1789,8 @@ struct EngineArgs {
     long_batch_tokens: usize,
     /// Model engine: tokens per forward pass while a long prompt borrows the cache and no
     /// sequence is decoding (a prompt alone is read in as few passes as possible; set it to
-    /// --long-batch-tokens for the earlier behaviour).
+    /// --long-batch-tokens for the earlier behaviour). On one GPU a pass that does not fit its
+    /// free VRAM is cut to what does, and to 65,472 at most.
     #[arg(long, default_value_t = LongPrompts::default().alone_tokens)]
     long_alone_tokens: usize,
     /// Model engine, several GPUs: the pipeline micro-chunk while a long prompt borrows the
