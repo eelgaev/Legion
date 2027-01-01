@@ -97,10 +97,24 @@ fn drafts_drawn_from_the_halves_are_the_whole_heads() {
     };
     let selector = crate::spec::dflash::v2::Selector::new(1, k, types::F32, weights(1), weights(2));
     for seed in 0..40 {
-        let rows: Vec<Vec<f32>> = (0..n).map(|i| row(n_vocab, 100 * seed + i + 3)).collect();
         let shares = [sp.share(0), sp.share(1)];
+        let rows: Vec<Vec<f32>> = (0..n)
+            .map(|i| {
+                let mut r = row(n_vocab, 100 * seed + i + 3);
+                // A few of each share above every other value: both halves have candidates.
+                for j in 0..8 {
+                    let (first, len) = shares[j % 2];
+                    r[first + (seed + 31 * i) as usize * (j + 7) % len] = 8.0 + 0.25 * j as f32;
+                }
+                r
+            })
+            .collect();
         let halves = unpack(&exchange(&rows, sp), k, rows.len(), shares);
         let (cands, logits): (Vec<_>, Vec<_>) = rows.iter().map(|r| top(r, k)).unzip();
+        for c in &cands {
+            let of_rank_1 = c.iter().filter(|&&c| c as usize >= shares[1].0).count();
+            assert!((1..k).contains(&of_rank_1), "both halves have candidates");
+        }
         for temperature in [0.7, 1.0] {
             let walk = |cands: &[u32], logits: &[f32]| {
                 let (proj, mut rng) = (vec![1.0; n as usize], Rng::new(seed));

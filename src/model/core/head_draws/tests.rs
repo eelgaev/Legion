@@ -349,7 +349,7 @@ fn cuda_halves_are_the_hosts() {
     let mut rng = Rng::new(15401);
     let filters = filters();
     // The last one: more rows than a launch takes.
-    for (width, n) in [(77_440, 24), (77_824, 8), (4097, 40), (5000, 140)] {
+    for (width, n) in [(77_440, 24), (77_824, 8), (4097, 40), (5000, 256)] {
         let off = 77_824;
         let asks: Vec<Ask> = (0..n)
             .map(|r| match r % 7 {
@@ -399,7 +399,7 @@ fn cuda_halves_are_the_hosts() {
             .filter(|&r| asks[r].depth > 0)
             .map(|r| (r, asks[r], tops[r]))
             .collect();
-        assert!(!listed.is_empty());
+        assert!(!listed.is_empty() && (n <= ROWS || listed.len() > ROWS));
         // Twice: the buffer is used again.
         for _ in 0..2 {
             let got = cuda::run(&gpu, t, via, &listed, off, &stops).unwrap();
