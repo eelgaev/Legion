@@ -8,6 +8,7 @@
 use super::tests::{f16_bytes, hparams, noise};
 use super::*;
 use crate::ggml::{Backend, ComputeAllocator, DeviceKind, device_by_kind};
+use crate::model::Hparams;
 use crate::model::core::{KV_BLOCK, KvPool, KvTier};
 
 /// The paged op over `kv` for one batch: `n_tok` tokens per sequence after `n_past`.
