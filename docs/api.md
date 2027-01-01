@@ -435,7 +435,7 @@ curl -s localhost:8090/v1/messages/count_tokens -H 'content-type: application/js
 | `top_k`, `min_p`, `seed`, `presence_penalty`, `frequency_penalty`, `repetition_penalty`, `ignore_eos`, `stop`, `thinking_budget_tokens`, `chat_template_kwargs` | | Optional (not OpenAI fields here). As on [`/v1/chat/completions`](#v1chatcompletions). |
 | `extra_params` | object | Optional (llama.cpp's way to send such fields). Its fields count as if they stood in the request itself and win over the ones that do: `{"extra_params": {"seed": 42, "min_p": 0.05}}`. `repeat_penalty` works as a name for `repetition_penalty`. |
 | `stream` | boolean | Default `false`. |
-| `reasoning` | object | Optional. |
+| `reasoning` | object | Optional. `effort` is the reasoning effort, as `reasoning_effort` on chat completions (the levels are in `/v1/models`; one the template refuses gets a 400); see [Thinking budget](#thinking-budget). |
 | `text.format` | object | JSON output format; see [JSON output](#json-output). |
 | `previous_response_id` | string | Optional. |
 | `store` | boolean | Optional. |

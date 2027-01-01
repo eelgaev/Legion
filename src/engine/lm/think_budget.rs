@@ -506,6 +506,8 @@ pub(super) fn effort_budget(effort: &str) -> Option<u32> {
 }
 
 #[cfg(test)]
+mod effort_tests;
+#[cfg(test)]
 mod off_tests;
 #[cfg(test)]
 mod required_tests;

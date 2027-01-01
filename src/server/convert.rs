@@ -1148,6 +1148,10 @@ fn responses_finish_with_system(
     }
     let tools = agent_items.tools(&mut template_kwargs, &mut messages)?;
     let effort = req.reasoning.as_ref().and_then(|r| r.effort.as_deref());
+    // `reasoning: {"effort": ...}`, as `reasoning_effort` on chat completions.
+    if let Some(effort) = effort {
+        template_kwargs.insert(EFFORT_KWARG.into(), effort.into());
+    }
     let thinking = thinking(&mut template_kwargs, effort)?;
     // `none` has no effect here, as before.
     let choice = (req.tool_choice.as_ref()).filter(|c| tool_choice::kind(c) != Some("none"));
