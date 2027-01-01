@@ -97,6 +97,7 @@ use crate::engine::sampling::Rng;
 use crate::ggml::{
     Backend, ComputeAllocator, Context, DeviceKind, Event, devices, gpu_device, types,
 };
+use crate::model::core::DrafterReads;
 use crate::spec::{
     DeviceHidden, Draft, DraftRequest, ModelDrafter, ModelDrafterFactory, SeqId, TargetInfo,
 };
@@ -1996,10 +1997,21 @@ pub fn block_drafts_of(path: &std::path::Path) -> Result<Option<usize>, String> 
 /// What the drafter at `path` (`--spec dflash`, or `dspark` by `flavor`) reads from a
 /// hyper-connection target, and at which layers, from its config alone (no weights read): every
 /// rank of tensor parallelism over machines reads it, also the ones that leave the drafting to
-/// rank 0.
-pub fn taps_of(path: &std::path::Path, flavor: Flavor) -> Result<(Taps, Vec<usize>), String> {
-    let cfg = Source::open(path)?
+/// rank 0. The layers count as the loaded drafter's do, also where the target's drafters name
+/// layer inputs (`reads`, a target of `n_layer` layers).
+pub fn taps_of(
+    path: &std::path::Path,
+    flavor: Flavor,
+    reads: &DrafterReads,
+    n_layer: usize,
+) -> Result<(Taps, Vec<usize>), String> {
+    let source = Source::open(path)?;
+    let mut cfg = source
         .config(flavor)
         .map_err(|e| format!("{}: {e}", path.display()))?;
+    if reads.ids_are_inputs {
+        cfg.read_inputs(n_layer, matches!(source, Source::Gguf(_)))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
     Ok((cfg.taps, cfg.target_layers))
 }

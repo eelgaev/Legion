@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::engine::sampling::{Dist, NO_TOKEN, Sampler};
-use crate::model::core::{Executor, Group, Logits, Media, MtpOutput, PassRow, SeqInput};
+use crate::model::core::{
+    DrafterReads, Executor, Group, Logits, Media, MtpOutput, PassRow, SeqInput,
+};
 use crate::spec::accept::Target;
 use crate::spec::depth::ChainStop;
 use crate::spec::dflash::{self, DflashDrafter, DflashOptions, Flavor, Taps, TpShare};
@@ -169,17 +171,21 @@ impl Drafting {
 /// What the DFlash or DSpark drafter of `cfg` reads of the target, and at which layers, from its
 /// config alone; `None` for any other drafter. Every rank of `--tp-rank` asks, so that all of them
 /// build the same steps, whichever ranks hold the drafter (#1541).
-pub(super) fn drafter_taps(cfg: &SpecConfig) -> Result<Option<(Taps, Vec<usize>)>, String> {
+pub(super) fn drafter_taps(
+    cfg: &SpecConfig,
+    reads: &DrafterReads,
+    n_layer: usize,
+) -> Result<Option<(Taps, Vec<usize>)>, String> {
     let own = cfg.model_drafter.is_none() && cfg.token_drafter.is_none();
     let Some(path) = cfg.draft.as_deref().filter(|_| own) else {
         return Ok(None);
     };
     match cfg.kind {
-        SpecKind::Dflash => dflash::taps_of(path, Flavor::Dflash).map(Some),
+        SpecKind::Dflash => dflash::taps_of(path, Flavor::Dflash, reads, n_layer).map(Some),
         SpecKind::Dspark if dspark_ds41::is_ds41(Some(path)) => {
             Ok(Some((Taps::NextBlock, dspark_ds41::layers_of(path)?)))
         }
-        SpecKind::Dspark => dflash::taps_of(path, Flavor::Dspark).map(Some),
+        SpecKind::Dspark => dflash::taps_of(path, Flavor::Dspark, reads, n_layer).map(Some),
         _ => Ok(None),
     }
 }

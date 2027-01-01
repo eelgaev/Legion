@@ -7726,7 +7726,7 @@ impl LmEngine {
         };
         // What a DFlash or DSpark drafter reads of the target and at which layers (#1418): every
         // rank of `--tp-rank` sets it, also the ones that leave the drafting to rank 0.
-        let drafter_taps = spec::drafter_taps(&cfg.spec)
+        let drafter_taps = spec::drafter_taps(&cfg.spec, &hp.arch.drafter_reads(&hp), hp.n_layer)
             .map_err(|e| LoadError::Device(format!("--spec-draft: {e}")))?;
         if let Some((own, layers)) = drafter_taps.clone() {
             // Rank 0 finds this out when it loads the drafter.
