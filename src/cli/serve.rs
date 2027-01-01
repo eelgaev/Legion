@@ -1741,14 +1741,17 @@ struct EngineArgs {
     /// one line and changes nothing.
     #[arg(long)]
     gemma4_compact_global_kv: bool,
-    /// Model engine: the K cache's element type (llama.cpp's names). Quantized caches are
-    /// read by the gather attention path, the paged kernels (q8_0, q4_0 on sm_80+) and
-    /// qwen4exp's sparse attention kernels (q8_0, q4_0 for both K and V, every GPU: about half
-    /// the KV bytes of F16, which the expert cache takes). tq3 / tq4: TurboQuant (#552, 3 or
-    /// 4 bits per value and an F16 norm per head, about 0.20 / 0.26 of F16's bytes), read by
-    /// Legion's own paged kernels on every GPU from sm_70 and by the gather path; head sizes
-    /// 128, 256 or 512; not with --kv-slots on or the sparse attention kernels, nor with --tp
-    /// beside --gemma4-compact-global-kv.
+    /// Model engine: the K cache's element type (llama.cpp's names). Works with every model
+    /// but DeepSeek-V4.1 (F16 only for now), K and V each of any type: q8_0 takes about half of
+    /// F16's bytes, q4_0 about a quarter. Kernels that read the type do so in place: the paged
+    /// kernels (q8_0, q4_0 on sm_80+) and qwen4exp's sparse attention (q8_0, q4_0 for both K and
+    /// V, every GPU). For the others the rows a step reads are unpacked to F16 first, up to
+    /// 256 MiB of a step's buffer with sparse attention, a layer's whole context otherwise.
+    /// Models that keep K and V in one row (GLM, Kimi K3) have a K cache only. The sparse
+    /// attention's index keys stay F16. tq3 / tq4: TurboQuant (#552, 3 or 4 bits per value and
+    /// an F16 norm per head, about 0.20 / 0.26 of F16's bytes), read by Legion's own paged
+    /// kernels on every GPU from sm_70 and by the gather path; head sizes 128, 256 or 512; not
+    /// with --kv-slots on, nor with --tp beside --gemma4-compact-global-kv.
     /// nvfp4 (#1516, both K and V; q4_0's size): for sparse attention at head size 256 on
     /// compute capability 12.x, whose prompt kernel multiplies the 4-bit keys without unpacking
     /// them; not with --tp > 1 or --attention gather.

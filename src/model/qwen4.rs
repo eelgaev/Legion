@@ -3800,7 +3800,7 @@ impl Arch for Qwen4Params {
 
     /// The sparse attention kernels read F16, or q8_0 / q4_0 K and V (#263); dense attention
     /// layers (none in Qwen3.8-Flash-Next) what the paged kernels read.
-    fn sparse_reads(&self, hp: &Hparams, types: crate::model::core::KvTypes) -> bool {
+    fn reads_cache(&self, hp: &Hparams, types: crate::model::core::KvTypes) -> bool {
         let dense = (0..hp.n_layer)
             .filter(|&il| hp.is_attention(il))
             .any(|il| !self.qsa.as_ref().is_some_and(|q| q.layer(il)));
@@ -3874,6 +3874,9 @@ impl Arch for Qwen4Params {
         table: Tensor<'a>,
     ) -> Result<Tensor<'a>, ModelError> {
         let sel = m.qsa_select(pass, il, gi, iq)?;
+        if let Some(o) = qsa_attn::unpacked(pass, il, gi, q, table, sel) {
+            return Ok(o);
+        }
         let table = qsa_attn::host_copy::table(pass, gi, [k, v], table);
         let (depth, verify) = pass
             .groups()

@@ -20,7 +20,8 @@ use super::{ARCH, GlmLoop};
 pub const E: i64 = 64;
 pub const N_HEAD: i64 = 2;
 pub const Q_LORA: i64 = 32;
-pub const KV_LORA: i64 = 32;
+/// With [`K_ROT`] a row of whole quantized blocks, as in the real model.
+pub const KV_LORA: i64 = 48;
 pub const K_NOPE: i64 = 32;
 pub const K_ROT: i64 = 16;
 pub const V_HEAD: i64 = 32;

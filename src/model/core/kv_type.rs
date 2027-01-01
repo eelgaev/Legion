@@ -6,7 +6,8 @@
 //! kernels read q8_0 and q4_0 on sm_80+ (`paged::reads_types`; on sm_70 / sm_75 with
 //! `--paged-quant-prefill`, #1398), qwen4exp's sparse attention
 //! kernels on every GPU when K and V are both (`qsa_attn::reads_types`, #263, the values the
-//! gather path reads); other caches take the gather path.
+//! gather path reads). Attention ops of an architecture's own that don't read a type get its rows
+//! unpacked to F16 ([`super::unpack`]); dense attention takes the gather path.
 //!
 //! `tq3` / `tq4` are TurboQuant caches ([`super::turboquant`], arXiv 2504.19874): not ggml
 //! types. Their cache tensors are raw bytes (I8 rows of [`super::turboquant::cell_bytes`] per

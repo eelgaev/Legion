@@ -1026,6 +1026,40 @@ pub fn attention<'a>(
     attention_within(ctx, q, k, v, table, sel, 0, false)
 }
 
+/// [`attention`] of group `gi` of layer `il` over a cache the kernels don't read, its rows unpacked
+/// to F16 ([`Pass::cache_reads`]), in one piece or several; `None` for a cache they read.
+///
+/// [`Pass::cache_reads`]: crate::model::core::Pass::cache_reads
+pub(crate) fn unpacked<'a>(
+    pass: &crate::model::core::Pass<'a>,
+    il: usize,
+    gi: usize,
+    q: Tensor<'a>,
+    table: Tensor<'a>,
+    sel: Tensor<'a>,
+) -> Option<Tensor<'a>> {
+    let ctx = pass.ctx;
+    let reads = pass.cache_reads(il, gi, table, Some(sel));
+    if !reads[0].copied {
+        return None;
+    }
+    let (_, sh) = pass.groups().nth(gi).expect("group index");
+    let [d, h, n_tok, n_seqs] = q.ne();
+    let q = ctx.reshape_3d(q, d, h, n_tok * n_seqs);
+    let nb = q.nb();
+    let outs: Vec<Tensor<'a>> = (reads.iter())
+        .map(|r| {
+            let q = ctx.view_3d(q, [d, h, r.n], [nb[1], nb[2]], r.first as usize * nb[2]);
+            let q = ctx.reshape_4d(q, [d, h, r.n_tok, r.n / r.n_tok]);
+            let sel = r.sel.expect("a selection given");
+            let o = attention_within(ctx, q, r.k, r.v, r.table, sel, 0, sh.verify);
+            ctx.reshape_2d(o, d * h, r.n)
+        })
+        .collect();
+    let o = crate::model::glm5next::ops::join_cols(ctx, &outs);
+    Some(ctx.reshape_4d(o, [d, h, n_tok, n_seqs]))
+}
+
 /// [`attention`], where a prompt step's keys all lie below position `span` (#1375; 0: anywhere
 /// in the block table): the GB10 prompt kernel's position passes ([`set_pass_positions`]) then
 /// cover `span` positions rather than the table's width, so a step that one pass covers runs

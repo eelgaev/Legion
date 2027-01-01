@@ -30,6 +30,8 @@ pub mod par;
 #[cfg(test)]
 mod tests;
 pub mod tiny;
+#[cfg(test)]
+pub(crate) mod tiny_dense;
 mod tp_overlap;
 
 use std::ops::Range;
@@ -1887,15 +1889,14 @@ impl Model {
             self.glm_lmm(ctx, il, "attn_kv_a_mqa.weight", x)?,
             "attn_kv_a_norm.weight",
         )?;
-        let cache = pass.kv.pools(il).0;
         let idx = pass.kv.idx_cache(il);
         let cells = pass.write_cells(il);
-        let latent = ops::cache_rows(ctx, cache, kv, cells, 0);
         let wk = ops::cache_rows(ctx, idx, ik, cells, 0);
         let wg = ops::cache_rows(ctx, idx, ig, cells, di);
         let ape = self.lw(il, "indexer_compressor_ape.weight")?;
         let mut graph = pass.graph.borrow_mut();
-        for t in [latent, wk, wg] {
+        pass.kv.write_row(ctx, &mut graph, il, &[kv], cells);
+        for t in [wk, wg] {
             graph.expand(t);
         }
         for g in &pass.group {
@@ -1941,11 +1942,6 @@ impl Model {
         let p = self.glm();
         let hp = &self.hp;
         let n = pass.n;
-        if pass.kv.types().k.ggml() != types::F16 {
-            return Err(ModelError::Unsupported(
-                "GLM's MLA latents in a cache type other than F16".into(),
-            ));
-        }
         let (dl, dh, nh) = (p.kv_lora, p.head_mla, hp.n_head / part.n_dev);
         let (di, ih) = (p.idx_dim, p.idx_heads);
         let (s, m) = (part.split, part.mirror);
@@ -2009,18 +2005,17 @@ impl Model {
         );
         tap.tap("indexer_weights", il, iw);
 
-        let cache = pass.kv.pools(il).0;
         let idx = pass.kv.idx_cache(il);
         let cells = pass.write_cells(il);
-        let latent = ops::cache_rows(ctx, cache, kv, cells, 0);
         let wk = ops::cache_rows(ctx, idx, ik, cells, 0);
         let wg = ops::cache_rows(ctx, idx, ig, cells, di);
-        {
+        let latent = {
             let mut graph = pass.graph.borrow_mut();
-            for t in [latent, wk, wg] {
-                graph.expand(t);
-            }
-        }
+            let latent = pass.kv.write_row(ctx, &mut graph, il, &[kv], cells)[0];
+            graph.expand(wk);
+            graph.expand(wg);
+            latent
+        };
         let ape = self.lw(il, &format!("indexer_compressor_ape.weight{m}"))?;
         let pooled = ctx.view_2d(
             idx,
@@ -2139,18 +2134,15 @@ impl Model {
                 qsa_attn::select(ctx, top, score, inp.pool_idxs, inp.tail_idxs, Some(pos))
             };
             let qnb = q.nb();
-            let qg = ctx.view_3d(q, [dl, nh, ng], [qnb[1], qnb[2]], off as usize * qnb[2]);
             let scale = 1.0 / (dh as f32).sqrt();
-            outs.push(ops::mla_attn(
-                ctx,
-                qg,
-                cache,
-                table,
-                sel,
-                sh.n_tok as i64,
-                scale,
-                latent,
-            ));
+            for r in pass.cache_reads(il, gi, table, Some(sel)) {
+                let at = (off + r.first) as usize * qnb[2];
+                let qg = ctx.view_3d(q, [dl, nh, r.n], [qnb[1], qnb[2]], at);
+                let sel = r.sel.expect("a selection given");
+                outs.push(ops::mla_attn(
+                    ctx, qg, r.k, r.table, sel, r.n_tok, scale, latent,
+                ));
+            }
         }
         let o = ctx.reshape_3d(ops::join_cols(ctx, &outs), dl, nh, n);
         // Back out of the latent space per head: [head_mla, n_head, n]; at GB10 prompt steps in
