@@ -42,6 +42,13 @@ pub fn budget(ctx: usize, spec_k: usize) -> usize {
     Executor::gather_span(ctx + spec_k)
 }
 
+/// The longest span of a sequence in the steps measured at context `ctx` ([`corners_within`],
+/// [`image_step`]): what paged attention's block tables must hold there. Rounded up as a gathered
+/// span is; a context shorter than a prompt chunk is measured with the whole chunk.
+pub fn widest(s: &Sched, ctx: usize) -> usize {
+    budget(ctx, s.spec_k).max(Executor::gather_span(s.chunk.min(s.max_batch)))
+}
+
 /// The gather budgets to try for a cache of `n_blocks` blocks, widest first, all above
 /// [`budget`]: what a step of every sequence gathers with the cache full (each span padded, none
 /// past the context), then half as much each time. A step over the budget runs as several, and

@@ -22,8 +22,16 @@ fn sizes_and_fit() {
     assert_eq!(KvType::Tq4.bytes(128, 256), 144);
     assert_eq!(KvType::Tq3.bytes(256, 2048), 8 * 98);
     assert_eq!(KvType::Tq4.bytes(512, 2048), 4 * 258 + 8);
-    assert_eq!(KvType::Tq3.row_ne0(128, 256), 112);
-    assert_eq!(KvType::Q8_0.row_ne0(128, 256), 256);
+    assert_eq!(KvType::Tq3.row_ne0(128, 256, 0), 112);
+    assert_eq!(KvType::Q8_0.row_ne0(128, 256, 0), 256);
+    // Over two devices a TurboQuant cell is one cell per device (each padded), a ggml row the
+    // same row; three devices do not split two heads.
+    assert_eq!(KvType::Tq3.row_ne0(128, 256, 2), 2 * 64);
+    assert_eq!(KvType::Tq3.row_ne0(128, 256, 3), 112);
+    assert_eq!(
+        KvType::Q8_0.pool_bytes(128, 256, 2),
+        KvType::Q8_0.bytes(128, 256)
+    );
     assert!(KvType::Tq3.fits(128, 1024) && KvType::Tq4.fits(512, 2048));
     assert!(!KvType::Tq3.fits(96, 384) && !KvType::Tq4.fits(128, 192));
     let t = KvTypes {

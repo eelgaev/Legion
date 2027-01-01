@@ -229,7 +229,6 @@ impl Device {
             }
         };
         // External ops on a meta backend's GPUs, when a model asked for them (#1131).
-        #[cfg(feature = "cuda")]
         // SAFETY: a live backend, not computing yet.
         unsafe {
             if ffi::ggml_backend_is_meta(raw.as_ptr()) {

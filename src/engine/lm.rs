@@ -3320,10 +3320,15 @@ fn fit_tp_cache(
     let mut at_asked = 0;
     // Free bytes per GPU now, with the probe cache allocated.
     let free = layout.free_for_split(0, 0) / layout.tp_devices.len().max(1);
+    // TurboQuant caches are read in place (#1538): no gather budget, so the steps measured are
+    // those of every sequence at the full context, with block tables of that width.
+    let paged = exec.paged();
+    let budget =
+        |ctx: usize| fit::budget(ctx, spec_k) * if paged { sched.max_seqs.max(1) } else { 1 };
     // `keys`: the gather budget of the steps measured (sequence slots gather nothing).
-    let measure_keys = |exec: &mut Executor,
-                        ctx: usize,
-                        keys: usize|
+    let measure_steps = |exec: &mut Executor,
+                         ctx: usize,
+                         keys: usize|
      -> Result<[usize; 4], LoadError> {
         // A meta buffer keeps the per-device views that graphs make of its tensors (the
         // cache's) until a compute rotates them out; allocating graph after graph without
@@ -3344,7 +3349,9 @@ fn fit_tp_cache(
             exec.resize_kv(probe)
                 .map_err(|e| LoadError::Device(format!("cannot allocate the probe KV cache: {e}")))
         };
-        fresh(exec)?;
+        if !paged {
+            fresh(exec)?;
+        }
         // In slots nothing is gathered: decode steps and drafts with every sequence at the
         // full context.
         let c = if slots {
@@ -3411,8 +3418,18 @@ fn fit_tp_cache(
         );
         Ok([mixed, decode, mtp_decode, mtp_mixed])
     };
-    let measure_raw =
-        |exec: &mut Executor, ctx: usize| measure_keys(exec, ctx, fit::budget(ctx, spec_k));
+    let measure_keys = |exec: &mut Executor, ctx: usize, keys: usize| {
+        if !paged {
+            return measure_steps(exec, ctx, keys);
+        }
+        // The probe cache first: it clamps the tables' width.
+        exec.resize_kv(1)
+            .map_err(|e| LoadError::Device(format!("cannot allocate the probe KV cache: {e}")))?;
+        exec.measuring_seq_tokens(fit::widest(&sched, ctx), |exec| {
+            measure_steps(exec, ctx, keys)
+        })
+    };
+    let measure_raw = |exec: &mut Executor, ctx: usize| measure_keys(exec, ctx, budget(ctx));
     // The buffers grow about linearly with the context: from two small measurements, a
     // context whose buffers alone would not fit is never measured (allocating them would abort
     // in ggml's meta backend).
@@ -3437,6 +3454,8 @@ fn fit_tp_cache(
     // buffers no longer hold a gathered copy of its context.
     let slots = match cfg.kv_slots {
         KvSlots::Off => false,
+        // Read in place wherever the blocks are.
+        _ if paged => false,
         _ if !exec.reads_kv_slots() => {
             if cfg.kv_slots == KvSlots::On {
                 tracing::warn!("--kv-slots on: this model's attention does not read slots");
@@ -3476,7 +3495,8 @@ fn fit_tp_cache(
             // An image's step (#1488; slots plan it apart), as far as the context fits beside it.
             if image_step > 0 {
                 let parts = fit::image_step(&sched, ctx, image_step, Executor::gather_span(1));
-                let image = (exec.plan_groups(&parts))
+                let image = exec
+                    .measuring_seq_tokens(fit::widest(&sched, ctx), |exec| exec.plan_groups(&parts))
                     .map_err(err(format!("an image's step at context {ctx}")))?;
                 let n_dev = layout.tp_devices.len().max(1);
                 let kv = ((ctx + spec_k).div_ceil(KV_BLOCK) * per).div_ceil(n_dev);
@@ -3590,9 +3610,9 @@ fn fit_tp_cache(
     // One sequence's span per step is what the cache was sized beside. Several long sequences
     // over it run as several steps, each reading all the weights: where the cache leaves room,
     // steps gather more, up to all sequences' spans. The cache and the context stay as fitted.
-    let mut keys = fit::budget(cfg.ctx_size, spec_k);
+    let mut keys = if paged { 0 } else { budget(cfg.ctx_size) };
     let mut compute = fitted.compute;
-    if host == 0 {
+    if host == 0 && !paged {
         for wide in fit::wide_budgets(&sched, cfg.ctx_size, n_blocks) {
             // Too big to allocate even without the cache: never measured (see above).
             if estimate(wide) + margin > free {
@@ -4156,7 +4176,11 @@ fn managed_tp_cache(
         LoadError::Device(format!("cannot allocate {n_blocks} managed KV blocks: {e}"))
     })?;
     exec.set_max_seq_tokens(cfg.ctx_size + spec_k);
-    exec.set_gather_budget(fit::budget(cfg.ctx_size, spec_k));
+    exec.set_gather_budget(if exec.paged() {
+        0
+    } else {
+        fit::budget(cfg.ctx_size, spec_k)
+    });
     tracing::info!(
         ctx_size = cfg.ctx_size,
         kv_cache_tokens = n_blocks * KV_BLOCK,
@@ -6667,8 +6691,8 @@ impl LmEngine {
             cfg.switches.meta_argmax,
             cfg.switches.meta_norm_add,
         );
-        // So does a control vector's.
-        if cfg.control_vector.is_some() {
+        // So do a control vector's, and the TurboQuant caches' (#1538).
+        if cfg.control_vector.is_some() || (cfg.tp > 1 && cfg.cache_types.has_tq()) {
             crate::ggml::meta_ext::set_enabled(true);
         }
         // Q4_0 matvecs of one input as one launch on a meta device unless told otherwise
@@ -7821,7 +7845,12 @@ impl LmEngine {
         // Tensor parallelism on this machine's GPUs reads the window ahead of an image's writes
         // (`Pass::write_kv`: gathered cells of plain caches), so its rings stay the text's.
         // Ranks keep rings that hold both: every rank checks them (`check_tp_image_step`).
-        let early_window = reads_window_early(local_tp, paged, cfg.gemma4_compact_global_kv);
+        // Paged TurboQuant caches hold both too, as on one GPU.
+        let early_window = reads_window_early(
+            local_tp && !(paged && types.has_tq()),
+            paged,
+            cfg.gemma4_compact_global_kv,
+        );
         let ring_image = ring_image(window, image_step, early_window);
         let ring_for = |step: usize| {
             rings_on
@@ -8463,8 +8492,9 @@ impl LmEngine {
         };
         exec.set_pipe_graphs(2 * pipeline_groups.max(1));
         // The paged kernels are Legion's own ops, which a meta device cannot split: tensor
-        // parallelism gathers (ggml ops only).
-        exec.set_attention(if cfg.tp > 1 {
+        // parallelism gathers (ggml ops only). But the TurboQuant ones, which run on each GPU's
+        // own heads (#1538).
+        exec.set_attention(if cfg.tp > 1 && !types.has_tq() {
             crate::model::core::Attention::Gather
         } else {
             cfg.attention

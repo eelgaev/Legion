@@ -176,5 +176,18 @@ pub(crate) fn tensor_split(t: super::Tensor<'_>) -> Option<(usize, Split)> {
     Some((rule.n_devices, (rule.rule)(&t.name(), t.ne(), t.ty())))
 }
 
+/// The devices a meta buffer type's tensors are over, 0 if `buft` is not a meta device's.
+pub(crate) fn devices_of(buft: super::BufferType) -> usize {
+    if !buft.is_meta() {
+        return 0;
+    }
+    // SAFETY: a live buffer type; reads only.
+    let dev = unsafe { ffi::ggml_backend_buft_get_device(buft.raw()) as usize };
+    let devices = DEVICES.lock().unwrap();
+    let ud = devices.iter().find(|d| d.0 == dev).map(|d| d.1);
+    // SAFETY: the leaked `Rule` of `meta_device`, alive for the process.
+    ud.map_or(0, |ud| unsafe { (*(ud as *const Rule)).n_devices })
+}
+
 #[cfg(test)]
 mod tests;

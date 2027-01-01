@@ -22,7 +22,7 @@
 #[cfg(feature = "cuda")]
 use std::os::raw::c_void;
 
-use crate::ggml::{Context, ExternalOp, Tensor, ffi, types};
+use crate::ggml::{Carrier, Context, ExternalOp, Tensor, ffi, types};
 use crate::model::core::KV_BLOCK;
 use crate::model::core::turboquant::{self, Cache};
 
@@ -64,6 +64,23 @@ static TQ_ATTN: ExternalOp = ExternalOp {
     #[cfg(not(feature = "cuda"))]
     cuda: None,
 };
+
+/// Scratch memory for [`TQ_ATTN`] on a meta device: computes nothing.
+static TQ_SCRATCH: ExternalOp = ExternalOp {
+    name: "tq_scratch",
+    cpu: cpu_nothing,
+    #[cfg(feature = "cuda")]
+    cuda: Some(cuda_nothing),
+    #[cfg(not(feature = "cuda"))]
+    cuda: None,
+};
+
+unsafe fn cpu_nothing(_dst: &ffi::ggml_tensor, _ith: usize, _nth: usize) {}
+
+#[cfg(feature = "cuda")]
+unsafe fn cuda_nothing(_dst: &ffi::ggml_tensor, _stream: *mut c_void) -> Result<(), String> {
+    Ok(())
+}
 
 /// A cache's code for the kernels: 0 F16, 1 q8_0, 2 q4_0, 3 tq3, 4 tq4; `None` if neither reads
 /// it.
@@ -134,6 +151,10 @@ impl Plan {
 /// positions `n_past`, with softmax scale `scale`, sliding window `window` and ring `ring` as in
 /// [`super::attention_tiered`]. Returns F32 `[d, n_head, n_tok, n_seqs]`, contiguous (a view of
 /// the op's node, whose tail is the kernels' scratch).
+///
+/// On a meta device ([`Cache::ranks`]) each device computes its own query heads over its own kv
+/// heads: the node is split as `q`, by heads, and its scratch is a node of its own, whole on every
+/// device.
 #[allow(clippy::too_many_arguments)]
 pub fn attention<'a>(
     ctx: &'a Context,
@@ -152,10 +173,11 @@ pub fn attention<'a>(
     assert_eq!(d as usize, c.layout.d, "tq attention: head size");
     let k_code = code(caches.k, k.ty()).expect("tq attention: K type");
     let v_code = code(caches.v, v.ty()).expect("tq attention: V type");
+    let ranks = c.ranks.max(1);
     let plan = Plan::new(
         d as usize,
-        n_head as usize,
-        c.layout.n_kv,
+        n_head as usize / ranks,
+        c.share().n_kv,
         n_tok as usize,
         n_seqs as usize,
         table.ne()[0] as usize,
@@ -173,6 +195,19 @@ pub fn attention<'a>(
         n_tok as i32,
         n_seqs as i32,
     ];
+    if c.ranks > 0 {
+        // Last, so that it comes right before the attention in the graph.
+        let scratch = [(plan.len - plan.q).max(1) as i64, 1, 1, 1];
+        let scratch = ctx.external(&TQ_SCRATCH, types::F32, scratch, &[n_past]);
+        return ctx.external_split(
+            &TQ_ATTN,
+            types::F32,
+            q.ne(),
+            &[q, k, v, table, n_past, scratch],
+            &params,
+            Carrier::First,
+        );
+    }
     let node = ctx.external_with(
         &TQ_ATTN,
         types::F32,
@@ -215,6 +250,8 @@ struct Operands {
     table_width: usize,
     n_past: *const i32,
     dst: *mut f32,
+    /// A meta device's own scratch (the plan's parts from its `q` on); null: after the output.
+    scratch: *mut f32,
     scale: f32,
     window: usize,
     ring: usize,
@@ -231,8 +268,10 @@ impl Operands {
             let (q, k, v, table, n_past) = (src(0), src(1), src(2), src(3), src(4));
             let p = crate::ggml::external_params(dst);
             let d = q.ne[0] as usize;
-            let (n_head, n_kv, n_tok, n_seqs) =
-                (p[7] as usize, p[6] as usize, p[8] as usize, p[9] as usize);
+            // On a meta device: this device's share of the heads, as its slice of `q` has them.
+            let n_head = q.ne[1] as usize;
+            let ranks = p[7] as usize / n_head;
+            let (n_kv, n_tok, n_seqs) = (p[6] as usize / ranks, p[8] as usize, p[9] as usize);
             Self {
                 d,
                 n_head,
@@ -253,6 +292,9 @@ impl Operands {
                 table_width: table.ne[0] as usize,
                 n_past: n_past.data as *const i32,
                 dst: dst.data as *mut f32,
+                scratch: dst.src[5]
+                    .as_ref()
+                    .map_or(std::ptr::null_mut(), |s| s.data as *mut f32),
                 scale: f32::from_bits(p[0] as u32),
                 window: p[1] as usize,
                 ring: p[2] as usize,
@@ -438,8 +480,13 @@ unsafe fn cuda_tq_attn(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<()
     // SAFETY: a node made by `attention`, all tensors in device memory of the stream's device.
     let o = unsafe { Operands::of(dst) };
     let pl = o.plan;
-    let base = o.dst;
-    let at = |off: usize| unsafe { base.add(off) };
+    let at = |off: usize| unsafe {
+        if o.scratch.is_null() {
+            o.dst.add(off)
+        } else {
+            o.scratch.add(off - pl.q)
+        }
+    };
     let check = |rc: i32, what: &str| match rc {
         0 => Ok(()),
         1 => Err(format!(
@@ -608,3 +655,6 @@ unsafe fn cuda_tq_attn(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<()
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod tp_tests;

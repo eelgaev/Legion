@@ -131,6 +131,65 @@ impl Context {
     }
 }
 
+/// How a meta device splits an external op's node (tensor parallelism, [`super::meta`]). ggml
+/// refuses a custom op over split sources, so the node carries the operation code of a ggml op
+/// with the wanted rule until the devices' graphs compute ([`uncarry`], `super::meta_ext`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Carrier {
+    /// As source 0, which is split along the same axis (not 0) or whole.
+    First,
+    /// As the rows of source 0 (split along axis 0, or whole), source 1 being whole.
+    Rows,
+}
+
+impl Carrier {
+    fn code(self) -> ffi::ggml_op {
+        match self {
+            Carrier::First => ffi::ggml_op_GGML_OP_CROSS_ENTROPY_LOSS,
+            Carrier::Rows => ffi::ggml_op_GGML_OP_GET_ROWS,
+        }
+    }
+}
+
+impl Context {
+    /// [`Self::external_with`] for a meta device's graph, split as `carrier` says: each device
+    /// runs the op on its own slices.
+    pub fn external_split<'a>(
+        &'a self,
+        op: &'static ExternalOp,
+        ty: ffi::ggml_type,
+        ne: [i64; 4],
+        args: &[Tensor<'a>],
+        params: &[i32],
+        carrier: Carrier,
+    ) -> Tensor<'a> {
+        let t = self.external_with(op, ty, ne, args, params);
+        // SAFETY: a fresh node; `uncarry` gives a device's copy its own code back.
+        unsafe { (*t.raw()).op = carrier.code() };
+        t
+    }
+}
+
+/// Makes a device's copy of an [`Context::external_split`] node the custom op it is; any other
+/// node stays as it is.
+///
+/// # Safety
+/// `node` is a valid node of one device's graph, which is not computing.
+pub(crate) unsafe fn uncarry(node: *mut ffi::ggml_tensor) {
+    // SAFETY: the caller's; the header is read unaligned, as in `op_of`.
+    unsafe {
+        let carried = [Carrier::First, Carrier::Rows]
+            .iter()
+            .any(|c| c.code() == (*node).op);
+        if carried {
+            let p = std::ptr::read_unaligned((*node).op_params.as_ptr() as *const CustomParams);
+            if p.fun.map(|f| f as *const () as usize) == Some(trampoline as *const () as usize) {
+                (*node).op = ffi::ggml_op_GGML_OP_CUSTOM;
+            }
+        }
+    }
+}
+
 impl Context {
     /// [`Self::external_with`] in place: the node is a view of `a` (its `src[0]`; `args` follow
     /// it), and the op writes its result over `a`'s data, as ggml's in-place ops do. ggml's

@@ -272,8 +272,11 @@ fn startup_checks() {
     };
     assert!(check(&hp, tq, 1, false).is_ok());
     assert!(check(&hp, KvTypes::default(), 2, true).is_ok());
-    let tp = check(&hp, tq, 2, false).unwrap_err();
-    assert!(tp.contains("--tp 2"), "{tp}");
+    // With tensor parallelism too, whatever the kv heads; not with slots.
+    for tp in [2, 3, 4, 6] {
+        assert!(check(&hp, tq, tp, false).is_ok());
+        assert!(check(&hp, tq, tp, true).unwrap_err().contains("--kv-slots"));
+    }
     assert!(check(&hp, tq, 1, true).unwrap_err().contains("--kv-slots"));
     let small = hparams(64);
     assert!(

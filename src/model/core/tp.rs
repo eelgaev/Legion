@@ -110,9 +110,31 @@ fn uneven(layers: &[(i64, i64, i64)], n_dev: usize) -> Vec<usize> {
 /// [`crate::ggml::meta::meta_device`].
 pub fn megatron_rule(hp: &Hparams, n_dev: usize) -> Box<SplitRule> {
     let layers = heads(hp);
-    Box::new(move |name, ne, _ty| {
-        compact_split(&layers, n_dev, name, ne)
+    Box::new(move |name, ne, ty| {
+        tq_split(&layers, n_dev, name, ne, ty)
+            .or_else(|| compact_split(&layers, n_dev, name, ne))
             .unwrap_or_else(|| split_of(&layers, n_dev, name, ne))
+    })
+}
+
+/// The split of a TurboQuant cache (I8 `cache_k-` / `cache_v-{il}`): a cell is one equal part
+/// per device, each a whole cell of that device's kv heads ([`super::KvPool`]). `None` for any
+/// other tensor.
+fn tq_split(
+    layers: &[(i64, i64, i64)],
+    n_dev: usize,
+    name: &str,
+    ne: [i64; 4],
+    ty: crate::ggml::ffi::ggml_type,
+) -> Option<Split> {
+    let il = (name.strip_prefix("cache_k-")).or_else(|| name.strip_prefix("cache_v-"))?;
+    let (_, n_kv, _) = *layers.get(il.parse::<usize>().ok()?)?;
+    (ty == crate::ggml::types::I8).then(|| match super::turboquant::ranks(n_dev, n_kv) {
+        0 | 1 => Split::Mirrored,
+        n => Split::Axis {
+            axis: 0,
+            granularity: ne[0] / n as i64,
+        },
     })
 }
 

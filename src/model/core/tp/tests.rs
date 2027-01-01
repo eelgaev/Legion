@@ -119,3 +119,25 @@ fn compact_caches_split_by_granules() {
         ax(0, 512)
     );
 }
+
+/// A TurboQuant cache (I8, a cell's bytes wide) splits into one equal part per device where the
+/// kv heads divide, else stays whole, K and V alike; another type's cache is not its business.
+#[test]
+fn turboquant_caches_split_in_equal_parts() {
+    let layers = vec![(256, 16, 32), (512, 6, 24)];
+    let i8 = crate::ggml::types::I8;
+    let split = |n, name: &str, ne0, ty| tq_split(&layers, n, name, [ne0, 1024, 1, 1], ty);
+    let ax = |granularity| {
+        Some(Split::Axis {
+            axis: 0,
+            granularity,
+        })
+    };
+    assert_eq!(split(2, "cache_k-0", 2080, i8), ax(1040));
+    assert_eq!(split(4, "cache_v-0", 2112, i8), ax(528));
+    assert_eq!(split(3, "cache_v-0", 2080, i8), Some(Split::Mirrored));
+    assert_eq!(split(6, "cache_k-1", 1632, i8), ax(272));
+    assert_eq!(split(4, "cache_k-1", 1552, i8), Some(Split::Mirrored));
+    assert_eq!(split(2, "cache_k-0", 4096, crate::ggml::types::F16), None);
+    assert_eq!(split(2, "view_room-0", 0, i8), None);
+}

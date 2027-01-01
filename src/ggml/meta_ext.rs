@@ -10,14 +10,16 @@
 //! nodes. The ops see the per-GPU tensors, so an op is only for tensors the meta mirrors (each
 //! GPU computes the whole result) or splits in a way the op itself handles.
 //!
+//! An op over split tensors is a node made with `Context::external_split`, which carries another
+//! operation code for the meta's split rules; each device's copy gets its own back before the
+//! piece computes, on CPU devices too.
+//!
 //! An external op right after an all-reduce (the first node of a piece) adds one plain kernel
 //! launch per GPU and no graph launch; elsewhere it splits ggml-cuda's capture in two.
 
-#[cfg(feature = "cuda")]
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(feature = "cuda")]
 use super::ffi;
 
 /// Whether meta backends made from now on take external ops ([`set_enabled`]).
@@ -34,26 +36,82 @@ pub fn enabled() -> bool {
     ON.load(Ordering::Relaxed)
 }
 
-/// ggml-cuda's graph compute, which every CUDA backend's interface holds.
-#[cfg(feature = "cuda")]
+/// A backend's graph compute, as its interface holds it.
 type GraphCompute =
     unsafe extern "C" fn(ffi::ggml_backend_t, *mut ffi::ggml_cgraph) -> ffi::ggml_status;
 
 #[cfg(feature = "cuda")]
 static CUDA_COMPUTE: OnceLock<usize> = OnceLock::new();
 
+/// ggml-cpu's graph compute.
+static CPU_COMPUTE: OnceLock<usize> = OnceLock::new();
+
+/// [`attach`] for the CPU backends of `meta` (always: ggml-cpu runs custom ops itself, only
+/// their operation codes change).
+///
+/// # Safety
+/// As [`attach`].
+unsafe fn attach_cpu(meta: ffi::ggml_backend_t) {
+    // SAFETY: as in `attach`.
+    unsafe {
+        for j in 0..ffi::ggml_backend_meta_n_backends(meta) {
+            let b = ffi::ggml_backend_meta_simple_backend(meta, j);
+            if b.is_null() || !ffi::ggml_backend_is_cpu(b) {
+                continue;
+            }
+            let iface = &mut (*b).iface;
+            if let Some(cur) = iface.graph_compute
+                && cur as usize != cpu_compute as GraphCompute as usize
+            {
+                CPU_COMPUTE.get_or_init(|| cur as usize);
+                iface.graph_compute = Some(cpu_compute);
+            }
+        }
+    }
+}
+
+/// A CPU backend's graph compute under a meta backend: ggml-cpu's.
+unsafe extern "C" fn cpu_compute(
+    backend: ffi::ggml_backend_t,
+    g: *mut ffi::ggml_cgraph,
+) -> ffi::ggml_status {
+    // SAFETY: ggml passes a live backend and graph; `CPU_COMPUTE` is set in `attach_cpu` from
+    // the backend's own interface before routing it here.
+    unsafe {
+        uncarry_all(g);
+        let orig = *CPU_COMPUTE.get().expect("meta_ext: unset");
+        std::mem::transmute::<usize, GraphCompute>(orig)(backend, g)
+    }
+}
+
+/// Gives the split external ops of a device's graph their operation code back.
+///
+/// # Safety
+/// `g` is a live graph of one device that is not computing.
+unsafe fn uncarry_all(g: *mut ffi::ggml_cgraph) {
+    // SAFETY: the caller's; node indices in range.
+    unsafe {
+        for i in 0..ffi::ggml_graph_n_nodes(g) {
+            super::external::uncarry(ffi::ggml_graph_node(g, i));
+        }
+    }
+}
+
 /// Routes the graph computes of the meta backend `meta`'s GPU backends through [`compute`]
 /// (once per backend), if [`enabled`].
 ///
 /// # Safety
 /// `meta` is a live meta backend that is not computing.
-#[cfg(feature = "cuda")]
 pub(crate) unsafe fn attach(meta: ffi::ggml_backend_t) {
+    // SAFETY: the caller's.
+    unsafe { attach_cpu(meta) };
+    #[cfg(feature = "cuda")]
     if !enabled() {
         return;
     }
     // SAFETY: the caller's; the simple backends live as long as the meta backend, and their
     // interface is written while nothing computes on them.
+    #[cfg(feature = "cuda")]
     unsafe {
         for j in 0..ffi::ggml_backend_meta_n_backends(meta) {
             let b = ffi::ggml_backend_meta_simple_backend(meta, j);
@@ -112,6 +170,7 @@ unsafe fn compute_units(
     use crate::model::core::q8_group::meta as group;
     // SAFETY: ggml passes a live backend and graph; node indices in range.
     unsafe {
+        uncarry_all(g);
         let n = ffi::ggml_graph_n_nodes(g);
         let grouping = group::enabled();
         if grouping {

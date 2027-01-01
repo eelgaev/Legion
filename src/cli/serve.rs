@@ -1745,7 +1745,8 @@ struct EngineArgs {
     /// the KV bytes of F16, which the expert cache takes). tq3 / tq4: TurboQuant (#552, 3 or
     /// 4 bits per value and an F16 norm per head, about 0.20 / 0.26 of F16's bytes), read by
     /// Legion's own paged kernels on every GPU from sm_70 and by the gather path; head sizes
-    /// 128, 256 or 512; not with --tp > 1, --kv-slots on or the sparse attention kernels.
+    /// 128, 256 or 512; not with --kv-slots on or the sparse attention kernels, nor with --tp
+    /// beside --gemma4-compact-global-kv.
     /// nvfp4 (#1516, both K and V; q4_0's size): for sparse attention at head size 256 on
     /// compute capability 12.x, whose prompt kernel multiplies the 4-bit keys without unpacking
     /// them; not with --tp > 1 or --attention gather.

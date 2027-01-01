@@ -33,7 +33,7 @@
 use std::os::raw::c_void;
 use std::sync::OnceLock;
 
-use crate::ggml::{Context, ExternalOp, Graph, Tensor, ffi, types};
+use crate::ggml::{Carrier, Context, ExternalOp, Graph, Tensor, ffi, types};
 
 /// Whether a head of `d` values can be stored: a power of two the kernels take.
 pub fn head_ok(d: usize) -> bool {
@@ -370,14 +370,42 @@ impl Layout {
 pub struct Cache {
     pub layout: Layout,
     pub seed: u32,
+    /// Under tensor parallelism on a meta device, the devices the kv heads are split over, in
+    /// equal shares (1: whole on every device); 0 elsewhere. A cell is then one cell per share,
+    /// back to back, and each device's op reads and writes its own. `layout` has all the heads.
+    pub ranks: usize,
+}
+
+/// [`Cache::ranks`] of a layer with `n_kv` kv heads in a pool over `devices` devices (0: not a
+/// meta device's).
+pub fn ranks(devices: usize, n_kv: i64) -> usize {
+    if devices > 1 && n_kv % devices as i64 != 0 {
+        return 1;
+    }
+    devices
+}
+
+impl Cache {
+    /// The cache as one device sees it: its share of the heads.
+    pub(crate) fn share(&self) -> Layout {
+        Layout {
+            n_kv: self.layout.n_kv / self.ranks.max(1),
+            ..self.layout
+        }
+    }
+
+    /// Bytes of a cell over all the shares.
+    pub fn cell_bytes(&self) -> usize {
+        self.ranks.max(1) * self.share().bytes()
+    }
 }
 
 /// The startup checks of TurboQuant caches in `types` for a model of `hp`, with `--tp tp` and
 /// sequence slots forced on (`slots`): every attention layer's head size 128, 256 or 512 (the
-/// attention kernels'; the format and the ops also take 64, for the tests); no tensor
-/// parallelism (its caches are split by heads over a meta device, whose ops are ggml's:
-/// Legion's kernels do not run there); no sequence slots (read in place by ggml's flash
-/// attention, which does not read TurboQuant); no TurboQuant V under a compact cache.
+/// attention kernels'; the format and the ops also take 64, for the tests); no sequence slots
+/// (read in place by ggml's flash attention, which does not read TurboQuant); no TurboQuant V
+/// under a compact cache, and with tensor parallelism no compact cache beside a TurboQuant one
+/// (the other layers page, and the compact ones' paged kernels do not run on a meta device).
 pub fn check(
     hp: &super::Hparams,
     types: super::KvTypes,
@@ -391,11 +419,10 @@ pub fn check(
         "--cache-type-k {:?} / --cache-type-v {:?}",
         types.k, types.v
     );
-    if tp > 1 {
+    if tp > 1 && (0..hp.n_layer).any(|il| hp.owns_kv(il) && hp.compact_kv(il) > 0) {
         return Err(format!(
-            "{name}: TurboQuant caches do not run with --tp {tp} (the split caches are read by \
-             ggml's kernels, which do not read them); use a layer split over the GPUs (no --tp) \
-             or another cache type"
+            "{name}: with --tp {tp}, TurboQuant caches do not run beside \
+             --gemma4-compact-global-kv; drop that flag, or use q8_0 / q4_0 caches with it"
         ));
     }
     if slots {
@@ -440,8 +467,8 @@ static TQ_ROWS: ExternalOp = ExternalOp {
     cuda: None,
 };
 
-/// Adds to `graph` the write of `x` (F32 `[d × n_kv, n]`, contiguous) to cells `cells` (I32
-/// `[n]`) of the TurboQuant cache `cache` (I8 `[cell bytes, cells]`), in place of `set_rows`.
+/// Adds to `graph` the write of `x` (F32 `[d × n_kv, n]`, or with [`Cache::ranks`] `[d, n_kv,
+/// n]`, split by heads as the cache is; contiguous) to cells `cells` (I32 `[n]`) of the TurboQuant cache `cache` (I8 `[cell bytes, cells]`), in place of `set_rows`.
 /// Negative cells are skipped.
 pub fn write<'a>(
     ctx: &'a Context,
@@ -453,17 +480,30 @@ pub fn write<'a>(
 ) {
     assert_eq!(
         cache.ne()[0] as usize,
-        c.layout.bytes(),
+        c.cell_bytes(),
         "tq_write: cell bytes"
     );
     assert_eq!(x.ty(), types::F32, "tq_write: F32 rows");
-    let node = ctx.external_with(
-        &TQ_WRITE,
-        types::F32,
-        [1, 1, 1, 1],
-        &[cache, x, cells],
-        &params(c, 0),
-    );
+    let params = params(c, 0);
+    let node = if c.ranks > 0 {
+        // An output value per device, as the rows are split.
+        ctx.external_split(
+            &TQ_WRITE,
+            types::F32,
+            [1, c.ranks as i64, 1, 1],
+            &[x, cache, cells],
+            &params,
+            Carrier::First,
+        )
+    } else {
+        ctx.external_with(
+            &TQ_WRITE,
+            types::F32,
+            [1, 1, 1, 1],
+            &[cache, x, cells],
+            &params,
+        )
+    };
     graph.expand(node);
 }
 
@@ -477,14 +517,21 @@ pub fn rows_f16<'a>(
     ids: Tensor<'a>,
     per_id: usize,
 ) -> Tensor<'a> {
-    let row = (c.layout.d * c.layout.n_kv * per_id) as i64;
-    ctx.external_with(
-        &TQ_ROWS,
-        types::F16,
-        [row, ids.ne()[0], 1, 1],
-        &[cache, ids],
-        &params(c, per_id),
-    )
+    let ne = [
+        (c.layout.d * c.layout.n_kv * per_id) as i64,
+        ids.ne()[0],
+        1,
+        1,
+    ];
+    let (args, params) = ([cache, ids], params(c, per_id));
+    if c.ranks > 0 {
+        assert!(
+            c.ranks == 1 || per_id == 1,
+            "tq_rows: a split cache by cells"
+        );
+        return ctx.external_split(&TQ_ROWS, types::F16, ne, &args, &params, Carrier::Rows);
+    }
+    ctx.external_with(&TQ_ROWS, types::F16, ne, &args, &params)
 }
 
 fn params(c: Cache, per_id: usize) -> Vec<i32> {
@@ -494,28 +541,55 @@ fn params(c: Cache, per_id: usize) -> Vec<i32> {
         c.layout.bits as i32,
         c.seed as i32,
         per_id as i32,
+        c.ranks as i32,
     ]
 }
 
+/// The cache an op's node reads or writes, on a device of a meta device that device's share of
+/// it; and the cells per id.
 fn cache_of(params: &[i32]) -> (Cache, usize) {
-    (
-        Cache {
-            layout: Layout {
-                d: params[0] as usize,
-                n_kv: params[1] as usize,
-                bits: params[2] as u32,
-            },
-            seed: params[3] as u32,
+    let c = Cache {
+        layout: Layout {
+            d: params[0] as usize,
+            n_kv: params[1] as usize,
+            bits: params[2] as u32,
         },
-        params[4] as usize,
-    )
+        seed: params[3] as u32,
+        ranks: params[5] as usize,
+    };
+    let layout = c.share();
+    (Cache { layout, ..c }, params[4] as usize)
+}
+
+/// A write node's cache, rows, row stride and cells.
+///
+/// # Safety
+/// `dst` is a node made by [`write`], `c` its cache ([`cache_of`]).
+unsafe fn write_srcs<'t>(
+    dst: &'t ffi::ggml_tensor,
+    c: &Cache,
+) -> (
+    &'t ffi::ggml_tensor,
+    &'t ffi::ggml_tensor,
+    usize,
+    &'t ffi::ggml_tensor,
+) {
+    // SAFETY: the caller's.
+    unsafe {
+        let src = |i: usize| &*dst.src[i];
+        if c.ranks > 0 {
+            (src(1), src(0), src(0).nb[2], src(2))
+        } else {
+            (src(0), src(1), src(1).nb[1], src(2))
+        }
+    }
 }
 
 unsafe fn cpu_write(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
     // SAFETY: a node made by `write`, host tensors.
     unsafe {
         let (c, _) = cache_of(&crate::ggml::external_params(dst));
-        let (cache, x, cells) = (&*dst.src[0], &*dst.src[1], &*dst.src[2]);
+        let (cache, x, stride, cells) = write_srcs(dst, &c);
         let row = c.layout.d * c.layout.n_kv;
         let n = cells.ne[0] as usize;
         let bytes = c.layout.bytes();
@@ -525,7 +599,7 @@ unsafe fn cpu_write(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                 continue;
             }
             let xs = std::slice::from_raw_parts(
-                (x.data as *const u8).add(t * x.nb[1]) as *const f32,
+                (x.data as *const u8).add(t * stride) as *const f32,
                 row,
             );
             let out = std::slice::from_raw_parts_mut(
@@ -626,14 +700,14 @@ unsafe fn cuda_write(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), 
     // SAFETY: a node made by `write`, device tensors.
     unsafe {
         let (c, _) = cache_of(&crate::ggml::external_params(dst));
-        let (cache, x, cells) = (&*dst.src[0], &*dst.src[1], &*dst.src[2]);
+        let (cache, x, stride, cells) = write_srcs(dst, &c);
         let kc = KernelCache::of(c, cache.data as *const u8, cache.nb[1]);
         launched(
             legion_tq_write(
                 &kc,
                 Tables::get(),
                 x.data as *const f32,
-                x.nb[1] as i64,
+                stride as i64,
                 cells.data as *const i32,
                 cells.ne[0] as i32,
                 stream,

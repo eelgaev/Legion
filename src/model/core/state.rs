@@ -155,6 +155,8 @@ pub struct KvPool {
     ring_layers: Vec<bool>,
     /// The K and V caches' element types.
     types: KvTypes,
+    /// The devices of the meta device the pool is over (tensor parallelism), 0 on one device.
+    devices: usize,
     /// Per layer index: `(head_dim, head_dim × n_head_kv)` of the layers with a cache here.
     dims: Vec<Option<(i64, i64)>>,
     /// Per layer index: the layer whose cache it reads.
@@ -405,6 +407,7 @@ impl KvPool {
         // Tensor parallelism: room for the empty tensors that widen the buffer's view pool
         // (below).
         let meta = buft.is_meta();
+        let devices = crate::ggml::meta::devices_of(buft);
         let made = 4 * layers.len().max(1);
         let ctx = Context::new(
             if meta {
@@ -461,7 +464,7 @@ impl KvPool {
             };
             for &(kind, ty, pad) in caches {
                 // Elements per cell, or a TurboQuant cell's bytes (its I8 tensor).
-                let ne0 = ty.row_ne0(du, ru) as i64;
+                let ne0 = ty.row_ne0(du, ru, devices) as i64;
                 let name = format!("cache_{kind}-{il}");
                 if tier.is_some() && !ring_layers[il] {
                     // In the tiered ranges below (a sparse-attention layer's K and V too: its
@@ -613,6 +616,7 @@ impl KvPool {
             window: hp.arch.swa_window(),
             ring_layers,
             types,
+            devices,
             dims,
             source: (0..top).map(|il| hp.kv_source(il)).collect(),
             host: buft.is_host(),
@@ -931,10 +935,12 @@ impl KvPool {
             };
             let (dim, row) = (self.dims(il).0 as usize, row as usize);
             match self.compact[il] {
-                0 if self.k_only[il] => out.push(self.types.k.bytes(dim, row)),
+                0 if self.k_only[il] => {
+                    out.push(self.types.k.pool_bytes(dim, row, self.devices));
+                }
                 0 => {
-                    out.push(self.types.k.bytes(dim, row));
-                    out.push(self.types.v.bytes(dim, row));
+                    out.push(self.types.k.pool_bytes(dim, row, self.devices));
+                    out.push(self.types.v.pool_bytes(dim, row, self.devices));
                 }
                 r => out.push(self.types.v.bytes(dim + r as usize, row)),
             }
@@ -1239,8 +1245,11 @@ impl KvPool {
     fn cell_bytes(&self, il: usize, row: usize) -> usize {
         let (d, _) = self.dims(il);
         match self.compact[il] {
-            0 if self.k_only[il] => self.types.k.bytes(d as usize, row),
-            0 => self.types.row_bytes(d as usize, row),
+            0 if self.k_only[il] => self.types.k.pool_bytes(d as usize, row, self.devices),
+            0 => [self.types.k, self.types.v]
+                .map(|t| t.pool_bytes(d as usize, row, self.devices))
+                .iter()
+                .sum(),
             r => self.types.v.bytes((d + r) as usize, row),
         }
     }
@@ -1657,8 +1666,14 @@ impl KvPool {
         let n = k.ne()[2];
         let (_, row) = self.dims(il);
         for (kind, x, ty) in [("k", k, self.types.k), ("v", v, self.types.v)] {
+            let tq = self.tq_cache(il, ty);
+            if let Some(c) = tq.filter(|c| c.ranks > 0) {
+                // By heads, as each device writes its own.
+                super::turboquant::write(ctx, graph, c, self.tensor(kind, il), x, cells);
+                continue;
+            }
             let x = ctx.reshape_2d(x, row, n);
-            match self.tq_cache(il, ty) {
+            match tq {
                 // TurboQuant: Legion's kernel, in place of set_rows.
                 Some(c) => super::turboquant::write(ctx, graph, c, self.tensor(kind, il), x, cells),
                 None if ty == KvType::Nvfp4 => {
@@ -1723,6 +1738,7 @@ impl KvPool {
                 bits,
             },
             seed: self.source(il) as u32,
+            ranks: super::turboquant::ranks(self.devices, row / d),
         })
     }
 

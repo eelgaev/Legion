@@ -6,7 +6,7 @@ use super::*;
 use crate::ggml::{Backend, ComputeAllocator};
 use crate::model::core::{Hparams, KvPool, KvType, KvTypes};
 
-fn hparams(head_dim: i64, n_head: i64, n_head_kv: i64) -> Hparams {
+pub(super) fn hparams(head_dim: i64, n_head: i64, n_head_kv: i64) -> Hparams {
     Hparams {
         n_layer: 1,
         n_embd: head_dim * n_head,
@@ -32,7 +32,7 @@ fn hparams(head_dim: i64, n_head: i64, n_head_kv: i64) -> Hparams {
     }
 }
 
-fn noise(n: usize, seed: u64) -> Vec<f32> {
+pub(super) fn noise(n: usize, seed: u64) -> Vec<f32> {
     let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     (0..n)
         .map(|_| {
@@ -210,7 +210,7 @@ fn check(c: Case) {
     );
 }
 
-fn kv(k: KvType, v: KvType) -> KvTypes {
+pub(super) fn kv(k: KvType, v: KvType) -> KvTypes {
     KvTypes { k, v }
 }
 
@@ -275,6 +275,7 @@ fn reads_and_codes() {
             bits: 4,
         },
         seed: 0,
+        ranks: 0,
     };
     assert_eq!(code(Some(c), ffi::ggml_type_GGML_TYPE_I8), Some(4));
     assert_eq!(code(None, types::F16), Some(0));

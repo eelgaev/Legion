@@ -1506,4 +1506,7 @@ mod tests;
 mod compact_tests;
 
 #[cfg(test)]
+mod tq_tp_tests;
+
+#[cfg(test)]
 mod tree_tests;

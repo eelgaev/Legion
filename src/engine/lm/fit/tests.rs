@@ -383,3 +383,25 @@ fn wide_corners_stay_within_budget_and_context() {
             .any(|st| st.len() == 5 && gathered(st) == 16 * one)
     );
 }
+
+/// No step measured for a context has a sequence longer than the block tables made for it, drafts
+/// and contexts shorter than a prompt chunk included.
+#[test]
+fn measured_steps_fit_their_block_tables() {
+    for (max_seqs, spec_k, ctx) in [(1, 0, 2048), (4, 3, 2048), (4, 3, 256), (16, 7, 65536)] {
+        let s = Sched {
+            max_seqs,
+            spec_k,
+            chunk: 512,
+            max_batch: 1024,
+            prefill_slots: 4,
+        };
+        let c = corners_within(&s, ctx, budget(ctx, spec_k) * max_seqs);
+        let image = image_step(&s, ctx, 1120, Executor::gather_span(1));
+        let steps = c.mixed.iter().chain(&c.decode).chain([&image]);
+        let longest = steps.flatten().map(|p| p.n_past + p.n_tok).max().unwrap();
+        let drafts = c.drafts.iter().map(|d| d.1).max().unwrap_or(0);
+        assert!(longest.max(drafts) <= widest(&s, ctx), "{s:?}, {ctx}");
+        assert!(widest(&s, ctx) <= ctx.max(512) + spec_k + 255);
+    }
+}

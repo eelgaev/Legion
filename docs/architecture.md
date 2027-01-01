@@ -380,7 +380,7 @@ and what Volta (sm_70), Turing (sm_75; the GTX 16xx have no tensor cores) and Am
 | Bulk L2 prefetch (`l2_prefetch.cu`) | no | no | sm_90+ | cp.async.bulk.prefetch is sm_90+; the paged kernels' `prefetch.global.L2` (any GPU) is what older GPUs get |
 | FP8 matmuls on E4M3 tensor cores | no | no (FP8 weights take the BF16 tensor-core path) | sm_89+ | no FP8 tensor cores before Ada |
 | FP8 KV cache | — | — | — | no FP8 KV type in Legion on any GPU (`--cache-type-k/v` take F16, BF16, ggml types with nvfp4, tq3/tq4); were one added, Ampere and older would dequantize tiles to F16 in shared memory as the staged q8_0 / q4_0 kernel does |
-| TurboQuant caches (tq3 / tq4) | yes | yes | yes | — |
+| TurboQuant caches (tq3 / tq4), also with `--tp` (each GPU its own heads) | yes | yes | yes | — |
 | qwen4exp sparse attention over q8_0 / q4_0 (K and V both) | yes (m8n8k4 prompt kernel) | same kernel | 12.x: `attn_gw_kernel` at head size 256 (#1506; without the norm + RoPE fold and `--qsa-attn-half`, which read F16), else as before | the mma and `Gb` prompt kernels read F16 only; the 12.x pick is a measured choice of sm_80 code |
 | qwen4exp tensor-core indexer scores, candidate keep | no (exact FP32 kernel) | yes | yes | sm_80 instructions |
 | GLM-5.3-Flash sparse MLA prompt kernel (`mla_gb`) | no (`mla_tiled`) | yes (#1212) | 12.x | needs sm_80's 99 KB shared memory a block |

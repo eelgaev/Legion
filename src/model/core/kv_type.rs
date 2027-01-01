@@ -81,11 +81,22 @@ impl KvType {
         }
     }
 
+    /// [`Self::bytes`] in a pool over `devices` devices of a meta device (0: not one): a
+    /// TurboQuant cell split by heads is one cell per device, each padded
+    /// ([`super::turboquant::Cache::ranks`]).
+    pub fn pool_bytes(self, d: usize, n: usize, devices: usize) -> usize {
+        if self.tq_bits().is_none() {
+            return self.bytes(d, n);
+        }
+        let parts = super::turboquant::ranks(devices, (n / d.max(1)) as i64).max(1);
+        parts * self.bytes(d, n / parts)
+    }
+
     /// The cache tensor's dim 0 for rows of `n` values in heads of `d`: `n`, or the bytes of a
-    /// TurboQuant cell (its I8 tensor).
-    pub fn row_ne0(self, d: usize, n: usize) -> usize {
+    /// TurboQuant cell (its I8 tensor) in a pool over `devices` ([`Self::pool_bytes`]).
+    pub fn row_ne0(self, d: usize, n: usize, devices: usize) -> usize {
         if self.tq_bits().is_some() {
-            self.bytes(d, n)
+            self.pool_bytes(d, n, devices)
         } else {
             n
         }
