@@ -339,10 +339,23 @@ pub trait Arch: Debug + Send + Sync + Any {
         None
     }
 
-    /// For an architecture with sparse attention: whether its CUDA kernels (and the paged
-    /// kernels, for its dense attention layers) read a cache of `types`.
-    fn sparse_reads(&self, _hp: &Hparams, types: super::KvTypes) -> bool {
+    /// Whether the architecture's own attention ops ([`Self::own_attention`]) read a cache of
+    /// `types` as it is. Any other type's rows are unpacked to F16 for them ([`super::unpack`]), so
+    /// this is about speed, not about what works.
+    fn reads_cache(&self, _hp: &Hparams, types: super::KvTypes) -> bool {
         types.is_f16()
+    }
+
+    /// Whether the attention runs on ops of the architecture's own, which take their cache rows
+    /// from [`super::Pass::cache_reads`], rather than on the shared dense kernels.
+    fn own_attention(&self) -> bool {
+        self.index_dim() > 0 || self.always_paged()
+    }
+
+    /// Whether everything in a cache row goes through the shared reads and writes
+    /// ([`super::unpack`], [`super::KvPool::write_row`]). False: F16 only.
+    fn any_cache_type(&self) -> bool {
+        true
     }
 
     /// Whether steps over `kv` use paged attention, whatever their size.

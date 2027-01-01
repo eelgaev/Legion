@@ -34,7 +34,7 @@ static WRITE: ExternalOp = ExternalOp {
 };
 
 /// The startup checks of a cache of `types` with an nvfp4 half: K and V both, a model whose
-/// attention layers are all sparse with heads of 256 (`sparse`: [`super::Arch::sparse_reads`]
+/// attention layers are all sparse with heads of 256 (`sparse`: [`super::Arch::reads_cache`]
 /// takes them), read in place (not `gather`), one GPU per layer (`tp`), and a GPU with the FP4
 /// products (`gpu_ok`; `None`: the CPU, which reads every type).
 pub fn check(

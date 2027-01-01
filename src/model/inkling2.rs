@@ -856,12 +856,6 @@ impl Model {
                 "Inkling-2 in pipeline stages (layers {layers:?})"
             )));
         }
-        let types = pass.kv.types();
-        if types.k.ggml() != types::F16 || types.v.ggml() != types::F16 {
-            return Err(ModelError::Unsupported(
-                "Inkling-2 with a KV cache type other than F16".into(),
-            ));
-        }
         self.ink_keep_history(pass)?;
         let mut captured = Vec::new();
         let mut visit = 0;
@@ -1260,6 +1254,8 @@ impl Model {
         let decode = match (gs.next(), gs.next()) {
             (Some((_, sh)), None)
                 if !tap.on
+                    && pass.kv.types().is_f16()
+                    && !pass.kv.rounds()
                     && !sh.verify
                     && sh.n_tok == 1
                     && d <= 128
@@ -1315,6 +1311,14 @@ impl Model {
         let (kc, vc) = pass.kv.pools(il);
         let cells = pass.write_cells(il);
         let written = match (kv, decode) {
+            (Some((k, v)), _) if !pass.kv.types().is_f16() || pass.kv.rounds() => {
+                tap.tap("Kcur", il, k);
+                tap.tap("Vcur", il, v);
+                let [k, v] = [k, v].map(|x| ctx.reshape_3d(x, d, kvw / d, n));
+                let mut graph = pass.graph.borrow_mut();
+                pass.kv.write(ctx, &mut graph, il, k, v, cells);
+                cells
+            }
             (Some((k, v)), _) => {
                 tap.tap("Kcur", il, k);
                 tap.tap("Vcur", il, v);
@@ -1381,6 +1385,8 @@ impl Model {
             };
             // A ring layer's window through the sequences' rings.
             let ring = ring.filter(|_| pass.kv.is_ring(il)).map(|r| (r, sh.ring));
+            let r_at = pass.cache_reads(il, gi, ring.map_or(table, |(t, _)| t), None)[0];
+            let ring = ring.map(|(_, entries)| (r_at.table, entries));
             let view = |t: Tensor<'a>, rows: i64| {
                 let nb = t.nb();
                 ctx.view_3d(t, [rows, nh, ng], [nb[1], nb[2]], off as usize * nb[2])
@@ -1388,9 +1394,9 @@ impl Model {
             let o = ops::attn(
                 ctx,
                 view(q, d),
-                kc,
-                vc,
-                table,
+                r_at.k,
+                r_at.v,
+                r_at.table,
                 ring,
                 pos_of(off, ng),
                 view(r, p.n_rel),

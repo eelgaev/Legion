@@ -178,6 +178,9 @@ pub struct KvPool {
     compact: Vec<i64>,
     /// Per layer index: whether its own cache keeps K only (see [`KvPool`]).
     k_only: Vec<bool>,
+    /// Whether the architecture's attention ops need this pool's rows in F16
+    /// ([`super::Arch::reads_cache`]).
+    unpacks: bool,
     /// The compact layers' V aliases over `ctx` or `tiers`, for the paged kernels (none over a
     /// meta buffer: see [`Self::compact_views`]), and the K-only layers' V aliases.
     views: Context,
@@ -625,6 +628,7 @@ impl KvPool {
             slot_blocks: 0,
             compact,
             k_only,
+            unpacks: super::unpack::unpacks(hp, types),
             views,
         })
     }
@@ -1666,22 +1670,128 @@ impl KvPool {
         let n = k.ne()[2];
         let (_, row) = self.dims(il);
         for (kind, x, ty) in [("k", k, self.types.k), ("v", v, self.types.v)] {
-            let tq = self.tq_cache(il, ty);
-            if let Some(c) = tq.filter(|c| c.ranks > 0) {
+            if let Some(c) = self.tq_cache(il, ty).filter(|c| c.ranks > 0) {
                 // By heads, as each device writes its own.
                 super::turboquant::write(ctx, graph, c, self.tensor(kind, il), x, cells);
                 continue;
             }
-            let x = ctx.reshape_2d(x, row, n);
-            match tq {
-                // TurboQuant: Legion's kernel, in place of set_rows.
-                Some(c) => super::turboquant::write(ctx, graph, c, self.tensor(kind, il), x, cells),
-                None if ty == KvType::Nvfp4 => {
-                    super::nvfp4_kv::write(ctx, graph, self.tensor(kind, il), x, cells);
-                }
-                None => graph.expand(ctx.set_rows(self.tensor(kind, il), x, cells)),
-            }
+            self.write_rows(ctx, graph, il, kind, ty, ctx.reshape_2d(x, row, n), cells);
         }
+    }
+
+    /// Adds to `graph` the write of `x` (F32 `[row, n]`) to cells `cells` of layer `il`'s `kind`
+    /// cache, of type `ty`.
+    #[allow(clippy::too_many_arguments)]
+    fn write_rows<'a>(
+        &'a self,
+        ctx: &'a Context,
+        graph: &mut Graph<'a>,
+        il: usize,
+        kind: &str,
+        ty: KvType,
+        x: Tensor<'a>,
+        cells: Tensor<'a>,
+    ) {
+        #[cfg(test)]
+        let x = super::unpack::test_round(ctx, kind, x);
+        match self.tq_cache(il, ty) {
+            // TurboQuant: Legion's kernel, in place of set_rows.
+            Some(c) => super::turboquant::write(ctx, graph, c, self.tensor(kind, il), x, cells),
+            None if ty == KvType::Nvfp4 => {
+                super::nvfp4_kv::write(ctx, graph, self.tensor(kind, il), x, cells);
+            }
+            None => graph.expand(ctx.set_rows(self.tensor(kind, il), x, cells)),
+        }
+    }
+
+    /// Adds to `graph` the write of layer `il`'s K rows for an architecture whose rows are
+    /// `parts` side by side (F32 `[part, n]` each, the whole row together), and returns what the
+    /// attention that reads them takes to run after them. F16 caches through Legion's op, a part
+    /// at a time; other types as [`Self::write`].
+    pub(crate) fn write_row<'a>(
+        &'a self,
+        ctx: &'a Context,
+        graph: &mut Graph<'a>,
+        il: usize,
+        parts: &[Tensor<'a>],
+        cells: Tensor<'a>,
+    ) -> Vec<Tensor<'a>> {
+        use crate::model::glm5next::ops::cache_rows;
+        let (_, row) = self.dims(il);
+        assert_eq!(parts.iter().map(|p| p.ne()[0]).sum::<i64>(), row);
+        if self.types.k == KvType::F16 && !self.rounds() {
+            let cache = self.tensor("k", il);
+            let mut off = 0;
+            let mut done = Vec::new();
+            for &p in parts {
+                let node = cache_rows(ctx, cache, p, cells, off);
+                graph.expand(node);
+                done.push(node);
+                off += p.ne()[0];
+            }
+            return done;
+        }
+        let x = parts.iter().copied().reduce(|a, b| ctx.concat(a, b, 0));
+        let x = x.expect("a row has parts");
+        let x = if x.is_contiguous() { x } else { ctx.cont(x) };
+        self.write_rows(ctx, graph, il, "k", self.types.k, x, cells);
+        // The write is in the graph, ahead of what is built after it.
+        vec![cells]
+    }
+
+    /// Whether a test rounds the rows as [`Self::write`] stores them, so that no architecture's own
+    /// write of F16 rows may take its place.
+    pub(crate) fn rounds(&self) -> bool {
+        #[cfg(test)]
+        return super::unpack::TEST_ROUND.get().is_some();
+        #[cfg(not(test))]
+        false
+    }
+
+    /// Whether the attention reads F16 copies of this pool's rows ([`super::unpack`]).
+    pub(crate) fn unpacks(&self) -> bool {
+        self.unpacks
+    }
+
+    /// Whether the cache layer `il` reads has a V of its own.
+    pub(crate) fn has_v(&self, il: usize) -> bool {
+        !self.k_only[self.source(il)]
+    }
+
+    /// Values of a row of the cache layer `il` reads, all kv heads'.
+    pub(crate) fn row_values(&self, il: usize) -> i64 {
+        self.dims(il).1
+    }
+
+    /// Cells `id × per_id ..` (`per_id` each: 1 or [`KV_BLOCK`]) of the `kind` cache layer `il`
+    /// reads, of type `ty`, for the ids `ids` (I32 `[n]`): their rows as F16, `row × per_id × n`
+    /// values, contiguous. Every read of a cache that isn't F16 by a kernel for F16 rows.
+    pub(crate) fn f16_rows<'a>(
+        &'a self,
+        ctx: &'a Context,
+        il: usize,
+        kind: &str,
+        ty: KvType,
+        ids: Tensor<'a>,
+        per_id: usize,
+    ) -> Tensor<'a> {
+        if let Some(rows) = self.tq_rows(ctx, il, kind, ty, ids, per_id) {
+            return rows;
+        }
+        let pool = self.tensor(kind, self.source(il));
+        if per_id == 1 {
+            return self.rows_f16(ctx, pool, ids);
+        }
+        // One row per block (a ring layer's pool has its own count).
+        let row = self.dims(il).1 * per_id as i64;
+        let n_blocks = pool.ne()[1] / per_id as i64;
+        if ty == KvType::F16 {
+            // As I32 pairs of F16, so get_rows copies the bits.
+            let rows = ctx.reinterpret(pool, types::I32, [row / 2, n_blocks, 1, 1]);
+            return ctx.get_rows(rows, ids);
+        }
+        // Dequantized to F16, as the matmuls take it.
+        self.rows_f16(ctx, ctx.reshape_2d(pool, row, n_blocks), ids)
     }
 
     /// [`Self::write`] for a compact layer (see [`KvPool`]): `granules` F32
@@ -1792,16 +1902,14 @@ impl KvPool {
         n_seqs: i64,
     ) -> (Tensor<'a>, Tensor<'a>) {
         let (d, row) = self.dims(il);
-        let src = self.source(il);
         if self.compact(il) > 0 {
+            let src = self.source(il);
             // The granules once; K and V are views of them.
             let g = self.rows_f16(ctx, self.tensor("k", src), cells);
             return self.granule_views(ctx, il, g, n_kv, n_seqs);
         }
         let get = |kind, ty| {
-            let rows = self
-                .tq_rows(ctx, il, kind, ty, cells, 1)
-                .unwrap_or_else(|| self.rows_f16(ctx, self.tensor(kind, src), cells));
+            let rows = self.f16_rows(ctx, il, kind, ty, cells, 1);
             ctx.reshape_4d(rows, [d, row / d, n_kv, n_seqs])
         };
         (get("k", self.types.k), get("v", self.types.v))
@@ -1860,43 +1968,18 @@ impl KvPool {
             return self.read_compact(ctx, il, blocks, n_kv, n_seqs);
         }
         let (d, row) = self.dims(il);
-        let src = self.source(il);
         let h = row / d;
         if blocks.ne()[0] == n_kv * n_seqs {
             // One index per cell (`Model::set_cell_gather`): rows of every head, so a cache
             // split by heads gathers on each device; F16, as the block gather reads them.
-            let k = self
-                .tq_rows(ctx, il, "k", self.types.k, blocks, 1)
-                .unwrap_or_else(|| self.rows_f16(ctx, self.tensor("k", src), blocks));
-            let v = self
-                .tq_rows(ctx, il, "v", self.types.v, blocks, 1)
-                .unwrap_or_else(|| self.rows_f16(ctx, self.tensor("v", src), blocks));
+            let k = self.f16_rows(ctx, il, "k", self.types.k, blocks, 1);
+            let v = self.f16_rows(ctx, il, "v", self.types.v, blocks, 1);
             let k = ctx.reshape_4d(k, [d, h, n_kv, n_seqs]);
             let vt = ctx.cont(ctx.transpose(ctx.reshape_3d(v, row, n_kv, n_seqs)));
             return (k, ctx.reshape_4d(vt, [n_kv, d, h, n_seqs]));
         }
         // Every listed block's K or V, F16 `[row × KV_BLOCK, listed]`.
-        let gather = |kind, ty: KvType| {
-            if let Some(rows) = self.tq_rows(ctx, il, kind, ty, blocks, KV_BLOCK) {
-                return rows;
-            }
-            let pool = self.tensor(kind, src);
-            // One row per block (a ring layer's pool has its own count).
-            let n_blocks = pool.ne()[1] / KV_BLOCK as i64;
-            if ty == KvType::F16 {
-                // As I32 pairs of F16, so get_rows copies the bits.
-                let rows = ctx.reinterpret(
-                    pool,
-                    types::I32,
-                    [row * KV_BLOCK as i64 / 2, n_blocks, 1, 1],
-                );
-                ctx.get_rows(rows, blocks)
-            } else {
-                // Dequantized to F16, as the matmuls take it.
-                let rows = ctx.reshape_2d(pool, row * KV_BLOCK as i64, n_blocks);
-                self.rows_f16(ctx, rows, blocks)
-            }
-        };
+        let gather = |kind, ty| self.f16_rows(ctx, il, kind, ty, blocks, KV_BLOCK);
         let k = ctx.reinterpret(gather("k", self.types.k), types::F16, [d, h, n_kv, n_seqs]);
         let v = ctx.reinterpret(
             gather("v", self.types.v),

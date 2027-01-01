@@ -597,6 +597,12 @@ impl Ds41Params {
 }
 
 impl Arch for Ds41Params {
+    /// Its own writes put the index keys and the raw rows of a group into the cache rows, and its
+    /// own reads take parts of them.
+    fn any_cache_type(&self) -> bool {
+        false
+    }
+
     /// The candidate mask and one score chunk at the context's end ([`step_context_bytes`]).
     fn step_context_bytes(&self, _hp: &Hparams, ctx: usize, tokens: usize) -> usize {
         let ratio = (self.index_source.iter().zip(&self.ratios))
