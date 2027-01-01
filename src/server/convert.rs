@@ -428,6 +428,10 @@ fn thinking(
         ),
     };
     set_off(kwargs, off);
+    // Thinking on wins: an effort of `none` would still refuse the request or close the reasoning.
+    if thinking == Some(true) && effort.is_some_and(is_off) {
+        kwargs.remove(EFFORT_KWARG);
+    }
     Ok(thinking)
 }
 
@@ -1551,6 +1555,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(r.thinking, Some(true));
+        assert!(!r.template_kwargs.contains_key(EFFORT_KWARG));
     }
 
     #[tokio::test]

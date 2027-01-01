@@ -38,6 +38,18 @@ fn chat(effort: &str) -> GenerateRequest {
     chat_request(&state(), &req).unwrap()
 }
 
+/// An effort of `none` beside an explicit `enable_thinking: true`, which wins.
+fn none_with_thinking_on() -> GenerateRequest {
+    let v = json!({
+        "model": "mock",
+        "input": "hi",
+        "reasoning": {"effort": "none"},
+        "chat_template_kwargs": {"enable_thinking": true},
+    });
+    let req: openai::ResponsesRequest = serde_json::from_value(v).unwrap();
+    responses_request(&state(), &req).unwrap()
+}
+
 /// The prompt of `req`, its variables put in as `LmEngine::render` does; `Err`: its 400. The
 /// date is fixed for the templates that print it.
 fn prompt(tpl: &ChatTemplate, switch: &Switch, req: &GenerateRequest) -> Result<String, String> {
@@ -54,6 +66,23 @@ fn prompt(tpl: &ChatTemplate, switch: &Switch, req: &GenerateRequest) -> Result<
         unreachable!()
     };
     Ok(tpl.render(None, messages, &[], true, &kwargs).unwrap())
+}
+
+#[tokio::test]
+async fn explicit_thinking_wins_over_an_effort_of_none() {
+    let tpl = template("qwen4");
+    let switch = Switch::of(Some(&caps::probe(&tpl)));
+    let req = none_with_thinking_on();
+    assert_eq!(req.thinking, Some(true));
+    let plain = GenerateRequest {
+        template_kwargs: json!({"enable_thinking": true})
+            .as_object()
+            .unwrap()
+            .clone(),
+        ..none_with_thinking_on()
+    };
+    let got = prompt(&tpl, &switch, &req).unwrap();
+    assert_eq!(got, prompt(&tpl, &switch, &plain).unwrap());
 }
 
 #[tokio::test]
@@ -150,6 +179,10 @@ async fn responses_efforts_reach_the_engine() {
         let got = e.prepare(tiny(response(effort))).unwrap().budget;
         assert_eq!(got, budget, "{effort}");
     }
+    assert_eq!(
+        e.prepare(tiny(none_with_thinking_on())).unwrap().budget,
+        None
+    );
     drop(e);
     let e = load(dir.path(), &MISTRAL, LEVELS_ONLY, false);
     let tokens = |req| e.prepare(tiny(req)).map(|p| p.prompt);
