@@ -408,10 +408,12 @@ pub fn host_tier_plan(
     let kv_spill = cfg
         .kv_host_tokens
         .map_or(0, |t| (t.div_ceil(KV_BLOCK) * per) as u64);
-    // `--spec mtp`: the head's routed experts load whole into the pinned host arena beside
-    // the tier, which holds the model's layers only (the model's own head, else the
-    // `--spec-draft` head's; a qwen4exp `--spec-draft` replaces the model's own, #1394).
-    let head = if super::drafts_with_mtp_head(&cfg.spec) {
+    // `--spec mtp`: the head's routed experts are in VRAM (#1543). Where they are not (a rank of
+    // several), they load whole into the pinned host arena beside the tier, which holds the
+    // model's layers only (the model's own head, else the `--spec-draft` head's; a qwen4exp
+    // `--spec-draft` replaces the model's own, #1394).
+    let in_vram = layout.head_experts == super::mtp_vram::HeadExperts::Vram;
+    let head = if super::drafts_with_mtp_head(&cfg.spec) && !in_vram {
         let own = host_tier::head_expert_bytes(gguf, hp.n_layer);
         match (own, &cfg.spec.draft) {
             (own, Some(path)) if own == 0 || hp.arch.name() == "qwen4exp" => {

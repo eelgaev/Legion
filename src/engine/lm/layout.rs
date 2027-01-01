@@ -16,10 +16,11 @@
 
 use std::ops::Range;
 
+use super::mtp_vram::{self, HeadExperts};
 use super::{LmConfig, LoadError};
 use crate::ggml::{Backend, BufferType, Device, DeviceKind, device_by_kind, devices};
 use crate::gguf::{GgufFile, TensorInfo};
-use crate::model::core::{Hparams, Model, Placement};
+use crate::model::core::{Hparams, KV_BLOCK, KvPool, Model, Placement};
 use crate::residency::ExpertMode;
 use crate::weights::Weights;
 
@@ -48,7 +49,11 @@ pub(super) struct Layout {
     /// Routed-expert stacks in device memory whatever the mode: GLM-5.3-Flash's BF16 MTP
     /// experts when the head drafts (#560), which the expert tier does not run. On an
     /// integrated GPU that is the memory a host arena would take, without a cache copy.
+    /// Qwen3.8-Flash-Next's head on a gaming PC's GPU too, whatever its types
+    /// ([`super::mtp_vram`]).
     pub device_exps: Vec<String>,
+    /// Where the MTP head's routed experts go.
+    pub head_experts: HeadExperts,
 }
 
 /// The tied head's device copy for a multi-stage layout: `(name, source)` for the loader
@@ -358,10 +363,23 @@ impl Layout {
             }
         }
         let host_exps = gpu && mode != ExpertMode::Device;
-        let device_exps = if host_exps
-            && super::drafts_with_mtp_head(&cfg.spec)
-            && crate::model::glm5next::params(&hp).is_some()
-        {
+        // A gaming PC's one GPU and Qwen3.8-Flash-Next, the experts all in host memory or not.
+        let tier_gpu = node.is_none()
+            && super::ssd_tier::host_tier_wanted(
+                std::env::consts::ARCH,
+                mode,
+                hp.arch.name(),
+                n_stages,
+                cfg.tp,
+                devs[0].map(|d| d.kind()),
+                arenas.is_some(),
+            );
+        // There the MTP head's experts go to VRAM whole (#1543). Not a rank's of several, which
+        // would have to agree on it.
+        let head_whole = tier_gpu && drafting_mtp && cfg.tp_pair.is_none() && cfg.tp_net.is_none();
+        let device_exps = if head_whole {
+            mtp_vram::expert_names(tensors.iter().chain(&named), hp.n_layer)
+        } else if host_exps && drafting_mtp && crate::model::glm5next::params(&hp).is_some() {
             mtp_bf16_experts(&tensors, hp.n_layer)
         } else {
             Vec::new()
@@ -429,17 +447,7 @@ impl Layout {
         });
         let embd_host = embd_on_host(
             n_stages,
-            pair_cache
-                || node.is_none()
-                    && super::ssd_tier::host_tier_wanted(
-                        std::env::consts::ARCH,
-                        mode,
-                        hp.arch.name(),
-                        n_stages,
-                        cfg.tp,
-                        devs[0].map(|d| d.kind()),
-                        arenas.is_some(),
-                    ),
+            pair_cache || tier_gpu,
             gguf.tensor("output.weight").is_some(),
             std::env::var_os("LEGION_DEBUG_EMBD_DEVICE").is_some(),
         );
@@ -447,7 +455,7 @@ impl Layout {
             Some(d) if n_stages > 1 || embd_host => d.host_buffer_type(),
             _ => None,
         };
-        let me = Self {
+        let mut me = Self {
             stages: devs.into_iter().zip(ranges).collect(),
             mode,
             arenas,
@@ -458,8 +466,10 @@ impl Layout {
             node: node.clone(),
             glm_par: split.is_some() && mode == ExpertMode::Cache,
             device_exps,
+            head_experts: HeadExperts::WithModel,
         };
         // Every device's weights must fit.
+        let mut head_experts = HeadExperts::WithModel;
         for (i, (d, _)) in me.stages.iter().enumerate() {
             let Some(d) = d else { continue };
             let need: u64 = tensors
@@ -470,6 +480,38 @@ impl Layout {
                 .sum::<u64>()
                 + mtp_stage_bytes(&named, |n| me.mtp_device_stage(n), i);
             let free = d.memory().0 as u64;
+            if head_whole && !me.device_exps.is_empty() {
+                let in_head = |t: &&TensorInfo| layer_of(&t.name).is_some_and(|l| l >= hp.n_layer);
+                let bytes = |keep: &dyn Fn(&str) -> bool| -> u64 {
+                    (tensors.iter().chain(&named).filter(in_head))
+                        .filter(|t| keep(&t.name))
+                        .map(|t| t.size)
+                        .sum()
+                };
+                let ctx = cfg.kv_cache_tokens.unwrap_or(cfg.ctx_size);
+                let block = KvPool::block_bytes_paged(&hp, 0..hp.n_layer, false, cfg.cache_types);
+                let room = mtp_vram::Room {
+                    free: free
+                        .saturating_sub(super::reserve_on(d.kind(), cfg.keep_vram_free) as u64),
+                    weights: need,
+                    head_experts: bytes(&|n| me.device_exps.iter().any(|e| e == n)),
+                    steps: cfg.compute_headroom as u64,
+                    kv: (ctx.div_ceil(KV_BLOCK) * block) as u64,
+                    cache: cfg.residency.cache_bytes,
+                };
+                head_experts = room.place();
+                if head_experts != HeadExperts::Vram {
+                    // The load plans again without the head.
+                    break;
+                }
+                tracing::info!(
+                    part = "MTP head",
+                    vram_mib = bytes(&|_| true) >> 20,
+                    experts_mib = room.head_experts >> 20,
+                    "memory plan: the MTP head is whole in VRAM, the expert cache gets what it \
+                     leaves"
+                );
+            }
             if need > free {
                 return Err(LoadError::Device(format!(
                     "{} needs {:.1} GiB for its weights on stage {i}, {} has {:.1} GiB free",
@@ -480,6 +522,7 @@ impl Layout {
                 )));
             }
         }
+        me.head_experts = head_experts;
         Ok(me)
     }
 
@@ -588,6 +631,7 @@ impl Layout {
             node: None,
             glm_par: false,
             device_exps: Vec::new(),
+            head_experts: HeadExperts::WithModel,
         })
     }
 

@@ -101,6 +101,7 @@ fn layout(ranges: &[Range<usize>], mode: ExpertMode) -> Layout {
         node: None,
         glm_par: false,
         device_exps: Vec::new(),
+        head_experts: Default::default(),
     }
 }
 
@@ -302,6 +303,22 @@ fn a_gemma_assistants_blocks_go_to_the_last_stage() {
     );
     // The target's own placement would put the assistant's blocks on the first stage.
     assert_ne!(l.stage_bytes([&mtp])[0], 0);
+}
+
+/// A head whose experts go to VRAM whole (#1543) beside a model whose own stay in host memory:
+/// from its own file or the model's, and counted with the GPU's weights.
+#[test]
+fn an_mtp_heads_experts_go_to_the_gpu_beside_host_experts() {
+    let mut l = layout(&[0..4], ExpertMode::Cache);
+    let (own, head) = ("blk.3.ffn_up_exps.weight", "blk.4.ffn_up_exps.weight");
+    for name in [own, head] {
+        assert_eq!(l.device_stage(name), None, "{name}");
+        assert_eq!(l.mtp_device_stage(name), None, "{name}");
+    }
+    l.device_exps = vec![head.to_string()];
+    assert_eq!(l.device_stage(own), None);
+    assert_eq!(l.device_stage(head), Some(0));
+    assert_eq!(l.mtp_device_stage(head), Some(0));
 }
 
 /// The scale of an NVFP4 embedding table (Meta's Muse checkpoint) goes where the table goes: to

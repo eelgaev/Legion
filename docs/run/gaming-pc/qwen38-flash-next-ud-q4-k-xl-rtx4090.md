@@ -31,8 +31,10 @@ smaller than the Q8_0 one, which leaves that VRAM to the expert cache). `--spec-
 extra token in a step reads its own experts, most of them from RAM here, and `--spec-k 2` was no faster.
 Greedy chats come out byte-identical to the command without the three `--spec` flags.
 
-64 and 32 GB: the same command without the three `--spec` flags (`--spec mtp` does not load yet when the experts
-do not all fit in RAM: the head's layer is not part of the bounded host tier), on the same PC, run in a systemd
+The head is whole in VRAM, its experts included, and the expert cache gets what it leaves. On a card where that is
+too little for a useful cache the server starts without drafting and says so in the log.
+
+64 and 32 GB: the same command without the three `--spec` flags, on the same PC, run in a systemd
 scope with `MemoryMax=58G` / `27G` and no swap, with the host tier sized to the limit
 (`LEGION_DEBUG_HOST_MEM_GIB=58` / `32:27`; on a machine with that much RAM it sizes itself, and so it does to a `MemoryMax=`
 limit alone, as a machine of that size). When not all

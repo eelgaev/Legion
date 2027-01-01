@@ -51,6 +51,7 @@ mod lend_again;
 mod load_cache;
 mod long_fit;
 mod mtp_ngram;
+mod mtp_vram;
 mod nan_row;
 mod node;
 mod pair_tp;
@@ -6600,7 +6601,16 @@ impl LmEngine {
             );
         }
 
-        let layout = layout::Layout::plan(&cfg, &gguf)?;
+        let mut layout = layout::Layout::plan(&cfg, &gguf)?;
+        // The MTP head runs from VRAM or not at all there (#1543).
+        if let mtp_vram::HeadExperts::NoRoom(why) = &layout.head_experts {
+            tracing::warn!(
+                "--spec mtp is off, this run does not draft: {why}. A smaller --ctx-size or head \
+                 file (--spec-draft), or fewer programs on the GPU, leave it more"
+            );
+            mtp_vram::without_drafting(&mut cfg);
+            layout = layout::Layout::plan(&cfg, &gguf)?;
+        }
         // Gateless routed experts (NemoChonk) run on ggml's `mul_mat_id`, whose scratch comes
         // from ggml-cuda's pool as the graph runs, outside the step buffer. On one GPU a long
         // prompt's lend has no pipeline micro-chunk to bound its steps: a 16.8K-token step's

@@ -389,9 +389,9 @@ pub fn sources(
 }
 
 /// The bytes of layer `il`'s routed experts in `gguf` (0 when it has none): an MTP head's
-/// layer, past the `n_layer` layers of [`sources`]. The tier does not hold it: its experts
-/// load whole into the pinned host arena beside the tier's memory, so the memory plan is
-/// made against what they leave ([`beside`]).
+/// layer, past the `n_layer` layers of [`sources`]. The tier does not hold it: its experts are
+/// in VRAM, or (a rank of several) load whole into the pinned host arena beside the tier's
+/// memory, and the memory plan is made against what they leave ([`beside`]).
 pub fn head_expert_bytes(gguf: &GgufFile, il: usize) -> u64 {
     KINDS
         .iter()
