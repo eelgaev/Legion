@@ -516,6 +516,11 @@ impl Arch for Glm5Params {
         (hp.head_dim, 1)
     }
 
+    /// The values are the latents of the key rows.
+    fn kv_has_v(&self, _hp: &Hparams, _il: usize) -> bool {
+        false
+    }
+
     fn residual_streams(&self) -> i64 {
         self.hc
     }

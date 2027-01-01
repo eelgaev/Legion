@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::gguf::{GgufWriter, Value};
+use crate::model::core::{KV_BLOCK, KvPool, KvTypes};
 
 #[test]
 fn per_layer_keys_take_arrays_or_one_value() {
@@ -73,6 +74,88 @@ fn mtp_hooks_take_the_nextn_layer_as_a_dsa_layer() {
     // A DFlash drafter may draft for it too (#1382), reading its own layers' taps.
     assert!(p.external_drafters());
     assert_eq!(p.capture_runs_in(2, 3), 2);
+}
+
+/// GLM-5.3-Flash's metadata at small widths: two KDA layers, a DSA layer and the NextN layer.
+fn tiny_hparams() -> Hparams {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("glm.gguf");
+    let mut w = GgufWriter::new();
+    w.set("general.architecture", &Value::String("glm5-next".into()))
+        .unwrap();
+    for (k, v) in [
+        ("block_count", 4),
+        ("nextn_predict_layers", 1),
+        ("embedding_length", 64),
+        ("feed_forward_length", 64),
+        ("leading_dense_block_count", 1),
+        ("context_length", 4096),
+        ("expert_count", 4),
+        ("expert_used_count", 2),
+        ("expert_gating_func", 2),
+        ("ssm.conv_kernel", 4),
+        ("kda.head_dim", 32),
+        ("attention.head_count", 4),
+        ("attention.q_lora_rank", 32),
+        ("attention.kv_lora_rank", 64),
+        ("attention.key_length_mla", 32),
+        ("attention.indexer.head_count", 2),
+        ("attention.indexer.key_length", 16),
+        ("attention.indexer.top_k", 64),
+        ("attention.indexer.kpool", 4),
+        ("hyper_connection.count", 4),
+        ("hyper_connection.sinkhorn_iterations", 3),
+    ] {
+        w.set(&format!("glm5-next.{k}"), &Value::U32(v)).unwrap();
+    }
+    for (k, v) in [
+        ("kda.gate_lower_bound", -5.0),
+        ("hyper_connection.epsilon", 1e-6),
+        ("attention.layer_norm_rms_epsilon", 1e-5),
+        ("swiglu_clamp_exp", 10.0),
+        ("swiglu_clamp_shexp", 10.0),
+    ] {
+        w.set(&format!("glm5-next.{k}"), &Value::F32(v)).unwrap();
+    }
+    let heads = [0, 0, 1, 1].map(Value::U32).to_vec();
+    w.set("glm5-next.attention.head_count_kv", &Value::Array(heads))
+        .unwrap();
+    for (name, shape) in [
+        ("token_embd.weight", [64, 32]),
+        ("blk.0.attn_q.weight", [64, 64]),
+    ] {
+        let zeros = vec![0; 4 * 64 * 64];
+        let bytes = (4 * shape[0] * shape[1]) as usize;
+        w.add_tensor(name, types::F32, &shape, &zeros[..bytes])
+            .unwrap();
+    }
+    w.write(&path).unwrap();
+    Hparams::from_gguf(&GgufFile::open(&path).unwrap()).unwrap()
+}
+
+/// The latents are keys and values at once: the DSA layers' caches, the MTP head's too, hold
+/// them once (they held a V of the same size that nothing read), and the sizes the load fits
+/// the pool by say so.
+#[test]
+fn the_latents_are_cached_once() {
+    let hp = tiny_hparams();
+    let f16 = KvTypes::default();
+    let latent = 2 * 64;
+    // The index row: raw key, gate and pool key, 16 values each.
+    let index = 2 * 3 * 16;
+    let buft = crate::ggml::Backend::cpu().unwrap().buffer_type();
+    for il in [2, 3] {
+        assert_eq!(hp.kv_cell_bytes(il, f16), latent, "layer {il}");
+        let kv = KvPool::new_layers(&hp, buft, 2, &[il]).unwrap();
+        let (k, v) = kv.pools(il);
+        // SAFETY: allocated tensors; only their addresses are read.
+        assert!(unsafe { k.data_addr() == v.data_addr() }, "layer {il}");
+        let block = (latent + index) * KV_BLOCK;
+        assert_eq!(kv.bytes_per_block(), block, "layer {il}");
+        assert_eq!(KvPool::layer_block_bytes(&hp, il, f16), block);
+    }
+    let all = KvPool::block_bytes_paged(&hp, 0..hp.n_layer, false, f16);
+    assert_eq!(all, (latent + index) * KV_BLOCK);
 }
 
 #[test]
