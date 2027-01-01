@@ -364,3 +364,62 @@ fn vmm_pool_reads_like_device_memory() {
         assert_eq!(got, want, "{n_tok} tokens");
     }
 }
+
+/// A K-only layer's cache in a `--kv-vmm` pool is mapped, lent and mapped again once: its
+/// `cache_v` is an alias of `cache_k` (LEG-1545: the pool mapped both, which the driver refuses,
+/// and the server did not start).
+#[test]
+#[ignore = "needs a GPU; note: the GPU must have virtual memory management"]
+fn a_k_only_layer_is_mapped_once() {
+    use crate::gguf::GgufFile;
+    use crate::model::{deepseek41, glm_dsa};
+    use crate::residency::cuda::{kv_vmm_remap, kv_vmm_type, kv_vmm_unmap};
+    // Loads the CUDA backend.
+    let _gpu = device_by_kind(DeviceKind::Gpu)
+        .expect("no GPU device")
+        .init();
+    let vmm = kv_vmm_type(0).expect("CUDA0 with VMM");
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    glm_dsa::tiny::write_gguf(&path("glm-dsa"), 5, glm_dsa::tiny::Form::Plain).unwrap();
+    deepseek41::tiny::write(&path("deepseek41"), 5).unwrap();
+    let mut failed = Vec::new();
+    for name in ["glm-dsa", "deepseek41"] {
+        let hp = Hparams::from_gguf(&GgufFile::open(path(name)).unwrap()).unwrap();
+        let n_blocks = 16384;
+        let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            KvPool::new(&hp, vmm, n_blocks).unwrap()
+        }));
+        let Ok(kv) = made else {
+            failed.push(name);
+            continue;
+        };
+        let k_only: Vec<usize> = (0..hp.n_layer)
+            .filter(|&il| hp.owns_kv(il) && !hp.kv_has_v(il))
+            .collect();
+        assert!(!k_only.is_empty(), "{name} has a K-only layer");
+        let tensors = kv.block_tensors();
+        // SAFETY: allocated tensors; only their addresses are read.
+        let at = |t: &Tensor<'_>| unsafe { t.data_addr() };
+        for il in k_only {
+            let (k, v) = kv.pools(il);
+            assert_eq!(at(&k), at(&v), "{name} layer {il}");
+            let listed = tensors.iter().filter(|t| at(t) == at(&k)).count();
+            assert_eq!(listed, 1, "{name} layer {il}");
+        }
+        for t in tensors {
+            let half = t.nbytes() / 2;
+            t.memset(0, t.nbytes(), 7);
+            let (pieces, _) = kv_vmm_unmap(t, half, t.nbytes(), &[], 0).unwrap();
+            let lent: usize = pieces.iter().map(|p| p.1).sum();
+            assert!(lent > 0, "{name} `{}` lends its tail", t.name());
+            let back = kv_vmm_remap(t, None, usize::MAX, 0).unwrap();
+            assert_eq!(back.vram, lent, "{name} `{}`", t.name());
+            let bytes = t.bytes();
+            let first = pieces[0].0;
+            assert!(bytes[..first].iter().all(|&b| b == 7), "the kept rows");
+            assert!(bytes[first..].iter().all(|&b| b == 0), "the tail is new");
+        }
+    }
+    assert!(failed.is_empty(), "no pool for {failed:?}");
+}

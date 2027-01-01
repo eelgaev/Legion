@@ -116,3 +116,15 @@ fn a_gpus_unmap_times_are_its_tensors_together() {
         (8 * MIB, ms(600), ms(8000))
     );
 }
+
+/// A K-only layer's V is placed over its K: nothing of it is mapped a second time (LEG-1545).
+#[test]
+fn an_alias_lies_in_mapped_memory() {
+    let mapped = || pieces(4 * MIB, 10 * MIB, 2 * MIB, 4 * MIB).into_iter();
+    assert!(is_alias(mapped(), 4 * MIB, 10 * MIB));
+    // From some bytes in (a compact layer's V), across pieces.
+    assert!(is_alias(mapped(), 5 * MIB, 8 * MIB));
+    assert!(!is_alias(mapped(), 14 * MIB, 10 * MIB));
+    assert!(!is_alias(mapped(), 0, 4 * MIB));
+    assert!(!is_alias([].into_iter(), 0, MIB));
+}

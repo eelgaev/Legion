@@ -8,7 +8,7 @@
 use std::time::Instant;
 
 use super::*;
-use crate::residency::kv_vmm::{KV_VMM_CHUNK, UnmapTimes, pieces};
+use crate::residency::kv_vmm::{KV_VMM_CHUNK, UnmapTimes, is_alias, pieces};
 
 struct VmmType {
     device: usize,
@@ -738,7 +738,7 @@ unsafe extern "C" fn vmm_base(buffer: ffi::ggml_backend_buffer_t) -> *mut c_void
 }
 
 /// Maps a tensor's granules as ggml places it, in pieces of at most [`KV_VMM_CHUNK`] bytes.
-/// Views share their source's memory.
+/// Views share their source's memory, aliases the memory they are placed over.
 unsafe extern "C" fn vmm_init_tensor(
     buffer: ffi::ggml_backend_buffer_t,
     t: *mut ffi::ggml_tensor,
@@ -758,6 +758,9 @@ unsafe extern "C" fn vmm_init_tensor(
     let ty = vmm_type(unsafe { (*buffer).buft });
     let b = vmm_buffer(buffer);
     let off = (data - b.va) as usize;
+    if is_alias(b.maps.iter().map(|p| (p.off, p.n)), off, nbytes) {
+        return ffi::ggml_status_GGML_STATUS_SUCCESS;
+    }
     let bytes = round_up(nbytes, ty.gran);
     let done = pieces(off, bytes, ty.gran, KV_VMM_CHUNK)
         .into_iter()

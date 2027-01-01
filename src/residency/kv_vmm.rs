@@ -86,6 +86,21 @@ pub fn keep_blocks(tokens: usize, block: usize, n_blocks: usize) -> usize {
     tokens.div_ceil(block).clamp(1, n_blocks.max(1))
 }
 
+/// Whether a tensor of `bytes` bytes at `off` lies in memory that `mapped` (`(offset, bytes)`
+/// each) already backs: an alias placed over another tensor (a K-only layer's `cache_v`,
+/// LEG-1545), which has nothing of its own to map.
+pub fn is_alias(mapped: impl Iterator<Item = (usize, usize)>, off: usize, bytes: usize) -> bool {
+    let end = off + bytes;
+    let shared: usize = mapped
+        .map(|(at, n)| end.min(at + n).saturating_sub(off.max(at)))
+        .sum();
+    assert!(
+        shared == 0 || shared == bytes,
+        "a cache tensor half over another's memory"
+    );
+    shared > 0
+}
+
 /// The pieces `(offset, bytes)` that back a tensor of `bytes` bytes at `off` (both whole
 /// granules of `gran`): runs of `chunk` bytes (cut down to whole granules, at least one) from
 /// the tensor's start, the last one shorter. Empty for an empty tensor.
