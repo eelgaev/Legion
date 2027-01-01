@@ -1,4 +1,5 @@
-//! `--stop-on-reasoning-close`: a reply ends when the model writes its chat format's end of
+//! `--stop-on-reasoning-close` (the default; `--no-stop-on-reasoning-close` turns it off): a
+//! reply ends when the model writes its chat format's end of
 //! reasoning (`</think>`, Gemma 4's `<channel|>`) where no reasoning is open: after its reasoning
 //! has closed, or in content with thinking off.
 //!
@@ -35,6 +36,13 @@ impl ReasoningStop {
     /// Whether `token` ends the reply: a close with no reasoning open.
     pub(super) fn ends(&self, token: u32) -> bool {
         token == self.close && !self.inside
+    }
+
+    /// Whether appending `tokens` may end the reply on one of them: any of them is the close.
+    /// A superset of [`Self::ends`] over them, whatever opens or closes between them, for a
+    /// verify step's early commit ([`super::early_commit::may_end`]).
+    pub(super) fn may_end(&self, tokens: &[u32]) -> bool {
+        tokens.contains(&self.close)
     }
 
     /// The sequence kept `token`.
