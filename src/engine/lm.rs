@@ -1099,7 +1099,7 @@ pub fn drafts_with_mtp_head(spec: &SpecConfig) -> bool {
 /// draft for another file of the same model: Qwen4-35B-A3B's 2026-12-07 MTP update for a GGUF
 /// made before it, whose first head loses its chain past the third draft.
 ///
-/// For a qwen4exp `target` the head is checked first ([`named_head_problem`]).
+/// For a `target` that [`takes_named_head`] the head is checked first ([`named_head_problem`]).
 pub(crate) fn open_mtp_draft(
     path: &std::path::Path,
     cfg: &LmConfig,
@@ -1117,7 +1117,7 @@ pub(crate) fn open_mtp_draft(
     } else {
         GgufFile::open(path)?
     };
-    if target.arch.name() == "qwen4exp"
+    if takes_named_head(target.arch.name())
         && let Some(why) = named_head_problem(
             head.tensors().iter().map(|t| t.name.as_str()),
             target.n_layer,
@@ -1131,12 +1131,19 @@ pub(crate) fn open_mtp_draft(
     Ok(head)
 }
 
-/// The tensors a qwen4exp head named by `--spec-draft` may carry besides its MTP block
+/// Whether a `--spec-draft` head replaces the MTP layer a model of `arch` has of its own, which
+/// then stays unread. A model of another architecture with its own layer drafts with that and
+/// warns that the file is ignored.
+pub(crate) fn takes_named_head(arch: &str) -> bool {
+    matches!(arch, "qwen4exp" | "glm5-next")
+}
+
+/// The tensors a head named by `--spec-draft` may carry besides its MTP block
 /// (`blk.{n_layer}`): the shared ones a head file may bring along.
 pub(crate) const NAMED_HEAD_SHARED: &[&str] =
     &["token_embd.weight", "output.weight", "output_norm.weight"];
 
-/// Why a qwen4exp `--spec-draft` head with tensors `names` cannot replace the model's own
+/// Why a `--spec-draft` head with tensors `names` cannot replace the model's own
 /// (#1394), if it cannot: only its one MTP block and [`NAMED_HEAD_SHARED`] tensors, the forms
 /// Basalt packs, safetensors `mtp.*` heads (whole or head-only) and head GGUFs take. A lower
 /// or later block's tensor would load on the head's stage and rank while placement and the
@@ -1369,8 +1376,8 @@ pub(crate) fn unused_mtp_tensors<'a>(
         .collect()
 }
 
-/// The tensors of a qwen4exp GGUF's own MTP layer (`blk.{n_layer}.*`) that a load leaves
-/// unread because `--spec-draft` names the head that drafts (`replaced`, #1394): without this
+/// The tensors of a model's own MTP layer (`blk.{n_layer}.*`, [`takes_named_head`]) that a load
+/// leaves unread because `--spec-draft` names the head that drafts (`replaced`, #1394): without this
 /// the model's own head would load and the named one would be ignored.
 pub(crate) fn replaced_mtp_tensors<'a>(
     names: impl IntoIterator<Item = &'a str>,
@@ -1378,7 +1385,7 @@ pub(crate) fn replaced_mtp_tensors<'a>(
     n_layer: usize,
     replaced: bool,
 ) -> Vec<String> {
-    if !replaced || arch != "qwen4exp" {
+    if !replaced || !takes_named_head(arch) {
         return Vec::new();
     }
     names
@@ -1394,7 +1401,7 @@ pub(crate) fn replaced_mtp_tensors<'a>(
 }
 
 /// `tensors` without the model's own MTP layer when a `--spec-draft` head replaces it
-/// (`replaced`, as the load skips it, [`replaced_mtp_tensors`]; qwen4exp only).
+/// (`replaced`, as the load skips it, [`replaced_mtp_tensors`]).
 pub(crate) fn without_replaced_head(
     tensors: Vec<crate::gguf::TensorInfo>,
     arch: &str,
@@ -1416,7 +1423,8 @@ pub(crate) fn without_replaced_head(
 /// The tensors of the head `--spec-draft` names, as [`Model::load_mtp`] loads them (every
 /// tensor of the file, shared ones such as an `output.weight` included; this rank's share
 /// under tensor parallelism over machines, [`tp_node::mtp_share`]), when `--spec mtp` drafts
-/// with it on a qwen4exp model (#1394). Only for the machine that loads the head: the caller
+/// with it on a model that [`takes_named_head`] (#1394). A head that does not fit `hp` is an
+/// error here, before the model loads. Only for the machine that loads the head: the caller
 /// keeps rank 0 of a node split, whose head runs on rank 1, from reading the file.
 ///
 /// [`Model::load_mtp`]: crate::model::core::Model::load_mtp
@@ -1425,8 +1433,12 @@ pub(crate) fn named_mtp_head(
     hp: &crate::model::core::Hparams,
 ) -> Result<Option<Vec<crate::gguf::TensorInfo>>, LoadError> {
     Ok(match &cfg.spec.draft {
-        Some(path) if drafts_with_mtp_head(&cfg.spec) && hp.arch.name() == "qwen4exp" => {
-            Some(tp_node::mtp_share(cfg, open_mtp_draft(path, cfg, hp)?, hp)?.tensors())
+        Some(path) if drafts_with_mtp_head(&cfg.spec) && takes_named_head(hp.arch.name()) => {
+            let head = tp_node::mtp_share(cfg, open_mtp_draft(path, cfg, hp)?, hp)?;
+            hp.arch
+                .mtp_head(hp, &head)
+                .map_err(|e| LoadError::Device(format!("--spec-draft {}: {e}", path.display())))?;
+            Some(head.tensors())
         }
         _ => None,
     })
@@ -5016,8 +5028,13 @@ fn glm_par_plan(
     let head_layer = gguf
         .tensor(&format!("blk.{}.ffn_gate_inp.weight", hp.n_layer))
         .is_some();
-    let mtp = cfg.glm_parallel_mtp && drafts_with_mtp_head(&cfg.spec) && head_layer;
-    if cfg.glm_parallel_mtp && !mtp {
+    let drafting = drafts_with_mtp_head(&cfg.spec);
+    // Its shards are cut from the model's own layer, which a `--spec-draft` head replaces.
+    let named = drafting && cfg.spec.draft.is_some();
+    let mtp = cfg.glm_parallel_mtp && drafting && head_layer && !named;
+    if cfg.glm_parallel_mtp && named {
+        tracing::warn!("--glm-parallel-mtp ignored: --spec-draft's head runs on the last GPU");
+    } else if cfg.glm_parallel_mtp && !mtp {
         tracing::warn!("--glm-parallel-mtp ignored: the MTP head is not drafting");
     } else if mtp && plan.order.is_some() {
         tracing::warn!("--glm-parallel-mtp ignored with --glm-expert-split interleave");
@@ -6834,7 +6851,7 @@ impl LmEngine {
             mtp_layer,
             drafting_mtp,
         ));
-        // A qwen4exp GGUF's own MTP layer when `--spec-draft` names the head that drafts (#1394).
+        // The model's own MTP layer when `--spec-draft` names the head that drafts (#1394).
         skip.extend(replaced_mtp_tensors(
             gguf.tensors().iter().map(|t| t.name.as_str()),
             hp_file.arch.name(),
@@ -7395,6 +7412,21 @@ impl LmEngine {
             })?;
             if drop_cache {
                 head.release_page_cache();
+            }
+            if let Some(path) = &cfg.spec.draft {
+                tracing::info!(
+                    file = %path.display(),
+                    "MTP drafts with --spec-draft's head, not with a layer of the model's own"
+                );
+            }
+        } else if mtp && !head_on_peer {
+            match &cfg.spec.draft {
+                Some(path) => tracing::warn!(
+                    file = %path.display(),
+                    "--spec-draft ignored: this {} model has an MTP layer of its own, which drafts",
+                    model.hp.arch.name()
+                ),
+                None => tracing::info!("MTP drafts with the model's own layer"),
             }
         }
         // GPUs that cannot read pageable memory: their experts in host memory registered.

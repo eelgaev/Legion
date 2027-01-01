@@ -2109,7 +2109,8 @@ struct EngineArgs {
     /// pack holds its own DFlash 2 drafter: with the pack as `--model`, `--spec dflash` reads it.
     /// For `--spec mtp` on a Qwen4-35B-A3B model it may also be a safetensors checkpoint
     /// directory (a head-only one too) or a Basalt pack: that MTP head drafts in place of the
-    /// model's own (e.g. Qwen's 2026-12-07 MTP update for a GGUF made before it).
+    /// model's own (e.g. Qwen's 2026-12-07 MTP update for a GGUF made before it). For
+    /// GLM-5.3-Flash a GGUF of the MTP block alone drafts in place of the model's own too.
     #[arg(long)]
     spec_draft: Option<PathBuf>,
     #[command(flatten)]

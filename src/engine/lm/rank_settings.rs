@@ -123,6 +123,8 @@ const ON_BY_DEFAULT: &[Compared] = switches!(on_by_default:
 
 /// The other flags: values, and what the load works out.
 const VALUES: &[Compared] = &[
+    // An MTP head of its own file: each rank computes its share of the head's layer.
+    ("--spec-draft", |r| flag(r.model.mtp_weights().is_some())),
     ("--nvfp4-act", |r| named(r.cfg.nvfp4_act)),
     ("--fp8-act", |r| named(r.cfg.fp8_act)),
     ("--nvfp4-mm", |r| named(r.cfg.nvfp4_mm)),

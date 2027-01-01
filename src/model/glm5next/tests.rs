@@ -292,3 +292,83 @@ fn draft_ids_add_the_number_tokens_past_the_first_rows() {
     assert_eq!(draft_ids(0, 10, piece), None);
     assert_eq!(draft_ids(10, 10, piece), None);
 }
+
+/// A GLM-5.3-Flash file of three DSA layers and `nextn` MTP layers with the tensors `names`.
+fn tiny(path: &std::path::Path, nextn: u32, experts: u32, names: &[String]) -> GgufFile {
+    let mut w = GgufWriter::new();
+    let blocks = 3 + nextn;
+    let limits = (0..blocks).map(|il| Value::F32(10.0 + il as f32)).collect();
+    w.set("general.architecture", &Value::String("glm5-next".into()))
+        .unwrap();
+    for (k, v) in [
+        ("attention.head_count_kv", Value::U32(1)),
+        ("attention.layer_norm_rms_epsilon", Value::F32(1e-5)),
+        ("kda.gate_lower_bound", Value::F32(-5.0)),
+        ("hyper_connection.epsilon", Value::F32(1e-6)),
+        ("swiglu_clamp_exp", Value::Array(limits)),
+        ("swiglu_clamp_shexp", Value::F32(7.0)),
+    ] {
+        w.set(&format!("glm5-next.{k}"), &v).unwrap();
+    }
+    for (k, v) in [
+        ("block_count", blocks),
+        ("nextn_predict_layers", nextn),
+        ("embedding_length", 16),
+        ("context_length", 64),
+        ("feed_forward_length", 8),
+        ("leading_dense_block_count", 1),
+        ("expert_count", experts),
+        ("expert_used_count", 2),
+        ("expert_gating_func", 2),
+        ("attention.head_count", 2),
+        ("attention.q_lora_rank", 4),
+        ("attention.kv_lora_rank", 4),
+        ("attention.key_length_mla", 4),
+        ("attention.indexer.head_count", 2),
+        ("attention.indexer.key_length", 4),
+        ("attention.indexer.top_k", 4),
+        ("attention.indexer.kpool", 2),
+        ("ssm.conv_kernel", 4),
+        ("kda.head_dim", 4),
+        ("hyper_connection.count", 4),
+        ("hyper_connection.sinkhorn_iterations", 3),
+    ] {
+        w.set(&format!("glm5-next.{k}"), &Value::U32(v)).unwrap();
+    }
+    for name in names {
+        w.add_tensor(name, types::F32, &[2, 2], &[0; 16]).unwrap();
+    }
+    w.write(path).unwrap();
+    GgufFile::open(path).unwrap()
+}
+
+/// `--spec-draft` with a GLM-5.3-Flash head of its own file: one that fits the model brings its
+/// layer's entries along, any other is refused with the reason.
+#[test]
+fn a_named_mtp_head_must_fit_the_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let head: Vec<String> = (mtp::HEAD_TENSORS.iter())
+        .map(|t| format!("blk.3.{t}"))
+        .collect();
+    // A model without an MTP layer: its per-layer lists end at layer 2.
+    let model = tiny(&at("model.gguf"), 0, 4, &["token_embd.weight".into()]);
+    let hp = parse(&model).unwrap();
+    let fits = tiny(&at("head.gguf"), 1, 4, &head);
+    let arch = hp.arch.mtp_head(&hp, &fits).unwrap();
+    let p = arch.as_any().downcast_ref::<Glm5Params>().unwrap();
+    assert_eq!(p.clamp_exp, [10.0, 11.0, 12.0, 13.0]);
+    assert_eq!(p.clamp_shexp, [7.0; 4]);
+    assert!(p.mla[3] && p.nextn == 1);
+
+    let why = |g: &GgufFile| match hp.arch.mtp_head(&hp, g) {
+        Ok(_) => panic!("taken"),
+        Err(e) => e.to_string(),
+    };
+    let e = why(&tiny(&at("experts.gguf"), 1, 8, &head));
+    assert!(e.contains("expert_count 8 (want 4)"), "{e}");
+    let e = why(&tiny(&at("blocks.gguf"), 2, 4, &head[1..]));
+    assert!(e.contains("without `blk.3.attn_norm.weight`"), "{e}");
+    let e = why(&tiny(&at("none.gguf"), 0, 4, &head));
+    assert!(e.contains("0 MTP layers after 3 blocks"), "{e}");
+}

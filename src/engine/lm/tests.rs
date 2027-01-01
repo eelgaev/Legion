@@ -1347,9 +1347,9 @@ fn glm_skips_its_mtp_layer_when_not_drafting() {
     assert!(unused_mtp_tensors(names, "qwen4exp", 45, false).is_empty());
 }
 
-/// A qwen4exp GGUF's own MTP layer stays unread when `--spec-draft` names the head (#1394).
+/// A model's own MTP layer stays unread when `--spec-draft` names the head (#1394).
 #[test]
-fn qwen4_skips_its_own_mtp_layer_for_a_named_head() {
+fn a_named_head_leaves_the_models_own_mtp_layer_unread() {
     let names = [
         "token_embd.weight",
         "blk.39.ffn_down_exps.weight",
@@ -1357,13 +1357,17 @@ fn qwen4_skips_its_own_mtp_layer_for_a_named_head() {
         "blk.40.ffn_down_exps.weight",
         "output.weight",
     ];
-    assert_eq!(
-        replaced_mtp_tensors(names, "qwen4exp", 40, true),
-        ["blk.40.nextn.eh_proj.weight", "blk.40.ffn_down_exps.weight"]
-    );
+    for arch in ["qwen4exp", "glm5-next"] {
+        assert_eq!(
+            replaced_mtp_tensors(names, arch, 40, true),
+            ["blk.40.nextn.eh_proj.weight", "blk.40.ffn_down_exps.weight"],
+            "{arch}"
+        );
+    }
     // No named head, or another architecture: nothing skipped.
     assert!(replaced_mtp_tensors(names, "qwen4exp", 40, false).is_empty());
-    assert!(replaced_mtp_tensors(names, "glm5-next", 40, true).is_empty());
+    assert!(replaced_mtp_tensors(names, "glm5-next", 40, false).is_empty());
+    assert!(replaced_mtp_tensors(names, "qwen35moe", 40, true).is_empty());
 }
 
 /// Placement budgets the head `--spec-draft` names, not the model's own (#1394): the model's
@@ -1402,7 +1406,7 @@ fn placement_budgets_the_named_mtp_head() {
         model
     );
     assert_eq!(
-        without_replaced_head(model.clone(), "glm5-next", 40, true),
+        without_replaced_head(model.clone(), "qwen35moe", 40, true),
         model
     );
 

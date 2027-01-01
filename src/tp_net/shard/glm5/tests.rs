@@ -225,6 +225,65 @@ fn shares_halve_heads_kda_heads_and_ffn_rows() {
     }
 }
 
+/// A file of the MTP block alone in k-quants (`--spec-draft`): the experts' gate by rows, their
+/// down projection by columns in whole blocks, the same bytes as in the file.
+#[test]
+fn a_quantized_head_file_is_cut_at_block_borders() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("head.gguf");
+    let mut g = GgufWriter::new();
+    g.set("general.architecture", &Value::String(ARCH.into()))
+        .unwrap();
+    g.set(
+        "glm5-next.attention.head_count_kv",
+        &Value::Array(vec![Value::I32(0), Value::I32(1)]),
+    )
+    .unwrap();
+    for (k, v) in [
+        ("block_count", 2),
+        ("nextn_predict_layers", 1),
+        ("attention.head_count", 4),
+        ("attention.key_length_mla", 8),
+        ("attention.value_length_mla", 8),
+        ("kda.head_dim", 4),
+        ("expert_feed_forward_length", 512),
+    ] {
+        g.set(&format!("glm5-next.{k}"), &Value::U32(v)).unwrap();
+    }
+    for (name, ty, shape) in [
+        ("blk.1.ffn_gate_exps.weight", types::Q4_K, [256, 512, 2]),
+        ("blk.1.ffn_down_exps.weight", types::Q5_K, [512, 256, 2]),
+    ] {
+        let v: Vec<f32> = (0..shape.iter().product::<i64>())
+            .map(|i| (i as f32 * 0.7).sin())
+            .collect();
+        let data = crate::ggml::quantize(ty, &v, shape[0] as usize);
+        g.add_tensor(name, ty, &shape, &data).unwrap();
+    }
+    g.write(&path).unwrap();
+    let whole = GgufFile::open(&path).unwrap();
+    for rank in 0..2 {
+        let share = view(&whole, rank, 2).unwrap();
+        assert_eq!(
+            share.get_u64("glm5-next.expert_feed_forward_length"),
+            Some(256)
+        );
+        let (gate, down) = ("blk.1.ffn_gate_exps.weight", "blk.1.ffn_down_exps.weight");
+        assert_eq!(share.tensor(gate).unwrap().shape, [256, 256, 2]);
+        assert_eq!(share.tensor(down).unwrap().shape, [256, 256, 2]);
+        let row = ggml::row_size(types::Q4_K, 256);
+        assert_eq!(
+            bytes(&share, gate),
+            rows(&bytes(&whole, gate), row, 512, rank * 256, 256)
+        );
+        let block = ggml::row_size(types::Q5_K, 256);
+        assert_eq!(
+            bytes(&share, down),
+            cols(&bytes(&whole, down), 2, block, rank, 1)
+        );
+    }
+}
+
 #[test]
 fn heads_that_do_not_divide_are_refused() {
     let dir = tempfile::tempdir().unwrap();

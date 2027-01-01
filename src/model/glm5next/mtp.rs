@@ -13,12 +13,115 @@
 //! as the target's (the head's layer is the last stage's).
 
 use crate::ggml::{Context, Graph, Tensor, types};
+use crate::gguf::GgufFile;
 use crate::model::core::mtp::MtpGraph;
 use crate::model::core::state::KvPool;
-use crate::model::core::{GRAPH_SIZE, GroupShape, Model, ModelError, Pass, StatePool, Tap};
+use crate::model::core::{
+    ArchRef, GRAPH_SIZE, GroupShape, Hparams, Model, ModelError, Pass, StatePool, Tap,
+};
 use crate::residency::ssd_experts::trace::Predictor;
 
-use super::ops;
+use super::{Glm5Params, ops, per_layer_f};
+
+/// The tensors a pass reads of the head's block.
+pub(super) const HEAD_TENSORS: [&str; 29] = [
+    "attn_norm.weight",
+    "attn_q_a.weight",
+    "attn_q_a_norm.weight",
+    "attn_q_b.weight",
+    "attn_kv_a_mqa.weight",
+    "attn_kv_a_norm.weight",
+    "attn_k_b.weight",
+    "attn_v_b.weight",
+    "attn_output.weight",
+    "indexer.attn_k.weight",
+    "indexer.attn_q_b.weight",
+    "indexer.k_norm.weight",
+    "indexer.k_norm.bias",
+    "indexer.proj.weight",
+    "indexer_compressor_ape.weight",
+    "indexer_compressor_gate.weight",
+    "ffn_norm.weight",
+    "ffn_gate_inp.weight",
+    "exp_probs_b.bias",
+    "ffn_gate_exps.weight",
+    "ffn_up_exps.weight",
+    "ffn_down_exps.weight",
+    "ffn_gate_shexp.weight",
+    "ffn_up_shexp.weight",
+    "ffn_down_shexp.weight",
+    "nextn.eh_proj.weight",
+    "nextn.enorm.weight",
+    "nextn.hnorm.weight",
+    "nextn.shared_head_norm.weight",
+];
+
+impl Glm5Params {
+    /// Checks that `gguf` (a rank's share under tensor parallelism, as `hp` is) holds the MTP
+    /// layer of a model of `hp`, and returns the architecture with that layer's limits.
+    pub(super) fn check_mtp_head(
+        &self,
+        hp: &Hparams,
+        gguf: &GgufFile,
+    ) -> Result<ArchRef, ModelError> {
+        let no = |why: String| {
+            ModelError::Unsupported(format!(
+                "as an MTP head for this GLM-5.3-Flash model, {why}"
+            ))
+        };
+        let arch = gguf.architecture().unwrap_or_default();
+        if arch != "glm5-next" {
+            return Err(no(format!("a file of architecture {arch:?}")));
+        }
+        let key = |k: &str| format!("glm5-next.{k}");
+        let u = |k: &str| gguf.get_u64(&key(k)).unwrap_or(0);
+        let il = hp.n_layer;
+        let layers = u("block_count").saturating_sub(u("nextn_predict_layers"));
+        if u("nextn_predict_layers") == 0 || layers != il as u64 {
+            return Err(no(format!(
+                "a file with {} MTP layers after {layers} blocks (want one after {il})",
+                u("nextn_predict_layers")
+            )));
+        }
+        for (k, want) in [
+            ("embedding_length", hp.n_embd),
+            ("expert_count", hp.n_expert),
+            ("expert_used_count", hp.n_expert_used),
+            ("attention.head_count", hp.n_head),
+            ("attention.key_length_mla", self.head_mla),
+            ("attention.q_lora_rank", self.q_lora),
+            ("attention.kv_lora_rank", self.kv_lora),
+            ("attention.indexer.head_count", self.idx_heads),
+            ("attention.indexer.key_length", self.idx_dim),
+            ("attention.indexer.top_k", self.top_k as i64),
+            ("attention.indexer.kpool", self.kpool as i64),
+        ] {
+            if u(k) != want as u64 {
+                return Err(no(format!("a file with {k} {} (want {want})", u(k))));
+            }
+        }
+        if let Some(t) = (HEAD_TENSORS.iter().map(|t| format!("blk.{il}.{t}")))
+            .find(|t| gguf.tensor(t).is_none())
+        {
+            return Err(no(format!("a file without `{t}`")));
+        }
+        // The layer's own entries: the model's lists end before it where the model has no MTP
+        // layer itself.
+        let mut p = self.clone();
+        p.mla.resize(il + 1, true);
+        p.mla[il] = true;
+        for (list, k) in [
+            (&mut p.clamp_exp, "swiglu_clamp_exp"),
+            (&mut p.clamp_shexp, "swiglu_clamp_shexp"),
+        ] {
+            let limit = per_layer_f(gguf, &key(k), il + 1)?[il] as f32;
+            list.resize(il + 1, limit);
+            list[il] = limit;
+        }
+        p.nextn = 1;
+        Ok(ArchRef::new(p))
+    }
+}
 
 impl Model {
     /// One pass of the MTP head over `shape` (see the module docs): per token its embedding

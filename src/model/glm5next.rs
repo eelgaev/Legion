@@ -698,6 +698,15 @@ impl Arch for Glm5Params {
         true
     }
 
+    fn mtp_head(&self, hp: &Hparams, gguf: &GgufFile) -> Result<ArchRef, ModelError> {
+        self.check_mtp_head(hp, gguf)
+    }
+
+    /// The head embeds and scores with the target's.
+    fn mtp_head_skips(&self) -> &'static [&'static str] {
+        &["token_embd.weight", "output.weight", "output_norm.weight"]
+    }
+
     /// The head reads the output head's input: one stream.
     fn mtp_streams(&self) -> i64 {
         1
