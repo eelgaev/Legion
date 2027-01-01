@@ -593,7 +593,7 @@ pub const LENT_SCRATCH: usize = 512 << 20;
 /// [`headroom::hopeless`] for `stage`'s step graph in `ctx`, whose allocation failed asking
 /// `bytes`: while the cache is `lent` the buffer must leave [`LENT_SCRATCH`] free, which
 /// `bytes` counts only when the allocation itself succeeded (its buffer grew past `before`,
-/// [`lent_scratch`]). `scratch`: what a lent step of its tokens leaves free
+/// [`lent_scratch`]; the caller says `lent` only where it does not count it otherwise). `scratch`: what a lent step of its tokens leaves free
 /// ([`headroom::lent_free`]).
 fn step_hopeless(
     stage: &Stage,
@@ -5564,6 +5564,8 @@ impl Executor {
         let verify_budget = self.verify_budget.get(s).copied().unwrap_or(0);
         let (spill_max_tokens, step_partial) = (self.spill_max_tokens, self.step_partial);
         let after = self.take_in_room(shape);
+        // One that fails rather than spill, and runs again smaller.
+        let big = pool_ran.is_some() && prompt_chunk(shape) > self.spill_max_tokens;
         // A verify graph in the buffer its kind shares ([`verify_lane`]).
         let share = self.verify_shared
             && self.stages.len() == 1
@@ -5771,6 +5773,8 @@ impl Executor {
                 let scratch = pool_ran.map_or(LENT_SCRATCH, |ran| {
                     headroom::lent_free(crate::ggml::graph_pool_most(&graph), ran, after)
                 });
+                // The buffer was had but not the scratch beside it, and without growing.
+                let (mut no_scratch, mut reused) = (false, false);
                 match (&shared, allocator.take()) {
                     _ if vlane.is_some() => {
                         let class = vlane.expect("checked");
@@ -5876,15 +5880,17 @@ impl Executor {
                         }
                     }
                     (None, Some(a)) => match ctx.alloc_graph(&graph, a).and_then(|()| {
-                        // Only an allocation of its own (the buffer grew): a graph that fits
-                        // the buffer it was given allocates nothing.
-                        if lent && !spilled && ctx.allocator_size() > before {
-                            lent_scratch(
+                        let grew = ctx.allocator_size() > before;
+                        if lent && !spilled && headroom::leaves_scratch(grew, big) {
+                            let left = lent_scratch(
                                 stage.backend.device(),
                                 ctx.allocator_size(),
                                 buft.name(),
                                 scratch,
-                            )
+                            );
+                            no_scratch = left.is_err();
+                            reused = no_scratch && !grew;
+                            left
                         } else if !lent && !spilled {
                             // #1194: room for ggml-cuda's pool to grow as the new graph runs.
                             pool_backstop(stage, &ctx, step_tokens(shape), buft.name())
@@ -5913,7 +5919,7 @@ impl Executor {
                                     stage,
                                     &ctx,
                                     bytes,
-                                    lent && !spilled,
+                                    lent && !spilled && !no_scratch,
                                     before,
                                     scratch,
                                 ) =>
@@ -5929,7 +5935,7 @@ impl Executor {
                         }
                         // The padding leaves less than this step's scratch: without it.
                         Err(GgmlError::Alloc { .. })
-                            if scratch > crate::ggml::PAD_KEEPS_FREE
+                            if (reused || scratch > crate::ggml::PAD_KEEPS_FREE)
                                 && std::mem::take(&mut padded) =>
                         {
                             allocator =
@@ -5945,7 +5951,7 @@ impl Executor {
                                 stage,
                                 &ctx,
                                 bytes,
-                                lent && !spilled,
+                                lent && !spilled && !no_scratch,
                                 before,
                                 scratch,
                             );
@@ -6846,7 +6852,7 @@ impl Executor {
         self.mixed_kept = self.prompt_kept;
         self.cache_lent = false;
         self.room.restored();
-        let room = self.refill_room().filter(|_| leave.is_empty());
+        let room = self.refill_room();
         let experts = self.model.experts_mut().expect("checked above");
         experts.set_refill_room(room);
         experts

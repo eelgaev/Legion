@@ -1,4 +1,4 @@
-use super::{NoRoom, hopeless, lent_free, no_room, roomy};
+use super::{NoRoom, hopeless, leaves_scratch, lent_free, no_room, roomy};
 use crate::ggml::DeviceKind;
 use crate::model::core::LENT_SCRATCH;
 use crate::model::core::{Group, GroupShape, Logits, SeqInput, batch_shape};
@@ -85,4 +85,13 @@ fn a_lent_step_leaves_what_the_pool_still_grows_by() {
     let mtp = 138 * MIB;
     assert_eq!(lent_free(598 * MIB, 3 * MIB, mtp), (595 + 64 + 138) * MIB);
     assert_eq!(lent_free(598 * MIB, 598 * MIB, mtp), LENT_SCRATCH);
+}
+
+#[test]
+fn a_big_step_in_a_reused_buffer_leaves_its_scratch_too() {
+    // (the buffer grew, a step that can run again smaller)
+    assert!(leaves_scratch(true, false));
+    assert!(leaves_scratch(false, true));
+    // A small step that fits the buffer it was given runs as it is.
+    assert!(!leaves_scratch(false, false));
 }

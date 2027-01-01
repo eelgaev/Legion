@@ -1200,3 +1200,16 @@ fn a_stand_in_gate_keeps_the_lend_plans_slots() {
     assert!(kept[0] < cut[0], "{kept:?} {cut:?}");
     assert!(cut[0] - kept[0] >= 110 * DOWN, "{kept:?} {cut:?}");
 }
+
+/// Slots that were without memory held no experts: before any routing they fill in id order.
+#[test]
+fn a_refill_before_any_routing_fills_every_slot() {
+    let mut s = LayerSlots::new(8, 4);
+    assert_eq!(s.refill_order(&[5, 2]), [5, 2, 0, 1, 3, 4, 6, 7]);
+    s.set_owned(2..6);
+    assert_eq!(s.refill_order(&[]), [2, 3, 4, 5]);
+    let order = s.refill_order(&[]);
+    assert_eq!(s.refill(&order).len(), s.n_slots());
+    s.add_heat(&[0.0, 0.0, 1.0, 3.0, 2.0, 0.0, 0.0, 0.0]);
+    assert_eq!(s.refill_order(&[5])[..3], [3, 4, 2]);
+}

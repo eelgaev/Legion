@@ -246,7 +246,7 @@ impl Executor {
     /// ggml-cuda's pool grows by. `None` where the steps take nothing of the cache.
     ///
     /// [`ExpertResidency::set_refill_room`]: crate::residency::experts::ExpertResidency::set_refill_room
-    pub(super) fn refill_room(&self) -> Option<usize> {
+    pub fn refill_room(&self) -> Option<usize> {
         let all = (0..self.stages.len()).all(|s| self.room_device(s).is_some());
         let planned = |k: Kind| self.room.planned[k as usize].bytes;
         all.then(|| GROWTH_ROOM_MIN + planned(Kind::Decode) + planned(Kind::Verify))

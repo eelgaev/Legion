@@ -1415,6 +1415,7 @@ impl ModelArgs {
             lend_spread: self.prefill_keep_spread,
             lend_repack: self.prefill_keep_repack,
             lend_need: Vec::new(),
+            cache_beside: Vec::new(),
             lend_spread_upto: usize::MAX,
             lend_more: None,
             route_gate: 0,

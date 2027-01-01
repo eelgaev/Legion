@@ -999,6 +999,69 @@ fn cuda_lend_and_restore_the_cache() {
     }
 }
 
+/// On CUDA: what a long prompt's lend frees does not count on VRAM the cache left over at load
+/// (#1533): a mapped KV tail or another program may hold it by then, and the staging buffers and
+/// the prompt's steps found no VRAM.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_a_lend_does_not_count_on_vram_left_over() {
+    use legion::ggml::{Context, DeviceKind, Tensor, device_by_kind, types};
+    use legion::residency::cuda::{caps, host_arena};
+    use legion::residency::experts::KINDS;
+    let (n_expert, n_layers) = (32usize, 4usize);
+    let dev = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU");
+    let node = caps(0).map_or(0, |c| c.host_numa_id.max(0) as u32);
+    let ctx = Context::new(3 * n_layers, 0);
+    let mut all = 0;
+    for il in 0..n_layers {
+        for kind in KINDS {
+            let t = ctx
+                .new_tensor(types::Q8_0, &[512, 512, n_expert as i64])
+                .named(&format!("blk.{il}.{kind}.weight"));
+            all += t.nbytes() as u64;
+        }
+    }
+    ctx.alloc_tensors(host_arena(node, &[0]).expect("host arena"))
+        .unwrap();
+    let find = |name: &str| -> Option<Tensor<'_>> { ctx.tensor(name) };
+    let place = |il: usize| {
+        (il < n_layers).then_some(LayerPlace {
+            cuda: Some(0),
+            buft: dev.buffer_type(),
+        })
+    };
+    // The slots a lend keeps of a cache with every expert, `over` bytes of its budget left over,
+    // where a prompt needs `need`.
+    let kept = |need: u64, over: u64| -> usize {
+        let cfg = ResidencyConfig {
+            mode: ExpertMode::Cache,
+            staging: true,
+            lend_need: vec![need],
+            ..Default::default()
+        };
+        let budget = |_: Option<usize>| all + over + 3 * (2u64 << 20) * n_layers as u64;
+        let mut r =
+            ExpertResidency::new(n_layers, n_expert, 8, find, |_| None, place, budget, &cfg)
+                .unwrap();
+        assert_eq!(r.stats().slots, n_layers * n_expert);
+        r.lend().unwrap();
+        (0..n_layers)
+            .map(|il| {
+                let n_slots = r.layer(il).unwrap().n_slots();
+                let table = r.table(il).unwrap();
+                table.iter().filter(|&&id| (id as usize) < n_slots).count()
+            })
+            .sum()
+    };
+    assert!(kept(0, 0) > 0);
+    // More than all the slots hold: every one is lent.
+    assert_eq!(kept(2 * all, 0), 0);
+    assert_eq!(kept(2 * all, 2 * all), 0);
+}
+
 /// On CUDA: the cache gives the steps the slots past its kept part, one layer after the other,
 /// and has them back with the experts it held (#1528), also with a lend in between: no lookup
 /// names a slot without VRAM, and every cached expert's bytes are the host's.
@@ -1159,6 +1222,31 @@ fn cuda_give_and_take_back_the_slots() {
     assert_eq!(r.given_slots(), 0);
     refilled(&mut r, &full, "room before the refill was taken in");
 
+    // #1533: what something else holds comes off every layer evenly, not off whole layers.
+    let hold = |b: u64| [(0usize, b)];
+    r.lend().unwrap();
+    r.restore_leaving(|| (), &hold(8 * expert)).unwrap();
+    let cut = r.cut_slots();
+    assert!((8..2 * one).contains(&cut), "{cut} cut");
+    // The last layer gives the odd one.
+    let shared = vec![full[0] - cut / 2, full[1] - cut.div_ceil(2)];
+    refilled(&mut r, &shared, "a share left");
+    // A short lend that left tails mapped at that size, then a restore with nothing to leave.
+    r.set_lean_lend(true);
+    r.lend().unwrap();
+    r.set_lean_lend(false);
+    r.restore().unwrap();
+    refilled(&mut r, &full, "the share back after a lean lend");
+    assert_eq!(r.cut_slots(), 0);
+    // Steps that take from a cache with a share left give back no more than that leaves.
+    r.lend().unwrap();
+    r.restore_leaving(|| (), &hold(8 * expert)).unwrap();
+    refilled(&mut r, &shared, "a share left again");
+    assert!(r.give_tails(0, u64::MAX).unwrap() > 0);
+    r.take_tails().unwrap();
+    refilled(&mut r, &shared, "given and taken back");
+    assert_eq!(r.cut_slots(), cut);
+
     // Layers lent whole that a refill has no room for at all count the same, and come back.
     drop(r);
     let cfg = ResidencyConfig {
@@ -1196,6 +1284,28 @@ fn cuda_give_and_take_back_the_slots() {
     r.lend_for(5_000, 5_000).unwrap();
     r.restore().unwrap();
     refilled(&mut r, &full, "lent whole while given");
+    // Nor one that leaves a share to the KV pools' tail (#1533).
+    r.lend_for(500, 500).unwrap();
+    r.restore_leaving(|| (), &hold(4 * expert)).unwrap();
+    r.refill_unbacked().unwrap(); // waits for the refill
+    assert!(r.cut_slots() > 0, "no share left");
+    r.lend_for(5_000, 5_000).unwrap();
+    r.restore().unwrap();
+    refilled(&mut r, &full, "lent whole with a share left");
+
+    // Without a profile nothing was routed to yet: the slots taken back fill all the same.
+    drop(r);
+    let fresh = ResidencyConfig {
+        profile: None,
+        lend_keep: vec![4 * expert * n_layers as u64],
+        ..cfg.clone()
+    };
+    let mut r =
+        ExpertResidency::new(n_layers, n_expert, 8, find, |_| None, place, budget, &fresh).unwrap();
+    let full: Vec<usize> = cached(&r).iter().map(Vec::len).collect();
+    assert!(r.give_tails(0, u64::MAX).unwrap() > 0, "nothing given");
+    r.take_tails().unwrap();
+    refilled(&mut r, &full, "taken back before any routing");
 
     // With a slot for every expert: the tables on the GPU name them all again at once, so that the
     // very next step reads no host memory.

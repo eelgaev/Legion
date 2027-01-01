@@ -1684,8 +1684,9 @@ unsafe fn node_pool(node: *const ffi::ggml_tensor, cc: Option<i32>) -> (usize, u
                     blas_pool(of, (sorted, wide * t, tokens), out * t, mark, gpu)
                 };
                 let share = rows.div_ceil((*a).ne[2].max(1) as usize) as i64;
-                // A smaller product may run without cuBLAS, as all of them do up to 512 tokens
-                // where the matrix is not quantized (`ggml_cuda_should_use_mmf`).
+                // One expert's product is dispatched by its own columns (`ggml_cuda_mul_mat`): from 64
+                // on always cuBLAS', as kernels of its own take up to 16 of an unquantized matrix
+                // and below 64 of a quantized one on Volta. (The 512 below are the whole node's.)
                 let least = if share >= super::stage_graph::MMQ_IDS_MAX_TOKENS {
                     one(share)
                 } else {

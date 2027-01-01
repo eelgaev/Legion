@@ -56,6 +56,14 @@ pub(super) fn lent_free(pool: usize, ran: usize, after: usize) -> usize {
     (pool.saturating_sub(ran) + GROWTH_ROOM_MIN + after).max(LENT_SCRATCH)
 }
 
+/// Whether a step graph's buffer, just allocated while the expert cache is lent, must leave its
+/// scratch free: when it `grew`. One that fits the buffer it was given allocated nothing, but a
+/// `big` step (which can run again smaller) has to see to it there too: the padding of that buffer,
+/// or the KV cache since, may have taken what its pool needs (#1533).
+pub(super) fn leaves_scratch(grew: bool, big: bool) -> bool {
+    grew || big
+}
+
 /// What the free memory a failed step buffer allocation reckons with may miss (each buffer's
 /// allocation granule): within it, [`hopeless`] still lets the retries run.
 const HOPELESS_SLACK: usize = 64 << 20;
