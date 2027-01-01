@@ -47,6 +47,7 @@ mod image_room;
 mod kv_fit;
 mod kv_vmm;
 mod layout;
+mod lent_pause;
 mod load_cache;
 mod mtp_ngram;
 mod nan_row;
@@ -2616,6 +2617,10 @@ pub struct LongPrompts {
     /// The most tokens a lent step takes, whatever `--max-batch-tokens` says
     /// ([`Self::cap_lent_steps`]; `usize::MAX`: no cap).
     pub lent_step_cap: usize,
+    /// `--long-prompt-pause`: about how long, in milliseconds, sequences that write wait for one
+    /// lent step (0: steps of up to `batch_tokens`, however long they take). `None`:
+    /// [`lent_pause::default_ms`].
+    pub pause_ms: Option<u32>,
 }
 
 impl Default for LongPrompts {
@@ -2634,6 +2639,7 @@ impl Default for LongPrompts {
             dataflow_peer: false,
             dataflow_async: false,
             lent_step_cap: usize::MAX,
+            pause_ms: None,
         }
     }
 }
@@ -9843,6 +9849,11 @@ impl LmEngine {
         }
         let kv_admission = preempt::resolve(cfg.kv_admission, pipeline_groups, slot_blocks);
         let slo = slo::start(cfg.slo);
+        let pause_ms = cfg.long_prompts.pause_ms;
+        let lent_pause = lent_pause::LentPause::new(
+            pause_ms.unwrap_or(lent_pause::default_ms(exec.n_stages())),
+            cfg.residency.deterministic,
+        );
         // `--pipeline-mtp-split` (#765): the rounds' stage times, for the server's split.
         let split_probe = (cfg.pipeline_mtp_split
             && pipeline_groups > 1
@@ -10311,6 +10322,8 @@ impl LmEngine {
             waiting_now: 0,
             next_id: 0,
             long: long_prompts,
+            lent_pause,
+            lent_step: None,
             micro,
             pipeline_prompt,
             pipe_auto,
@@ -11069,6 +11082,11 @@ struct Worker {
     kv_keep: usize,
     /// `--itl-target` / `--ttft-target`: the step budget's model and state ([`slo`]).
     slo: Option<slo::Slo>,
+    /// `--long-prompt-pause`: the size of the long prompts' steps others wait for.
+    lent_pause: Option<lent_pause::LentPause>,
+    /// The last step's prompt tokens over the borrowed cache, whether others wrote, and whether
+    /// it lent the cache.
+    lent_step: Option<(usize, bool, bool)>,
     max_batch_tokens: usize,
     prefill_chunk: usize,
     /// [`LmConfig::prefill_even`].
@@ -11841,6 +11859,12 @@ impl Worker {
                 // The whole step as a decoding stream waits for it: plan, forward pass,
                 // sampling and drafts.
                 slo.finished(t_step.elapsed(), stepped.is_ok());
+            }
+            if let Some((tokens, waited, lends)) = self.lent_step.take()
+                && let Some(p) = &mut self.lent_pause
+                && stepped.is_ok()
+            {
+                p.record(tokens, t_step.elapsed().as_secs_f64() * 1e3, waited, lends);
             }
             let mut at = Instant::now();
             if self.auto_recover.is_some() {
@@ -14506,10 +14530,15 @@ impl Worker {
         let mut at = Instant::now();
         // Set below once the target's forward pass ran (an error before it never retries).
         self.last_prompt_step = 0;
+        let was_lent = self.lent;
         let Some(mut plan) = self.plan_step(decoding, prefilling, batch)? else {
             return Ok(());
         };
         let prompt_step = plan.chunks.iter().map(|c| c.1).max().unwrap_or(0);
+        self.lent_step = (self.lent && !self.lent_short).then(|| {
+            let tokens = plan.chunks.iter().map(|c| c.1).sum();
+            (tokens, !decoding.is_empty(), !was_lent)
+        });
         self.clock.lap(host_time::Phase::Plan, &mut at);
         // A step of one prompt's chunk alone that the MTP head takes in right after (not left
         // for the next step, [`DeferredTakeIn`]): its rows stay on the device for the head's
@@ -15194,6 +15223,12 @@ impl Worker {
         let oom_cap = self.auto_recover.as_ref().map_or(0, |a| a.cap());
         let chunk = auto_recover::capped(chunk, oom_cap);
         budget = auto_recover::capped(budget, oom_cap);
+        // `--long-prompt-pause`: over the borrowed cache, steps the writing sequences can wait for.
+        if let Some(p) = (self.lent_pause.as_ref())
+            .filter(|_| big && !tier_pass && !decoding.is_empty() && !prefilling.is_empty())
+        {
+            budget = budget.min(p.take(prefilling.iter().map(left).sum()));
+        }
         // `--itl-target` / `--ttft-target`: the budget the targets allow, prompts at risk first,
         // judged at the steps they get (within the cap above).
         if self.slo.is_some() {
