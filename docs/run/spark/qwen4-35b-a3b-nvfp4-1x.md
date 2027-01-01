@@ -142,10 +142,26 @@ commands above and below. Add them to the first command (tested without drafting
 - `--qsa-scores-f16` only pays at very long prompts (123K tokens), and `--prompt-fold-min 1` only when a prompt ends less
   than 1,056 tokens past a multiple of 4,096.
 
-For several users add `--prompt-bf16-mixed --gdn-state bf16`: prompts that arrive while others are writing are read
-faster, and 16 users write faster. The prompts' own results stay the same as with the flags above. What is written
-changes, and the quality of those answers was only measured for `--gdn-state bf16`
-([below](#legion-bf16-deltanet-states-opt-in-output-moving)).
+### Optional: faster writing as well
+
+An extra step you can opt in to. It makes writing faster, but it also changes the text a little, so leave it out if you
+want the text as the prompt flags alone write it. Add these on top of the flags above, for any number of users, with or
+without a drafter:
+
+```sh
+  --dense-int8 --head-fp8 --hc-fp8 --hc-fp8-mma=3 \
+  --shexp-side --gdn-state bf16 --prompt-bf16-mixed
+```
+
+- These flags change what is written. Token by token they have a KL divergence of 0.020 to 0.021 nats from the weights as
+  shipped, with the same first choice for 95% of the tokens (32 texts, 12,744 positions, steps of 1, 4 and 16 users). Writing
+  for 4 or 16 users at once instead of one, without any of the flags, already gives 0.013 to 0.014 and 96%. The loss rises by
+  at most 0.005 nats a token.
+- No drop in quality showed up in 100 questions with one right answer, tool calls, continued chats or a control vector.
+- `--dense-int8` gives the most for a few users, `--gdn-state bf16` the most for 16. Leaving out `--hc-fp8 --hc-fp8-mma=3`
+  lowers the KL divergence to 0.017 to 0.018 and costs some writing speed.
+- `--prompt-bf16-mixed` only acts when a prompt arrives while others are writing. Its own effect on the text wasn't measured.
+- Not tested with images. The KL divergence was measured without a drafter.
 
 ### Prefill against vLLM
 
