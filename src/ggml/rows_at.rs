@@ -83,6 +83,13 @@ impl RowsAt {
         (same && row > 0 && off % row == 0 && first + self.rows <= whole.rows).then_some(first)
     }
 
+    /// Whether they are in one of `buffers` ([`KeptGraph::used_buffers`]).
+    ///
+    /// [`KeptGraph::used_buffers`]: super::context::KeptGraph::used_buffers
+    pub fn is_in(&self, buffers: &[usize]) -> bool {
+        buffers.contains(&self.buffer)
+    }
+
     /// Its bytes.
     pub fn nbytes(&self) -> usize {
         self.width * self.rows * std::mem::size_of::<f32>()

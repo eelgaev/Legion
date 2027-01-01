@@ -46,7 +46,7 @@ pub(super) fn step_allocator(
 
 /// What a step graph leaves free beside its compute buffer while the expert cache is lent: what
 /// ggml-cuda's pool grows by as it runs, from the most a graph before took (`ran`) to the most this
-/// one takes (`pool`; [`crate::ggml::KeptGraph::pool_most`]), and never less than [`LENT_SCRATCH`]
+/// one takes (`pool`; [`crate::ggml::graph_pool_most`]), and never less than [`LENT_SCRATCH`]
 /// (#1530: a step of 108,544 tokens of Qwen4-35B-A3B takes 0.9 GiB, its wide BF16 product's
 /// activations converted from F32). Beside that growth stays what any step leaves free
 /// ([`GROWTH_ROOM_MIN`]): a step cut to the growth alone ran with 1 MiB left. `after`: what the

@@ -974,7 +974,7 @@ fn f16_products_by_f32_take_pool_scratch() {
     assert_eq!(mul_mat_pool_bytes(f32, f32, 32, 1000), 0);
 }
 
-/// `node_pool_most` of a product of a `[wide, out]` matrix of `ty` by `cols` columns of F32.
+/// `node_pool` at most of a product of a `[wide, out]` matrix of `ty` by `cols` columns of F32.
 fn product_pool_most(ty: ffi::ggml_type, wide: i64, out: i64, cols: i64) -> usize {
     product_pool_most_on(None, ty, wide, out, cols)
 }
@@ -987,12 +987,23 @@ fn product_pool_most_on(
     out: i64,
     cols: i64,
 ) -> usize {
+    product_pool_on(cc, ty, wide, out, cols).1
+}
+
+/// `node_pool` of such a product: for sure and at most.
+fn product_pool_on(
+    cc: Option<i32>,
+    ty: ffi::ggml_type,
+    wide: i64,
+    out: i64,
+    cols: i64,
+) -> (usize, usize) {
     let ctx = Context::new(8, 8);
     let a = ctx.new_tensor(ty, &[wide, out]);
     let b = ctx.new_tensor(ffi::ggml_type_GGML_TYPE_F32, &[wide, cols]);
     let y = ctx.mul_mat(a, b);
     // SAFETY: a tensor of the live context.
-    unsafe { super::node_pool_most(y.raw.as_ptr(), cc) }
+    unsafe { super::node_pool(y.raw.as_ptr(), cc) }
 }
 
 #[test]
@@ -1018,17 +1029,292 @@ fn a_products_scratch_at_most_grows_with_its_columns() {
     assert_eq!(product_pool_most(bf16, 4096, 64, 16), 0);
 }
 
+/// Volta's quantized products of 64 columns or more are cuBLAS', of an F16 matrix too.
+#[test]
+fn a_quantized_products_scratch_at_most_has_its_matrix_on_volta() {
+    let q8 = ffi::ggml_type_GGML_TYPE_Q8_0;
+    let most = |cc, cols| product_pool_most_on(Some(cc), q8, 4096, 512, cols);
+    assert_eq!(most(70, 63), 4096 * 63 / 32 * 36);
+    assert_eq!(most(70, 64), 2 * 4096 * (512 + 64));
+    assert_eq!(most(75, 64), 4096 * 64 / 32 * 36);
+}
+
 #[test]
 fn a_products_scratch_at_most_follows_the_gpu() {
     let (f16, bf16) = (ffi::ggml_type_GGML_TYPE_F16, ffi::ggml_type_GGML_TYPE_BF16);
     let most = |cc, ty| product_pool_most_on(Some(cc), ty, 4096, 64, 1000);
-    // Before Ampere a BF16 product is computed in F32: the activations stay as they are. A
-    // too large count here would stand for scratch a later step finds in the pool.
-    assert_eq!((most(70, bf16), most(75, bf16)), (0, 0));
+    // Before Ampere a BF16 product is computed in F32: the matrix is converted, the activations
+    // stay as they are.
+    let matrix = 4 * 4096 * 64;
+    assert_eq!((most(70, bf16), most(75, bf16)), (matrix, matrix));
     assert_eq!(most(80, bf16), 2 * 4096 * 1000);
     assert_eq!(most(121, bf16), 2 * 4096 * 1000);
     // Volta writes an F16 product's result as F32 at once.
     assert_eq!(most(70, f16), 2 * 4096 * 1000);
     assert_eq!(most(75, f16), 2 * (4096 + 64) * 1000);
     assert_eq!(most(80, f16), 2 * (4096 + 64) * 1000);
+}
+
+/// What is sure counts as held by the pool after the step: capability 6.1 computes F16 products in
+/// F32, converting neither activations nor result but the matrix.
+#[test]
+fn an_f16_products_scratch_is_its_matrix_where_it_runs_in_f32() {
+    let f16 = ffi::ggml_type_GGML_TYPE_F16;
+    let both = 2 * (4096 + 64) * 1000;
+    let pool = |cc| product_pool_on(Some(cc), f16, 4096, 64, 1000);
+    assert_eq!(pool(61), (4 * 4096 * 64, 4 * 4096 * 64));
+    assert_eq!(pool(60), (both, both));
+    assert_eq!(pool(75), (both, both));
+}
+
+/// ggml converts an F16 or BF16 matrix to F32 in whole rows of at most 512 MiB together.
+#[test]
+fn a_matrix_is_converted_to_f32_in_parts() {
+    let bf16 = ffi::ggml_type_GGML_TYPE_BF16;
+    let pool = |wide, out| product_pool_on(Some(70), bf16, wide, out, 1000);
+    assert_eq!(pool(4096, 32_768), (512 << 20, 512 << 20));
+    assert_eq!(pool(4096, 262_144), (512 << 20, 512 << 20));
+    let rows = (512 << 20) / (4 * 5000) * (4 * 5000);
+    assert_eq!(pool(5000, 262_144), (rows, rows));
+}
+
+/// Quantized products that mmq does not take are cuBLAS', matrix, activations and result in F16:
+/// IQ1_M everywhere, any type on capability 6.0, and from 64 columns on 7.2, which unlike Volta's
+/// 7.0 has the result in F16 first.
+#[test]
+fn a_quantized_product_without_mmq_is_converted_whole() {
+    let (q8, iq1) = (
+        ffi::ggml_type_GGML_TYPE_Q8_0,
+        ffi::ggml_type_GGML_TYPE_IQ1_M,
+    );
+    let pool = |cc, ty, cols| product_pool_on(Some(cc), ty, 4096, 512, cols);
+    let whole = |cols: usize| 2 * (4096 * (512 + cols) + 512 * cols);
+    let blocks = |cols: usize| 4096 * cols / 32 * 36;
+    for cc in [60, 75, 89, 121] {
+        assert_eq!(pool(cc, iq1, 1000), (whole(1000), whole(1000)), "{cc}");
+        assert_eq!(pool(cc, iq1, 8), (blocks(8), blocks(8)), "{cc}");
+    }
+    assert_eq!(pool(70, iq1, 32).1, 2 * 4096 * (512 + 32));
+    assert_eq!(pool(60, q8, 1000), (whole(1000), whole(1000)));
+    assert_eq!(pool(61, q8, 1000), (blocks(1000), blocks(1000)));
+    assert_eq!(pool(72, q8, 64), (whole(64), whole(64)));
+}
+
+/// Of few columns too some products are cuBLAS': an F16 matrix that is not whole tiles by 9 to 16,
+/// a big batch of them by any number.
+#[test]
+fn a_product_of_few_columns_may_be_cublas_too() {
+    let (f16, bf16) = (ffi::ggml_type_GGML_TYPE_F16, ffi::ggml_type_GGML_TYPE_BF16);
+    let most = |cc, ty, wide, out, cols| product_pool_most_on(Some(cc), ty, wide, out, cols);
+    assert_eq!(most(80, f16, 4096, 64, 16), 0);
+    assert_eq!(most(80, f16, 4096, 65, 16), 2 * (4096 + 65) * 16);
+    assert_eq!(most(80, f16, 4096, 65, 8), 0);
+    assert_eq!(most(80, bf16, 4100, 64, 16), 2 * 4100 * 16);
+    // No tiles for BF16 before Ampere.
+    assert_eq!(most(75, bf16, 4096, 64, 16), 4 * 4096 * 64);
+    assert_eq!(most(75, bf16, 4096, 64, 8), 0);
+    let ctx = Context::new(8, 8);
+    let a = ctx.new_tensor(f16, &[128, 1000, 4]);
+    let b = ctx.new_tensor(ffi::ggml_type_GGML_TYPE_F32, &[128, 2, 64]);
+    let y = ctx.mul_mat(a, b);
+    // SAFETY: a tensor of the live context.
+    let pool = unsafe { super::node_pool(y.raw.as_ptr(), Some(80)) };
+    let sides = 2 * (128 + 1000) * 2 * 64;
+    // And the addresses of its 64 matrices.
+    assert_eq!(pool, (sides, sides + 24 * 64));
+}
+
+/// F16 activations of an F16 matrix need no conversion, the result does.
+#[test]
+fn an_f16_products_result_is_counted_with_f16_activations() {
+    let f16 = ffi::ggml_type_GGML_TYPE_F16;
+    let ctx = Context::new(8, 8);
+    let a = ctx.new_tensor(f16, &[4096, 64]);
+    let y = ctx.mul_mat(a, ctx.new_tensor(f16, &[4096, 4]));
+    // SAFETY: a tensor of the live context.
+    let pool = |cc| unsafe { super::node_pool(y.raw.as_ptr(), Some(cc)) };
+    assert_eq!((pool(70), pool(80)), ((0, 0), (512, 512)));
+}
+
+/// A view of a step's own quantized tensor whose rows are filled up (a copied KV block) goes
+/// through cuBLAS on every GPU, whole.
+#[test]
+fn a_view_with_filled_rows_is_converted_whole() {
+    let most = |wide: i64| {
+        let ctx = Context::new(8, 8);
+        let k = ctx.new_tensor(ffi::ggml_type_GGML_TYPE_Q8_0, &[wide, 8, 1000]);
+        let k = ctx.permute(k, [0, 2, 1, 3]);
+        let b = ctx.new_tensor(ffi::ggml_type_GGML_TYPE_F32, &[wide, 32, 8]);
+        let y = ctx.mul_mat(k, b);
+        // SAFETY: a tensor of the live context.
+        unsafe { super::node_pool(y.raw.as_ptr(), Some(80)) }.1
+    };
+    let (wide, cells, heads, cols) = (128, 1000, 8, 32);
+    assert_eq!(
+        most(128),
+        2 * heads * (wide * (cells + cols) + cells * cols) + 24 * heads
+    );
+    assert_eq!(most(512), 512 * 32 * 8 / 32 * 36);
+}
+
+/// F16 experts' products have their result in F16 beside the sorted rows (on Volta in F32 at once),
+/// at most of every token at one expert. Capability 6.1 sorts F32 rows and converts the matrix.
+#[test]
+fn an_f16_expert_products_result_is_counted() {
+    let (wide, out, used, tokens) = (4096, 14_336, 2, 8192);
+    let pool = |cc| {
+        let ctx = Context::new(8, 8);
+        let a = ctx.new_tensor(ffi::ggml_type_GGML_TYPE_F16, &[wide, out, 16]);
+        let b = ctx.new_tensor(ffi::ggml_type_GGML_TYPE_F32, &[wide, 1, tokens]);
+        let ids = ctx.new_tensor(ffi::ggml_type_GGML_TYPE_I32, &[used, tokens]);
+        let y = ctx.mul_mat_id(a, b, ids);
+        // SAFETY: a tensor of the live context.
+        unsafe { super::node_pool(y.raw.as_ptr(), Some(cc)) }
+    };
+    let sorted = |size: usize| 2 * 8192 * (4096 * size + 4 * 14_336 + 8);
+    let result = |tokens: usize| 2 * 14_336 * tokens;
+    for cc in [60, 75, 80, 121] {
+        let want = (sorted(2) + result(1024), sorted(2) + result(8192));
+        assert_eq!(pool(cc), want, "{cc}");
+    }
+    assert_eq!(pool(70), (sorted(2), sorted(2)));
+    let matrix = 4 * 4096 * 14_336;
+    assert_eq!(pool(61), (sorted(4) + matrix, sorted(4) + matrix));
+}
+
+/// BF16 experts stay BF16 up to 128 tokens an expert on Pascal: nothing converted is sure there.
+/// IQ1_M experts are never mmq's.
+#[test]
+fn an_expert_products_conversion_follows_its_tokens() {
+    let pool = |ty, cc, tokens: i64| {
+        let ctx = Context::new(8, 8);
+        let a = ctx.new_tensor(ty, &[2048, 512, 16]);
+        let b = ctx.new_tensor(ffi::ggml_type_GGML_TYPE_F32, &[2048, 1, tokens]);
+        let ids = ctx.new_tensor(ffi::ggml_type_GGML_TYPE_I32, &[2, tokens]);
+        let y = ctx.mul_mat_id(a, b, ids);
+        // SAFETY: a tensor of the live context.
+        unsafe { super::node_pool(y.raw.as_ptr(), Some(cc)) }
+    };
+    let bf16 = ffi::ggml_type_GGML_TYPE_BF16;
+    let sorted = |size: usize, tokens: usize| 2 * tokens * (2048 * size + 4 * 512 + 8);
+    // 800 tokens: 100 at the busiest at least.
+    assert_eq!(pool(bf16, 61, 800).0, sorted(2, 800));
+    assert_eq!(
+        pool(bf16, 70, 800).0,
+        sorted(2, 800) + 4 * 2048 * (512 + 100)
+    );
+    let iq1 = ffi::ggml_type_GGML_TYPE_IQ1_M;
+    let one = |tokens: usize| 2 * (2048 * (512 + tokens) + 512 * tokens);
+    let want = (sorted(4, 800) + one(100), sorted(4, 800) + one(800));
+    assert_eq!(pool(iq1, 80, 800), want);
+}
+
+/// Volta runs quantized experts through cuBLAS from 64 tokens on: their rows in F32 and the
+/// products' sorted by expert, not eight-bit blocks (#1528), and beside them one expert's matrix and
+/// rows converted to F16. A BF16 expert's are converted to F32 before Ampere.
+#[test]
+fn an_expert_products_scratch_at_most_follows_the_gpu() {
+    let (wide, out, used) = (2048, 512, 8);
+    let most_of = |ty, cc, tokens: i64| {
+        let ctx = Context::new(8, 8);
+        let a = ctx.new_tensor(ty, &[wide, out, 16]);
+        let b = ctx.new_tensor(ffi::ggml_type_GGML_TYPE_F32, &[wide, 1, tokens]);
+        let ids = ctx.new_tensor(ffi::ggml_type_GGML_TYPE_I32, &[used, tokens]);
+        let y = ctx.mul_mat_id(a, b, ids);
+        // SAFETY: a tensor of the live context.
+        unsafe { super::node_pool(y.raw.as_ptr(), cc) }.1
+    };
+    let most = |cc, tokens| most_of(ffi::ggml_type_GGML_TYPE_Q4_K, cc, tokens);
+    let rows = |tokens: i64| (used * tokens) as usize;
+    let one = |tokens: i64| 2048 * (512 + tokens as usize);
+    let q8 = |tokens| rows(tokens) * (2048 / 32 * 36 + 8);
+    let f32 = |tokens| rows(tokens) * (4 * (2048 + 512) + 8);
+    assert_eq!(most(Some(70), 63), q8(63));
+    assert_eq!(most(Some(70), 64), f32(64) + 2 * one(64));
+    assert_eq!(most(Some(70), 1900), f32(1900) + 2 * one(1900));
+    let bf16 = |cc| most_of(ffi::ggml_type_GGML_TYPE_BF16, Some(cc), 1900);
+    let bf16_rows = rows(1900) * (2 * 2048 + 4 * 512 + 8);
+    assert_eq!((bf16(70), bf16(80)), (bf16_rows + 4 * one(1900), bf16_rows));
+    for cc in [None, Some(61), Some(75), Some(80), Some(121)] {
+        assert_eq!(most(cc, 1900), q8(1900), "{cc:?}");
+    }
+}
+
+/// MMQ fills each row up to 512 values: Qwen4-35B-A3B's 2,048 are whole, 5,888 become 6,144.
+#[test]
+fn quantized_rows_are_counted_filled_up() {
+    let q4 = ffi::ggml_type_GGML_TYPE_Q4_K;
+    assert_eq!(product_pool_most(q4, 5888, 64, 1000), 6144 / 32 * 36 * 1000);
+    let ctx = Context::new(8, 8);
+    let a = ctx.new_tensor(q4, &[5888, 512, 16]);
+    let b = ctx.new_tensor(ffi::ggml_type_GGML_TYPE_F32, &[5888, 1, 65_472]);
+    let ids = ctx.new_tensor(ffi::ggml_type_GGML_TYPE_I32, &[8, 65_472]);
+    let y = ctx.mul_mat_id(a, b, ids);
+    // SAFETY: a tensor of the live context.
+    let (sure, most) = unsafe { super::node_pool(y.raw.as_ptr(), Some(89)) };
+    assert_eq!(most, 8 * 65_472 * (6144 / 32 * 36 + 8));
+    assert_eq!(sure, 8 * 65_472 * (6144 / 32 * 36));
+}
+
+/// What a step leaves in the pool does not count every token at one expert: 1,900 tokens of 8 of 16
+/// experts are 950 at the busiest at least.
+#[test]
+fn a_products_sure_scratch_is_that_of_an_even_routing() {
+    let (q4, bf16) = (ffi::ggml_type_GGML_TYPE_Q4_K, ffi::ggml_type_GGML_TYPE_BF16);
+    let pool = |ty, cc, tokens: i64| {
+        let ctx = Context::new(8, 8);
+        let a = ctx.new_tensor(ty, &[2048, 512, 16]);
+        let b = ctx.new_tensor(ffi::ggml_type_GGML_TYPE_F32, &[2048, 1, tokens]);
+        let ids = ctx.new_tensor(ffi::ggml_type_GGML_TYPE_I32, &[8, tokens]);
+        let y = ctx.mul_mat_id(a, b, ids);
+        // SAFETY: a tensor of the live context.
+        unsafe { super::node_pool(y.raw.as_ptr(), Some(cc)) }
+    };
+    let sorted = |size: usize| 8 * 1900 * (2048 * size + 4 * 512 + 8);
+    let (sure, most) = pool(q4, 70, 1900);
+    assert_eq!(sure, sorted(4) + 2 * 2048 * (512 + 950));
+    assert_eq!(most, sorted(4) + 2 * 2048 * (512 + 1900));
+    assert_eq!(pool(bf16, 70, 1900).0, sorted(2) + 4 * 2048 * (512 + 950));
+    assert_eq!(pool(bf16, 80, 1900).0, sorted(2));
+    // 100 tokens: 50 at the busiest, which MMQ may take; a BF16 matrix needs no scratch.
+    assert_eq!(pool(q4, 70, 100).0, 800 * (4 * (2048 + 512) + 8));
+    assert_eq!((pool(bf16, 80, 100).0, pool(q4, 80, 8).0), (0, 0));
+}
+
+/// A precision mark changes what cuBLAS converts: in F32 only the matrix.
+#[test]
+fn a_marked_products_scratch_follows_its_mark() {
+    let ctx = Context::new(8, 8);
+    let a = ctx.new_tensor(ffi::ggml_type_GGML_TYPE_F16, &[4096, 64]);
+    let b = ctx.new_tensor(ffi::ggml_type_GGML_TYPE_F32, &[4096, 1000]);
+    let y = ctx.mul_mat(a, b);
+    // SAFETY: a tensor of the live context.
+    let pool = || unsafe { super::node_pool(y.raw.as_ptr(), Some(80)) };
+    let all = 2 * (4096 + 64) * 1000;
+    assert_eq!(pool(), (all, all));
+    ctx.prec_set_acc(y, ffi::ggml_prec_GGML_PREC_F32);
+    assert_eq!(pool(), (4 * 4096 * 64, 4 * 4096 * 64));
+    ctx.prec_set_acc(y, ffi::ggml_prec_GGML_PREC_BF16);
+    assert_eq!(pool(), (2 * 4096 * (64 + 1000), 2 * 4096 * (64 + 1000)));
+}
+
+/// ggml sorts rows of up to 1,024 values in place, longer ones 64 MiB at a time.
+#[test]
+fn a_sorts_scratch_stops_growing_with_its_rows() {
+    let most = |wide, rows| {
+        let ctx = Context::new(8, 8);
+        let y = ctx.argsort_top_k(
+            ctx.new_tensor(ffi::ggml_type_GGML_TYPE_F32, &[wide, rows]),
+            1,
+        );
+        // SAFETY: tensors of the live context (the sort is the source of the view).
+        unsafe {
+            let sort = (*y.raw.as_ptr()).src[0];
+            assert_eq!((*sort).op, ffi::ggml_op_GGML_OP_ARGSORT);
+            super::node_pool(sort, Some(80)).1
+        }
+    };
+    assert_eq!(most(256, 65_472), 0);
+    assert_eq!(most(2048, 1000), 20 * 2048 * 1000);
+    assert_eq!(most(2048, 65_472), 20 * (16 << 20));
 }

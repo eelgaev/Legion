@@ -47,6 +47,7 @@ mod image_room;
 mod kv_fit;
 mod kv_vmm;
 mod layout;
+mod lend_again;
 mod load_cache;
 mod long_fit;
 mod mtp_ngram;
@@ -109,7 +110,7 @@ use crate::kv::{BlockId, BlockPool, BlockTable};
 use crate::model::core::kept_rows::Keep;
 use crate::model::core::{
     Executor, Group, KV_BLOCK, KvPool, KvRing, Logits, Media, Model, PROMPT_GRAPHS, Pool,
-    PromptNext, SeqInput, SpecPool, StatePool,
+    PromptNext, SeqInput, SpecPool, StatePool, StepPart,
 };
 use crate::residency::ExpertMode;
 use crate::residency::fallback::known_node;
@@ -10327,7 +10328,7 @@ impl LmEngine {
             short_gated: false,
             short_restore: false,
             lean_due: false,
-            can_lend: cfg.long_prompts.min_tokens > 0,
+            can_lend: lend_again::CanLend::new(cfg.long_prompts.min_tokens > 0),
             long_step,
             long_past,
             long_cap: 0,
@@ -11216,8 +11217,8 @@ struct Worker {
     /// The current lend is lean (#1369, [`Self::lend_cache`]) and [`Self::lend_rest`] has not
     /// run: slot tails may still be mapped.
     lean_due: bool,
-    /// Whether lending is possible (cleared after a failure).
-    can_lend: bool,
+    /// Whether a prompt may have the cache lent.
+    can_lend: lend_again::CanLend,
     /// #1216: per stage, its long prompt step's compute buffers as measured at load (empty:
     /// no cap, see [`Self::long_micro_cap`]).
     long_step: Vec<LongStep>,
@@ -12034,13 +12035,15 @@ impl Worker {
     /// The token budget of a step over the lent cache on one GPU, `max_batch` or what fits
     /// ([`long_fit`], #1530), and whether such a step fails rather than spill. Not `big`, the
     /// host tier's passes (sized by [`Self::size_tier_pass`]), rings (small steps), several stages
-    /// (micro-chunks, [`Self::long_micro_cap`]) and tensor parallelism: as they are.
+    /// (micro-chunks, [`Self::long_micro_cap`]) and tensor parallelism: as they are. The decoding
+    /// sequences take `n_tok` rows each, drafts to `verify` among them.
     fn fit_big_step(
         &mut self,
         big: bool,
         max_batch: usize,
         decoding: &[Seq<'_>],
         prefilling: &[Seq<'_>],
+        (n_tok, verify): (usize, bool),
     ) -> usize {
         let on = big && self.exec.one_plain_gpu() && self.exec.kv_ring().is_none();
         if on != self.big_steps.on {
@@ -12065,12 +12068,17 @@ impl Worker {
             .collect();
         let left: usize = prompts.iter().map(|p| p.1).sum();
         let cap = auto_recover::capped(max_batch, self.big_steps.cap());
-        let want = (left + decoding.len()).min(cap);
-        let writing = decoding.iter().map(|s| s.n_past).max();
-        let writing = writing.map(|n_past| (decoding.len(), n_past));
+        let want = (left + decoding.len() * n_tok).min(cap);
+        let writing = (decoding.iter().map(|s| s.n_past).max()).map(|n_past| StepPart {
+            n_seqs: decoding.len(),
+            n_tok,
+            n_past,
+            verify,
+        });
         let free = self.exec.stage_free(0);
-        if want <= long_fit::MIN_FIT || self.big_steps.surely_fits(want, free) {
-            return max_batch;
+        let reach = long_fit::reach(&long_fit::parts(want, writing, &prompts));
+        if want <= long_fit::MIN_FIT || self.big_steps.surely_fits(want, reach, free) {
+            return self.big_steps.rows(max_batch, want, want);
         }
         let t = Instant::now();
         // The MTP head takes the step in before the step's buffer goes. A drafter of its own
@@ -12085,7 +12093,7 @@ impl Worker {
             let parts = long_fit::parts(tokens, writing, &prompts);
             match exec.prompt_step_room(&parts, piece) {
                 Ok((need, room)) => {
-                    steps.note_plan(tokens, need);
+                    steps.note_plan(tokens, long_fit::reach(&parts), need);
                     asked.get_or_insert((need, room));
                     Some((need, room))
                 }
@@ -12106,7 +12114,7 @@ impl Worker {
                 ms,
                 "a long prompt's step fits"
             );
-            return max_batch;
+            return self.big_steps.rows(max_batch, want, fit);
         }
         tracing::info!(
             tokens = want,
@@ -13958,7 +13966,7 @@ impl Worker {
             blocks = blocks.max(self.pool.slow_used().last().map_or(0, |&b| b as usize + 1));
         }
         let t = Instant::now();
-        if !self.lent && self.can_lend {
+        if !self.lent && self.can_lend.to_tail() {
             // Lent for the mapping alone (most of a second): all of the tail at once, as the
             // next sequence would lend it again for more. Only a long prompt's lend maps parts.
             blocks = usize::MAX;
@@ -14322,7 +14330,7 @@ impl Worker {
                 // The bounded host tier's even share (#37): every layer's tail is mapped at
                 // its full size again by a lend and the restore the loop runs next.
                 let cut = (self.exec.model().experts()).is_some_and(|x| x.cut_slots() > 0);
-                if cut && !self.lent && self.can_lend {
+                if cut && !self.lent && self.can_lend.to_tail() {
                     self.lend_cache(0, 0, usize::MAX, false);
                     self.lent_short = self.lent;
                 }
@@ -14351,9 +14359,9 @@ impl Worker {
     }
 
     /// Lends the expert cache's VRAM to the long prompt about to be read (see [`LongPrompts`]);
-    /// on failure the cache keeps it and lending stays off. `tokens`: every prompt's tokens
-    /// still to read (they share the big steps the lend sizes for); `longest`: the longest
-    /// prompt's (its re-pack threshold, [`crate::residency::ResidencyConfig::lend_repack`],
+    /// on failure the cache keeps it until the next such prompt ([`lend_again`]). `tokens`: every
+    /// prompt's tokens still to read (they share the big steps the lend sizes for); `longest`: the
+    /// longest prompt's (its re-pack threshold, [`crate::residency::ResidencyConfig::lend_repack`],
     /// is per prompt).
     ///
     /// `lean` (#1369, a short prompt's lend): slot tails the staging does not take stay mapped
@@ -14369,13 +14377,16 @@ impl Worker {
             }
         }
         let t = Instant::now();
+        // After a failed one, all there is ([`lend_again::CanLend::tokens`]).
+        let lean = lean && self.can_lend.to_tail();
         self.exec.set_lean_lend(lean);
-        let lent = self.exec.lend_experts(tokens, longest);
+        let lent = (self.exec).lend_experts(self.can_lend.tokens(tokens), longest);
         self.exec.set_lean_lend(false);
         self.lean_due = lean && matches!(lent, Ok(true));
         match lent {
             Ok(true) => {
                 self.lent = true;
+                self.can_lend.worked();
                 let extra = if lean {
                     self.exec.lean_left_bytes()
                 } else {
@@ -14391,13 +14402,12 @@ impl Worker {
                     "expert cache lent to a long prompt"
                 );
             }
-            Ok(false) => self.can_lend = false,
+            Ok(false) => self.can_lend.off(),
             Err(e) => {
-                tracing::warn!(error = %e, "could not lend the expert cache; long prompts run without staging");
-                self.can_lend = false;
-                if let Err(e) = self.exec.restore_experts() {
-                    tracing::warn!(error = %e, "could not restore the expert cache");
-                }
+                let again = self.exec.tp_lead().is_none();
+                tracing::warn!(error = %e, again, "could not lend the expert cache; this prompt runs without staging");
+                self.can_lend.failed(again);
+                self.restore_cache();
             }
         }
     }
@@ -14490,7 +14500,7 @@ impl Worker {
         let kv_tail = !leave.is_empty();
         if let Err(e) = self.exec.restore_experts_leaving(leave) {
             tracing::warn!(error = %e, "could not restore the expert cache");
-            self.can_lend = false;
+            self.can_lend.off();
         }
         self.short_restore = self.short_gated && self.exec.n_stages() > 1;
         self.lent = false;
@@ -14615,6 +14625,8 @@ impl Worker {
         let mut at = Instant::now();
         // Set below once the target's forward pass ran (an error before it never retries).
         self.last_prompt_step = 0;
+        let longest = longest_chat(decoding.iter().chain(prefilling.iter()));
+        (self.exec.chats_reach(longest)).map_err(|e| e.to_string())?;
         let Some(mut plan) = self.plan_step(decoding, prefilling, batch)? else {
             return Ok(());
         };
@@ -15011,20 +15023,20 @@ impl Worker {
         // (`LongPrompts::short_min_tokens`) borrows it for staging only: its steps keep the
         // chunks and micro-chunks of an unlent cache, so its outputs stay the same.
         let left = |s: &Seq<'_>| s.prompt.len() - s.n_past;
-        let long = self.can_lend && prefilling.iter().any(|s| left(s) >= self.long.min_tokens);
+        let may = |s: &&Seq<'_>| self.can_lend.to_prompt(s.id);
+        let long = (prefilling.iter().filter(may)).any(|s| left(s) >= self.long.min_tokens);
         // #1369: a prompt with that many image tokens left too.
         let images = |s: &Seq<'_>| {
             s.media()
                 .map_or(0, |m| m.image_tokens(s.n_past..s.prompt.len()))
         };
-        let short = self.can_lend
-            && !long
+        let short = !long
             && (self
                 .long
                 .short_from()
-                .is_some_and(|n| prefilling.iter().any(|s| left(s) >= n))
+                .is_some_and(|n| prefilling.iter().filter(may).any(|s| left(s) >= n))
                 || (self.long.short_image_from())
-                    .is_some_and(|n| prefilling.iter().any(|s| images(s) >= n)));
+                    .is_some_and(|n| prefilling.iter().filter(may).any(|s| images(s) >= n)));
         // A restore's refill maps the slot VRAM a lend builds its staging on; a lend that
         // stops that thread at a layer boundary stages against a mix it cannot map
         // (`refill_in_flight`). A short prompt runs unstaged meanwhile - as when the cache
@@ -15048,6 +15060,7 @@ impl Worker {
             // #1369: a short prompt's lend unmaps only the slot tails its staging takes.
             let lean = !long && !self.kv_tier && lean_short_lend();
             self.lend_cache(prefilling.iter().map(left).sum(), longest, end, lean);
+            self.can_lend.tried(prefilling.iter().map(|s| s.id));
             self.lent_short = !long;
             self.short_gated = self.lent && !long && self.short_gate;
             // `--kv-vmm-keep` with `--glm-parallel-decode` (#1174): a long prompt that will
@@ -15221,7 +15234,13 @@ impl Worker {
             _ => max_batch,
         };
         // On one GPU a big step is one graph: no bigger than fits the VRAM free now (#1530).
-        let max_batch = self.fit_big_step(big && !tier_pass, max_batch, decoding, prefilling);
+        let max_batch = self.fit_big_step(
+            big && !tier_pass,
+            max_batch,
+            decoding,
+            prefilling,
+            (n_tok, verify),
+        );
         // A big step over several stages that holds more than the first prompt's chunk (#707):
         // the first prompt leads, as many tokens as it would take alone, run as micro-chunks;
         // the decoding sequences and the other prompts ride ahead of it as one micro-chunk of
@@ -16768,6 +16787,12 @@ fn fed_tokens(decoding: &[Seq<'_>], plan: &StepPlan) -> Vec<Vec<u32>> {
     } else {
         Vec::new()
     }
+}
+
+/// The tokens of the longest chat of `running`, its whole prompt's while it is read.
+fn longest_chat<'s, 't: 's>(running: impl Iterator<Item = &'s Seq<'t>>) -> usize {
+    let tokens = running.map(|s| s.prompt.len().max(s.n_past));
+    tokens.max().unwrap_or(0)
 }
 
 /// The decode or verify group of `decoding` (state slots `slot..`), fed `fed`

@@ -22,7 +22,7 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
-use super::{Seq, StepPlan, Worker, decode_group, fed_tokens};
+use super::{Seq, StepPlan, Worker, decode_group, fed_tokens, longest_chat};
 use crate::model::core::Pool;
 
 /// The decoding sequences while their groups are formed (see the module docs).
@@ -185,8 +185,11 @@ impl Worker {
         prefilling: &mut Vec<Seq<'t>>,
     ) -> Result<(), String> {
         let can = prefilling.is_empty() && !self.lent && self.exec.can_pipe();
+        let longest = longest_chat(pipe.seqs().chain(decoding.iter()).chain(prefilling.iter()));
         if pipe.is_active() {
+            // The expert cache takes its VRAM back with no step in flight.
             if can
+                && !self.exec.cache_waits(longest)
                 && decoding.is_empty()
                 && pipe.balanced(self.pipeline_groups, self.pipeline_min_group)
             {
@@ -203,6 +206,7 @@ impl Worker {
         {
             return self.step(decoding, prefilling);
         }
+        (self.exec.chats_reach(longest)).map_err(|e| e.to_string())?;
         pipe.form(decoding, self.pipeline_groups, self.pipeline_min_group);
         tracing::debug!(
             groups = ?pipe.groups.iter().map(|g| g.seqs.len()).collect::<Vec<_>>(),

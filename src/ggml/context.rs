@@ -1431,8 +1431,8 @@ pub struct KeptGraph {
     resident: Vec<usize>,
     /// What a run of it takes from ggml-cuda's memory pool at least ([`pool_floor`]).
     pool_floor: usize,
-    /// And at most ([`pool_most`]).
-    pool_most: usize,
+    /// The same with what [`pool_floor`] leaves out ([`node_pool`]).
+    pool_sure: usize,
     /// Owns the graph and tensor metadata above and the intermediates' memory.
     ctx: Context,
     /// What a run of the graph must read of the weights ([`Self::set_model_bytes`]).
@@ -1548,60 +1548,204 @@ unsafe fn pool_floor(graph: *mut ffi::ggml_cgraph) -> usize {
     most
 }
 
-/// Bytes ggml-cuda takes from its memory pool for `node` at most, as far as they grow with the
-/// step's rows (#1530): a product's `src1` converted for cuBLAS (F16, BF16) or quantized (mmq), an
-/// F16 product's result before it is F32 again, the rows of an expert product sorted by expert,
-/// a sort's copies. Not a `src0` converted to F32: ggml does at most 512 MiB of it at a time.
-/// `cc`: the compute capability it runs on (70 on a V100), as ggml chooses there: before Ampere a
-/// BF16 product is an F32 one and takes F32 activations as they are, and Volta writes an F16
-/// product's result as F32 at once. `None`: unknown, counted as on a newer GPU.
+/// Bytes ggml-cuda's cuBLAS product (`ggml_cuda_mul_mat_cublas`) takes from its memory pool on
+/// compute capability `cc`: of a matrix `a` (type, values, rows) by `b` (type, values, columns)
+/// into `out` F32 values, with the node's precision mark. What is not of the type it computes in is
+/// converted beside the original, an F16 or BF16 matrix to F32 in parts of at most 512 MiB, and a
+/// result in F16 is converted back (Volta writes F32 at once).
+fn blas_pool(
+    a: (ffi::ggml_type, usize, usize),
+    b: (ffi::ggml_type, usize, i64),
+    out: usize,
+    mark: ffi::ggml_prec,
+    cc: i32,
+) -> usize {
+    use super::types::{BF16, F16, F32};
+    // SAFETY: a look at ggml's table of types.
+    let quantized = unsafe { ffi::ggml_is_quantized(a.0) };
+    let fast_bf16 = cc >= 80;
+    let mut ty = match a.0 {
+        t if quantized || t == F16 => {
+            if cc >= 60 && cc != 61 {
+                F16
+            } else {
+                F32
+            }
+        }
+        BF16 if !fast_bf16 && b.2 > if cc >= 70 { 8 } else { 128 } => F32,
+        t => t,
+    };
+    if mark == ffi::ggml_prec_GGML_PREC_F32 {
+        ty = F32;
+    } else if mark == ffi::ggml_prec_GGML_PREC_BF16 && ty == F16 {
+        ty = if fast_bf16 { BF16 } else { F32 };
+    }
+    let size = if ty == F32 { 4 } else { 2 };
+    let matrix = match a.0 == ty {
+        true => 0,
+        false if ty == F32 && !quantized => {
+            let row = (4 * a.1 / a.2.max(1)).max(1);
+            row * ((512 << 20) / row).clamp(1, a.2.max(1))
+        }
+        false => size * a.1,
+    };
+    let rows = if b.0 == ty { 0 } else { size * b.1 };
+    let result = if ty == F16 && cc != 70 { 2 * out } else { 0 };
+    matrix + rows + result
+}
+
+/// Bytes ggml-cuda takes from its memory pool for `node`, for sure and at most, as far as they grow
+/// with the step or the matrix (#1530): a product's two sides converted for cuBLAS and its F16
+/// result ([`blas_pool`]), or its `src1` quantized (mmvq, mmq); the rows of an expert product sorted
+/// by expert; a sort's copies. Not what no step makes bigger: mmq's tile of results per
+/// multiprocessor (at most about 12 MiB).
+/// `cc`: the compute capability it runs on (70 on a V100), whose kernels ggml is taken to be built
+/// with. `None`: unknown, counted as on a newer GPU.
+///
+/// What is sure stays in the pool for later steps ([`KeptGraph::pool_sure`]), so it leaves out what
+/// only may be taken: every token at one expert, half of the blocks of FP4 weights (Blackwell's can
+/// be 4-bit).
 ///
 /// # Safety
 /// `node` is a node of a live graph.
-unsafe fn node_pool_most(node: *const ffi::ggml_tensor, cc: Option<i32>) -> usize {
+unsafe fn node_pool(node: *const ffi::ggml_tensor, cc: Option<i32>) -> (usize, usize) {
     // SAFETY: the caller's; srcs null-checked.
     unsafe {
+        use super::types::{F16, F32, IQ1_M};
         let n = |t: *const ffi::ggml_tensor| ffi::ggml_nelements(t) as usize;
         let [a, b, ids, ..] = (*node).src;
         if a.is_null() {
-            return 0;
+            return (0, 0);
         }
-        let (f16, bf16) = (ffi::ggml_type_GGML_TYPE_F16, ffi::ggml_type_GGML_TYPE_BF16);
-        // Eight-bit blocks of 32 values with a scale (`block_q8_1`: 36 bytes).
-        let q8 = |values: usize| values.div_ceil(32) * 36;
-        let quantized = ffi::ggml_is_quantized((*a).type_);
-        match (*node).op {
-            ffi::ggml_op_GGML_OP_MUL_MAT if !b.is_null() && (*b).ne[1] > POOL_FREE_COLS => {
-                let converted = (*b).type_ != (*a).type_;
-                match (*a).type_ {
-                    t if t == f16 => {
-                        let result = if cc == Some(70) { 0 } else { 2 * n(node) };
-                        result + if converted { 2 * n(b) } else { 0 }
-                    }
-                    t if t == bf16 && cc.is_some_and(|cc| cc < 80) => {
-                        let f32 = (*b).type_ == ffi::ggml_type_GGML_TYPE_F32;
-                        if f32 { 0 } else { 4 * n(b) }
-                    }
-                    t if t == bf16 && converted => 2 * n(b),
-                    _ if quantized => q8(n(b)),
-                    _ => 0,
+        // Eight-bit blocks of 32 values with a scale (`block_q8_1`: 36 bytes), each row filled up
+        // to 512 values (`MATRIX_ROW_PADDING`).
+        let q8 = |rows: usize, wide: usize| rows * wide.next_multiple_of(512) / 32 * 36;
+        let ty = (*a).type_;
+        let quantized = ffi::ggml_is_quantized(ty);
+        let fp4 = [super::types::NVFP4, super::types::MXFP4].contains(&ty);
+        let blocks = |most: usize| (if fp4 { most / 2 } else { most }, most);
+        let known = |(sure, most): (usize, usize)| (if cc.is_some() { sure } else { 0 }, most);
+        let gpu = cc.unwrap_or(80);
+        let mark = (*node).op_params[0] as ffi::ggml_prec;
+        // mmq (`ggml_cuda_should_use_mmq`): no IQ1_M, capability 6.0 only for experts, and Volta
+        // below 64 columns.
+        let mmq = |cols: i64, experts: bool| {
+            ty != IQ1_M
+                && match gpu {
+                    ..60 => false,
+                    60 => experts,
+                    70..75 => cols < super::stage_graph::MMQ_IDS_MAX_TOKENS,
+                    _ => true,
                 }
+        };
+        match (*node).op {
+            ffi::ggml_op_GGML_OP_MUL_MAT if !b.is_null() => {
+                let wide = (*b).ne[0] as usize;
+                let cols = (*b).ne[1];
+                let f32 = (*b).type_ == F32;
+                if quantized && f32 && !pads_a_view(a) && (cols <= 8 || mmq(cols, false)) {
+                    return known(blocks(q8(n(b) / wide.max(1), wide)));
+                }
+                if f32 && !quantized && runs_without_blas(a, cols, gpu) {
+                    return (0, 0);
+                }
+                let of = (ty, n(a), (*a).ne[1] as usize);
+                let took = blas_pool(of, ((*b).type_, n(b), cols), n(node), mark, gpu);
+                // Three addresses a matrix where the two sides' differ in number.
+                let batch = match ((*b).ne[2] * (*b).ne[3]) as usize {
+                    1 => 0,
+                    matrices => 24 * matrices,
+                };
+                known((took, took + batch))
             }
             ffi::ggml_op_GGML_OP_MUL_MAT_ID if !b.is_null() && !ids.is_null() => {
                 let rows = n(ids);
                 let wide = (*b).ne[0] as usize;
-                let sorted = if quantized {
-                    rows * q8(wide)
-                } else {
-                    let size = ffi::ggml_type_size((*a).type_).max(4);
-                    rows * (wide * size + 4 * (*node).ne[0] as usize)
+                let tokens = (*b).ne[2];
+                if quantized && (tokens <= 4 || mmq(tokens, true)) {
+                    let (sure, most) = blocks(q8(rows, wide));
+                    // Few tokens: a vector kernel, on some GPUs.
+                    let sure = if tokens > POOL_FREE_COLS { sure } else { 0 };
+                    return known((sure, most + 8 * rows));
+                }
+                // The rows sorted by expert, in and out, and their order.
+                let out = (*node).ne[0] as usize;
+                let sorted = match ty {
+                    t if quantized || t == F16 && (gpu == 61 || gpu < 60) => F32,
+                    t => t,
                 };
-                sorted + 8 * rows
+                let size = ffi::ggml_type_size(sorted);
+                let sorted_bytes = rows * (wide * size + 4 * out + 8);
+                // One product per expert beside the sorted rows, each converted for itself: the
+                // biggest is of an expert every token takes, and of its even share at least.
+                let one = |tokens: i64| {
+                    let of = (ty, ((*a).ne[0] * (*a).ne[1]) as usize, (*a).ne[1] as usize);
+                    let t = tokens as usize;
+                    blas_pool(of, (sorted, wide * t, tokens), out * t, mark, gpu)
+                };
+                let share = rows.div_ceil((*a).ne[2].max(1) as usize) as i64;
+                // A smaller product may run without cuBLAS, as all of them do up to 512 tokens
+                // where the matrix is not quantized (`ggml_cuda_should_use_mmf`).
+                let least = if share >= super::stage_graph::MMQ_IDS_MAX_TOKENS {
+                    one(share)
+                } else {
+                    0
+                };
+                let sure = if tokens > if quantized { 8 } else { 512 } {
+                    sorted_bytes + least
+                } else {
+                    0
+                };
+                known((sure, sorted_bytes + one(tokens)))
             }
-            // Indices, keys, sorted keys and the sort's own pair of buffers, four bytes each.
-            ffi::ggml_op_GGML_OP_ARGSORT => 20 * n(a),
-            _ => 0,
+            // Indices, keys, sorted keys and the sort's own pair of buffers, four bytes each, for
+            // rows of 64 MiB at a time. Rows of up to 1,024 values are sorted without them.
+            ffi::ggml_op_GGML_OP_ARGSORT if (*a).ne[0] > 1024 => {
+                (0, 20 * n(a).min((*a).ne[0].max(16 << 20) as usize))
+            }
+            _ => (0, 0),
         }
+    }
+}
+
+/// Whether ggml-cuda multiplies `cols` F32 columns by the unquantized matrix `a` with a kernel of
+/// its own, which takes no pool scratch (`ggml_cuda_should_use_mmvf`, `ggml_cuda_should_use_mmf`).
+///
+/// # Safety
+/// `a` is a live tensor.
+unsafe fn runs_without_blas(a: *const ffi::ggml_tensor, cols: i64, cc: i32) -> bool {
+    // SAFETY: the caller's.
+    let (ty, ne, nb) = unsafe { ((*a).type_, (*a).ne, (*a).nb) };
+    let (size, tiles_from) = match ty {
+        super::types::F16 => (2, 70),
+        super::types::BF16 => (2, 80),
+        _ => return true, // F32: cuBLAS converts nothing either.
+    };
+    let aligned = nb[1..].iter().all(|b| b % (2 * size) == 0);
+    let tiles = cc >= tiles_from && ne[0] % 64 == 0 && ne[1] % 32 == 0;
+    let small = ne[1] <= 512 || ne[2] * ne[3] == 1;
+    aligned
+        && (tiles && cols <= POOL_FREE_COLS
+            || ne[0] % 2 == 0 && cols <= 8 && (small || cc < tiles_from))
+}
+
+/// Whether the quantized `a` is a view of a step's own tensor whose rows ggml fills up to 512
+/// values: ggml-cuda cannot clear the filling there, so its product is cuBLAS' (`ggml_cuda_mul_mat`:
+/// `bad_padding_clear`).
+///
+/// # Safety
+/// `a` is a live tensor.
+unsafe fn pads_a_view(a: *const ffi::ggml_tensor) -> bool {
+    // SAFETY: the caller's; a view's memory is its source's buffer.
+    unsafe {
+        let of = (*a).view_src;
+        if of.is_null() || (*a).ne[0] % 512 == 0 {
+            return false;
+        }
+        // Not allocated yet: a step's own.
+        (*of).buffer.is_null()
+            || ffi::ggml_backend_buffer_get_usage((*of).buffer)
+                == ffi::ggml_backend_buffer_usage_GGML_BACKEND_BUFFER_USAGE_COMPUTE
     }
 }
 
@@ -1614,7 +1758,11 @@ unsafe fn node_cc(node: *const ffi::ggml_tensor) -> Option<i32> {
     // SAFETY: the caller's; src0 null-checked.
     unsafe {
         let a = (*node).src[0];
-        if (*node).op != ffi::ggml_op_GGML_OP_MUL_MAT || a.is_null() {
+        let product = matches!(
+            (*node).op,
+            ffi::ggml_op_GGML_OP_MUL_MAT | ffi::ggml_op_GGML_OP_MUL_MAT_ID
+        );
+        if !product || a.is_null() {
             return None;
         }
         (cuda_device_of(a).or_else(crate::hw::per_device::current))
@@ -1622,29 +1770,28 @@ unsafe fn node_cc(node: *const ffi::ggml_tensor) -> Option<i32> {
     }
 }
 
-/// What a run of `graph` takes from ggml-cuda's memory pool at most ([`node_pool_most`]; the
+/// What a run of `graph` takes from ggml-cuda's memory pool for sure and at most ([`node_pool`]; the
 /// pool's scratch is freed after each op). [`pool_floor`] refuses graphs, so it counts what is
-/// taken for sure; this one says how much memory a big step's buffer has to leave.
+/// taken everywhere; this says how much memory a big step's buffer has to leave.
 ///
 /// # Safety
 /// `graph` is a live graph.
-unsafe fn pool_most(graph: *mut ffi::ggml_cgraph) -> usize {
+unsafe fn graph_pool(graph: *mut ffi::ggml_cgraph) -> (usize, usize) {
     // SAFETY: the caller's.
     unsafe {
         (0..ffi::ggml_graph_n_nodes(graph))
             .map(|i| {
                 let node = ffi::ggml_graph_node(graph, i);
-                node_pool_most(node, node_cc(node))
+                node_pool(node, node_cc(node))
             })
-            .max()
-            .unwrap_or(0)
+            .fold((0, 0), |a, b| (a.0.max(b.0), a.1.max(b.1)))
     }
 }
 
-/// [`pool_most`] of a graph being built.
+/// What a graph being built takes at most ([`graph_pool`]).
 pub(crate) fn graph_pool_most(graph: &Graph<'_>) -> usize {
     // SAFETY: a live graph.
-    unsafe { pool_most(graph.raw()) }
+    unsafe { graph_pool(graph.raw()).1 }
 }
 
 /// What [`KeptGraph::new`] keeps of a graph, without borrowing its context (so the context
@@ -1686,7 +1833,7 @@ impl KeptGraph {
         // SAFETY: an allocated graph of live tensors (the caller's contract).
         let pool_floor = unsafe { pool_floor(parts.graph.as_ptr()) };
         // SAFETY: as above.
-        let pool_most = unsafe { pool_most(parts.graph.as_ptr()) };
+        let (pool_sure, _) = unsafe { graph_pool(parts.graph.as_ptr()) };
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut audit = super::input_audit::Registration::default();
         if super::input_audit::enabled() {
@@ -1709,7 +1856,7 @@ impl KeptGraph {
             used,
             resident,
             pool_floor,
-            pool_most,
+            pool_sure,
             ctx,
             model_bytes: Default::default(),
             stage: Default::default(),
@@ -1760,9 +1907,10 @@ impl KeptGraph {
         self.pool_floor
     }
 
-    /// Bytes a run of it takes from ggml-cuda's memory pool at most ([`pool_most`]).
-    pub fn pool_most(&self) -> usize {
-        self.pool_most
+    /// Bytes a run of it takes from ggml-cuda's memory pool wherever its tokens are routed, so that
+    /// the pool holds them after it ([`node_pool`]).
+    pub fn pool_sure(&self) -> usize {
+        self.pool_sure
     }
 
     /// The buffers holding this graph's own per-device tensors on a meta backend:
