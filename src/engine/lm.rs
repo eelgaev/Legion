@@ -17118,7 +17118,10 @@ impl<'t> Active<'t> {
         let reasoning_stop = (chat_format.reasoning_stop())
             .filter(|_| job.grammar.is_none())
             .zip(job.start.reasoning)
-            .map(|(marks, inside)| reasoning_stop::ReasoningStop::new(marks, inside));
+            .map(|(marks, inside)| {
+                let calls = (chat_format.call_marks()).filter(|_| !job.tools.is_empty());
+                reasoning_stop::ReasoningStop::new(marks, inside).with_calls(calls)
+            });
         Self {
             sampler: Sampler::for_prompt(&job.sampling, &job.prompt),
             constraint,

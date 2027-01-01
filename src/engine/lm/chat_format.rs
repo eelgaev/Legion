@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use super::reasoning_stop::CallMarks;
 use super::think_budget::Marks;
 use crate::engine::Tool;
 use crate::engine::reasoning::{CallCheck, ReasoningParser};
@@ -60,6 +61,9 @@ pub(super) struct ChatFormat {
     /// ([`super::reasoning_stop`]). `None` for Inkling-2 and Muse Glimmer, whose close ends
     /// every message.
     stray_close: Option<(u32, u32)>,
+    /// The tokens around a tool call, inside which a close is the call's text
+    /// ([`super::reasoning_stop`]).
+    call_marks: Option<CallMarks>,
     /// `--stop-on-reasoning-close` ([`Self::with_reasoning_stop`]).
     stop_on_close: bool,
     /// Qwen3-Coder `<tool_call>` blocks that end a reply inside its `<think>` block end the
@@ -122,6 +126,7 @@ impl ChatFormat {
                 qwen_think: false,
                 think: Marks::tags(tok, inkling::THINKING, inkling::END, inkling::END),
                 stray_close: None,
+                call_marks: None,
                 stop_on_close: false,
                 calls_end_reasoning: false,
                 coder: false,
@@ -151,6 +156,7 @@ impl ChatFormat {
                 qwen_think: false,
                 think: None,
                 stray_close: None,
+                call_marks: None,
                 stop_on_close: false,
                 calls_end_reasoning: false,
                 coder: false,
@@ -180,6 +186,7 @@ impl ChatFormat {
                 qwen_think: false,
                 think: Marks::messages(tok, muse::START, muse::MESSAGE, "to=self", muse::EOM),
                 stray_close: None,
+                call_marks: None,
                 stop_on_close: false,
                 calls_end_reasoning: false,
                 coder: false,
@@ -213,6 +220,7 @@ impl ChatFormat {
                 stray_close: tok
                     .token_id(mistral::THINK)
                     .zip(tok.token_id(mistral::END_THINK)),
+                call_marks: tok.token_id(mistral::TOOL_CALLS).map(|open| (open, None)),
                 stop_on_close: false,
                 calls_end_reasoning: false,
                 coder: false,
@@ -281,6 +289,11 @@ impl ChatFormat {
         } else {
             Marks::tags(tok, "<think>", "</think>", "\n</think>\n\n")
         };
+        let call = if gemma4 {
+            ("<|tool_call>", "<tool_call|>")
+        } else {
+            ("<tool_call>", "</tool_call>")
+        };
         Self {
             reasoning,
             prompt_reasoning,
@@ -300,6 +313,9 @@ impl ChatFormat {
                 .collect(),
             framed: false,
             stray_close: think.as_ref().map(Marks::open_close),
+            call_marks: tok
+                .token_id(call.0)
+                .map(|open| (open, tok.token_id(call.1))),
             think,
             qwen_think: false,
             show_tags: false,
@@ -333,6 +349,12 @@ impl ChatFormat {
     /// `--stop-on-reasoning-close` is on and this format has one ([`super::reasoning_stop`]).
     pub(super) fn reasoning_stop(&self) -> Option<(u32, u32)> {
         self.stray_close.filter(|_| self.stop_on_close)
+    }
+
+    /// The tokens that open and close a tool call in this format, where a stray close can end a
+    /// reply ([`super::reasoning_stop`]).
+    pub(super) fn call_marks(&self) -> Option<CallMarks> {
+        self.call_marks
     }
 
     /// The markers a thinking budget follows in this format, if it has them.
