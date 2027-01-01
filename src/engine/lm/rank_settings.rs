@@ -25,12 +25,13 @@ use crate::node::Setting;
 /// A rank's value of a compared flag, and whether it was asked for (not the default).
 type Value = (String, bool);
 
-/// What a value is read from: the settings once the load has applied them, the loaded model and
-/// whether its attention is paged.
+/// What a value is read from: the settings once the load has applied them, the loaded model,
+/// whether its attention is paged and the layers its steps capture for a drafter.
 pub struct Rank<'a> {
     pub cfg: &'a LmConfig,
     pub model: &'a Model,
     pub paged: bool,
+    pub captures: &'a [usize],
 }
 
 /// A compared flag's name (the one that turns it away from the default) and its value.
@@ -214,6 +215,14 @@ const VALUES: &[Compared] = &[
         let v = r.cfg.switches.gdn_state_bf16;
         let kind = if v == Some(true) { "bf16" } else { "f32" };
         (kind.into(), v.is_some())
+    }),
+    // The ranks' exchanges differ, and the first prompt hangs, where the captures do (#1541).
+    ("--spec-draft", |r| {
+        let value = match r.captures {
+            [] => "reads no layers".into(),
+            layers => format!("reads layers {layers:?}"),
+        };
+        (value, !r.captures.is_empty())
     }),
     ("--qsa-topk-ggml", |r| flag(r.cfg.qsa_topk_ggml)),
     ("--qsa-attn-half", |r| {

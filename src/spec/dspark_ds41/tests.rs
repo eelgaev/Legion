@@ -82,6 +82,9 @@ fn reads_its_config() {
     let d = tiny(&dir, 1);
     let c = d.config();
     assert_eq!(d.hidden_layers(), vec![2, 3, 4]);
+    // From the metadata alone too, for the ranks without the drafter (#1541).
+    let layers = layers_of(&dir.path().join("dspark.gguf")).unwrap();
+    assert_eq!(layers, d.hidden_layers());
     assert_eq!((c.block, c.window, c.n_layer), (4, 8, 2));
     assert_eq!(c.mask_token, tiny::mask_token());
     // The window, a block and the attention's margin: 2 entries of 64 cells, 1 kept.

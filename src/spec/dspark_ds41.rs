@@ -66,6 +66,14 @@ pub fn is_ds41(draft: Option<&Path>) -> bool {
             .is_some_and(|v| v > 0)
 }
 
+/// The target layers the drafter at `path` reads, from its metadata alone
+/// ([`crate::spec::dflash::taps_of`]).
+pub fn layers_of(path: &Path) -> Result<Vec<usize>, String> {
+    let g = GgufFile::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let cfg = Config::from_gguf(&g).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(cfg.target_layers)
+}
+
 /// The drafter's settings, from its GGUF.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Config {

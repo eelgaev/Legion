@@ -29,6 +29,7 @@ pub mod ops;
 pub mod par;
 #[cfg(test)]
 mod tests;
+pub mod tiny;
 mod tp_overlap;
 
 use std::ops::Range;

@@ -2868,6 +2868,16 @@ impl Executor {
         }
     }
 
+    /// The layers of [`Self::capture_hidden`].
+    pub fn captured_layers(&self) -> &[usize] {
+        &self.hidden
+    }
+
+    /// Whether [`Self::enable_mtp`] was called.
+    pub fn mtp_enabled(&self) -> bool {
+        self.mtp_enabled
+    }
+
     /// Whether steps return captured rows ([`Self::capture_hidden`]): then every layer runs
     /// on all of a step's rows, whatever its logits rows.
     pub fn captures_hidden(&self) -> bool {

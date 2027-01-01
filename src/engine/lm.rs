@@ -7724,17 +7724,24 @@ impl LmEngine {
         } else {
             0
         };
-        // What a DFlash drafter of a hyper-connection target reads at its layers (#1418): every
+        // What a DFlash or DSpark drafter reads of the target and at which layers (#1418): every
         // rank of `--tp-rank` sets it, also the ones that leave the drafting to rank 0.
-        if let (true, Some(path)) = (dflash, cfg.spec.draft.as_deref()) {
-            let (own, layers) = crate::spec::dflash::taps_of(path)
-                .map_err(|e| LoadError::Device(format!("--spec-draft: {e}")))?;
+        let drafter_taps = spec::drafter_taps(&cfg.spec)
+            .map_err(|e| LoadError::Device(format!("--spec-draft: {e}")))?;
+        if let Some((own, layers)) = drafter_taps.clone() {
+            // Rank 0 finds this out when it loads the drafter.
+            if let Some(l) = layers.iter().find(|&&l| l >= hp.n_layer) {
+                return Err(LoadError::Device(format!(
+                    "--spec-draft: the drafter reads target layer {l}, the target has {} layers",
+                    hp.n_layer
+                )));
+            }
             let mean = stream_mean_taps(cfg.spec.draft_taps, own);
             if qwen4exp {
                 tracing::info!(
                     ?layers,
                     stream_mean = mean,
-                    "the DFlash drafter's reads of the target's layers (--spec-draft-taps)"
+                    "the drafter's reads of the target's layers (--spec-draft-taps)"
                 );
                 model.set_draft_taps(layers, mean);
             } else if cfg.spec.draft_taps != crate::spec::DraftTaps::Auto {
@@ -8502,6 +8509,14 @@ impl LmEngine {
         exec.set_glm_mtp_overlap(cfg.glm_mtp_overlap_seqs);
         match &drafting {
             Drafting::Model(d) => exec.capture_hidden(d.hidden_layers()),
+            // Over machines rank 0 alone drafts, and this rank captures what its drafter reads too:
+            // under `--tp-seq-par` every rank takes part in gathering a captured layer, and one
+            // that captured nothing left rank 0 waiting for its share (#1541). Nobody reads the
+            // rows here (`tp_node`). The GPUs of one machine's pair exchange nothing for them.
+            Drafting::Rank0(_) if cfg.tp_net.is_some() => {
+                let layers = drafter_taps.map(|(_, layers)| layers);
+                exec.capture_hidden(layers.unwrap_or_default());
+            }
             // Rank 1 holds the head and the last layer: nothing of it here.
             Drafting::Mtp(_) if head_on_peer => {}
             Drafting::Mtp(_) => {
@@ -9567,6 +9582,7 @@ impl LmEngine {
                     cfg: &cfg,
                     model: exec.model(),
                     paged: exec.steps_paged(),
+                    captures: exec.captured_layers(),
                 }));
             }
             // `--tp-per-gpu`'s ranks keep host tiers of their own (#1131): each reads its own

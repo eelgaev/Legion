@@ -490,16 +490,18 @@ pub(super) fn rank0_drafting(cfg: &LmConfig) -> Result<Option<super::spec::Draft
     if !(follows && drafts_on_rank0(cfg)) {
         return Ok(None);
     }
+    // For DSpark too: every rank captures the layers it reads ([`super::spec::drafter_taps`]).
+    let path = cfg.spec.draft.as_deref().ok_or_else(|| {
+        device(format!(
+            "--spec {} needs --spec-draft <drafter checkpoint> on every rank",
+            cfg.spec.kind.name()
+        ))
+    })?;
     let block = match cfg.spec.kind {
         // DSpark drafts no whole block (its confidence head may cut it).
         crate::spec::SpecKind::Dspark => None,
-        _ => {
-            let path = cfg.spec.draft.as_deref().ok_or_else(|| {
-                device("--spec dflash needs --spec-draft <drafter checkpoint> on every rank")
-            })?;
-            crate::spec::dflash::block_drafts_of(path)
-                .map_err(|e| device(format!("--spec-draft: {e}")))?
-        }
+        _ => crate::spec::dflash::block_drafts_of(path)
+            .map_err(|e| device(format!("--spec-draft: {e}")))?,
     };
     Ok(Some(super::spec::Drafting::Rank0(block)))
 }
@@ -1215,8 +1217,9 @@ fn handle(
             // this rank's share of the drafter takes in (#1133); a 16K step of a 32K prompt
             // read 1.7 GB back here (five captured layers), its last 4,096 rows or none now.
             let mut rows_from = rows_from as usize;
-            // Rank 0's drafter alone reads its own rows: nobody asks for this rank's (#1467).
-            if draft_dev && drafter.is_none() {
+            // Rank 0's drafter alone reads its own rows: nobody asks for this rank's (#1467), which
+            // over machines captures them only to build rank 0's step (#1541).
+            if drafter.is_none() && (draft_dev || !exec.mtp_enabled()) {
                 rows_from = usize::MAX;
             }
             exec.set_hidden_from(rows_from);

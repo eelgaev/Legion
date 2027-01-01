@@ -1993,12 +1993,13 @@ pub fn block_drafts_of(path: &std::path::Path) -> Result<Option<usize>, String> 
         .then(|| cfg.block_size - model::first_row(Flavor::Dflash, &cfg)))
 }
 
-/// What the `--spec dflash` drafter at `path` reads from a hyper-connection target, and at which
-/// layers, from its config alone (no weights read): every rank of tensor parallelism over
-/// machines reads it, also the ones that leave the drafting to rank 0.
-pub fn taps_of(path: &std::path::Path) -> Result<(Taps, Vec<usize>), String> {
+/// What the drafter at `path` (`--spec dflash`, or `dspark` by `flavor`) reads from a
+/// hyper-connection target, and at which layers, from its config alone (no weights read): every
+/// rank of tensor parallelism over machines reads it, also the ones that leave the drafting to
+/// rank 0.
+pub fn taps_of(path: &std::path::Path, flavor: Flavor) -> Result<(Taps, Vec<usize>), String> {
     let cfg = Source::open(path)?
-        .config(Flavor::Dflash)
+        .config(flavor)
         .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok((cfg.taps, cfg.target_layers))
 }
