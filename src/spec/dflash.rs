@@ -684,8 +684,9 @@ impl DflashDrafter {
             crate::spec::draft_vocab::ConvVocab::new(conv, list.unwrap_or(&[]), target.n_vocab)
         });
         model.set_tp(opts.tp.clone());
-        // The head split over the ranks too where it can (#666): greedy drafts only.
-        if model.set_tp_head(opts.temperature == 0.0 && tp_head::enabled()) {
+        // The head split over the ranks too where it can (#666), for drawn drafts as well: the
+        // selector draws from the scores of the same candidates (#1540).
+        if model.set_tp_head(tp_head::enabled()) {
             tracing::info!("--tp-draft-split: the drafter's head split over the two ranks");
         }
         if opts.min_confidence > 0.0 && !model.has_confidence() {

@@ -23,9 +23,10 @@
 //! both blocks bit for bit. It stays below the size `--tp-wire bf16` rounds
 //! ([`crate::tp_net::BF16_MIN_VALUES`]).
 //!
-//! Only DFlash 2 (its selector reads the head's top-k and nothing else of the head) with
-//! greedy drafts (`--spec-draft-temperature` 0), two ranks, and a head both shares of which the
-//! top-k op takes ([`Split::takes`]); everything else keeps the whole head on rank 0.
+//! Only DFlash 2 (its selector reads the head's top-k and nothing else of the head, so drafts
+//! drawn with `--spec-draft-temperature` and their probabilities are the whole head's too, #1540),
+//! two ranks, and a head both shares of which the top-k op takes ([`Split::takes`]); everything
+//! else keeps the whole head on rank 0.
 //! `LEGION_DEBUG_TP_DRAFT_HEAD=0` keeps it too (A/B runs; every rank must set the same), and
 //! `LEGION_DEBUG_TP_DRAFT_HEAD_CHECK=1` makes rank 0 also run the whole head and count the rows
 //! whose candidates or logits differ from the merge's.

@@ -1009,7 +1009,7 @@ pub(super) struct ModelArgs {
     /// pass alone while the other ranks wait. With it each rank holds its share of every
     /// drafter layer's FFN rows (the rest of the drafter whole), every rank runs each draft
     /// round, and one all-reduce per drafter layer adds the FFN outputs. On two ranks with a
-    /// DFlash 2 drafter, greedy drafts (--spec-draft-temperature 0) and a Q4_K head
+    /// DFlash 2 drafter and a Q4_K head
     /// (--spec-draft-weights q4), the head is split too: each rank takes the top candidates
     /// of half the vocabulary and rank 0 keeps the best of both, the same candidates as the
     /// whole head's; otherwise the head runs on rank 0 only. The FFN sums' order changes, so
