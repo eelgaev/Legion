@@ -10637,13 +10637,17 @@ impl LmEngine {
         // The effort as the template's own `reasoning_effort`, if it reads one (#1421);
         // the client's kwargs win, and an effort the template raises on is a 400.
         let effort = kwargs.remove(super::EFFORT_KWARG);
+        let fallback = kwargs.remove(super::EFFORT_FALLBACK_KWARG) == Some(Value::Bool(true));
         kwargs.remove(super::BUDGET_KWARG);
         let off = kwargs.remove(super::OFF_KWARG) == Some(Value::Bool(true));
         kwargs.remove(super::CONTROL_VECTOR_KWARG);
         kwargs.remove(super::TOOL_CHOICE_KWARG);
         kwargs.remove(super::LOADED_TOOLS_KWARG);
-        think_budget::effort_kwargs(&mut kwargs, effort, off, &self.effort_switch)
-            .map_err(EngineError::InvalidRequest)?;
+        match think_budget::effort_kwargs(&mut kwargs, effort, off, &self.effort_switch) {
+            // Nothing was put in: the template's default, or its off where `thinking` is off (`minimal`).
+            Err(refused) if fallback => think_budget::warn_refused(&refused),
+            done => done.map_err(EngineError::InvalidRequest)?,
+        }
         let messages = super::later_system_turns(messages, system.is_some());
         Ok((template, messages, kwargs))
     }

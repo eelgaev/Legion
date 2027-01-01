@@ -10,7 +10,7 @@ use super::*;
 use crate::api::openai;
 use crate::chat_template::{ChatTemplate, caps};
 use crate::engine::mock::{MockConfig, MockEngine};
-use crate::engine::{EFFORT_KWARG, GenerateRequest, OFF_KWARG, Prompt};
+use crate::engine::{EFFORT_FALLBACK_KWARG, EFFORT_KWARG, GenerateRequest, OFF_KWARG, Prompt};
 use crate::server::AppState;
 use crate::server::convert::{chat_request, responses_request};
 
@@ -47,6 +47,7 @@ fn prompt(tpl: &ChatTemplate, switch: &Switch, req: &GenerateRequest) -> Result<
         kwargs.insert("enable_thinking".into(), on.into());
     }
     let effort = kwargs.remove(EFFORT_KWARG);
+    kwargs.remove(EFFORT_FALLBACK_KWARG);
     let off = kwargs.remove(OFF_KWARG) == Some(Value::Bool(true));
     effort_kwargs(&mut kwargs, effort, off, switch)?;
     let Prompt::Chat { messages, .. } = &req.prompt else {
@@ -113,21 +114,29 @@ async fn responses_efforts_render_as_on_chat_completions() {
     for effort in EFFORTS {
         let (r, c) = (response(effort), chat(effort));
         assert_eq!(r.template_kwargs[EFFORT_KWARG], effort);
-        assert_eq!(r.template_kwargs, c.template_kwargs, "{effort}");
+        let mut kwargs = r.template_kwargs.clone();
+        let fallback = kwargs.remove(EFFORT_FALLBACK_KWARG).is_some();
+        assert_eq!(
+            fallback,
+            !["none", "off", "bogus"].contains(&effort),
+            "{effort}"
+        );
+        assert_eq!(kwargs, c.template_kwargs, "{effort}");
         assert_eq!(r.thinking, c.thinking, "{effort}");
     }
 }
 
-/// [`response`] for the tiny model of [`load`].
-fn tiny(effort: &str) -> GenerateRequest {
+/// `req` for the tiny model of [`load`].
+fn tiny(req: GenerateRequest) -> GenerateRequest {
     GenerateRequest {
         model: "tiny".into(),
-        ..response(effort)
+        ..req
     }
 }
 
-/// Through the engine: a template without a switch gets the effort's budget, one with levels
-/// refuses what it does not take.
+/// Through the engine: a template without a switch gets the effort's budget. One with levels runs
+/// a standard level it does not take at its default on `/v1/responses`, where clients send one
+/// unasked, and refuses it on chat completions; a word that is no level is refused on both.
 #[tokio::test(flavor = "multi_thread")]
 async fn responses_efforts_reach_the_engine() {
     let dir = tempfile::tempdir().unwrap();
@@ -138,12 +147,27 @@ async fn responses_efforts_reach_the_engine() {
         ("medium", Some(4096)),
         ("max", None),
     ] {
-        assert_eq!(e.prepare(tiny(effort)).unwrap().budget, budget, "{effort}");
+        let got = e.prepare(tiny(response(effort))).unwrap().budget;
+        assert_eq!(got, budget, "{effort}");
     }
     drop(e);
     let e = load(dir.path(), &MISTRAL, LEVELS_ONLY, false);
-    let tokens = |effort| e.prepare(tiny(effort)).map(|p| p.prompt);
-    assert_ne!(tokens("low").unwrap(), tokens("max").unwrap());
-    let err = tokens("medium").err().expect("refused").to_string();
-    assert!(err.contains("low, high, max"), "{err}");
+    let tokens = |req| e.prepare(tiny(req)).map(|p| p.prompt);
+    let unset = GenerateRequest {
+        template_kwargs: Default::default(),
+        ..response("high")
+    };
+    let default = tokens(unset).unwrap();
+    assert_eq!(tokens(response("high")).unwrap(), default);
+    for level in ["low", "max"] {
+        assert_ne!(tokens(response(level)).unwrap(), default, "{level}");
+    }
+    for refused in ["minimal", "medium", "xhigh"] {
+        assert_eq!(tokens(response(refused)).unwrap(), default, "{refused}");
+        let err = tokens(chat(refused)).err().expect("refused").to_string();
+        assert!(err.contains("supported levels: low, high, max"), "{err}");
+    }
+    for req in [response("bogus"), chat("bogus")] {
+        assert!(tokens(req).is_err());
+    }
 }
