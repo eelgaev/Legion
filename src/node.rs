@@ -32,8 +32,9 @@ use std::time::{Duration, Instant};
 /// experts is agreed on ([`ExpertsOp::Whole`], #1465). 20: KV blocks copied on every rank
 /// ([`Request::TpKvCopy`], #1472). 21: the ranks' kernel flags are compared
 /// ([`Request::TpSettings`], #1484). 22: the ranks agree how many ring copies they
-/// make ([`Request::RingRoom`], #1490).
-const VERSION: u32 = 22;
+/// make ([`Request::RingRoom`], #1490). 23: a split head's sampled rows
+/// ([`Request::TpHeadRows`], #1540).
+const VERSION: u32 = 23;
 
 /// The node settings of a `legion serve` (`--node-rank`, `--node-peer`, `--node-split`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,7 +134,9 @@ pub enum Request {
     /// and the gather budget. `head`: the share of the output head this rank computes
     /// ([`crate::model::core::head_split`]; 0: none, or all of it where it reads no captured
     /// rows), whose candidates it answers with ([`Reply::Step`]: each row's column and, as
-    /// the one row of `rows`, their values). `rows_dev`: 0, or `n + 1` when rank 0 leaves
+    /// the first row of `rows`, their values). `asks`: how each of those rows is sampled
+    /// ([`crate::model::core::head_draws::Ask`]; empty: none is), whose share's top tokens the
+    /// answer then holds too. `rows_dev`: 0, or `n + 1` when rank 0 leaves
     /// its captured rows on the device for the MTP head's take-in of a prompt chunk and reads
     /// back only rows `n` on (#1176): this rank does the same where it can, and the take-in's
     /// pieces name those rows as [`RowsPart::Device`]. `rows_from`: the first captured row
@@ -153,9 +156,15 @@ pub enum Request {
         riders: bool,
         gather_budget: u64,
         head: u32,
+        asks: Vec<[u32; 4]>,
         rows_dev: u64,
         rows_from: u64,
         draft_dev: bool,
+    },
+    /// This rank's share of the logits of these output rows of the step just before, whose head was
+    /// split (`head`): answered with [`Reply::Step`], a row each (#1540).
+    TpHeadRows {
+        rows: Vec<u32>,
     },
     /// Save ring `ring`'s first `n` positions in copy `slot`, or (`restore`) put that copy
     /// back.
@@ -471,6 +480,7 @@ const K_TP_KV_SHRINK: u32 = 23;
 const K_TP_KV_COPY: u32 = 24;
 const K_TP_SETTINGS: u32 = 25;
 const K_RING_ROOM: u32 = 26;
+const K_TP_HEAD_ROWS: u32 = 27;
 const R_HELLO: u32 = 101;
 const R_DONE: u32 = 102;
 const R_STEP: u32 = 103;
@@ -702,6 +712,7 @@ impl Request {
                 riders: _,
                 gather_budget,
                 head: share,
+                asks,
                 rows_dev,
                 rows_from,
                 draft_dev,
@@ -711,10 +722,15 @@ impl Request {
                 put_u32(&mut head, taper);
                 head.extend_from_slice(&gather_budget.to_le_bytes());
                 put_u32(&mut head, share);
+                put_u32s(&mut head, asks.as_flattened());
                 head.extend_from_slice(&rows_dev.to_le_bytes());
                 head.extend_from_slice(&rows_from.to_le_bytes());
                 head.push(u8::from(draft_dev));
                 K_TP_STEP
+            }
+            Request::TpHeadRows { rows } => {
+                put_u32s(&mut head, &rows);
+                K_TP_HEAD_ROWS
             }
             Request::SaveRing {
                 ring,
@@ -908,10 +924,12 @@ impl Request {
                 riders: false,
                 gather_budget: r.u64()?,
                 head: r.u32()?,
+                asks: r.u32s()?.as_chunks().0.to_vec(),
                 rows_dev: r.u64()?,
                 rows_from: r.u64()?,
                 draft_dev: r.u8()? != 0,
             },
+            K_TP_HEAD_ROWS => Request::TpHeadRows { rows: r.u32s()? },
             K_SAVE_RING => Request::SaveRing {
                 ring: r.u32()?,
                 slot: r.u32()?,

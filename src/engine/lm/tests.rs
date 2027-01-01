@@ -1971,7 +1971,7 @@ fn greedy_rows_below_min_tokens_are_picks() {
     assert_eq!(logits_kind(true, None, 7, 8), Logits::Pick);
     assert_eq!(logits_kind(true, None, 0, 8), Logits::Pick);
     // Sampled with a min-p: what it can keep, a stop token masked below `min_tokens` (#1537).
-    let k = Keep::new(0.7, 0.005).unwrap();
+    let k = Keep::new(0.7, 0.005, 0, 1.0);
     assert_eq!(logits_kind(false, Some(k), 7, 8), Logits::Kept(k, true));
     assert_eq!(logits_kind(false, Some(k), 8, 8), Logits::Kept(k, false));
     assert_eq!(

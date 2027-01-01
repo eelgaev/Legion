@@ -62,7 +62,7 @@ fn muse_head_splits_in_half_tiles() {
 }
 
 #[test]
-fn only_greedy_decode_and_verify_steps_split() {
+fn decode_and_verify_steps_split_unless_a_row_needs_it_all() {
     let t = [1u32, 2, 3];
     let greedy = group(vec![
         seq(&t[..1], Logits::Greedy),
@@ -71,7 +71,13 @@ fn only_greedy_decode_and_verify_steps_split() {
     assert!(fits(std::slice::from_ref(&greedy), 16, false));
     let verify = group(vec![seq(&t, Logits::FirstGreedy(3))]);
     assert!(fits(&[greedy.clone(), verify.clone()], 16, true));
-    // A prompt chunk, sampled rows, or no rows at all; picks below min_tokens where the model
+    // Rows drawn with filters alone split too, beside greedy ones (#1540).
+    let keep = crate::model::core::kept_rows::Keep::new(1.0, 0.0, 0, 0.95);
+    for drawn in [Logits::Kept(keep, true), Logits::FirstKept(3, 1, keep)] {
+        let step = [greedy.clone(), group(vec![seq(&t, drawn)])];
+        assert!(fits(&step, 16, false) && !fits(&step, 2, true));
+    }
+    // A prompt chunk, whole rows, or no rows at all; picks below min_tokens where the model
     // takes them.
     assert!(!fits(std::slice::from_ref(&verify), 2, true));
     for (other, masked) in [

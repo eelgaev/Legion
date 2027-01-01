@@ -1,0 +1,269 @@
+//
+// What one rank of a split output head (#1176) tells of its half of sampled rows (#1540): the
+// sum of their exponentials and their top tokens. Loaded at run time by src/ptx.rs, launched by
+// src/model/core/head_draws.rs, whose `scan` is the same in Rust.
+//
+// Two kernels, one after the other. CTA y: the row (A: its number, whether the stop tokens S are
+// left out, its largest logit times the inverse temperature (top), the inverse temperature, the
+// bins to look at, the tokens wanted (0: all), the bins per 1 below top (scale)). CTA x and
+// thread: every 256th of 4096 columns. A logit times the inverse temperature is t, and
+// floor(scale * (top - t)) its bin.
+//
+// legion_head_sums: the row's sum of e^(t - top) in F64 (approx_exp of src/engine/sampling.rs; the
+// order of the sum is not fixed) into its head, a NaN for a NaN or a t above top; and the tokens
+// of each bin below the depth into its 256 counts.
+// legion_head_tops: every thread finds the same bin to stop at from the counts: the depth, the
+// first one with the wanted tokens above it, or the last one with at most `cap` tokens above it.
+// The tokens above it go to the row's pairs (id, logit) in any order, their number and the bin
+// into the head.
+
+.version 7.0
+.target sm_70
+.address_size 64
+
+.visible .entry legion_head_sums(
+	.param .u64 p_x,
+	.param .u64 p_hist,
+	.param .u64 p_head,
+	.param .u64 p_pairs,
+	.param .u32 p_n,
+	.param .u32 p_cap,
+	.param .u32 p_stops,
+	.param .align 4 .b8 S[128],
+	.param .align 4 .b8 A[3584]
+)
+{
+	.reg .pred %p<8>;
+	.reg .f32 %f<8>;
+	.reg .f64 %fd<12>;
+	.reg .b32 %r<24>;
+	.reg .b64 %rd<20>;
+
+	ld.param.u64 %rd1, [p_x];
+	ld.param.u64 %rd2, [p_hist];
+	ld.param.u64 %rd3, [p_head];
+	ld.param.u32 %r1, [p_n];
+	ld.param.u32 %r2, [p_stops];
+	cvta.to.global.u64 %rd1, %rd1;
+	cvta.to.global.u64 %rd2, %rd2;
+	cvta.to.global.u64 %rd3, %rd3;
+	// The columns.
+	mov.u32 %r3, %ctaid.x;
+	shl.b32 %r3, %r3, 12;
+	mov.u32 %r4, %tid.x;
+	add.u32 %r4, %r4, %r3;
+	add.u32 %r5, %r3, 4096;
+	min.u32 %r5, %r5, %r1;
+	// The row: its logits, counts and head.
+	mov.u32 %r6, %ctaid.y;
+	mul.wide.u32 %rd4, %r6, 28;
+	mov.b64 %rd5, A;
+	add.u64 %rd5, %rd5, %rd4;
+	ld.param.u32 %r7, [%rd5];
+	ld.param.u32 %r8, [%rd5+4];
+	ld.param.f32 %f1, [%rd5+8];
+	ld.param.f32 %f2, [%rd5+12];
+	ld.param.u32 %r9, [%rd5+16];
+	ld.param.f32 %f6, [%rd5+24];
+	mul.wide.u32 %rd6, %r7, %r1;
+	shl.b64 %rd6, %rd6, 2;
+	add.u64 %rd1, %rd1, %rd6;
+	mul.wide.u32 %rd7, %r6, 1024;
+	add.u64 %rd2, %rd2, %rd7;
+	mul.wide.u32 %rd8, %r6, 16;
+	add.u64 %rd3, %rd3, %rd8;
+	setp.ne.u32 %p1, %r8, 0;
+	setp.ne.u32 %p2, %r2, 0;
+	and.pred %p1, %p1, %p2;
+	mul.wide.u32 %rd9, %r4, 4;
+	add.u64 %rd9, %rd9, %rd1;
+	mov.f64 %fd1, 0d0000000000000000;
+	cvt.f64.f32 %fd2, %f1;
+	setp.ge.u32 %p3, %r4, %r5;
+	@%p3 bra $DONE;
+$NEXT:
+	@!%p1 bra $TAKE;
+	mov.b32 %r10, 0;
+	mov.b64 %rd10, S;
+$STOP:
+	ld.param.u32 %r11, [%rd10];
+	setp.eq.u32 %p3, %r11, %r4;
+	@%p3 bra $SKIP;
+	add.u64 %rd10, %rd10, 4;
+	add.u32 %r10, %r10, 1;
+	setp.lt.u32 %p3, %r10, %r2;
+	@%p3 bra $STOP;
+$TAKE:
+	ld.global.f32 %f3, [%rd9];
+	mul.rn.f32 %f4, %f3, %f2;
+	setp.gtu.f32 %p4, %f4, %f1;
+	@%p4 mov.f64 %fd1, 0d7FF8000000000000;
+	// x = t - top, at least -700.
+	cvt.f64.f32 %fd3, %f4;
+	sub.rn.f64 %fd3, %fd3, %fd2;
+	setp.lt.f64 %p5, %fd3, 0dC085E00000000000;
+	selp.f64 %fd3, 0dC085E00000000000, %fd3, %p5;
+	// x = k ln 2 + r, k in the low bits of fd4.
+	mul.rn.f64 %fd4, %fd3, 0d3FF71547652B82FE;
+	add.rn.f64 %fd4, %fd4, 0d4338000000000000;
+	add.rn.f64 %fd7, %fd4, 0dC338000000000000;
+	mad.rn.f64 %fd5, %fd7, 0dBFE62E42FEE00000, %fd3;
+	mad.rn.f64 %fd5, %fd7, 0dBDEA39EF35793C76, %fd5;
+	// e^r to r^10, times 2^k.
+	mov.f64 %fd6, 0d3E927E4FB7789F5C;
+	mad.rn.f64 %fd6, %fd6, %fd5, 0d3EC71DE3A556C734;
+	mad.rn.f64 %fd6, %fd6, %fd5, 0d3EFA01A01A01A01A;
+	mad.rn.f64 %fd6, %fd6, %fd5, 0d3F2A01A01A01A01A;
+	mad.rn.f64 %fd6, %fd6, %fd5, 0d3F56C16C16C16C17;
+	mad.rn.f64 %fd6, %fd6, %fd5, 0d3F81111111111111;
+	mad.rn.f64 %fd6, %fd6, %fd5, 0d3FA5555555555555;
+	mad.rn.f64 %fd6, %fd6, %fd5, 0d3FC5555555555555;
+	mad.rn.f64 %fd6, %fd6, %fd5, 0d3FE0000000000000;
+	mad.rn.f64 %fd6, %fd6, %fd5, 0d3FF0000000000000;
+	mad.rn.f64 %fd6, %fd6, %fd5, 0d3FF0000000000000;
+	mov.b64 %rd11, %fd4;
+	add.u64 %rd11, %rd11, 1023;
+	shl.b64 %rd11, %rd11, 52;
+	mov.b64 %fd8, %rd11;
+	mad.rn.f64 %fd1, %fd6, %fd8, %fd1;
+	// Its bin (of a NaN: 0, too far: the largest number).
+	sub.rn.f32 %f5, %f1, %f4;
+	mul.rn.f32 %f5, %f5, %f6;
+	cvt.rzi.u32.f32 %r12, %f5;
+	setp.ge.u32 %p6, %r12, %r9;
+	@%p6 bra $SKIP;
+	mul.wide.u32 %rd12, %r12, 4;
+	add.u64 %rd12, %rd12, %rd2;
+	red.global.add.u32 [%rd12], 1;
+$SKIP:
+	add.u32 %r4, %r4, 256;
+	add.u64 %rd9, %rd9, 1024;
+	setp.lt.u32 %p3, %r4, %r5;
+	@%p3 bra $NEXT;
+	red.global.add.f64 [%rd3], %fd1;
+$DONE:
+	ret;
+}
+
+.visible .entry legion_head_tops(
+	.param .u64 p_x,
+	.param .u64 p_hist,
+	.param .u64 p_head,
+	.param .u64 p_pairs,
+	.param .u32 p_n,
+	.param .u32 p_cap,
+	.param .u32 p_stops,
+	.param .align 4 .b8 S[128],
+	.param .align 4 .b8 A[3584]
+)
+{
+	.reg .pred %p<8>;
+	.reg .f32 %f<8>;
+	.reg .f64 %fd<12>;
+	.reg .b32 %r<24>;
+	.reg .b64 %rd<20>;
+
+	ld.param.u64 %rd1, [p_x];
+	ld.param.u64 %rd2, [p_hist];
+	ld.param.u64 %rd3, [p_head];
+	ld.param.u32 %r1, [p_n];
+	ld.param.u32 %r2, [p_stops];
+	cvta.to.global.u64 %rd1, %rd1;
+	cvta.to.global.u64 %rd2, %rd2;
+	cvta.to.global.u64 %rd3, %rd3;
+	// The columns.
+	mov.u32 %r3, %ctaid.x;
+	shl.b32 %r3, %r3, 12;
+	mov.u32 %r4, %tid.x;
+	add.u32 %r4, %r4, %r3;
+	add.u32 %r5, %r3, 4096;
+	min.u32 %r5, %r5, %r1;
+	// The row: its logits, counts and head.
+	mov.u32 %r6, %ctaid.y;
+	mul.wide.u32 %rd4, %r6, 28;
+	mov.b64 %rd5, A;
+	add.u64 %rd5, %rd5, %rd4;
+	ld.param.u32 %r7, [%rd5];
+	ld.param.u32 %r8, [%rd5+4];
+	ld.param.f32 %f1, [%rd5+8];
+	ld.param.f32 %f2, [%rd5+12];
+	ld.param.u32 %r9, [%rd5+16];
+	ld.param.f32 %f6, [%rd5+24];
+	mul.wide.u32 %rd6, %r7, %r1;
+	shl.b64 %rd6, %rd6, 2;
+	add.u64 %rd1, %rd1, %rd6;
+	mul.wide.u32 %rd7, %r6, 1024;
+	add.u64 %rd2, %rd2, %rd7;
+	mul.wide.u32 %rd8, %r6, 16;
+	add.u64 %rd3, %rd3, %rd8;
+	setp.ne.u32 %p1, %r8, 0;
+	setp.ne.u32 %p2, %r2, 0;
+	and.pred %p1, %p1, %p2;
+	mul.wide.u32 %rd9, %r4, 4;
+	add.u64 %rd9, %rd9, %rd1;
+	ld.param.u32 %r13, [p_cap];
+	ld.param.u32 %r14, [%rd5+20];
+	ld.param.u64 %rd13, [p_pairs];
+	cvta.to.global.u64 %rd13, %rd13;
+	mul.wide.u32 %rd14, %r6, %r13;
+	shl.b64 %rd14, %rd14, 3;
+	add.u64 %rd13, %rd13, %rd14;
+	// The bin to stop at (r15), r16 tokens above it.
+	mov.b32 %r15, 0;
+	mov.b32 %r16, 0;
+$BIN:
+	setp.ge.u32 %p3, %r15, %r9;
+	@%p3 bra $FOUND;
+	setp.ne.u32 %p3, %r14, 0;
+	setp.ge.u32 %p4, %r16, %r14;
+	and.pred %p3, %p3, %p4;
+	@%p3 bra $FOUND;
+	ld.global.u32 %r17, [%rd2];
+	add.u32 %r16, %r16, %r17;
+	setp.gt.u32 %p3, %r16, %r13;
+	@%p3 bra $FOUND;
+	add.u32 %r15, %r15, 1;
+	add.u64 %rd2, %rd2, 4;
+	bra $BIN;
+$FOUND:
+	// The first thread of all writes it.
+	setp.eq.u32 %p3, %r4, 0;
+	@%p3 st.global.u32 [%rd3+12], %r15;
+	setp.ge.u32 %p3, %r4, %r5;
+	@%p3 bra $DONE;
+$NEXT:
+	@!%p1 bra $TAKE;
+	mov.b32 %r10, 0;
+	mov.b64 %rd10, S;
+$STOP:
+	ld.param.u32 %r11, [%rd10];
+	setp.eq.u32 %p3, %r11, %r4;
+	@%p3 bra $SKIP;
+	add.u64 %rd10, %rd10, 4;
+	add.u32 %r10, %r10, 1;
+	setp.lt.u32 %p3, %r10, %r2;
+	@%p3 bra $STOP;
+$TAKE:
+	ld.global.f32 %f3, [%rd9];
+	mul.rn.f32 %f4, %f3, %f2;
+	// Its bin (of a NaN: 0, too far: the largest number).
+	sub.rn.f32 %f5, %f1, %f4;
+	mul.rn.f32 %f5, %f5, %f6;
+	cvt.rzi.u32.f32 %r12, %f5;
+	setp.ge.u32 %p6, %r12, %r15;
+	@%p6 bra $SKIP;
+	atom.global.add.u32 %r18, [%rd3+8], 1;
+	setp.ge.u32 %p6, %r18, %r13;
+	@%p6 bra $SKIP;
+	mul.wide.u32 %rd15, %r18, 8;
+	add.u64 %rd15, %rd15, %rd13;
+	mov.b32 %r19, %f3;
+	st.global.v2.u32 [%rd15], {%r4, %r19};
+$SKIP:
+	add.u32 %r4, %r4, 256;
+	add.u64 %rd9, %rd9, 1024;
+	setp.lt.u32 %p3, %r4, %r5;
+	@%p3 bra $NEXT;
+$DONE:
+	ret;
+}

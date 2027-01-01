@@ -90,6 +90,7 @@ pub mod nvfp4_once;
 pub use nvfp4_once::{set_nvfp4_mv1, set_nvfp4_once, set_nvfp4_once_down};
 pub mod head_mm;
 pub use head_mm::set_head_mm;
+pub mod head_draws;
 pub(crate) mod head_parts;
 pub(crate) mod head_split;
 pub mod nvfp4_mvq;
@@ -678,9 +679,9 @@ pub enum Logits {
     /// Only the greedy picks of the first `n` tokens' (a greedy verify step below `min_tokens`,
     /// [`picks`]), the first `m` with the stop tokens masked.
     FirstPick(usize, usize),
-    /// The last token's, to sample with this temperature and min-p: only the tokens min-p can
-    /// keep where the GPU can tell ([`kept_rows`]), whole otherwise. `true`: below `min_tokens`,
-    /// where the stop tokens are masked.
+    /// The last token's, to sample with these filters and nothing else: only the tokens they can
+    /// keep where the GPU can tell ([`kept_rows`], over two ranks [`head_draws`]), whole otherwise.
+    /// `true`: below `min_tokens`, where the stop tokens are masked.
     Kept(kept_rows::Keep, bool),
     /// The first `n` tokens' as [`Self::Kept`] (a verify step), the first `m` below `min_tokens`.
     FirstKept(usize, usize, kept_rows::Keep),
@@ -821,7 +822,7 @@ pub struct GroupShape {
     /// paired MoE layers share their experts with the other GPU of its NVLink pair. Kept apart
     /// from the other steps' graphs.
     pub(crate) pair: bool,
-    /// A greedy step whose head is split over the two ranks of tensor parallelism
+    /// A step whose head is split over the two ranks of tensor parallelism
     /// ([`head_split`]): the share of the vocabulary this graph's head covers (1: rank 0's, 2:
     /// rank 1's), its argmax output the share's candidates. 0: the whole head.
     pub(crate) head_half: u8,

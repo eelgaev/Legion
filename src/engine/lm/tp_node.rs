@@ -14,6 +14,7 @@ use super::ring_room::RingRoom;
 use super::tp_pair::{End, Halves};
 use super::{LmConfig, LoadError, rank_settings};
 use crate::gguf::GgufFile;
+use crate::model::core::head_draws::Ask;
 use crate::model::core::pair::sum::PairSum;
 use crate::model::core::{Executor, MediaTable, Model, Pool, TpLead, from_wire_with};
 use crate::node::{ExpertsOp, Link, Reply, Request, RowsPart, Setting};
@@ -625,7 +626,7 @@ pub(super) fn lead(
                 let on = n == 2 && exec.set_tp_head_split(true);
                 tracing::info!(
                     on,
-                    "tensor parallelism over machines: --tp-head-split (greedy steps' output \
+                    "tensor parallelism over machines: --tp-head-split (decode steps' output \
                      head, half the vocabulary on each rank)"
                 );
             }
@@ -1163,6 +1164,7 @@ fn handle(
             riders,
             gather_budget,
             head,
+            asks,
             rows_dev,
             rows_from,
             draft_dev,
@@ -1178,13 +1180,14 @@ fn handle(
             // Rank 0 does this between its own steps; which refills have landed is each
             // rank's own (`--expert-grouped`, the same bits either way).
             exec.experts_home_graphs().map_err(|e| e.to_string())?;
-            // A greedy step's head split with rank 0 (`--tp-head-split`): this rank's share
+            // A step's head split with rank 0 (`--tp-head-split`): this rank's share
             // of the vocabulary, its candidates the answer.
             let split = head != 0;
             if split && !(head == 2 && exec.head_splits()) {
                 return Err(format!("no share {head} of this model's output head"));
             }
-            exec.set_head_half(if split { 2 } else { 0 });
+            let asks = asks.into_iter().map(Ask::from_wire).collect();
+            exec.set_head_half(if split { 2 } else { 0 }, asks);
             // Rank 0 samples, this rank only keeps the captured rows: no output head here when
             // the layers run on all rows anyway (#1176), rank 0's too: not where the last layer
             // keeps the output rows only (#1418).
@@ -1229,13 +1232,24 @@ fn handle(
                 return Err(e);
             }
             if split {
+                let vals = exec.take_head_vals();
+                let (argmax, rows) = exec.head_draws().pack(out.argmax, vals);
                 Reply::Step {
-                    argmax: out.argmax,
-                    rows: vec![exec.take_head_vals()],
+                    argmax,
+                    rows,
                     ms: t0.elapsed().as_secs_f32() * 1e3,
                 }
             } else {
                 Reply::Done
+            }
+        }
+        // Rows of that step rank 0 samples from whole (#1540).
+        Request::TpHeadRows { rows } => {
+            let rows: Vec<usize> = rows.into_iter().map(|r| r as usize).collect();
+            Reply::Step {
+                argmax: Vec::new(),
+                rows: exec.head_rows(&rows).map_err(|e| e.to_string())?,
+                ms: 0.0,
             }
         }
         Request::TpMtp {

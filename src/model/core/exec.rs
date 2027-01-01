@@ -1078,6 +1078,8 @@ pub struct Executor {
     head_half: u8,
     /// A split step's value of each row's candidate ([`Self::take_head_vals`]).
     head_vals: Vec<f32>,
+    /// A split step's sampled rows ([`super::head_draws`]).
+    draws: super::head_draws::Draws,
     /// See [`Self::set_stage_cpus`].
     stage_cpus: Vec<Vec<u32>>,
     /// GLM's parallel decode steps ([`par_step`]).
@@ -1438,6 +1440,7 @@ impl Executor {
             head_split: false,
             head_half: 0,
             head_vals: Vec::new(),
+            draws: Default::default(),
             stage_cpus: Vec::new(),
             par: Default::default(),
             pair: Default::default(),
@@ -4515,11 +4518,33 @@ impl Executor {
     /// first rows, 2: the rest; [`crate::model::core::head_split::range`]) and return each
     /// row's candidate among them, its column of the whole vocabulary in
     /// [`StepOutput::argmax`] and its value in [`Self::take_head_vals`]; 0: the whole head
-    /// again. Only for steps whose rows are all device argmaxes
-    /// ([`crate::model::core::head_split::fits`]) on a model whose head splits.
-    pub fn set_head_half(&mut self, half: u8) {
+    /// again. Only for steps that fit
+    /// ([`crate::model::core::head_split::fits`]) on a model whose head splits. `asks`: how the
+    /// step's rows are sampled ([`crate::model::core::head_draws`]; empty: none is).
+    pub fn set_head_half(&mut self, half: u8, asks: Vec<super::head_draws::Ask>) {
         self.head_half = half;
         self.head_vals.clear();
+        self.draws = Default::default();
+        self.draws.asks = asks;
+    }
+
+    /// What the last split step's share tells of its sampled rows.
+    pub(crate) fn head_draws(&mut self) -> &mut super::head_draws::Draws {
+        &mut self.draws
+    }
+
+    /// This rank's share of the logits of the last split step's sampled output rows `rows`, before
+    /// anything else ran ([`crate::node::Request::TpHeadRows`]).
+    pub fn head_rows(&mut self, rows: &[usize]) -> Result<Vec<Vec<f32>>, ModelError> {
+        let Stage {
+            bounce_small,
+            backend,
+            ..
+        } = self.stages.last_mut().expect("at least one stage");
+        let bytes = self.draws.row_bytes().max(BOUNCE_MIN_BYTES);
+        let via = bounce_for(bounce_small, backend, bytes);
+        (self.draws.read(rows, via))
+            .ok_or_else(|| ModelError::Node("no such rows of the last split step".into()))
     }
 
     /// The values of the last split step's candidates ([`Self::set_head_half`]), a row each.
@@ -6356,7 +6381,8 @@ impl Executor {
             split: shape.first().is_some_and(|g| g.head_half != 0),
             cpu: backend.device().kind() == crate::ggml::DeviceKind::Cpu,
             // A long scored tail opens places among the rows below: none are kept beside one.
-            gpu: (!shape.iter().any(|g| g.tail_apart)).then_some(&*backend),
+            // A split head's are its own ([`super::head_draws`]).
+            gpu: (!shape.iter().any(|g| g.tail_apart || g.head_half != 0)).then_some(&*backend),
         };
         // Every captured layer an F32 matrix on that device, or all are read back.
         let on_device = stay_on.and_then(|dev| {
@@ -6452,6 +6478,13 @@ impl Executor {
                         .map(|c| if c == u32::MAX { c } else { c + off })
                         .collect();
                     let mut vals = vals;
+                    if let Some(logits) = inputs.logits.filter(|_| !self.draws.asks.is_empty()) {
+                        let bytes = super::head_draws::via_bytes(vals.len());
+                        let via = bounce_for(bounce_small, backend, bytes.max(BOUNCE_MIN_BYTES));
+                        let (stops, alone) = (&self.stop_tokens, n_micro == 1);
+                        (self.draws)
+                            .take(backend, logits, via, first_row, &vals, off, stops, alone);
+                    }
                     // Rows below `min_tokens` whose candidate is a stop token pick again.
                     if let Some(logits) = inputs.logits {
                         let width = logits.ne()[0] as usize;

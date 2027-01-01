@@ -136,16 +136,14 @@ impl Sampler {
             && p.repetition_penalty == 1.0
     }
 
-    /// How the next token is drawn when min-p alone tells which tokens can be drawn from the
-    /// model's logits (no penalties, no top-k; top-p only takes from those): then
-    /// [`Self::sample_kept`] and [`Self::dist_kept`] do with these.
+    /// How the next token is drawn when it is drawn from the model's logits as they are (no
+    /// penalties): then a part of them may do ([`Self::sample_kept`], [`Self::dist_kept`]).
     pub fn keep(&self) -> Option<Keep> {
         let p = &self.params;
         let plain =
             p.presence_penalty == 0.0 && p.frequency_penalty == 0.0 && p.repetition_penalty == 1.0;
-        (plain && p.top_k == 0 && p.temperature > MIN_TEMPERATURE)
-            .then(|| Keep::new(p.temperature, p.min_p))
-            .flatten()
+        (plain && p.temperature > MIN_TEMPERATURE)
+            .then(|| Keep::new(p.temperature, p.min_p, p.top_k, p.top_p))
     }
 
     /// Records a generated token for the penalties.
@@ -181,9 +179,11 @@ impl Sampler {
         draw(&self.candidates(logits)?, u)
     }
 
-    /// [`Self::sample`] of a row of which only tokens `ids` (ascending) with their `logits` came
-    /// back, all that min-p can keep among them ([`crate::model::core::kept_rows`]): the same
-    /// token, and the same number drawn for it.
+    /// [`Self::sample`] of a row of which only tokens `ids` with their `logits` came back: all
+    /// that min-p or a small top-k can keep among them, ascending
+    /// ([`crate::model::core::kept_rows`], [`crate::model::core::head_draws`]), or exactly those
+    /// top-p alone keeps, most likely first ([`top_p_listed`]). The same token, and the same
+    /// number drawn for it.
     pub fn sample_kept(&mut self, ids: &[u32], logits: &mut [f32]) -> Option<u32> {
         let u = self.rng.next_f64();
         draw(&self.kept_candidates(ids, logits)?, u)
@@ -194,11 +194,21 @@ impl Sampler {
         self.kept_candidates(ids, logits).map(normalized)
     }
 
-    /// [`Self::candidates`] of such a row. The general path takes the tokens in ascending order
-    /// and looks at the logits only, so the others' places in the row do not matter.
+    /// [`Self::candidates`] of such a row. Both paths take the tokens in ascending order and
+    /// look at the logits only, so the others' places in the row do not matter.
     fn kept_candidates(&self, ids: &[u32], logits: &mut [f32]) -> Option<Vec<(u32, f64)>> {
         self.temper(logits);
-        let mut c = self.general_candidates(logits)?;
+        let p = &self.params;
+        let mut c = match p.top_k as usize {
+            // Top-p alone: cut already, by the whole row's total.
+            0 if p.min_p <= 0.0 => {
+                let max = row_max(logits)? as f64;
+                let prob = |&l: &f32| (l as f64 - max).exp();
+                (0..).zip(logits.iter().map(prob)).collect()
+            }
+            k @ 1..=SMALL_TOP_K => self.top_k_candidates(logits, k)?,
+            _ => self.general_candidates(logits)?,
+        };
         c.iter_mut().for_each(|c| c.0 = ids[c.0 as usize]);
         Some(c)
     }
@@ -456,6 +466,48 @@ fn top_p_candidates(logits: &[f32], top_p: f64) -> Option<Vec<(u32, f64)>> {
     None
 }
 
+/// [`top_p_candidates`] of a row of which only tokens `listed` with their logits are here (#1540):
+/// every one whose logit times `inv`, the inverse temperature, is above `floor`. `max`: the largest
+/// such product, `total`: the sum of `exp(product - max)` over the whole row, within
+/// [`TOTAL_SLACK`]. The tokens top-p keeps and their logits, most likely first; `None` when the cut
+/// is not certain or not above `floor`.
+pub(crate) fn top_p_listed(
+    listed: &[(u32, f32)],
+    inv: f32,
+    max: f64,
+    floor: f64,
+    total: f64,
+    top_p: f64,
+) -> Option<(Vec<u32>, Vec<f32>)> {
+    if top_p * (1.0 + TOTAL_SLACK) >= 1.0 || top_p.is_nan() {
+        return None;
+    }
+    let lo = top_p * total * (1.0 - TOTAL_SLACK);
+    let hi = top_p * total * (1.0 + TOTAL_SLACK);
+    let (mut ids, mut logits) = (Vec::new(), Vec::new());
+    let (mut cum, mut upper) = (0.0, f64::INFINITY);
+    // Bands from the top, each sorted: most rows end in the first.
+    for cut in WHOLE_VOCAB_CUTS {
+        let lower = (max - cut).max(floor);
+        let within = |l: f32| f64::from(l * inv) > lower && f64::from(l * inv) <= upper;
+        let mut band: Vec<(u32, f32)> = listed.iter().copied().filter(|c| within(c.1)).collect();
+        band.sort_unstable_by(|a, b| (b.1 * inv).total_cmp(&(a.1 * inv)).then(a.0.cmp(&b.0)));
+        for (id, l) in band {
+            ids.push(id);
+            logits.push(l);
+            cum += (f64::from(l * inv) - max).exp();
+            if cum >= lo {
+                return (cum >= hi).then_some((ids, logits));
+            }
+        }
+        if lower <= floor {
+            return None;
+        }
+        upper = lower;
+    }
+    None
+}
+
 /// `candidates` as probabilities that sum to 1.
 fn normalized(mut candidates: Vec<(u32, f64)>) -> Dist {
     let total: f64 = candidates.iter().map(|&(_, p)| p).sum();
@@ -566,7 +618,7 @@ fn approx_exp_sum(logits: &[f32], max: f64) -> f64 {
 /// ln 2), `e^r` by its Taylor series to `r^10` (truncation below 2e-13), times `2^k` made from
 /// the exponent bits. Plain operations, no table, so a loop over it vectorizes.
 #[inline(always)]
-fn approx_exp(x: f64) -> f64 {
+pub(crate) fn approx_exp(x: f64) -> f64 {
     const LN2_HI: f64 = 6.931_471_803_691_238e-1;
     const LN2_LO: f64 = 1.908_214_929_270_587_7e-10;
     // 1.5 * 2^52: adding it rounds to an integer, kept in the low mantissa bits.
@@ -669,7 +721,7 @@ fn row_max(logits: &[f32]) -> Option<f32> {
 
 /// A logit below every one that min-p keeps (`exp(l - max) >= floor`), by a margin far above
 /// what rounding can move: the exact test only has to look at the logits from here up (#1537).
-fn min_p_cut(max: f64, floor: f64) -> f32 {
+pub(crate) fn min_p_cut(max: f64, floor: f64) -> f32 {
     ((max + floor.ln() - 1e-6 - max.abs() * 1e-12) as f32).next_down()
 }
 

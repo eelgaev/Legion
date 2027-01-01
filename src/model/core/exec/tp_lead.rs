@@ -15,7 +15,7 @@ use std::sync::Arc;
 use super::Executor;
 use super::tp_media::SentMedia;
 use crate::model::core::pair::sum::PairSum;
-use crate::model::core::{Group, ModelError, MtpOutput, StepOutput, head_split};
+use crate::model::core::{Group, ModelError, MtpOutput, StepOutput, head_draws, head_split};
 use crate::node::local::LocalLink;
 use crate::node::{Link, Reply, Request, RowsPart, WireGroup};
 use crate::tp_net::{CommHandle, StepProfile};
@@ -527,7 +527,7 @@ impl Executor {
 
     /// [`Self::step`] on every rank (see the module docs).
     pub(super) fn tp_step(&mut self, groups: &[Group<'_>]) -> Result<StepOutput, ModelError> {
-        // A greedy decode or verify step's output head, half the vocabulary on each of two
+        // A decode or verify step's output head, half the vocabulary on each of two
         // ranks (`--tp-head-split`).
         let split = self.head_split
             && self.tp.as_ref().is_some_and(|l| l.links.len() == 1)
@@ -537,6 +537,11 @@ impl Executor {
                 !self.model.hp.arch.argmax_first_of_ties(),
             )
             && head_split::rows(groups) <= self.model.hp.arch.head_split_max_rows();
+        let asks = if split {
+            head_draws::asks(groups)
+        } else {
+            Vec::new()
+        };
         // The MTP head's take-in's rows left on the device ([`Executor::step`]).
         let rows_dev = match (self.hidden_on_device, self.hidden_dev_from) {
             (Some(_), Some(from)) => from as u64 + 1,
@@ -551,6 +556,7 @@ impl Executor {
             riders: self.pipeline_riders,
             gather_budget: self.gather_budget as u64,
             head: if split { 2 } else { 0 },
+            asks: asks.iter().map(|a| a.wire()).collect(),
             rows_dev,
             // Kept by [`Executor::step`] only with [`rows_from`] on.
             rows_from: self.hidden_from as u64,
@@ -571,12 +577,12 @@ impl Executor {
         if let Some(rows) = older.and_then(|o| Arc::try_unwrap(o).ok()) {
             self.spare_rows.keep(rows, super::BOUNCE_MIN_BYTES);
         }
-        self.set_head_half(u8::from(split));
+        self.set_head_half(u8::from(split), asks);
         let out = self.tp_run(&req, |e| e.step_here(groups));
         self.head_half = 0;
         let mut out = out?;
         if split {
-            self.tp_join_head(&mut out)?;
+            self.tp_join_head(groups, &mut out)?;
         }
         let lead = self.tp.as_mut().expect("tensor-parallel lead");
         lead.step_dev = out.hidden_dev.first().copied();
@@ -630,8 +636,14 @@ impl Executor {
 
     /// After this rank's share of a split head ([`head_split`]): waits for rank 1's answer to
     /// the step (the last request sent: state changes go out between steps) and puts each
-    /// row's pick over both shares in `out`'s argmaxes.
-    fn tp_join_head(&mut self, out: &mut StepOutput) -> Result<(), ModelError> {
+    /// row's pick over both shares in `out`'s argmaxes, and of each sampled row of `groups` what
+    /// it is drawn from ([`head_draws`]) in `out`'s rows: a part of it, or where that is not
+    /// certain the whole row, for which rank 1 is asked before anything else runs.
+    fn tp_join_head(
+        &mut self,
+        groups: &[Group<'_>],
+        out: &mut StepOutput,
+    ) -> Result<(), ModelError> {
         let mine = self.take_head_vals();
         let first_of_ties = self.model.hp.arch.argmax_first_of_ties();
         let lead = self.tp.as_mut().expect("tensor-parallel lead");
@@ -641,14 +653,53 @@ impl Executor {
         let Reply::Step { argmax, rows, .. } = reply else {
             return Err(err("rank 1 answered a split step without its share".into()));
         };
-        let theirs = rows.first().map_or(&[][..], |v| v.as_slice());
+        let other = || err("rank 1's share of a split step has other rows".into());
+        let (theirs, lists) = rows.split_first().ok_or_else(other)?;
+        let (cols, words) = (argmax.split_at_checked(out.argmax.len())).ok_or_else(other)?;
         out.argmax = head_split::join(
             (&out.argmax[..], &mine[..]),
-            (&argmax[..], theirs),
+            (cols, &theirs[..]),
             first_of_ties,
         )
-        .ok_or_else(|| err("rank 1's share of a split step has other rows".into()))?;
-        Ok(())
+        .ok_or_else(other)?;
+        if self.draws.asks.is_empty() {
+            return Ok(());
+        }
+        let drawn = (self.draws.join(groups, words, lists, theirs)).ok_or_else(other)?;
+        let sampled = drawn.len();
+        let mut whole = Vec::new();
+        out.kept.resize(out.rows.len(), Vec::new());
+        for (r, kept) in drawn {
+            match kept {
+                Some(kept) => (out.kept[r], out.rows[r]) = kept,
+                None => whole.push(r),
+            }
+        }
+        head_draws::count(sampled, whole.len());
+        if whole.is_empty() {
+            return Ok(());
+        }
+        let rows = whole.iter().map(|&r| r as u32).collect();
+        lead.send(&Request::TpHeadRows { rows })?;
+        let halves = self.head_rows(&whole);
+        let lead = self.tp.as_mut().expect("tensor-parallel lead");
+        let reply = lead.links[0]
+            .wait()
+            .map_err(|e| err(format!("rank 1: {e}")))?;
+        let n_vocab = self.model.hp.n_vocab as usize;
+        match reply {
+            Reply::Step { rows, .. } if rows.len() == whole.len() => {
+                for ((r, mut row), rest) in whole.into_iter().zip(halves?).zip(rows) {
+                    row.extend(rest);
+                    if row.len() != n_vocab {
+                        return Err(other());
+                    }
+                    out.rows[r] = row;
+                }
+                Ok(())
+            }
+            _ => Err(other()),
+        }
     }
 
     /// The last step's rows are handed back ([`Self::recycle_rows`]): MTP passes send their

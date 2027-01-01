@@ -73,6 +73,7 @@ fn requests_round_trip() {
             riders: false,
             gather_budget: u64::MAX - 1,
             head: 2,
+            asks: vec![[0; 4], [1, 2, 3, 4]],
             rows_dev: 4_536,
             rows_from: 12_288,
             draft_dev: true,
@@ -83,6 +84,7 @@ fn requests_round_trip() {
             n: 1000,
             restore: true,
         },
+        Request::TpHeadRows { rows: vec![0, 7] },
         Request::RingRoom { slots: 16 },
         Request::EnableRingSaves { slots: 48 },
         Request::TpMtp {

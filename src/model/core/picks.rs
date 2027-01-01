@@ -27,8 +27,8 @@ use crate::engine::sampling::NO_TOKEN;
 pub(crate) struct Picks<'s> {
     pub stop: &'s [u32],
     pub exact: bool,
-    /// The step's argmaxes are a split head's candidates (`head_split`), not tokens: a greedy
-    /// row never comes back for them.
+    /// The step's argmaxes are a split head's candidates (`head_split`), not tokens: no row
+    /// comes back for them.
     pub split: bool,
     /// The argmaxes are ggml's CPU ones, which name some column for a row without a pick too
     /// (`[NaN, -inf, NaN]`: 1), where CUDA's say -1. So every pick's row is looked at, which on
@@ -69,11 +69,12 @@ impl Need {
     /// row reads nothing back from a GPU. On the CPU every row is looked at ([`Picks::cpu`]).
     pub(crate) fn of(logits: Logits, i: usize, t: u32, n_vocab: usize, picks: Picks<'_>) -> Self {
         let masked = match logits {
-            // A split head's masked rows pick again on their own rank ([`super::head_split`]).
-            Logits::Pick | Logits::FirstPick(..) if picks.split => return Need::Nothing,
+            // A split head's masked rows pick again on their own rank ([`super::head_split`]),
+            // and its sampled rows come back as lists ([`super::head_draws`]).
+            _ if picks.split => return Need::Nothing,
             Logits::Pick => true,
             Logits::FirstPick(_, m) => i < m,
-            Logits::Greedy | Logits::FirstGreedy(_) if picks.split || !picks.doubts(t, n_vocab) => {
+            Logits::Greedy | Logits::FirstGreedy(_) if !picks.doubts(t, n_vocab) => {
                 return Need::Nothing;
             }
             Logits::Greedy | Logits::FirstGreedy(_) => return Need::Check,

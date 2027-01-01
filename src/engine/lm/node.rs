@@ -651,6 +651,7 @@ impl Follower {
             }
             Request::TpHello { .. }
             | Request::TpStep { .. }
+            | Request::TpHeadRows { .. }
             | Request::SaveRing { .. }
             | Request::RingRoom { .. }
             | Request::EnableRingSaves { .. }

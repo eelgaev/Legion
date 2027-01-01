@@ -34,21 +34,47 @@ pub fn set_device_min_p(on: bool) {
     ON.store(on, Relaxed);
 }
 
-/// The temperature and min-p a row is sampled with, as bits (a [`Logits`] is hashed).
+/// The temperature and filters a row is sampled with, as bits (a [`Logits`] is hashed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Keep {
     temperature: u32,
     min_p: u32,
+    top_k: u32,
+    top_p: u32,
 }
 
 impl Keep {
-    /// `None` when switched off or when the cut's margin does not cover these values.
-    pub fn new(temperature: f32, min_p: f32) -> Option<Self> {
-        let covered = (1e-30..=1000.0).contains(&temperature) && min_p > 0.0 && min_p <= 1.0;
-        (covered && ON.load(Relaxed)).then(|| Self {
+    pub fn new(temperature: f32, min_p: f32, top_k: u32, top_p: f32) -> Self {
+        Self {
             temperature: temperature.to_bits(),
             min_p: min_p.to_bits(),
-        })
+            top_k,
+            top_p: top_p.to_bits(),
+        }
+    }
+
+    pub(crate) fn temperature(self) -> f32 {
+        f32::from_bits(self.temperature)
+    }
+
+    pub(crate) fn min_p(self) -> f32 {
+        f32::from_bits(self.min_p)
+    }
+
+    pub(crate) fn top_k(self) -> u32 {
+        self.top_k
+    }
+
+    pub(crate) fn top_p(self) -> f32 {
+        f32::from_bits(self.top_p)
+    }
+
+    /// Whether min-p alone tells which tokens can be drawn (no top-k; top-p only takes from
+    /// those), the cut's margin covers the values, and this is not switched off.
+    pub(crate) fn by_min_p(self) -> bool {
+        let (t, p) = (self.temperature(), self.min_p());
+        let covered = (1e-30..=1000.0).contains(&t) && p > 0.0 && p <= 1.0;
+        covered && self.top_k == 0 && ON.load(Relaxed)
     }
 
     /// How far below the row's largest logit its cut is (at most 0).
@@ -57,7 +83,7 @@ impl Keep {
     /// the products in F32. Their rounding moves the threshold by less than `2e-7 * (|max| +
     /// |drop|)`, the kernel's own sums by as much again: a millionth of both is below it.
     fn drop(self) -> f32 {
-        let (t, p) = (f32::from_bits(self.temperature), f32::from_bits(self.min_p));
+        let (t, p) = (self.temperature(), self.min_p());
         let drop = f64::from(t) * f64::from(p).ln();
         ((drop - drop.abs() * 1e-6 - 1e-6) as f32).next_down()
     }
@@ -76,13 +102,14 @@ struct Ask {
 }
 
 /// Row `i` of a sequence's rows of kind `logits`: how it is sampled, and whether the stop tokens
-/// are masked there. `None`: not a row of these kinds.
+/// are masked there. `None`: not a row min-p alone cuts.
 fn asked(logits: Logits, i: usize) -> Option<(Keep, bool)> {
     match logits {
         Logits::Kept(k, masked) => Some((k, masked)),
         Logits::FirstKept(_, m, k) => Some((k, i < m)),
         _ => None,
     }
+    .filter(|(k, _)| k.by_min_p())
 }
 
 /// How often rows came back whole all the same, for the log.
@@ -240,7 +267,7 @@ pub(super) fn take(
 }
 
 #[cfg(feature = "cuda")]
-mod cuda {
+pub(super) mod cuda {
     use std::os::raw::{c_int, c_void};
     use std::sync::Mutex;
 
@@ -258,43 +285,51 @@ mod cuda {
     /// A row's head and pairs.
     const ROW_BYTES: usize = 8 + CAP * 8;
 
-    /// Per stream: its result buffer and the rows it has room for.
+    /// Per stream: its result buffer and the bytes it has room for.
     static BUFFERS: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
 
     unsafe extern "C" {
-        fn cudaMemsetAsync(p: *mut c_void, v: c_int, n: usize, s: *mut c_void) -> c_int;
-        fn cudaMemcpyAsync(
+        pub(in crate::model::core) fn cudaMemsetAsync(
+            p: *mut c_void,
+            v: c_int,
+            n: usize,
+            s: *mut c_void,
+        ) -> c_int;
+        pub(in crate::model::core) fn cudaMemcpyAsync(
             dst: *mut c_void,
             src: *const c_void,
             n: usize,
             kind: c_int,
             s: *mut c_void,
         ) -> c_int;
-        fn cudaStreamSynchronize(s: *mut c_void) -> c_int;
+        pub(in crate::model::core) fn cudaStreamSynchronize(s: *mut c_void) -> c_int;
     }
 
-    fn ok(e: c_int, what: &str) -> Result<(), String> {
+    pub(in crate::model::core) fn ok(e: c_int, what: &str) -> Result<(), String> {
         (e == 0)
             .then_some(())
             .ok_or_else(|| format!("{what}: CUDA error {e}"))
     }
 
-    /// The result buffer of `stream` with room for `rows` rows. Whoever used it has waited for
-    /// the stream, so a smaller one can go.
-    fn buffer(stream: *mut c_void, rows: usize) -> Result<*mut c_void, String> {
+    /// The result buffer of `stream` with room for `bytes`. Whoever used it has waited for the
+    /// stream, so a smaller one can go.
+    pub(in crate::model::core) fn buffer(
+        stream: *mut c_void,
+        bytes: usize,
+    ) -> Result<*mut c_void, String> {
         let mut all = BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(at) = all.iter().position(|b| b.0 == stream as usize) {
-            if all[at].2 >= rows {
+            if all[at].2 >= bytes {
                 return Ok(all[at].1 as *mut c_void);
             }
             let (_, old, _) = all.swap_remove(at);
             // SAFETY: from `alloc`, and nothing queued uses it.
             ok(unsafe { scratch_mem::free(old as *mut c_void) }, "free")?;
         }
-        let rows = rows.next_power_of_two().max(16);
+        let bytes = bytes.next_power_of_two().max(16 * ROW_BYTES);
         // SAFETY: a plain allocation on the stream's device, current here.
-        let p = unsafe { scratch_mem::alloc(rows * ROW_BYTES, "min-p rows") }?;
-        all.push((stream as usize, p as usize, rows));
+        let p = unsafe { scratch_mem::alloc(bytes, "sampled rows") }?;
+        all.push((stream as usize, p as usize, bytes));
         Ok(p)
     }
 
@@ -320,7 +355,7 @@ mod cuda {
             return Ok(false);
         };
         let f = crate::ptx::function(&MODULE, "legion_min_p_rows")?;
-        let buffer = buffer(stream, most)?;
+        let buffer = buffer(stream, most * ROW_BYTES)?;
         // SAFETY: live, allocated tensors.
         let (x, host) = unsafe { ((*logits.raw()).data, (*via.raw()).data) };
         for (c, part) in asks.chunks(ROWS).enumerate() {

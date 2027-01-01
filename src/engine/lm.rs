@@ -16873,7 +16873,7 @@ fn done_timings(
 enum StepRow<'a> {
     /// The row and its device argmax ([`super::sampling::device_token`]).
     Logits(&'a mut [f32], u32),
-    /// The tokens min-p can keep, and their logits ([`crate::model::core::StepOutput::kept`]):
+    /// The tokens the filters can keep, and their logits ([`crate::model::core::StepOutput::kept`]):
     /// without the stop tokens below `min_tokens`.
     Kept(&'a [u32], &'a mut [f32]),
     /// The argmax, for sequences that sample greedily ([`Active::logits_kind`]).
@@ -16893,7 +16893,7 @@ type Row = (u32, Vec<f32>, Vec<u32>);
 /// `greedy` (no grammar, greedy sampling, no log probabilities) only its greedy pick, the
 /// device argmax ([`Logits::Greedy`]), or below `min_tokens` the pick with the stop tokens
 /// masked ([`Logits::Pick`]: the executor reads back only what that needs, often nothing, #1176);
-/// otherwise the full row, or with `keep` only what min-p can keep of it ([`Logits::Kept`]).
+/// otherwise the full row, or with `keep` only what its filters can keep of it ([`Logits::Kept`]).
 fn logits_kind(greedy: bool, keep: Option<Keep>, generated: u32, min_tokens: u32) -> Logits {
     if !greedy {
         keep.map_or(Logits::Last, |k| Logits::Kept(k, generated < min_tokens))

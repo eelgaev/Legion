@@ -50,7 +50,7 @@ fn cuda_keeps_what_the_host_does() {
         let (u, v) = (rng.next_f64().max(1e-300), rng.next_f64());
         ((-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos() * sd) as f32
     };
-    let keep = |t, p| Keep::new(t, p).unwrap();
+    let keep = |t, p| Keep::new(t, p, 0, 1.0);
     let (mut kept, mut whole) = (0, 0);
     // The last one: more rows than a launch takes.
     for (width, seqs) in [

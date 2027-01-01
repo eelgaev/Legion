@@ -963,12 +963,12 @@ fn kept_rows_give_the_whole_rows_candidates() {
 }
 
 #[test]
-fn only_a_min_p_alone_keeps_rows() {
+fn only_a_min_p_alone_keeps_rows_on_one_gpu() {
     let p = SamplingParams {
         min_p: 0.005,
         ..params(1.0)
     };
-    let keep = |p: SamplingParams| Sampler::new(&p).keep().is_some();
+    let keep = |p: SamplingParams| Sampler::new(&p).keep().is_some_and(Keep::by_min_p);
     assert!(keep(p.clone()));
     assert!(keep(SamplingParams {
         top_p: 0.9,

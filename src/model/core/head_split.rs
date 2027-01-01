@@ -15,8 +15,10 @@
 //! and on its multiple, so rank 1's share starts at a multiple of 1,024 ([`ALIGN`]) and its
 //! columns keep their order.
 //!
-//! Only steps whose rows all come back as device argmaxes split ([`fits`]): a sampled row needs
-//! logits of the whole vocabulary on rank 0. A greedy pick below `min_tokens` splits too
+//! Steps split whose rows all come back as device argmaxes or are sampled with no more than a
+//! temperature, top-k, top-p and min-p ([`fits`]); what rank 0 draws those from is in
+//! [`super::head_draws`] (#1540). Penalties, grammars and log probabilities need the logits of the
+//! whole vocabulary on rank 0. A greedy pick below `min_tokens` splits too
 //! (#1418): only the rank whose own candidate is a stop token it may not take reads that row's
 //! share back and picks again among the rest ([`repick`]), so the join never sees the stop
 //! token. (Not on models whose device argmax takes the first of ties, whose heads are their own.)
@@ -64,8 +66,8 @@ pub(crate) fn rows(groups: &[Group<'_>]) -> usize {
 }
 
 /// Whether a step of `groups` may split its head: a decode or verify step (at most `max_tok`
-/// tokens a sequence) with rows to return, all of them device argmaxes, or with `masked`
-/// greedy picks below `min_tokens` ([`repick`]).
+/// tokens a sequence) with rows to return, all of them device argmaxes, sampled rows
+/// ([`super::head_draws`]), or with `masked` greedy picks below `min_tokens` ([`repick`]).
 pub(crate) fn fits(groups: &[Group<'_>], max_tok: usize, masked: bool) -> bool {
     let mut rows = 0;
     for s in groups.iter().flat_map(|g| &g.seqs) {
@@ -73,6 +75,8 @@ pub(crate) fn fits(groups: &[Group<'_>], max_tok: usize, masked: bool) -> bool {
             Logits::None => {}
             Logits::Greedy => rows += 1,
             Logits::FirstGreedy(n) => rows += n.min(s.tokens.len()),
+            Logits::Kept(..) => rows += 1,
+            Logits::FirstKept(n, ..) => rows += n.min(s.tokens.len()),
             Logits::Pick if masked => rows += 1,
             Logits::FirstPick(n, _) if masked => rows += n.min(s.tokens.len()),
             _ => return false,
