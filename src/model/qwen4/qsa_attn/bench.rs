@@ -1268,3 +1268,68 @@ pub fn prompt_ms(
     set_attn_half(AttnHalf::Off);
     out
 }
+
+/// [`scores`] of a decode or verify step at GLM-5.3-Flash's shape (32 heads of 128 dims, the F16
+/// pool keys every 4th row of a `[3 × 128, rows]` cache) for `ng` tokens over `n_pool` pools, on
+/// each kernel: its name, the best round's ms a call and [`bits_hash`] of the scores.
+#[cfg(feature = "cuda")]
+pub fn scores_few_ms(
+    backend: &mut Backend,
+    n_pool: usize,
+    ng: usize,
+    reps: usize,
+    rounds: usize,
+) -> Vec<(&'static str, f64, u64)> {
+    use crate::ggml::ComputeAllocator;
+    let (d, nh) = (128usize, 32usize);
+    let rows = 4 * n_pool;
+    let ins = Context::new(8, 0);
+    let idx = ins.new_tensor(types::F16, &[3 * d as i64, rows as i64]);
+    let cells = ins.new_tensor(types::I32, &[n_pool as i64]);
+    let q = ins.new_tensor(types::F32, &[d as i64, nh as i64, ng as i64]);
+    let w = ins.new_tensor(types::F32, &[nh as i64, ng as i64]);
+    let vis = ins.new_tensor(types::I32, &[2, ng as i64]);
+    let bias = ins.new_tensor(types::F32, &[n_pool as i64]);
+    ins.alloc_tensors(backend.buffer_type()).unwrap();
+    idx.set_bytes(&f16_bytes(&noise(3 * d * rows, 31)));
+    cells.set_i32(&(0..n_pool as i32).map(|j| 4 * j + 3).collect::<Vec<_>>());
+    q.set_f32(&noise(d * nh * ng, 32));
+    w.set_f32(&noise(nh * ng, 33));
+    let v: Vec<i32> = (0..ng)
+        .flat_map(|t| {
+            [
+                t as i32 % 3,
+                (n_pool as i32 - (ng - 1 - t) as i32 / 4).max(0),
+            ]
+        })
+        .collect();
+    vis.set_i32(&v);
+    bias.set_f32(&noise(n_pool, 34));
+    let kernels = [
+        ("prompt", ScoresKernel::Prompt),
+        ("few", ScoresKernel::Few),
+        ("auto", ScoresKernel::Auto),
+    ];
+    let mut out: Vec<_> = kernels.iter().map(|k| (k.0, f64::INFINITY, 0)).collect();
+    for _ in 0..rounds.max(1) {
+        for ((_, kernel), o) in kernels.iter().zip(out.iter_mut()) {
+            let ctx = Context::new(8, 8);
+            let keys = ctx.view_2d(idx, [d as i64, rows as i64], idx.nb()[1], 4 * d);
+            let srcs = [q, keys, w, vis];
+            let s = scores_on(&ctx, srcs, Some(bias), Some(cells), *kernel).as_output();
+            let mut graph = ctx.new_graph(8);
+            graph.expand(s);
+            ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+                .unwrap();
+            backend.compute(&graph).unwrap();
+            let t0 = std::time::Instant::now();
+            for _ in 0..reps {
+                backend.compute(&graph).unwrap();
+            }
+            o.1 =
+                o.1.min(t0.elapsed().as_secs_f64() * 1e3 / reps.max(1) as f64);
+            o.2 = crate::model::glm5next::ops::bench::bits_hash(&s.to_f32());
+        }
+    }
+    out
+}

@@ -2001,6 +2001,8 @@ fn mla_nodes_carry_the_prompt_kernel() {
         (MlaKernel::Tiled, 1),
         (MlaKernel::Gb, 2),
         (MlaKernel::Tc, 3),
+        (MlaKernel::Plain, 4),
+        (MlaKernel::Few, 5),
     ] {
         let p = params(mla_attn_prompt(&ctx, srcs, 4, 0.5, kernel));
         let tc = (kernel == MlaKernel::Tc) as i32;
@@ -2008,28 +2010,21 @@ fn mla_nodes_carry_the_prompt_kernel() {
     }
 }
 
-/// On CUDA, mla_gb_kernel (the GB10's prompt kernel, taken here on any sm_80+) gives
-/// mla_tiled_kernel's bits (#862), at selections of every length around the chunk of 32 and up
-/// to the 2,051 a GLM row holds, empty ones too, through a permuted block table; both near the
-/// CPU reference.
+/// Owned inputs as [`run_on`] takes them.
 #[cfg(feature = "cuda")]
-#[test]
-#[ignore = "needs a GPU"]
-fn cuda_mla_gb_matches_tiled() {
-    use crate::ggml::{DeviceKind, device_by_kind};
-    let mut gpu = device_by_kind(DeviceKind::Gpu)
-        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
-        .expect("no GPU device")
-        .init()
-        .unwrap();
-    let (d, h, n_tok, n_seqs) = (512usize, 32usize, 64usize, 2usize);
+fn by_ref(inputs: &[(Vec<i64>, Data)]) -> Vec<(&[i64], Data)> {
+    inputs.iter().map(|(ne, d)| (&ne[..], d.clone())).collect()
+}
+
+/// mla_attn_prompt's q, cache, table, sel and after: 2 sequences of `n_tok` tokens, token t with
+/// `counts[t % len]` selected positions, through a permuted block table.
+#[cfg(feature = "cuda")]
+fn mla_inputs(h: usize, n_tok: usize, counts: &[usize]) -> Vec<(Vec<i64>, Data)> {
+    let (d, n_seqs) = (512usize, 2usize);
     let n = n_tok * n_seqs;
     let block = crate::model::core::KV_BLOCK;
     let (width, cap) = (40usize, 2051usize);
     let cells = width * n_seqs * block;
-    let counts = [
-        0usize, 1, 2, 31, 32, 33, 63, 64, 65, 96, 100, 2051, 2050, 1000,
-    ];
     let pick = noise(n * cap, 91);
     let mut sel = Vec::with_capacity(n * (1 + cap));
     for t in 0..n {
@@ -2049,19 +2044,41 @@ fn cuda_mla_gb_matches_tiled() {
         .flat_map(|s| (0..width).rev().map(move |b| (s * width + b) as i32))
         .collect();
     let latents: Vec<f32> = noise(cells * d, 92).iter().map(|x| x * 2.0).collect();
-    let inputs = [
+    vec![
         (
-            &[d as i64, h as i64, n as i64][..],
+            vec![d as i64, h as i64, n as i64],
             Data::F32(noise(d * h * n, 93)),
         ),
         (
-            &[d as i64, cells as i64][..],
+            vec![d as i64, cells as i64],
             Data::Raw(types::F16, super::bench::f16_bytes(&latents)),
         ),
-        (&[width as i64, n_seqs as i64][..], Data::I32(table)),
-        (&[1 + cap as i64, n as i64][..], Data::I32(sel)),
-        (&[1][..], Data::F32(vec![0.0])),
+        (vec![width as i64, n_seqs as i64], Data::I32(table)),
+        (vec![1 + cap as i64, n as i64], Data::I32(sel)),
+        (vec![1], Data::F32(vec![0.0])),
+    ]
+}
+
+/// On CUDA, mla_gb_kernel (the GB10's prompt kernel, taken here on any sm_80+) gives
+/// mla_tiled_kernel's bits (#862), at selections of every length around the chunk of 32 and up
+/// to the 2,051 a GLM row holds, empty ones too, through a permuted block table; both near the
+/// CPU reference.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_mla_gb_matches_tiled() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let mut gpu = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    let (d, h, n_tok) = (512usize, 32usize, 64usize);
+    let counts = [
+        0usize, 1, 2, 31, 32, 33, 63, 64, 65, 96, 100, 2051, 2050, 1000,
     ];
+    let owned = mla_inputs(h, n_tok, &counts);
+    let inputs = by_ref(&owned);
     let scale = 1.0 / 192f32.sqrt();
     let on = |gpu: &mut Backend, kernel: MlaKernel| {
         run_on(gpu, &inputs, |ctx, t| {
@@ -2098,6 +2115,49 @@ fn cuda_mla_gb_matches_tiled() {
         tiled[diff[0]]
     );
     close(&tiled, &cpu, 1e-4);
+}
+
+/// On CUDA: a decode or verify step's attention on mla_few_kernel has mla_attn_kernel's bits, at
+/// selections of every length around the chunk of 32, empty and full ones, for 1 to 16 tokens; and
+/// so has the launcher's choice.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_mla_few_keeps_the_bits() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let mut gpu = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    let scale = 1.0 / 192f32.sqrt();
+    for (h, n_tok) in [(32usize, 1usize), (64, 1), (32, 2), (64, 4), (32, 8)] {
+        for counts in [[2051usize, 0], [1, 2050], [31, 32], [33, 1000], [64, 65]] {
+            let inputs = mla_inputs(h, n_tok, &counts);
+            let refs = by_ref(&inputs);
+            let mut on = |kernel: MlaKernel| -> Vec<u32> {
+                run_on(&mut gpu, &refs, |ctx, t| {
+                    mla_attn_prompt(
+                        ctx,
+                        [t[0], t[1], t[2], t[3], t[4]],
+                        n_tok as i64,
+                        scale,
+                        kernel,
+                    )
+                })
+                .iter()
+                .map(|x| x.to_bits())
+                .collect()
+            };
+            let plain = on(MlaKernel::Plain);
+            for kernel in [MlaKernel::Few, MlaKernel::Auto] {
+                assert!(
+                    on(kernel) == plain,
+                    "{kernel:?}: {h} heads, {n_tok} tokens, {counts:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

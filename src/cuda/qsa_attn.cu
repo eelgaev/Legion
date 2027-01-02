@@ -25,6 +25,7 @@
 #include <atomic>
 #include <climits>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -196,6 +197,7 @@ struct legion_qsa_scores {
     const int32_t * rows;  // [n_pool]
     int32_t k_f16;         // keys are F16 (the cache's pooled rows), else F32
     int32_t n_head;        // a multiple of 4
+    int32_t kernel;        // 0 the launcher's pick, 1 qsa_scores_kernel, 2 qsa_scores_few_kernel
 };
 
 int legion_qsa_scores_launch(const legion_qsa_scores * p, void * stream);
@@ -1743,6 +1745,158 @@ __global__ void __launch_bounds__(128) qsa_scores_kernel(const legion_qsa_scores
                     }
                 }
             }
+        }
+    }
+}
+
+// qsa_scores_kernel's scores for a step of few tokens (decode and verify steps), the same bits. There
+// qsa_scores_kernel is a handful of CTAs, each walking 256 pools tile by tile, and a launch per 4 heads
+// waits for the one before. Here one launch takes every head: a CTA is 4 warps x 32 pools for 8 queries,
+// a lane loads its one pool's key whole, once, and keeps the sums from one 4 heads to the next.
+// F16 keys only: their low part is zero, so lo * hi (qsa_scores_kernel's third product) adds nothing.
+//
+// The products: mma.sync.m8n8k4 "is optimized for target architecture sm_70 and may have substantially
+// reduced performance on other target architectures" (PTX ISA, mma). On compute capability 12.x it is a
+// function call (cuobjdump: shuffles, then c + fma(a3, b3, fma(a2, b2, fma(a1, b1, a0 b0)))), and a step's
+// largest kernel in GLM-5.3-Flash's chats past 2,048 tokens. This kernel runs those FMAs itself, each
+// lane on its own pool: the same bits on 12.x without the call and the shuffles. Only for 12.x: on
+// other GPUs the tensor cores' rounding may differ from this chain.
+constexpr int SF_VQ = 8, SF_W = 4, SF_P = 32;  // queries a CTA, warps a CTA, pools a warp
+constexpr int SF_MAX_NG = 16;                  // tokens up to which the launcher takes it
+
+struct SfSmem {
+    // 4 heads' queries, hi and lo (read as float4)
+    alignas(16) float fh[SC_HEADS][SF_VQ][SC_D];
+    alignas(16) float fl[SC_HEADS][SF_VQ][SC_D];
+    float sc[SF_W][SF_VQ][32];  // the sums [warp][query][lane]
+    float w[SC_HEADS][SF_VQ];
+    int first[SF_VQ], end[SF_VQ];
+};
+static_assert(sizeof(SfSmem) <= 48 * 1024, "SfSmem fits the default shared memory");
+static_assert(offsetof(SfSmem, fh) % 16 == 0 && offsetof(SfSmem, fl) % 16 == 0 && SC_D * sizeof(float) % 16 == 0,
+              "the queries are read 16 bytes at a time");
+
+// What m8n8k4 adds to its accumulator on compute capability 12.x. The _rn forms keep the order of these
+// sums: this file is built with --use_fast_math, which lets the compiler regroup plain + and *.
+__device__ __forceinline__ float sf_dot4(const float4 & a, const float4 & b) {
+    return __fmaf_rn(a.w, b.w, __fmaf_rn(a.z, b.z, __fmaf_rn(a.y, b.y, __fmul_rn(a.x, b.x))));
+}
+__device__ __forceinline__ float4 sf_key4(uint32_t x, uint32_t y) {
+    const float2 a = __half22float2(*reinterpret_cast<const __half2 *>(&x));
+    const float2 b = __half22float2(*reinterpret_cast<const __half2 *>(&y));
+    return make_float4(a.x, a.y, b.x, b.y);
+}
+
+__global__ void __launch_bounds__(32 * SF_W) qsa_scores_few_kernel(const legion_qsa_scores p) {
+    extern __shared__ __align__(16) unsigned char sf_raw[];
+    SfSmem & S = *reinterpret_cast<SfSmem *>(sf_raw);
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int q0 = blockIdx.y * SF_VQ, b0 = (blockIdx.x * SF_W + warp) * SF_P;
+    const int qp = (lane >> 2) & 3, tq = (lane & 3) + 4 * (lane >> 4);
+    // The next 4 heads' queries (8 pieces of 4 dims a thread) and weights, loaded behind this 4's products.
+    constexpr int NV = SF_VQ * SC_HEADS * (SC_D / 4) / (32 * SF_W);
+    float4 v[NV];
+    float wv = 0.f;
+    auto fetch = [&](int h0) {
+#pragma unroll
+        for (int u = 0; u < NV; ++u) {
+            const int i = t + u * 32 * SF_W, row = i / (SC_D / 4), c = i % (SC_D / 4);
+            const int qr = row / SC_HEADS, h = row % SC_HEADS;
+            v[u] = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (q0 + qr < p.ng) {
+                v[u] = reinterpret_cast<const float4 *>((const char *) p.q + (int64_t) (q0 + qr) * p.q_nb2 +
+                                                        (h0 + h) * p.q_nb1)[c];
+            }
+        }
+        if (t < SF_VQ * SC_HEADS) {
+            const int qr = t / SC_HEADS, h = t % SC_HEADS;
+            wv = q0 + qr < p.ng ? ((const float *) ((const char *) p.w + (int64_t) (q0 + qr) * p.w_nb1))[h0 + h] : 0.f;
+        }
+    };
+    fetch(0);
+    if (t < SF_VQ) {
+        const bool in = q0 + t < p.ng;
+        S.first[t] = in ? p.vis[2 * (q0 + t)] : 0;
+        S.end[t]   = in ? p.vis[2 * (q0 + t) + 1] : 0;
+    }
+    // This lane's A row: pool b0 + 8 qp + tq.
+    uint4 kr[SC_D / 8];
+    {
+        const int row = b0 + 8 * qp + tq;
+        const bool rv = row < p.n_pool;
+        const uint4 * kp = reinterpret_cast<const uint4 *>(
+            (const char *) p.keys + (rv ? (int64_t) (p.rows ? p.rows[row] : row) * p.k_nb : 0));
+#pragma unroll
+        for (int c = 0; c < SC_D / 8; ++c) {
+            kr[c] = rv ? __ldg(kp + c) : make_uint4(0, 0, 0, 0);
+        }
+    }
+    const int nq = min(SF_VQ, p.ng - q0);
+    for (int n = 0; n < nq; ++n) {
+        S.sc[warp][n][lane] = 0.f;
+    }
+    for (int h0 = 0; h0 < p.n_head; h0 += SC_HEADS) {
+        __syncthreads();  // the previous heads' products are done with S
+#pragma unroll
+        for (int u = 0; u < NV; ++u) {
+            const int i = t + u * 32 * SF_W, row = i / (SC_D / 4), c = i % (SC_D / 4);
+            const int qr = row / SC_HEADS, h = row % SC_HEADS;
+            const float x[4] = {v[u].x, v[u].y, v[u].z, v[u].w};
+            __half hi[4], lo[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                sc_split(x[j], hi[j], lo[j]);
+            }
+            *reinterpret_cast<float4 *>(&S.fh[h][qr][4 * c]) =
+                make_float4(__half2float(hi[0]), __half2float(hi[1]), __half2float(hi[2]), __half2float(hi[3]));
+            *reinterpret_cast<float4 *>(&S.fl[h][qr][4 * c]) =
+                make_float4(__half2float(lo[0]), __half2float(lo[1]), __half2float(lo[2]), __half2float(lo[3]));
+        }
+        if (t < SF_VQ * SC_HEADS) {
+            S.w[t % SC_HEADS][t / SC_HEADS] = wv;
+        }
+        __syncthreads();
+        if (h0 + SC_HEADS < p.n_head) {
+            fetch(h0 + SC_HEADS);
+        }
+        // Head by head, in qsa_scores_kernel's order of products: hi * hi from zero per 16 dims, added with
+        // FP32 adds; hi * lo chained. Then relu times the weight, heads added in order.
+#pragma unroll 1
+        for (int n = 0; n < nq; ++n) {
+            float acc[SC_HEADS] = {0.f, 0.f, 0.f, 0.f}, cor[SC_HEADS] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+            for (int kk = 0; kk < SC_D / 16; ++kk) {
+                const uint4 a0 = kr[2 * kk], a1 = kr[2 * kk + 1];
+                const float4 k[4] = {sf_key4(a0.x, a0.y), sf_key4(a0.z, a0.w), sf_key4(a1.x, a1.y), sf_key4(a1.z, a1.w)};
+#pragma unroll
+                for (int h = 0; h < SC_HEADS; ++h) {
+                    const float4 * qh = reinterpret_cast<const float4 *>(&S.fh[h][n][16 * kk]);
+                    const float4 * ql = reinterpret_cast<const float4 *>(&S.fl[h][n][16 * kk]);
+                    float st = 0.f;
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        st = __fadd_rn(st, sf_dot4(k[c], qh[c]));
+                        cor[h] = __fadd_rn(cor[h], sf_dot4(k[c], ql[c]));
+                    }
+                    acc[h] = __fadd_rn(acc[h], st);
+                }
+            }
+            float sum = S.sc[warp][n][lane];
+#pragma unroll
+            for (int h = 0; h < SC_HEADS; ++h) {
+                const float x = acc[h] + cor[h] * (1.0f / SC_LO);
+                sum = __fmaf_rn(x > 0.f ? x : 0.f, S.w[h][n], sum);
+            }
+            S.sc[warp][n][lane] = sum;
+        }
+    }
+    const int j = b0 + 8 * qp + tq;
+    if (j < p.n_pool) {
+        const float bias = p.bias ? p.bias[j] : 0.f;
+        for (int n = 0; n < nq; ++n) {
+            const bool vis = j >= S.first[n] && j < S.end[n];
+            ((float *) ((char *) p.dst + (int64_t) (q0 + n) * p.dst_nb1))[j] =
+                vis ? S.sc[warp][n][lane] + bias : -INFINITY;
         }
     }
 }
@@ -4329,6 +4483,13 @@ int legion_qsa_scores_launch(const legion_qsa_scores * p, void * stream) {
     }
     if (p->n_head < SC_HEADS || p->n_head % SC_HEADS != 0) {
         return (int) cudaErrorInvalidValue;
+    }
+    if (p->k_f16 && (p->kernel == 2 || (p->kernel == 0 && p->ng <= SF_MAX_NG &&
+                                        legion_device::sm12x_device(qsa_scores_few_kernel)))) {
+        const int pools = SF_W * SF_P;
+        const dim3 few((p->n_pool + pools - 1) / pools, (p->ng + SF_VQ - 1) / SF_VQ);
+        qsa_scores_few_kernel<<<few, 32 * SF_W, sizeof(SfSmem), (cudaStream_t) stream>>>(*p);
+        return (int) cudaGetLastError();
     }
     const int per = 4 * SC_ITER * 16;
     const dim3 grid((p->n_pool + per - 1) / per, (p->ng + SC_VQ - 1) / SC_VQ);

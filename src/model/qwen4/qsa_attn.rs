@@ -211,8 +211,33 @@ pub fn scores<'a>(
     bias: Option<Tensor<'a>>,
     cells: Option<Tensor<'a>>,
 ) -> Tensor<'a> {
+    scores_on(ctx, [q, keys, w, vis], bias, cells, ScoresKernel::Auto)
+}
+
+/// The CUDA kernel of [`scores`]. The same bits on compute capability 12.x (the GB10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) enum ScoresKernel {
+    /// The launcher's pick: `Few` on 12.x for F16 keys and up to 16 tokens, else `Prompt`.
+    Auto = 0,
+    /// `qsa_scores_kernel`: 16 queries a block, a launch per 4 heads.
+    Prompt = 1,
+    /// `qsa_scores_few_kernel`: every head in one launch, 8 queries and 128 pools a block.
+    Few = 2,
+}
+
+/// [`scores`] of `[q, keys, w, vis]` on `kernel` (`legion mla-bench` and the tests).
+pub(crate) fn scores_on<'a>(
+    ctx: &'a Context,
+    srcs: [Tensor<'a>; 4],
+    bias: Option<Tensor<'a>>,
+    cells: Option<Tensor<'a>>,
+    kernel: ScoresKernel,
+) -> Tensor<'a> {
+    let [q, keys, ..] = srcs;
     let n_pool = cells.map_or(keys.ne()[2], |c| c.ne()[0]);
-    let mut args = vec![q, keys, w, vis];
+    let mut args = srcs.to_vec();
     args.extend(bias);
     args.extend(cells);
     ctx.external_with(
@@ -220,7 +245,7 @@ pub fn scores<'a>(
         types::F32,
         [n_pool, q.ne()[2], 1, 1],
         &args,
-        &[bias.is_some() as i32, cells.is_some() as i32],
+        &[bias.is_some() as i32, cells.is_some() as i32, kernel as i32],
     )
 }
 
@@ -835,6 +860,7 @@ unsafe fn cuda_scores(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(),
             rows: cells.map_or(std::ptr::null(), |c| c.data as *const i32),
             k_f16: k_f16 as i32,
             n_head: q.ne[1] as i32,
+            kernel: crate::ggml::external_params(dst)[2],
         };
         launched("qsa_scores", cuda::legion_qsa_scores_launch(&p, stream))
     }
@@ -2391,6 +2417,8 @@ mod cuda {
         pub k_f16: i32,
         /// Indexer heads, a multiple of 4.
         pub n_head: i32,
+        /// 0 the launcher's pick, 1 the prompt kernel, 2 the kernel for few tokens (same bits).
+        pub kernel: i32,
     }
 
     #[repr(C)]

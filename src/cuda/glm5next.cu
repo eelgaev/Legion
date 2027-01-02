@@ -44,6 +44,7 @@
 #include <cuda_runtime.h>
 #include <mma.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 
@@ -5176,6 +5177,165 @@ __global__ void __launch_bounds__(MT_T, 1) mla_tiled_kernel(const A a) {
 // The GB10's choice over mla_tiled_kernel (#862): its bits, score and value warps a chunk apart.
 #include "sm80/mla_gb10.cuh"
 
+// A step of few tokens (decode and verify steps), the same bits. mla_attn_kernel and mla_gb_kernel walk
+// the up to 2,051 selected positions in chunks of 32, scores then values, in a few blocks: bound by
+// that chain with most of the GPU idle, whatever the token count. Here a block per (token, MF_H heads)
+// does the three parts one after the other, each as wide as its data allows: every position's scores (a
+// position a thread), the online softmax over the same chunks (a warp a head), then the values (two
+// latent columns of the 4 heads a thread, positions in order). Every sum has mla_attn_kernel's terms in
+// its order.
+constexpr int MF_H = 4, MF_T = MD / 2, MF_CAP = 65 * MC;
+constexpr int MF_BLOCKS = 40;  // the launcher takes it up to here: more wait for an SM, and mla_gb_kernel wins
+
+struct MfSmem {
+    alignas(16) float p[MF_CAP][MF_H];  // a position's scores, then weights (read as float4)
+    alignas(16) float q[MF_H][MD];      // read as float4
+    float alpha[MF_CAP / MC][MF_H];     // a chunk's rescaling of the sums before it
+    int32_t cell[MF_CAP];  // the positions' cache rows
+    float inv[MF_H];
+};
+
+static_assert(offsetof(MfSmem, p) % 16 == 0 && MF_H * sizeof(float) % 16 == 0 && offsetof(MfSmem, q) % 16 == 0 &&
+                  MD * sizeof(float) % 16 == 0,
+              "p and q are read 16 bytes at a time");
+
+__global__ void __launch_bounds__(MF_T) mla_few_kernel(const A a) {
+    pdl_wait();
+    extern __shared__ __align__(16) char mla_sm[];
+    MfSmem & M = *(MfSmem *) mla_sm;
+    const int64_t h = a.ne[1], t = a.y0 + blockIdx.y, h0 = (int64_t) blockIdx.x * MF_H;
+    const int64_t n_tok = a.params[0], block = a.params[2];
+    const float scale = pf(a, 1);
+    const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+    const char * cache = S(a, 1);
+    const int64_t cnb1 = a.src_nb[1][1];
+    const int32_t * table = (const int32_t *) (S(a, 2) + t / n_tok * a.src_nb[2][1]);
+    const int32_t * sel = (const int32_t *) (S(a, 3) + t * a.src_nb[3][1]);
+    const int count = sel[0];
+    for (int i = tid; i < MF_H * MD; i += MF_T) {
+        const int hh = i / MD, c = i % MD;
+        M.q[hh][c] = ((const float *) (S(a, 0) + t * a.src_nb[0][2] + (h0 + hh) * a.src_nb[0][1]))[c];
+    }
+    for (int i = tid; i < count; i += MF_T) {
+        const int64_t pos = sel[1 + i];
+        M.cell[i] = (int32_t) (table[pos / block] * block + pos % block);
+    }
+    __syncthreads();
+    for (int i = tid; i < count; i += MF_T) {
+        constexpr int MU = 16;  // 16-byte pieces of the row in flight
+        const uint4 * row = (const uint4 *) (cache + M.cell[i] * cnb1);
+        float d[MF_H] = {};
+        for (int j0 = 0; j0 < MD / 8; j0 += MU) {
+            uint4 v[MU];
+#pragma unroll
+            for (int u = 0; u < MU; u++) {
+                v[u] = row[j0 + u];
+            }
+#pragma unroll
+            for (int u = 0; u < MU; u++) {
+                float k[8];
+                mg_unpack(v[u], k);
+#pragma unroll
+                for (int hh = 0; hh < MF_H; hh++) {
+                    const float4 * x = (const float4 *) M.q[hh] + 2 * (j0 + u);
+                    mg_dot(d[hh], x[0], x[1], k);
+                }
+            }
+        }
+#pragma unroll
+        for (int hh = 0; hh < MF_H; hh++) {
+            M.p[i][hh] = d[hh] * scale;
+        }
+    }
+    __syncthreads();
+    if (warp < MF_H) {
+        float m = -INFINITY, lsum = 0.0f;
+        for (int c0 = 0; c0 < count; c0 += MC) {
+            float * at = &M.p[c0 + lane][warp];
+            const bool in = c0 + lane < count;
+            const float sc = in ? *at : -INFINITY;
+            float cm = sc;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                cm = fmaxf(cm, __shfl_xor_sync(0xffffffffu, cm, o));
+            }
+            const float mn = fmaxf(m, cm);
+            const float alpha = expf(m - mn);
+            const float p = in ? expf(sc - mn) : 0.0f;
+            lsum = lsum * alpha + warp_sum(p);
+            m = mn;
+            if (in) {
+                *at = p;
+            }
+            if (lane == 0) {
+                M.alpha[c0 / MC][warp] = alpha;
+            }
+        }
+        if (lane == 0) {
+            M.inv[warp] = lsum > 0.0f ? 1.0f / lsum : 0.0f;
+        }
+    }
+    __syncthreads();
+    // Word tid of every row: latent columns 2 tid, 2 tid + 1. The next chunk's loads behind this one's sums.
+    uint32_t v[MC];
+    auto fetch = [&](int c0) {
+#pragma unroll
+        for (int u = 0; u < MC; u++) {
+            v[u] = 0;
+            if (c0 + u < count) {
+                v[u] = ((const uint32_t *) (cache + M.cell[c0 + u] * cnb1))[tid];
+            }
+        }
+    };
+    float2 acc[MF_H];
+#pragma unroll
+    for (int hh = 0; hh < MF_H; hh++) {
+        acc[hh] = make_float2(0.0f, 0.0f);
+    }
+    fetch(0);
+    for (int c0 = 0; c0 < count; c0 += MC) {
+        uint32_t w[MC];
+#pragma unroll
+        for (int u = 0; u < MC; u++) {
+            w[u] = v[u];
+        }
+        fetch(c0 + MC);
+#pragma unroll
+        for (int hh = 0; hh < MF_H; hh++) {
+            const float al = M.alpha[c0 / MC][hh];
+            acc[hh] = make_float2(acc[hh].x * al, acc[hh].y * al);
+        }
+#pragma unroll
+        for (int u = 0; u < MC; u++) {
+            if (c0 + u < count) {
+                const float2 kv = __half22float2(*(const __half2 *) &w[u]);
+                const float4 pv = *(const float4 *) M.p[c0 + u];  // the heads' weights in one load
+#pragma unroll
+                for (int hh = 0; hh < MF_H; hh++) {
+                    const float p = ((const float *) &pv)[hh];
+                    acc[hh].x += p * kv.x;
+                    acc[hh].y += p * kv.y;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int hh = 0; hh < MF_H; hh++) {
+        const float inv = M.inv[hh];
+        ((float2 *) ((float *) a.dst + (t * h + h0 + hh) * MD))[tid] = make_float2(acc[hh].x * inv, acc[hh].y * inv);
+    }
+}
+
+cudaError_t launch_mla_few(cudaStream_t st, const A & a) {
+    constexpr int smem = sizeof(MfSmem);
+    const cudaError_t e =
+        cudaFuncSetAttribute(mla_few_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+    if (e == cudaSuccess) {
+        launch_pdl(mla_few_kernel, dim3((unsigned) (a.ne[1] / MF_H), (unsigned) a.ny), MF_T, smem, st, a);
+    }
+    return e;
+}
+
 // Opt-in (#575, `legion serve --glm-mla-tc`), sm_80+: mla_attn's prompt steps on tensor cores. A
 // block of 8 warps per (token, MQ_H heads), a warp per 16 heads x 128 latent columns: its q
 // columns rounded to F16 once into mma fragments (registers), each chunk of MC selected rows (F16
@@ -5826,6 +5986,21 @@ extern "C" int legion_glm_launch(int op, const legion_glm_args * ap, void * stre
             if (a.ne[0] != MD || a.ne[1] % MH != 0 || a.src_ne[1][0] != MD || a.src_nb[1][1] % 4 != 0) {
                 return 1;
             }
+            // params[5]: 5 mla_few_kernel; 0 takes it for up to MF_BLOCKS blocks on compute capability
+            // 12.x, where it was measured (GB10), and mla_gb_kernel above that. Its rows are read 16 bytes at a time.
+            if ((a.params[5] == 5 ||
+                 (a.params[5] == 0 && a.ny * (a.ne[1] / MF_H) <= MF_BLOCKS &&
+                  legion_device::sm12x_device(mla_few_kernel))) &&
+                a.ne[1] % MF_H == 0 && a.src_ne[3][0] - 1 <= MF_CAP && a.nb[1] == MD * 4 &&
+                a.nb[2] == a.ne[1] * MD * 4 &&
+                ((uintptr_t) a.src[0] | (uintptr_t) a.src_nb[0][1] | (uintptr_t) a.src_nb[0][2] |
+                 (uintptr_t) a.src[1] | (uintptr_t) a.src_nb[1][1] | (uintptr_t) a.dst) % 16 == 0) {
+                const cudaError_t e = launch_mla_few(st, a);
+                if (e != cudaSuccess) {
+                    return (int) e;
+                }
+                break;
+            }
             // params[3]: the GB10 kernels (ops::set_gb10_linear), for prompt steps; params[4]: the
             // opt-in tensor-core kernel (ops::set_mla_tc) on sm_80+
             if (a.params[3] && a.params[4] && a.ne[1] % MQ_H == 0 && a.ne[2] >= 64 && dev_sm80() &&
@@ -5839,7 +6014,8 @@ extern "C" int legion_glm_launch(int op, const legion_glm_args * ap, void * stre
                     return (int) e;
                 }
                 launch_pdl(mla_tc_kernel, dim3((unsigned) (a.ne[1] / MQ_H), (unsigned) a.ny), MQ_T, smem, st, a);
-            } else if (a.params[3] && a.params[5] != 1 && a.ne[1] % MT_H == 0 && a.ne[2] >= 64 &&
+            } else if (a.params[3] && a.params[5] != 1 && a.params[5] != 4 && a.ne[1] % MT_H == 0 &&
+                       (a.ne[2] >= 64 || a.params[5] == 2 || legion_device::sm12x_device(mla_gb_kernel)) &&
                        ((uintptr_t) a.src[1] | (uintptr_t) a.src_nb[1][1] | (uintptr_t) a.dst) % 16 == 0 &&
                        a.nb[1] == MD * 4 && a.nb[2] == a.ne[1] * MD * 4 &&
                        (a.params[5] == 2 ? dev_sm80() :
@@ -5857,7 +6033,7 @@ extern "C" int legion_glm_launch(int op, const legion_glm_args * ap, void * stre
                     return (int) e;
                 }
                 launch_pdl(mla_gb_kernel, dim3((unsigned) (a.ne[1] / MT_H), (unsigned) a.ny), MG_T, smem, st, a);
-            } else if (a.params[3] && a.ne[1] % MT_H == 0 && a.ne[2] >= 64 &&
+            } else if (a.params[3] && a.params[5] != 4 && a.ne[1] % MT_H == 0 && (a.ne[2] >= 64 || a.params[5] == 1) &&
                 ((uintptr_t) a.src[1] | (uintptr_t) a.src_nb[1][1] | (uintptr_t) a.dst) % 16 == 0 &&
                 a.nb[1] == MD * 4 && a.nb[2] == a.ne[1] * MD * 4) {
                 constexpr int smem = mla_tiled_smem();

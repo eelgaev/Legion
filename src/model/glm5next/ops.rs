@@ -1663,7 +1663,8 @@ pub fn mla_attn<'a>(
 #[repr(u8)]
 pub enum MlaKernel {
     /// The launcher's choice: [`MlaKernel::Gb`] on compute capability 12.x (the GB10, RTX 50)
-    /// and Ampere (8.0 to 8.7, #1212), [`MlaKernel::Tiled`] on the others.
+    /// and Ampere (8.0 to 8.7, #1212), [`MlaKernel::Tiled`] on the others. Under 64 tokens
+    /// [`MlaKernel::Few`] or `Gb` on 12.x, [`MlaKernel::Plain`] on the others.
     Auto = 0,
     /// `mla_tiled_kernel`: 8 warps a block, each scoring 2 heads and then summing values.
     Tiled = 1,
@@ -1673,6 +1674,12 @@ pub enum MlaKernel {
     /// `mla_tc_kernel` (sm_80+), as [`set_mla_tc`] takes it: q rounded to F16, other bits (for
     /// `legion mla-bench` only; the model's nodes take it from [`set_mla_tc`]).
     Tc = 3,
+    /// `mla_attn_kernel`: a block per 4 heads (16 from 64 tokens on), 32 positions after 32.
+    Plain = 4,
+    /// `mla_few_kernel`: a block per 4 heads, all its positions' scores at once, then the values.
+    /// The same bits; `Auto` takes it for up to 40 such blocks on compute
+    /// capability 12.x (5 tokens of 32 heads).
+    Few = 5,
 }
 
 /// [`mla_attn`] as a prompt step takes it with the GB10 kernels on, on `kernel` (the
