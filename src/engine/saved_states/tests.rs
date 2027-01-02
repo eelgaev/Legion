@@ -425,3 +425,14 @@ fn forget_drops_a_sequences_states_past_what_stays_cached() {
     assert!(s.forget(&[1, 2], 0).is_empty());
     assert!(!s.contains(&[1, 2]));
 }
+
+#[test]
+fn a_tail_block_that_moved_is_found_where_it_went() {
+    let mut s = SavedStates::new(2);
+    s.store(&[1], Kind::Anchor, Some(BlockId(1))).unwrap();
+    s.store(&[2], Kind::Anchor, Some(BlockId(2))).unwrap();
+    s.rename_tails(&[(BlockId(1), BlockId(9))].into());
+    let mut t: Vec<_> = s.tails().map(|b| b.0).collect();
+    t.sort();
+    assert_eq!(t, [2, 9]);
+}

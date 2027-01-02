@@ -322,6 +322,10 @@ pub struct ResidencyConfig {
     /// see [`policy::LayerSlots::set_protect`]); 0: none. The load sets it for the machine
     /// (with the lower margin there).
     pub kept_bonus: f32,
+    /// The most of a layer's slots [`Self::kept_bonus`] holds, as a share (1: all a long prompt
+    /// keeps). The load lowers it to [`policy::PROTECT_SHARE`] where the KV cache's rest is in
+    /// system memory (#1528).
+    pub protect_share: f32,
     /// Per-device swap budgets (`--expert-swaps-device`, in the cache's device order),
     /// replacing [`Self::swaps`]' budget on the devices listed; empty: the same everywhere.
     pub device_swaps: Vec<usize>,
@@ -395,6 +399,11 @@ pub struct ResidencyConfig {
     /// a long prompt reads the experts already cached and copies in only the others. The
     /// engine measures it at load; empty: every slot is lent.
     pub lend_need: Vec<u64>,
+    /// Where [`Self::lend_need`] leaves no layer a kept slot, each keeps the fewest it can
+    /// ([`policy::least_keep`]), so that its other slots are an allocation of their own: the KV
+    /// pools' tail and index keys then take a few of every layer's (#1528). The engine sets it on
+    /// one GPU, whose long steps are cut to the VRAM a lend frees and may be planned bigger.
+    pub lend_keep_least: bool,
     /// By CUDA device: the VRAM an asked size ([`Self::cache_bytes`]) leaves beside the steps'
     /// room, which something else may take without a slot going. The engine sets it.
     pub cache_beside: Vec<u64>,
@@ -506,6 +515,7 @@ impl Default for ResidencyConfig {
             swaps_given: false,
             margin_given: false,
             kept_bonus: 0.0,
+            protect_share: 1.0,
             device_swaps: Vec::new(),
             decay: 0.95,
             heat_pass_cap: 0.0,
@@ -522,6 +532,7 @@ impl Default for ResidencyConfig {
             lend_spread: false,
             lend_repack: 40960,
             lend_need: Vec::new(),
+            lend_keep_least: false,
             cache_beside: Vec::new(),
             lend_spread_upto: usize::MAX,
             lend_more: None,

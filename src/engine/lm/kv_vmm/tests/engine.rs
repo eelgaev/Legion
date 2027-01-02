@@ -112,6 +112,57 @@ async fn a_short_request_leaves_a_long_chat_its_cache() {
     assert_eq!(got, cold, "a resumed turn gives a full read's bits");
 }
 
+/// #804: the lent tail is the end of the blocks in VRAM, and a host tier follows it. Two long
+/// chats at once take it, and when it goes back (to NaNs) they move to the tier: each one's next
+/// turn resumes with a full read's bits, a short chat between them or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn chats_on_a_lent_tail_move_to_the_host_tier() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("m.gguf");
+    tiny::write(&model, 5, 4096).unwrap();
+    // 64 blocks: 8 kept, 24 lent, 32 of the tier; each chat takes 14.
+    let e = LmEngine::load(LmConfig {
+        kv_tier_dry: Some(2048),
+        ..config(&model, 4096, Some(512))
+    })
+    .unwrap();
+    let chats = ['a', 'b'].map(|tag| text(tag, 840));
+    tokio::join!(ask(&e, &chats[0], 8), ask(&e, &chats[1], 8));
+    for (i, chat) in chats.iter().enumerate() {
+        assert_eq!(ask(&e, &text(['c', 'd'][i], 100), 8).await.1, 0);
+        let next = format!("{chat} And then?");
+        let (got, cached) = ask(&e, &next, 24).await;
+        assert_eq!(cached, 832, "chat {i}: its full blocks");
+        let (cold, _) = ask(&engine(&model, 4096, None), &next, 24).await;
+        assert_eq!(got, cold, "chat {i}");
+    }
+}
+
+/// A short chat after one that fills the kept blocks and part of the lent tail: the long chat moves
+/// off the tail for it, and both read on with the same bits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_short_chat_moves_a_long_one_off_the_lent_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("m.gguf");
+    tiny::write(&model, 5, 4096).unwrap();
+    // 128 blocks: 40 kept, 24 lent, 64 of the tier; the long chat takes 51.
+    let e = LmEngine::load(LmConfig {
+        kv_tier_dry: Some(4096),
+        kv_cache_tokens: Some(8192),
+        ..config(&model, 4096, Some(2560))
+    })
+    .unwrap();
+    let (long, short) = (text('a', 3200), text('b', 100));
+    ask(&e, &long, 8).await;
+    let plain = engine(&model, 4096, None);
+    let (got, _) = ask(&e, &short, 24).await;
+    assert_eq!(got, ask(&plain, &short, 24).await.0);
+    let next = format!("{long} And then?");
+    let (got, cached) = ask(&e, &next, 24).await;
+    assert_eq!(cached, 3200, "the long chat's full blocks");
+    assert_eq!(got, ask(&engine(&model, 4096, None), &next, 24).await.0);
+}
+
 /// A pool of one context, and a next turn whose `max_tokens` fills it: the chat's own partly
 /// filled last block was counted twice, the turn seemed one block too big for the pool, and it
 /// dropped the chat to make room for itself. Then it slept until another request came.

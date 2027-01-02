@@ -8,6 +8,7 @@ fn node(block_bytes: u64, free_gib: u64, total_gib: u64) -> Node {
         block_bytes,
         free: free_gib * GIB,
         cache: 0,
+        mapped: 0,
         total: total_gib * GIB,
         planned: 0,
         planned_lazy: 0,
@@ -65,16 +66,23 @@ fn an_error_when_not_even_a_context_fits() {
 fn the_error_says_how_much_is_page_cache() {
     let n = Node {
         cache: 12 * GIB,
+        mapped: 0,
         ..node(1 << 30, 20, 32)
     };
     let err = auto_host_blocks(1000, 4096, 4096, 1000, &[n]).unwrap_err();
     assert!(err.contains("12.0 GiB of it page cache"), "{err}");
 }
 
+/// What [`parse_meminfo`] reads, but for the mapped files.
+fn unmapped(text: &str) -> Option<NodeMemory> {
+    parse_meminfo(text).map(|m| NodeMemory { mapped: 0, ..m })
+}
+
 fn mem(free_kb: u64, cache_kb: u64, total_kb: u64) -> Option<NodeMemory> {
     Some(NodeMemory {
         free: free_kb * 1024,
         cache: cache_kb * 1024,
+        mapped: 0,
         total: total_kb * 1024,
     })
 }
@@ -84,8 +92,65 @@ fn meminfo_parses() {
     let text = "Node 0 MemTotal:       263443456 kB\nNode 0 MemFree:        120000000 kB\n\
                 Node 0 MemUsed:        143443456 kB\n";
     // No file lines: only MemFree.
-    assert_eq!(parse_meminfo(text), mem(120_000_000, 0, 263_443_456));
-    assert_eq!(parse_meminfo("nothing"), None);
+    assert_eq!(unmapped(text), mem(120_000_000, 0, 263_443_456));
+    assert_eq!(unmapped("nothing"), None);
+}
+
+#[test]
+fn memory_a_driver_keeps_for_reuse_is_free() {
+    // An L40S server stopped a minute ago: its pinned memory is the driver's.
+    let text = "Node 0 MemTotal: 131881616 kB\nNode 0 MemFree: 12589832 kB\n\
+                Node 0 KReclaimable: 81648748 kB\nNode 0 SReclaimable: 387436 kB\n";
+    let free = 12_589_832 + 81_648_748 - 387_436;
+    assert_eq!(unmapped(text), mem(free, 0, 131_881_616));
+}
+
+/// The model's own file, mapped while the load sizes the tier, counts for one that grows only.
+#[test]
+fn a_growing_tier_counts_mapped_files() {
+    let text = "Node 0 MemTotal: 131072 kB\nNode 0 MemFree: 20000 kB\n\
+                Node 0 Active(file): 60000 kB\nNode 0 Inactive(file): 10000 kB\n\
+                Node 0 Mapped: 50000 kB\nNode 0 Dirty: 1000 kB\n";
+    let m = parse_meminfo(text).unwrap();
+    assert_eq!(
+        (m.free, m.cache, m.mapped),
+        (39000 << 10, 19000 << 10, 50000 << 10)
+    );
+    let n = Node::new(0, 1, m, (0, 0)).grown();
+    assert_eq!((n.free, n.cache, n.lazy), (89000 << 10, 0, true));
+}
+
+#[test]
+fn a_growing_tier_stops_at_half_the_margin() {
+    let tier = Growing(vec![(0, 1 << 20)]);
+    let memory = |free: u64| move |_: u32| mem(free << 20, 0, 64 << 20);
+    // 8 GiB of the 16 GiB margin stay: 10 GiB free take 2 GiB more.
+    assert_eq!(tier.short(2048, 0, memory(10)), None);
+    assert_eq!(tier.short(2049, 0, memory(10)).map(|s| s.0), Some(0));
+    // Unknown memory: the load had read it, so nothing says it is short.
+    assert_eq!(tier.short(1, 0, |_| None), None);
+}
+
+#[test]
+fn a_growing_tier_counts_its_own_mapped_file() {
+    let tier = Growing(vec![(0, 1 << 20)]);
+    let memory = |_: u32| {
+        Some(NodeMemory {
+            mapped: 40 << 30,
+            ..mem(8 << 20, 0, 64 << 20)?
+        })
+    };
+    // Half of it, as of other page cache; another process's mapped files not at all.
+    assert_eq!(tier.short(20 << 10, 40 << 30, memory), None);
+    assert!(tier.short((20 << 10) + 1, 40 << 30, memory).is_some());
+    assert!(tier.short(1, 0, memory).is_some());
+    // Two nodes do not both count all of it: 20 of the 40 GiB are on each, half of those count.
+    let two = Growing(vec![(0, 1 << 20), (1, 1 << 20)]);
+    assert_eq!(two.short(10 << 10, 40 << 30, memory), None);
+    assert!(two.short((10 << 10) + 1, 40 << 30, memory).is_some());
+    let status = "VmRSS:\t 900 kB\nRssAnon:\t 100 kB\nRssFile:\t     700 kB\n";
+    assert_eq!(file_pages(status), 700 << 10);
+    assert_eq!(file_pages(""), 0);
 }
 
 #[test]
@@ -94,7 +159,7 @@ fn proc_meminfo_parses() {
     let text = "MemTotal:       1000000 kB\nMemFree:        5000 kB\nMemAvailable:   9000 kB\n\
                 Active(file):   300 kB\nInactive(file): 200 kB\nDirty:          40 kB\n\
                 HugePages_Total:       0\n";
-    assert_eq!(parse_meminfo(text), mem(5460, 460, 1_000_000));
+    assert_eq!(unmapped(text), mem(5460, 460, 1_000_000));
 }
 
 #[test]
@@ -102,7 +167,7 @@ fn meminfo_counts_clean_page_cache() {
     let text = "Node 0 MemTotal:       263443456 kB\nNode 0 MemFree:        1000 kB\n\
                 Node 0 Active(file):   300 kB\nNode 0 Inactive(file): 200 kB\n\
                 Node 0 Dirty:          40 kB\nNode 0 Writeback:      10 kB\n";
-    assert_eq!(parse_meminfo(text), mem(1450, 450, 263_443_456));
+    assert_eq!(unmapped(text), mem(1450, 450, 263_443_456));
 }
 
 #[test]
@@ -112,7 +177,7 @@ fn meminfo_counts_unmapped_page_cache() {
                 Node 0 Active(file):   50000000 kB\nNode 0 Inactive(file): 98000000 kB\n\
                 Node 0 Mapped:         1000000 kB\n";
     assert_eq!(
-        parse_meminfo(text),
+        unmapped(text),
         mem(101_711_872 + 147_000_000, 147_000_000, 263_443_456)
     );
 }
@@ -122,14 +187,14 @@ fn meminfo_mapped_past_the_file_pages_counts_no_cache() {
     let text = "Node 0 MemTotal:       1000000 kB\nNode 0 MemFree:        5000 kB\n\
                 Node 0 Active(file):   300 kB\nNode 0 Inactive(file): 200 kB\n\
                 Node 0 Mapped:         900 kB\n";
-    assert_eq!(parse_meminfo(text), mem(5000, 0, 1_000_000));
+    assert_eq!(unmapped(text), mem(5000, 0, 1_000_000));
 }
 
 #[test]
 fn meminfo_free_never_passes_the_total() {
     let text = "Node 0 MemTotal:       1000 kB\nNode 0 MemFree:        800 kB\n\
                 Node 0 Active(file):   300 kB\nNode 0 Inactive(file): 200 kB\n";
-    assert_eq!(parse_meminfo(text), mem(1000, 200, 1000));
+    assert_eq!(unmapped(text), mem(1000, 200, 1000));
 }
 
 /// A whole per-node meminfo as Linux 6.x writes it on a two-socket POWER9 (AC922): node 0 is
@@ -220,13 +285,13 @@ fn meminfo_power9_two_nodes() {
     // Node 0: 57,000,000 + 97,400,000 file kB less 900,000 mapped and 1,200 dirty.
     let cache0 = 57_000_000 + 97_400_000 - 900_000 - 1_200;
     assert_eq!(
-        parse_meminfo(POWER9_NODE0),
+        unmapped(POWER9_NODE0),
         mem(101_711_872 + cache0, cache0, 263_443_456)
     );
     // Node 8: little page cache, so about its MemFree, as before #541.
     let cache8 = 400_000 + 1_100_000 - 300_000 - 100;
     assert_eq!(
-        parse_meminfo(POWER9_NODE8),
+        unmapped(POWER9_NODE8),
         mem(250_000_000 + cache8, cache8, 263_602_048)
     );
 }
@@ -243,6 +308,7 @@ fn meminfo_power9_page_cache_lets_the_context_fit() {
             block_bytes: 1 << 20,
             free: m.free,
             cache: m.cache,
+            mapped: 0,
             total: m.total,
             planned: 0,
             planned_lazy: 0,
@@ -254,6 +320,7 @@ fn meminfo_power9_page_cache_lets_the_context_fit() {
     let only_free = Node {
         free: 101_711_872 * 1024,
         cache: 0,
+        mapped: 0,
         ..as_node(0, POWER9_NODE0)
     };
     assert!(auto_host_blocks(device, ctx_blocks, ctx_blocks, device, &[only_free]).is_err());
@@ -269,7 +336,7 @@ fn meminfo_gb10_mapped_model_is_not_free() {
     // 90,000,000 kB of file pages, 75,000,000 of them the mapped model, 20,000 dirty.
     let cache = 30_000_000 + 60_000_000 - 75_000_000 - 20_000;
     assert_eq!(
-        parse_meminfo(GB10_NODE0),
+        unmapped(GB10_NODE0),
         mem(20_000_000 + cache, cache, 128_452_612)
     );
 }
@@ -280,6 +347,7 @@ fn the_margin_applies_to_free_plus_cache() {
     // of 25.6 GiB: ~64.4 GiB of 1 MiB blocks (under the 128 GiB cap).
     let n = Node {
         cache: 100 * GIB,
+        mapped: 0,
         ..node(1 << 20, 140, 256)
     };
     let margin = (256.0 * GIB as f64 * 0.10) as u64;
@@ -322,6 +390,7 @@ fn hang_node(block_bytes: u64) -> Node {
         block_bytes,
         free: gib(240.0),
         cache: gib(182.2),
+        mapped: 0,
         total: gib(255.5),
         planned: 0,
         planned_lazy: 0,
@@ -337,6 +406,7 @@ fn page_cache_counts_half() {
     // 100 GiB "free" that is all page cache, of 256: 50 GiB counted, less 25.6 GiB margin.
     let n = Node {
         cache: 100 * GIB,
+        mapped: 0,
         ..node(1, 100, 256)
     };
     let margin = (256.0 * GIB as f64 * 0.10) as u64;
@@ -344,6 +414,7 @@ fn page_cache_counts_half() {
     // Page cache past "free" (a racy read) counts as no more than "free".
     let odd = Node {
         cache: 300 * GIB,
+        mapped: 0,
         ..node(1, 100, 256)
     };
     assert_eq!(node_budget(&odd), 50 * GIB - margin);
@@ -426,6 +497,7 @@ fn nm(free_gib: u64, total_gib: u64) -> NodeMemory {
     NodeMemory {
         free: free_gib * GIB,
         cache: 0,
+        mapped: 0,
         total: total_gib * GIB,
     }
 }
@@ -539,6 +611,7 @@ fn gemma_node() -> Node {
         block_bytes: 1 << 20,
         free: gib(251.5),
         cache: gib(16.8),
+        mapped: 0,
         total: gib(255.5),
         planned: 0,
         planned_lazy: 0,
@@ -562,6 +635,7 @@ fn a_tier_backed_as_it_fills_takes_the_looser_cap() {
     let tight = Node {
         free: gib(150.0),
         cache: 0,
+        mapped: 0,
         ..lazy
     };
     assert!((as_gib(node_budget(&tight)) - 124.45).abs() < 0.01);

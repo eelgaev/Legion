@@ -586,6 +586,37 @@ fn auto_keep_carved_leaves_a_short_stage_its_need() {
     assert!(left.saturating_sub(new) + 3 * GRANULE * 6 < need);
 }
 
+/// #1528: one 23 GB card whose planned long step is bigger than the card: no layer keeps a slot by
+/// that, and each then keeps the fewest that make its other slots an allocation of their own.
+#[test]
+fn the_least_keep_splits_every_layer() {
+    let layer = |slots, staged| LendLayer {
+        slots,
+        bytes: [1_200_000, 1_200_000, 1_200_000],
+        over: [300; 3],
+        staged,
+        stub_gate: false,
+    };
+    let layers = [
+        layer(150, true),
+        layer(151, true),
+        layer(150, false),
+        layer(1, true),
+    ];
+    let (none, _) = auto_keep_carved(&layers, 256, 2, 50 << 30, true, false);
+    assert_eq!(none, [0; 3]);
+    let keep = least_keep(&layers, GRANULE as usize);
+    assert_eq!(keep.len(), 3, "staged layers only");
+    assert!(keep[..2].iter().all(|k| (1..=4).contains(k)), "{keep:?}");
+    assert_eq!(keep[2], 0, "one slot cannot split");
+    // A slot bigger than a granule needs no more than two.
+    let big = LendLayer {
+        bytes: [6_000_000; 3],
+        ..layer(40, true)
+    };
+    assert!((1..=2).contains(&least_keep(&[big], GRANULE as usize)[0]));
+}
+
 /// The even split's stages (12 layers, no MTP head or one) carve as the byte count expects:
 /// the keep does not change (#767: the default layout must keep its sizing).
 #[test]
@@ -1212,4 +1243,13 @@ fn a_refill_before_any_routing_fills_every_slot() {
     assert_eq!(s.refill(&order).len(), s.n_slots());
     s.add_heat(&[0.0, 0.0, 1.0, 3.0, 2.0, 0.0, 0.0, 0.0]);
     assert_eq!(s.refill_order(&[5])[..3], [3, 4, 2]);
+}
+
+/// #1528: of the slots a long prompt keeps, at most the share given hold their experts.
+#[test]
+fn protected_slots_are_capped() {
+    assert_eq!(protected(63, 180, 1.0), 63);
+    assert_eq!(protected(130, 180, PROTECT_SHARE), 60);
+    assert_eq!(protected(20, 180, PROTECT_SHARE), 20);
+    assert_eq!(protected(0, 0, PROTECT_SHARE), 0);
 }

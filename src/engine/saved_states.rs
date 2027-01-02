@@ -45,6 +45,8 @@
 //! fails drops it ([`SavedStates::drop_pending`]), and who means to read the slot later (the
 //! cold tier) checks with [`SavedStates::holds`] that it is still that entry's.
 
+use std::collections::HashMap;
+
 use crate::kv::BlockId;
 
 /// `--prefix-cache-drop`: which saved state goes when their slots are full.
@@ -343,6 +345,19 @@ impl SavedStates {
     /// The tail blocks the entries hold ([`Saved::tail`]): what [`Self::drop_tails`] gives back.
     pub fn tails(&self) -> impl Iterator<Item = BlockId> + '_ {
         self.slots.iter().flatten().filter_map(|s| s.tail)
+    }
+
+    /// Replaces each tail block that is a key of `to` by its value, as
+    /// [`crate::kv::radix::RadixCache::rename`] does for the full blocks.
+    pub fn rename_tails(&mut self, to: &HashMap<BlockId, BlockId>) {
+        for t in self
+            .slots
+            .iter_mut()
+            .flatten()
+            .filter_map(|s| s.tail.as_mut())
+        {
+            *t = to.get(t).copied().unwrap_or(*t);
+        }
     }
 
     /// Drops every entry holding a tail block but slot `keep`'s (the one a prompt resumes),

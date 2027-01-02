@@ -46,6 +46,7 @@ mod freeing;
 mod headroom;
 mod launch_ahead;
 mod lend_decode;
+mod mapped;
 mod mtp_ahead;
 mod mtp_chain;
 mod mtp_graphs;
@@ -65,6 +66,7 @@ mod spare;
 mod step_fill;
 mod step_front;
 mod step_room;
+pub use step_room::StepsGrow;
 mod tail_head;
 mod take_in_stash;
 mod taper;
@@ -1025,6 +1027,8 @@ pub struct Executor {
     /// Per stage: the buffer type its KV pool goes in when it has no host tier, in place of
     /// the backend's ([`Self::set_kv_bufts`]).
     kv_bufts: Vec<Option<BufferType>>,
+    /// The ranks' blocks with memory ([`Self::kv_backed_blocks`]).
+    kv_ranks: mapped::Ranks,
     /// Mixed graphs each stage keeps: [`Self::prompt_kept`], or [`LENT_MIXED_KEPT`] while a
     /// long prompt borrows the expert cache ([`Self::cache_lent`]).
     mixed_kept: usize,
@@ -1045,6 +1049,11 @@ pub struct Executor {
     /// New step buffers are exact even while the cache is lent: a measurement of a lent step
     /// ([`Self::measure_lent_prompt_step`]).
     exact_steps: bool,
+    /// What steps take more as chats fill system memory ([`step_room::StepsGrow`]).
+    steps_grow: Option<step_room::StepsGrow>,
+    /// The bytes per stage of index keys to come that the expert cache's lends leave room for
+    /// beside the KV pools' lent tail ([`Self::set_keys_ahead`]); `None`: all.
+    keys_ahead: Option<Vec<usize>>,
     /// Kept mixed graphs set aside while another is built, which count against
     /// [`Self::mixed_kept`] all the same ([`prompt_ahead`]).
     mixed_aside: usize,
@@ -1421,12 +1430,15 @@ impl Executor {
             prompt_fold: 0,
             kv_tiers: Vec::new(),
             kv_bufts: Vec::new(),
+            kv_ranks: Default::default(),
             mixed_kept: MIXED_KEPT,
             prompt_kept: MIXED_KEPT,
             cache_lent: false,
             home_gen: 0,
             tier_passes: false,
             exact_steps: false,
+            steps_grow: None,
+            keys_ahead: None,
             mixed_aside: 0,
             prompt_next: None,
             prompt_next_ids: Vec::new(),
@@ -2046,6 +2058,42 @@ impl Executor {
             )?);
         }
         self.max_seq_blocks = self.max_seq_blocks.clamp(1, n_blocks.max(1));
+        self.level_kv().map_err(ModelError::Node)
+    }
+
+    /// Pins host memory until the first `blocks` KV blocks have it in every pool, on every rank
+    /// ([`KvPool::back_host`]). No step has to end for it.
+    pub fn back_kv_host(&mut self, blocks: usize) -> Result<(), String> {
+        let keys = (self.stages.iter()).any(|s| s.kv.keys_at(blocks).0 > s.kv.keys_at(blocks).1);
+        if keys && self.cache_lent {
+            self.lend_rest().map_err(|e| e.to_string())?;
+        }
+        self.tp_kv_back(blocks)?;
+        if keys {
+            self.give_key_room(blocks).map_err(|e| e.to_string())?;
+        }
+        for kv in (self.stages.iter_mut().map(|s| &mut s.kv)).chain(&mut self.mtp_kv) {
+            kv.back_host(blocks).map_err(|e| e.to_string())?;
+        }
+        self.log_addresses("KV blocks got memory");
+        Ok(())
+    }
+
+    /// The bytes of VRAM per stage that index keys of KV blocks in system memory have yet to take
+    /// ([`KvTier::grow_keys`]).
+    pub fn kv_keys_to_come(&self) -> Vec<usize> {
+        let left = |s: &Stage| {
+            let (all, now) = s.kv.keys_at(s.kv.n_blocks());
+            all - now
+        };
+        self.stages.iter().map(left).collect()
+    }
+
+    /// All of [`Self::kv_keys_to_come`] now: for an expert cache not made yet, or none.
+    pub fn back_kv_keys(&mut self) -> Result<(), GgmlError> {
+        for s in &mut self.stages {
+            s.kv.back_keys(usize::MAX)?;
+        }
         Ok(())
     }
 
@@ -2080,13 +2128,15 @@ impl Executor {
     /// Copies KV block `from` over block `to` for each pair, in every stage's pool and the MTP
     /// head's own, once nothing queued runs any more. No block may be in two pairs. With tensor
     /// parallelism the other ranks copy theirs first ([`Self::tp_kv_copy`]). False (nothing
-    /// copied) where another process holds some of the layers, or with a host tier. An error: some
+    /// copied) where another process holds some of the layers, or with a tensor-parallel cache's
+    /// host tier. An error: some
     /// rank may have copied nothing or a part, so `from` stays the one to read on all of them.
     pub fn copy_kv_blocks(&mut self, pairs: &[(u32, u32)]) -> Result<bool, ModelError> {
-        let tiered = self.kv_tiers.iter().any(Option::is_some);
-        if self.remote.is_some() || tiered {
+        let split = (self.kv_tiers.iter().flatten()).any(|t| t.split.is_some());
+        if self.remote.is_some() || split {
             return Ok(false);
         }
+        self.copies_mapped(pairs)?;
         self.tp_kv_copy(pairs)?;
         self.quiesce()?;
         let mut all = true;
@@ -2135,6 +2185,23 @@ impl Executor {
         n_past: usize,
     ) -> Result<Vec<usize>, ModelError> {
         self.measure_step(1, tokens, n_past, false)
+    }
+
+    /// [`Self::measure_prompt_step`] of a step that reads the KV host tier in place, without the
+    /// VRAM to copy its blocks to first ([`GroupShape::host_copy`]): what it runs in at least.
+    pub fn measure_plain_prompt_step(
+        &mut self,
+        tokens: usize,
+        n_past: usize,
+    ) -> Result<Vec<usize>, ModelError> {
+        let tops: Vec<usize> = (self.stages.iter_mut())
+            .map(|s| s.kv.set_sparse_top(0))
+            .collect();
+        let out = self.measure_prompt_step(tokens, n_past);
+        for (s, top) in self.stages.iter_mut().zip(tops) {
+            s.kv.set_sparse_top(top);
+        }
+        out
     }
 
     /// [`Self::measure_prompt_step`] while the expert cache is lent, in exact buffers (#37: a
@@ -3045,6 +3112,7 @@ impl Executor {
         parts: &[&[f32]],
     ) -> Result<MtpOutput, ModelError> {
         self.slots_mapped()?;
+        self.blocks_mapped(groups)?;
         if self.tp.is_some() {
             return self.tp_mtp(groups, parts);
         }
@@ -3063,6 +3131,7 @@ impl Executor {
         rows: crate::ggml::RowsAt,
     ) -> Result<MtpOutput, ModelError> {
         self.slots_mapped()?;
+        self.blocks_mapped(groups)?;
         let one = !self.mtp_runs_par(groups) && self.budget_chunks(groups).len() <= 1;
         if one && self.tp.is_some() {
             // Over machines: every rank copies its own rows on the device (#1176).
@@ -4419,6 +4488,7 @@ impl Executor {
     /// micro-chunk.
     pub fn step(&mut self, groups: &[Group<'_>]) -> Result<StepOutput, ModelError> {
         self.slots_mapped()?;
+        self.blocks_mapped(groups)?;
         self.room.unread.clear();
         self.applied.clear();
         // The last draft pass's read-ahead, before this step's fill asks for its rows.
@@ -6959,6 +7029,29 @@ impl Executor {
                 .refill_unbacked()
                 .map_err(|e| ModelError::Ggml(GgmlError::External(format!("expert cache: {e}")))),
             None => Ok(()),
+        }
+    }
+
+    /// Whether the expert cache takes VRAM back a layer at a time ([`Self::regrow_experts`]): not
+    /// on a GPU pair, whose ranks lend and restore together.
+    pub fn experts_regrow(&self) -> bool {
+        self.tp.is_none() && !self.cache_lent && (self.model.experts()).is_some_and(|x| x.regrows())
+    }
+
+    /// Between two steps: one more layer of the expert cache has the slots back it left to
+    /// something else ([`crate::residency::experts::ExpertResidency::regrow`]). Whether there
+    /// may be more.
+    pub fn regrow_experts(&mut self) -> Result<bool, ModelError> {
+        if !self.experts_regrow() {
+            return Ok(false);
+        }
+        self.wait_commit();
+        self.flush_deferred()?;
+        match self.model.experts_mut() {
+            Some(r) => r
+                .regrow()
+                .map_err(|e| ModelError::Ggml(GgmlError::External(format!("expert cache: {e}")))),
+            None => Ok(false),
         }
     }
 

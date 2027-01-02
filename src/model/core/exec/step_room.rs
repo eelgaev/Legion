@@ -193,7 +193,34 @@ fn taken_over(stage: &Stage, kind: Kind, mixed_kept: usize) -> usize {
         .map_or(0, |g| stage.graph_bytes(g))
 }
 
+/// What the decode and verify steps' buffers take beyond what the expert cache was sized beside,
+/// as chats fill the KV cache's part in system memory: they list the blocks that all of a batch's
+/// chats hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepsGrow {
+    /// The blocks the cache was sized for, and all there are.
+    pub from: usize,
+    pub all: usize,
+    /// Per stage: the bytes more with all of them in use.
+    pub bytes: Vec<usize>,
+}
+
+impl StepsGrow {
+    /// The bytes more on stage `s` with `blocks` blocks in use.
+    pub(super) fn at(&self, s: usize, blocks: usize) -> usize {
+        let more = blocks.min(self.all).saturating_sub(self.from) as u128;
+        let of = self.bytes.get(s).copied().unwrap_or(0) as u128;
+        (of * more).div_ceil(self.all.saturating_sub(self.from).max(1) as u128) as usize
+    }
+}
+
 impl Executor {
+    /// The expert cache leaves room for steps over fewer blocks than the KV cache has: it gives
+    /// the rest with the index keys' ([`Self::back_kv_host`]).
+    pub fn set_steps_grow(&mut self, grow: Option<StepsGrow>) {
+        self.steps_grow = grow;
+    }
+
     /// The CUDA device of stage `s` where its steps' buffers can have VRAM of the expert cache: a
     /// discrete GPU of a layer split or alone.
     fn room_device(&self, s: usize) -> Option<usize> {
@@ -362,6 +389,8 @@ impl Executor {
         // The graph that holds unread rows would go with the slots its layers read.
         let held = self.any_home(s) && self.keeps_unread(s);
         if left > 0 && !held {
+            // What the last step routed is learned while its experts still have their slots.
+            self.flush_deferred()?;
             let slots;
             (given, slots) = self.give_slots(s, cuda, left)?;
             if given > 0 {
@@ -444,6 +473,88 @@ impl Executor {
         let given =
             gave.map_err(|e| ModelError::Ggml(GgmlError::External(format!("expert cache: {e}"))))?;
         Ok((given, slots))
+    }
+
+    /// Before KV blocks up to `blocks` in system memory are pinned: the expert cache gives the VRAM
+    /// that their index keys take ([`ExpertResidency::sell_tails`]), and what steps over that many
+    /// blocks take more ([`StepsGrow`]), for good.
+    ///
+    /// [`ExpertResidency::sell_tails`]: crate::residency::experts::ExpertResidency::sell_tails
+    pub(super) fn give_key_room(&mut self, blocks: usize) -> Result<(), ModelError> {
+        if self.model.experts().is_none() {
+            return Ok(());
+        }
+        self.quiesce()?;
+        for s in 0..self.stages.len() {
+            let kv = &self.stages[s].kv;
+            let (want, has) = kv.keys_at(blocks);
+            let steps = (self.steps_grow.as_ref()).map_or(0, |g| g.at(s, kv.keys_upto(blocks)));
+            let cuda = self.stages[s].backend.device().discrete_cuda();
+            let (Some(cuda), true) = (cuda, want + steps > has) else {
+                continue;
+            };
+            let r = self.model.experts_mut().expect("checked above");
+            let gave = r.sell_tails(cuda, (want + steps) as u64).map(u64::from);
+            // Graphs built while every expert of a layer had a slot may read slots alone.
+            if slots_went(&gave) {
+                let st = &mut self.stages[s];
+                st.decode.clear();
+                st.mixed.clear();
+                st.verify_lanes.clear();
+            }
+            gave.map_err(|e| ModelError::Ggml(GgmlError::External(e)))?;
+        }
+        Ok(())
+    }
+
+    /// The expert cache's lends leave room beside the KV pools' lent `tail` (bytes per stage) for
+    /// the index keys of only the next `blocks` blocks in system memory: for the others' the tail
+    /// gives way ([`Self::kv_tail_room`]). What of all keys is more than the tail has room too.
+    pub fn set_keys_ahead(&mut self, blocks: usize, tail: &[usize]) {
+        let upto = self.kv_backed_blocks() + blocks;
+        let ahead = (self.stages.iter().zip(tail))
+            .map(|(s, &tail)| {
+                let left = |blocks: usize| {
+                    let (then, now) = s.kv.keys_at(blocks);
+                    then.saturating_sub(now)
+                };
+                left(upto).max(left(usize::MAX).saturating_sub(tail))
+            })
+            .collect();
+        self.keys_ahead = Some(ahead);
+    }
+
+    /// The bytes per stage of index keys to come that the expert cache's lends leave room for.
+    pub fn kv_keys_ahead(&self) -> Vec<usize> {
+        let come = self.kv_keys_to_come();
+        match &self.keys_ahead {
+            Some(ahead) => come.iter().zip(ahead).map(|(&c, &a)| c.min(a)).collect(),
+            None => come,
+        }
+    }
+
+    /// Per CUDA device where index keys come with the chats: the VRAM the KV pools' lent tail may
+    /// hold, which is what the expert cache can give less what keys and step buffers take of it once
+    /// `ahead` more blocks of the host tier have memory ([`Self::give_key_room`]); and what those
+    /// of the blocks that have it took of the tail's share.
+    pub fn kv_tail_room(&self, ahead: usize) -> Vec<(usize, usize, usize)> {
+        let Some(x) = self.model.experts() else {
+            return Vec::new();
+        };
+        let now = self.kv_backed_blocks();
+        (self.stages.iter().enumerate())
+            .filter_map(|(s, st)| {
+                let cuda = st.backend.device().discrete_cuda()?;
+                let taken = |blocks: usize| {
+                    let steps =
+                        (self.steps_grow.as_ref()).map_or(0, |g| g.at(s, st.kv.keys_upto(blocks)));
+                    st.kv.keys_at(blocks).0 + steps
+                };
+                let room = (x.tail_room(cuda) as usize).saturating_sub(taken(now + ahead));
+                let ahead = (self.keys_ahead.as_ref()).map_or(0, |a| a[s]);
+                Some((cuda, room, taken(now).saturating_sub(ahead)))
+            })
+            .collect()
     }
 
     /// Before an image is read (#1527): the expert cache gives VRAM until `want` bytes are free on

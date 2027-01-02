@@ -1401,6 +1401,7 @@ impl ModelArgs {
             swaps_given: self.expert_swaps.is_some(),
             margin_given: self.expert_swap_margin.is_some(),
             kept_bonus: 0.0,
+            protect_share: 1.0,
             device_swaps: self.expert_swaps_device.clone(),
             decay: self.expert_heat_decay,
             heat_pass_cap: self.expert_heat_pass_cap,
@@ -1417,6 +1418,7 @@ impl ModelArgs {
             lend_spread: self.prefill_keep_spread,
             lend_repack: self.prefill_keep_repack,
             lend_need: Vec::new(),
+            lend_keep_least: false,
             cache_beside: Vec::new(),
             lend_spread_upto: usize::MAX,
             lend_more: None,
@@ -1849,8 +1851,14 @@ struct EngineArgs {
     #[arg(long)]
     long_dataflow_async: bool,
     /// Model engine: KV cache size in tokens, shared by all sequences and the prefix cache
-    /// (default: max-seqs x ctx-size, or what fits in device memory; with `--experts cache`
-    /// at most the larger of ctx-size and 32768, so VRAM goes to expert slots).
+    /// (default: max-seqs x ctx-size in all, a full-length context for every sequence: what
+    /// fits in device memory, the rest in system memory, `--kv-host-tokens`; with `--experts
+    /// cache` and sparse attention 2,048 tokens a sequence in device memory plus half of what
+    /// every expert leaves free, else at most the larger of ctx-size and 32768, so VRAM goes
+    /// to expert slots). Given: the tokens in device memory,
+    /// --kv-host-tokens the rest; with `--experts cache` that stays off unless given too, so a size
+    /// below max-seqs x ctx-size does not hold every chat at full length (the startup log says
+    /// so): give --kv-host-tokens too, or leave this out.
     #[arg(long)]
     kv_cache_tokens: Option<usize>,
     /// Model engine: where the KV cache lives: `device` (GPU memory, sized to fit) or `managed`
@@ -1861,11 +1869,10 @@ struct EngineArgs {
     kv_memory: legion::engine::lm::KvMemory,
     /// Model engine: KV cache tokens past what fits in GPU memory, in a host tier: pinned
     /// memory on each GPU's NUMA node, read over the link (0: none).
-    /// Not given: automatic, a tier only when the context (--ctx-size, or the model's native
-    /// one) does not fit in a discrete GPU's memory, sized to the rest of the cache and what
-    /// the GPUs' NUMA nodes have free (the startup log says so and what it costs). A node's
-    /// free memory is its MemFree plus the page cache the kernel can drop for the pinned
-    /// tier (Active(file) + Inactive(file) less Mapped, Dirty and Writeback, at least 0), at
+    /// Not given: what max-seqs x ctx-size needs past the GPU memory's part, as far as the
+    /// GPUs' NUMA nodes have it free (the startup log says how many full-length chats fit),
+    /// pinned as the chats fill it. A node's free memory is its MemFree, what the GPU driver
+    /// keeps for reuse and the page cache the kernel can drop for the pinned tier (Active(file) + Inactive(file) less Mapped, Dirty and Writeback, at least 0), at
     /// most MemTotal, less a margin of 16 GiB or 10% of the node, whichever is more. Long
     /// contexts that reach the tier pay for the link (~68.5 GB/s on an AC922's NVLink, PCIe
     /// about 3x slower): every host block is read once per decoded token.
@@ -1956,7 +1963,8 @@ struct EngineArgs {
     #[arg(long, value_name = "MIB", default_value_t = 0)]
     conv_state_cache_mib: u64,
     /// Model engine: saved recurrent states for prefix caching (one per cached prefix point,
-    /// ~50 MB each on a 4B model; default 8); 0 turns prefix caching off. A model with recurrent
+    /// ~50 MB each on a 4B model; default 8, with `--experts cache` on discrete GPUs, where they
+    /// live in system memory, 4 per `--max-seqs` up to 32); 0 turns prefix caching off. A model with recurrent
     /// layers keeps two more, for where a long prompt's last steps end: the prompt sent again with
     /// its end edited resumes there.
     #[arg(long, value_name = "N")]
@@ -2965,8 +2973,10 @@ pub async fn run(
                 conv_hydrate_tasks: e.conv_disk_hydrate_tasks,
                 conv_hydrate_fan: e.conv_disk_hydrate_fan,
                 kv_lend_dry: None,
+                kv_tier_dry: None,
                 prefix_cache_states,
                 prefix_cache_drop: e.prefix_cache_drop,
+                prefix_cache_states_auto: !e.deterministic && e.prefix_cache_states.is_none(),
                 prefix_cache_interval: e.prefix_cache_interval,
                 tokenizer_cache: e.tokenizer_cache_mib.saturating_mul(1 << 20),
                 ring_checkpoints: e.ring_checkpoints,

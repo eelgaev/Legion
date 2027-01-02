@@ -675,6 +675,9 @@ fn raw_keys_past_the_vram_blocks_live_in_the_host_tier() {
         .expect("an indexed layer");
     let (hbm_blocks, n_blocks) = (2, 6);
     let tier = KvTier {
+        grow_blocks: 0,
+        grow_keys: false,
+        lends: false,
         device: 0,
         node: caps.host_numa_id as u32,
         hbm_blocks,
@@ -727,6 +730,81 @@ fn raw_keys_past_the_vram_blocks_live_in_the_host_tier() {
     ids.set_i32(&cells.iter().map(|&c| c as i32).collect::<Vec<_>>());
     backend.compute(&graph).unwrap();
     assert_eq!(read.to_f32(), vals);
+}
+
+/// The packed pool keys of a growing host tier take VRAM as its blocks do. A block's last key
+/// reaches into the next block: that of the last block in VRAM has memory at the start, and a
+/// piece's last one comes with the piece after it.
+#[test]
+#[cfg(feature = "cuda")]
+#[ignore = "needs a GPU; note: the driver must map host NUMA memory"]
+fn pool_keys_take_vram_as_the_tier_grows() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    use crate::model::core::{Hparams, KV_BLOCK, KvTier};
+    let mut backend = (device_by_kind(DeviceKind::Gpu).expect("no GPU device"))
+        .init()
+        .unwrap();
+    let caps = crate::residency::cuda::caps(0).expect("CUDA0");
+    if !caps.host_numa_vmm || caps.host_numa_id < 0 {
+        eprintln!("skipped: no host NUMA memory through cuMemCreate on this driver");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("model.gguf");
+    tiny::write_cuda_indexer(&path, None, 1).unwrap();
+    let hp = Hparams::from_gguf(&crate::gguf::GgufFile::open(&path).unwrap()).unwrap();
+    let il = (0..hp.n_layer)
+        .find(|&il| hp.owns_kv(il) && hp.arch.indexed(il))
+        .expect("an indexed layer");
+    // 64 bytes a row: 512 blocks are a granule of 2 MiB.
+    let (hbm_blocks, n_blocks) = (2, 2 + 4 * 512);
+    let tier = KvTier {
+        grow_blocks: 256,
+        grow_keys: true,
+        lends: false,
+        device: 0,
+        node: caps.host_numa_id as u32,
+        hbm_blocks,
+        stage_blocks: 0,
+        split: None,
+        alias: None,
+    };
+    let buft = backend.buffer_type();
+    let types_ = Default::default();
+    let mut pool =
+        KvPool::new_tiered(&hp, buft, n_blocks, &[il], None, types_, Some(tier)).unwrap();
+    // The first piece and the last have theirs: two to come.
+    assert_eq!(pool.keys_at(n_blocks), (2 * 512 * KV_BLOCK * 64, 0));
+    assert_eq!(pool.keys_at(hbm_blocks + 511), (0, 0));
+    assert_eq!(pool.keys_at(hbm_blocks + 512).0, 512 * KV_BLOCK * 64);
+    let mut check = |pool: &KvPool, block: usize| {
+        let ctx = Context::new(16, 16);
+        let keys = ctx.new_tensor(types::F32, &[128, 1]).as_input();
+        let at = ctx.new_tensor(types::I64, &[1]).as_input();
+        let id = ctx.new_tensor(types::I32, &[1]).as_input();
+        let mut graph = ctx.new_graph(16);
+        graph.expand(pool.set_pool_keys(&ctx, il, keys, at));
+        let read = (ctx.get_rows(pool.idx_rows(&ctx, il).1, id)).as_output();
+        graph.expand(read);
+        ctx.alloc_graph(&graph, ComputeAllocator::new(buft))
+            .unwrap();
+        // Exact in F16.
+        let (cell, vals) = (
+            (block + 1) * KV_BLOCK - 1,
+            vec![(block % 512) as f32 / 4.0; 128],
+        );
+        keys.set_f32(&vals);
+        at.set_bytes(&(cell as i64).to_ne_bytes());
+        id.set_i32(&[cell as i32]);
+        backend.compute(&graph).unwrap();
+        assert_eq!(read.to_f32(), vals, "block {block}");
+    };
+    check(&pool, hbm_blocks - 1);
+    for host in [511, 512, 1024, n_blocks - hbm_blocks] {
+        pool.back_host(hbm_blocks + host).unwrap();
+        assert!(pool.backed_blocks() >= hbm_blocks + host);
+        check(&pool, hbm_blocks + host - 1);
+    }
 }
 
 /// #1375: a prompt group's depth class is the passes of its deepest position (so a 32K

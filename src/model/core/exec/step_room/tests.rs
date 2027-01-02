@@ -1,6 +1,6 @@
 use crate::ggml::{Backend, Context, types};
 
-use super::{Kind, StepRoom, missing, next_dropped, slots_went};
+use super::{Kind, StepRoom, StepsGrow, missing, next_dropped, slots_went};
 
 const MIB: usize = 1 << 20;
 
@@ -15,6 +15,20 @@ fn a_buffer_misses_what_neither_free_vram_nor_the_old_buffer_gives() {
     // It fits the old one: only the pool's room counts.
     assert_eq!(short(300, 400, 64), 0);
     assert_eq!(short(300, 400, 20), 44);
+}
+
+/// The steps' buffers grow with the blocks in use past those the cache was sized for, per stage.
+#[test]
+fn steps_take_more_as_chats_fill_system_memory() {
+    let g = StepsGrow {
+        from: 4097,
+        all: 33_887,
+        bytes: vec![505 << 20, 0],
+    };
+    assert_eq!((g.at(0, 1_111), g.at(0, 4_097)), (0, 0));
+    assert_eq!(g.at(0, 4_097 + (33_887 - 4_097) / 2), (505 << 20) / 2);
+    assert_eq!((g.at(0, 33_887), g.at(0, 99_999)), (505 << 20, 505 << 20));
+    assert_eq!((g.at(1, 33_887), g.at(2, 33_887)), (0, 0));
 }
 
 /// An error on the way leaves some slots without VRAM and out of the tables: graphs built to read

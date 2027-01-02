@@ -130,6 +130,7 @@ impl Executor {
         on_pass: impl FnMut(&Executor, &[PassRow<'_>]),
     ) -> Result<ChainOutput, ModelError> {
         self.slots_mapped()?;
+        self.blocks_mapped(groups)?;
         if !self.mtp_chains() {
             return self.mtp_chain_here(groups, parts, caps, first, p_min, on_pass);
         }

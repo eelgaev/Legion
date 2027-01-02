@@ -155,6 +155,12 @@ pub struct KvSummary {
     pub staging_tokens: usize,
     /// The host tier was sized automatically (no `--kv-host-tokens`).
     pub host_auto: bool,
+    /// The host tier is pinned as chats fill it, not at the load (#1528).
+    pub host_grows: bool,
+    /// Chats of `ctx_size` tokens that the cache holds at once, in whole blocks.
+    pub full_chats: usize,
+    /// `--max-seqs`: how many of them have a full-length context goes into the summary.
+    pub max_seqs: usize,
     /// `f16/f16`, `q8_0/q8_0`, ...: the K and V types.
     pub types: String,
     /// Bytes per token of context over every layer's pool.

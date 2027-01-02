@@ -333,6 +333,12 @@ pub trait Arch: Debug + Send + Sync + Any {
         0
     }
 
+    /// Whether the indexer scores the raw keys themselves (pools of one position): its cache then
+    /// has no pooled half.
+    fn raw_keys_alone(&self) -> bool {
+        false
+    }
+
     /// Sparse attention's reads (#391's KV bytes): `(keys a token selects, pool size)`; a
     /// paged step's sparse layers read those keys of each token plus its own incomplete pool.
     fn sparse_keys(&self) -> Option<(usize, usize)> {
