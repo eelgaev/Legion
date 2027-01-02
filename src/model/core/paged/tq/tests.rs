@@ -284,9 +284,44 @@ fn reads_and_codes() {
     assert_eq!(code(None, ffi::ggml_type_GGML_TYPE_Q4_0), Some(2));
     assert_eq!(code(None, types::BF16), None);
     // Decode groups take the direct kernel and its splits; longer ones pieces of the staging.
-    let p = Plan::new(256, 32, 16, 1, 4, 64);
-    assert!(p.direct && p.ints == p.len);
-    let p = Plan::new(256, 32, 16, 512, 1, 64);
-    assert!(!p.direct && p.cap >= 1 && p.len > p.stage);
+    let p = Plan::new(256, 32, 16, 1, 4, 64, 0);
+    assert!(p.direct == Direct::Always && p.ints == p.len);
+    let p = Plan::new(256, 32, 16, 512, 1, 64, 0);
+    assert!(p.direct == Direct::Never && p.cap >= 1 && p.len > p.stage);
     assert_eq!(p.o - p.q, 256 * 32 * 512);
+}
+
+/// Long chats (#1538): which groups a V100 gives the direct kernel, and the scratch of a group
+/// that takes either path.
+#[test]
+fn volta_plan() {
+    // One GPU of two of Gemma 4 31B: a global layer (16 heads of 512 over 2 kv heads), a
+    // sliding-window layer (16 heads of 256 over 8).
+    let global = |n_tok, n_seqs| Plan::new(512, 16, 2, n_tok, n_seqs, 2048, 0);
+    let local = |n_tok, n_seqs| Plan::new(256, 16, 8, n_tok, n_seqs, 26, 1024);
+    assert_eq!(global(8, 16).direct, Direct::Always);
+    assert_eq!(global(9, 1).direct, Direct::Volta);
+    assert_eq!(global(32, 1).direct, Direct::Volta);
+    assert_eq!(global(33, 1).direct, Direct::Never);
+    assert_eq!(global(32, 16).direct, Direct::Volta);
+    assert_eq!(local(16, 1).direct, Direct::Volta);
+    assert_eq!(local(17, 1).direct, Direct::Never);
+    // All heads on one GPU: the same tokens.
+    assert_eq!(Plan::new(512, 32, 4, 32, 1, 2048, 0).direct, Direct::Volta);
+    assert_eq!(Plan::new(512, 32, 4, 33, 1, 2048, 0).direct, Direct::Never);
+    // One user's decode step over 2 kv heads: 64 splits; 16 users: the 512 CTAs as before.
+    assert_eq!(global(1, 1).splits, 64);
+    assert_eq!(global(1, 16).splits, 16);
+    assert_eq!(local(1, 1).splits, 64);
+    // A group for either path: the pieces' parts as without the direct kernel, and room for
+    // its partials from the same place.
+    let (p, n) = (global(32, 1), Plan::new(512, 16, 2, 33, 1, 2048, 0));
+    assert_eq!(p.splits, 8);
+    assert!(p.stage > p.ints && p.ints > p.part);
+    assert!(p.len >= p.part + (512 + 2) * p.splits * 16 * 32);
+    assert!(p.len >= p.stage + p.cap * KV_BLOCK * 512 * 2);
+    assert_eq!(p.cap, n.cap);
+    // A short table: the partials are the bigger part.
+    let p = Plan::new(512, 16, 2, 32, 1, 1, 0);
+    assert_eq!(p.len, p.part + (512 + 2) * 8 * 16 * 32);
 }

@@ -125,9 +125,10 @@ fn run(backend: &mut Backend, c: &Case, ty: KvType, reps: usize) -> (Vec<f32>, f
     (out.to_f32(), best)
 }
 
-/// Every path of the op on this GPU against the CPU op: decode steps, a short question and
-/// prompt chunks (on a V100 pieces through the m8n8k4 kernel, which the launch counter shows),
-/// one and several sequences, a global layer and a sliding-window ring.
+/// Every path of the op on this GPU against the CPU op: decode steps (on a V100 split 64
+/// ways), a short question (on a V100 the direct kernel, elsewhere pieces), prompt chunks (on a
+/// V100 pieces through the m8n8k4 kernel, which the launch counter shows), one and several
+/// sequences, a global layer and a sliding-window ring.
 #[test]
 #[ignore = "needs a GPU"]
 fn gpu_paths_match_the_cpu_op() {
@@ -146,12 +147,13 @@ fn gpu_paths_match_the_cpu_op() {
         (case(false, 5000, 1, 1), false),
         (case(false, 5000, 1, 3), false),
         (case(false, 5000, 8, 1), false),
-        (case(false, 5000, 24, 1), true),
+        (case(false, 5000, 24, 1), false),
         (case(false, 5000, 40, 1), true),
-        (case(false, 5000, 24, 2), true),
+        (case(false, 5000, 24, 2), false),
+        (case(false, 5000, 40, 2), true),
         (case(false, 20_000, 100, 1), true),
         (case(true, 5000, 1, 2), false),
-        (case(true, 5000, 12, 1), true),
+        (case(true, 5000, 12, 1), false),
         (case(true, 5000, 24, 1), true),
         (case(true, 5000, 100, 2), true),
     ];
