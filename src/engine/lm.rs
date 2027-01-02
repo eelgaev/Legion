@@ -2277,7 +2277,8 @@ pub struct LmConfig {
     /// than `none`) is constrained by the call grammar, not only strict tools' calls.
     pub tool_grammar: bool,
     /// `--stop-on-reasoning-close`: a chat reply ends on its format's reasoning close when no
-    /// reasoning is open ([`reasoning_stop`]).
+    /// reasoning is open ([`reasoning_stop`]). Off in [`LmConfig::new`] (`legion run` has no
+    /// opt-out); `legion serve` sets it on unless `--no-stop-on-reasoning-close` is given.
     pub stop_on_reasoning_close: bool,
     /// `--deterministic`'s admission in waves ([`waves`]): an idle engine gathers requests
     /// until none arrived for this long, admits them in a fixed order, and holds later ones
@@ -17378,7 +17379,10 @@ impl<'t> Active<'t> {
         let reasoning_stop = (chat_format.reasoning_stop())
             .filter(|_| job.grammar.is_none())
             .zip(job.start.reasoning)
-            .map(|(marks, inside)| reasoning_stop::ReasoningStop::new(marks, inside));
+            .map(|(marks, inside)| {
+                let calls = (chat_format.call_marks()).filter(|_| !job.tools.is_empty());
+                reasoning_stop::ReasoningStop::new(marks, inside).with_calls(calls)
+            });
         Self {
             sampler: Sampler::for_prompt(&job.sampling, &job.prompt),
             constraint,

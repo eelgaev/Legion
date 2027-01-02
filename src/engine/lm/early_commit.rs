@@ -18,21 +18,20 @@ use crate::spec::accept::Outcome;
 
 /// Whether `a`'s text cannot end it before its tokens do: no grammar (which can end it on any
 /// token) and no stop strings (which only the detokenized text shows). Nor a thinking budget,
-/// whose close may take the place of an appended token, nor `--stop-on-reasoning-close`, which
-/// may end it on one.
+/// whose close may take the place of an appended token. `--stop-on-reasoning-close` ends it on
+/// a token, like a stop token: [`may_end`] checks it.
 pub(super) fn plain(a: &Active<'_>) -> bool {
-    a.constraint.is_none()
-        && !a.text.has_stops()
-        && a.budget.is_none()
-        && a.reasoning_stop.is_none()
+    a.constraint.is_none() && !a.text.has_stops() && a.budget.is_none()
 }
 
 /// Whether `a` (a [`plain`] sequence of `start` tokens) may end on one of the tokens a verify
-/// step appends to it (`o`) in `Active::advance`: cancelled, a stop token, or its length or
+/// step appends to it (`o`) in `Active::advance`: cancelled, a stop token, a reasoning close
+/// under `--stop-on-reasoning-close` (any close: a superset of the ends), or its length or
 /// context cap; or on the poisoned row after them ([`super::nan_row`]).
 pub(super) fn may_end(a: &Active<'_>, start: usize, o: &Outcome, stop_tokens: &[u32]) -> bool {
     a.cancelled()
         || o.poisoned
+        || (a.reasoning_stop.as_ref()).is_some_and(|r| r.may_end(&o.appended))
         || ends_on(
             &o.appended,
             |t| !a.ignore_eos && stop_tokens.contains(&t),

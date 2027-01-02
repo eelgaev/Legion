@@ -1,6 +1,6 @@
 use super::super::chat_format::ChatFormat;
 use super::*;
-use crate::engine::tool_parser::{inkling, muse};
+use crate::engine::tool_parser::{inkling, mistral, muse};
 use crate::gguf::{GgufFile, GgufWriter, Value};
 use crate::tokenizer::Tokenizer;
 
@@ -171,6 +171,55 @@ fn gemma4_follows_its_channel() {
 }
 
 #[test]
+fn a_close_inside_a_tool_call_is_the_calls_text() {
+    // A call that writes a file holding `</think>`, alone or after `<think>`; then a stray close.
+    let tok = qwen();
+    let gemma = shipped("ggml-vocab-gemma-4.gguf");
+    let mistral = tokenizer(&mistral::MARKUP, &["a"], "tekken");
+    let all = [
+        (&tok, "<tool_call>", Some("</tool_call>")),
+        (&gemma, "<|tool_call>", Some("<tool_call|>")),
+        (&mistral, "[TOOL_CALLS]", None),
+    ];
+    for (tok, call, end) in all {
+        let format = ChatFormat::detect(tok).with_reasoning_stop(true);
+        let (open, close) = format.reasoning_stop().unwrap();
+        let (call, end) = (id(tok, call), end.map(|t| id(tok, t)));
+        assert_eq!(format.call_marks(), Some((call, end)));
+        let a = tok.encode_with("a", false, false)[0];
+        for inside in [false, true] {
+            let new = || ReasoningStop::new((open, close), inside);
+            let mut reply = if inside { vec![a, close] } else { vec![] };
+            reply.extend([a, call, a, close, a, open, a, close, close, open, a]);
+            reply.extend(end);
+            reply.push(a);
+            let mut stop = new().with_calls(format.call_marks());
+            assert_eq!(run(&mut stop, &reply), (reply.clone(), false));
+            // The `<think>` in the call opened nothing: a close after the call is stray.
+            assert_eq!(stop.ends(close), end.is_some());
+            // A reply without tools has no calls: the first stray close ends it.
+            assert!(run(&mut new(), &reply).1);
+        }
+    }
+}
+
+#[test]
+fn a_call_inside_the_reasoning_leaves_it_open() {
+    let tok = qwen();
+    let (open, close) = marks(&tok);
+    let (call, end, a) = (
+        id(&tok, "<tool_call>"),
+        id(&tok, "</tool_call>"),
+        id(&tok, "a"),
+    );
+    let calls = Some((call, Some(end)));
+    let natural = [a, call, close, a, end, a, close, a];
+    let mut stop = ReasoningStop::new((open, close), true).with_calls(calls);
+    assert_eq!(run(&mut stop, &natural), (natural.to_vec(), false));
+    assert!(stop.ends(close));
+}
+
+#[test]
 fn message_formats_have_no_stray_close() {
     // Their close ends every message, not only the reasoning.
     let ink = tokenizer(&inkling::MARKUP, &["a"], "inkling2");
@@ -189,4 +238,31 @@ fn message_formats_have_no_stray_close() {
         (ChatFormat::detect(&plain).with_reasoning_stop(true)).reasoning_stop(),
         None
     );
+}
+
+#[test]
+fn may_end_holds_whenever_appending_ends() {
+    // A verify step's early commit asks before the tokens are kept: any run that ends on its
+    // appended tokens must be flagged, and one without a close never is.
+    let tok = qwen();
+    let (open, close) = marks(&tok);
+    let a = id(&tok, "a");
+    let runs: [&[u32]; 7] = [
+        &[],
+        &[a, a],
+        &[open, a],
+        &[close],
+        &[a, close, a],
+        &[open, a, close],
+        &[close, open, a, close],
+    ];
+    for inside in [false, true] {
+        for appended in runs {
+            let stop = ReasoningStop::new((open, close), inside);
+            let ended = run(&mut stop.clone(), appended).1;
+            let may = stop.may_end(appended);
+            assert!(!ended || may, "inside {inside} {appended:?}");
+            assert_eq!(may, appended.contains(&close), "{appended:?}");
+        }
+    }
 }
