@@ -2,8 +2,9 @@
 //! Online Vector Quantization with Near-optimal Distortion Rate", arXiv 2504.19874, the MSE
 //! stage (TurboQuant_mse).
 //!
-//! Each (cell, kv head) vector `x` of `d` values (`d` a power of two) is stored as its norm
-//! `n = ||x||` (F16) and `b` bits per value: the unit vector `x / n` is rotated by a randomized
+//! Each (cell, kv head) vector `x` of `d` values (`d` a power of two) is stored as a scale `n`
+//! (F16; `||x||` corrected for the rounding, [`Fit`]) and `b` bits per value: the unit vector
+//! `x / ||x||` is rotated by a randomized
 //! Hadamard transform `R = H D / sqrt(d)` (`H` the ±1 Walsh-Hadamard matrix, `D` a diagonal of
 //! ±1 signs from a fixed seed per layer, [`sign`]), which makes every coordinate close to
 //! `N(0, 1 / d)` whatever `x` is, and each coordinate is quantized to the nearest Lloyd-Max
@@ -15,6 +16,11 @@
 //! weighted V rows in the rotated basis too and rotate the result back (`R^T`) once. K and V of a
 //! layer share one `R` (one seed: the cache's layer index).
 //!
+//! The paper stores `||x||` itself. But the centroids' own norm `||g[idx]||` is below `sqrt(d)` and
+//! differs from vector to vector, so each row came back scaled by a factor of its own. The factor
+//! is known when the row is written: `n` takes it in, in the same two bytes, and readers do not
+//! change.
+//!
 //! The paper's second stage (a 1-bit QJL transform of the residual, TurboQuant_prod, for
 //! unbiased inner products) and its outlier-channel split are not implemented: QJL would add,
 //! per head, the residual's norm and `d` sign bits after the indices (see [`cell_bytes`]), and a
@@ -25,7 +31,7 @@
 //! of [`super::paged::tq`], and [`rows_f16`] for the gather path (dequantized to F16 in the
 //! original basis).
 //!
-//! A cell: the kv heads' indices, then their norms (F16), padded to 16 bytes. A head's indices
+//! A cell: the kv heads' indices, then their scales (F16), padded to 16 bytes. A head's indices
 //! are bit planes per group of 32 values: `b` u32 words per group, bit `l` of word `p` is bit `p`
 //! of the index of value `32 × group + l`.
 
@@ -244,16 +250,27 @@ pub fn unrotate(seed: u32, y: &[f32]) -> Vec<f32> {
     (0..d).map(|j| sign(seed, j as u32) * x[j] * s).collect()
 }
 
-/// `||x||` in the kernels' order: 32 partial sums of the squares (lane `l` of values `l`,
-/// `l + 32`, ...), then their sum.
-fn norm(x: &[f32]) -> f32 {
+/// `a · b` in the kernels' order (`dot_smem`): 32 partial sums (lane `l` of values `l`, `l + 32`,
+/// ...), then their sum.
+fn dot(a: &[f32], b: &[f32]) -> f32 {
     let mut part = [0f32; 32];
     for (l, p) in part.iter_mut().enumerate() {
-        for v in x.iter().skip(l).step_by(32) {
-            *p += v * v;
+        for (x, y) in a.iter().zip(b).skip(l).step_by(32) {
+            *p += x * y;
         }
     }
-    part.iter().fold(0f32, |s, p| s + p).sqrt()
+    part.iter().fold(0f32, |s, p| s + p)
+}
+
+/// How a head's stored scale is corrected for the rounding of its values, `z` rounded to the
+/// centroids `g` (`z = sqrt(d) R x / ||x||`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fit {
+    /// For K: `||x|| · d / (z · g)`. The decoded row's dot product with `x` is `||x||²`, so dot
+    /// products with a query have no bias.
+    Dot,
+    /// For V: `||x|| · (z · g) / (g · g)`, the least squared error of the decoded row.
+    Mse,
 }
 
 fn f16(x: f32) -> u16 {
@@ -267,25 +284,36 @@ fn f32_of(h: u16) -> f32 {
 }
 
 /// Encodes one head `x` (`d` values) at `bits` per value: its indices into `words` (`d × bits /
-/// 32` u32s, the bit planes) and its norm, as F16 bits.
-pub fn encode_head(seed: u32, bits: u32, x: &[f32], words: &mut [u32]) -> u16 {
+/// 32` u32s, the bit planes) and its scale, as F16 bits.
+pub fn encode_head(seed: u32, bits: u32, fit: Fit, x: &[f32], words: &mut [u32]) -> u16 {
     let d = x.len();
-    let (_, bounds) = Tables::get().of(bits);
-    let norm = norm(x);
+    let (centroids, bounds) = Tables::get().of(bits);
+    let norm = dot(x, x).sqrt();
     let inv = if norm > 0.0 { 1.0 / norm } else { 0.0 };
     let mut z: Vec<f32> = (0..d).map(|j| sign(seed, j as u32) * x[j]).collect();
     fwht(&mut z);
     words.fill(0);
-    for (i, &v) in z.iter().enumerate() {
+    let mut g = vec![0f32; d];
+    for (i, v) in z.iter_mut().enumerate() {
         // Coordinates of the rotated unit vector times sqrt(d): about N(0, 1).
-        let zi = v * inv;
-        let idx = bounds.iter().filter(|&&t| zi > t).count() as u32;
+        *v *= inv;
+        let idx = bounds.iter().filter(|&&t| *v > t).count() as u32;
+        g[i] = centroids[idx as usize];
         let (grp, lane) = (i / 32, i % 32);
         for p in 0..bits {
             words[grp * bits as usize + p as usize] |= ((idx >> p) & 1) << lane;
         }
     }
-    f16(norm)
+    // A zero head keeps scale 0 (its `z · g` is 0 too).
+    if norm == 0.0 {
+        return f16(0.0);
+    }
+    let zg = dot(&z, &g);
+    f16(norm
+        * match fit {
+            Fit::Dot => d as f32 / zg,
+            Fit::Mse => zg / dot(&g, &g),
+        })
 }
 
 /// The index of value `i` of a head's bit planes `words`.
@@ -326,12 +354,12 @@ impl Layout {
     }
 
     /// Encodes `x` (`d × n_kv` values, head after head) into `cell`.
-    pub fn encode(&self, seed: u32, x: &[f32], cell: &mut [u8]) {
+    pub fn encode(&self, seed: u32, fit: Fit, x: &[f32], cell: &mut [u8]) {
         let hb = head_bytes(self.d, self.bits);
         let mut w = vec![0u32; self.words()];
         cell.fill(0);
         for h in 0..self.n_kv {
-            let n = encode_head(seed, self.bits, &x[h * self.d..][..self.d], &mut w);
+            let n = encode_head(seed, self.bits, fit, &x[h * self.d..][..self.d], &mut w);
             for (i, word) in w.iter().enumerate() {
                 cell[h * hb + 4 * i..][..4].copy_from_slice(&word.to_le_bytes());
             }
@@ -370,6 +398,8 @@ impl Layout {
 pub struct Cache {
     pub layout: Layout,
     pub seed: u32,
+    /// How its rows' scales are corrected: [`Fit::Dot`] for K, [`Fit::Mse`] for V.
+    pub fit: Fit,
     /// Under tensor parallelism on a meta device, the devices the kv heads are split over, in
     /// equal shares (1: whole on every device); 0 elsewhere. A cell is then one cell per share,
     /// back to back, and each device's op reads and writes its own. `layout` has all the heads.
@@ -542,6 +572,7 @@ fn params(c: Cache, per_id: usize) -> Vec<i32> {
         c.seed as i32,
         per_id as i32,
         c.ranks as i32,
+        i32::from(c.fit == Fit::Mse),
     ]
 }
 
@@ -555,6 +586,7 @@ fn cache_of(params: &[i32]) -> (Cache, usize) {
             bits: params[2] as u32,
         },
         seed: params[3] as u32,
+        fit: if params[6] == 0 { Fit::Dot } else { Fit::Mse },
         ranks: params[5] as usize,
     };
     let layout = c.share();
@@ -606,7 +638,7 @@ unsafe fn cpu_write(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
                 (cache.data as *mut u8).add(cell as usize * cache.nb[1]),
                 bytes,
             );
-            c.layout.encode(c.seed, xs, out);
+            c.layout.encode(c.seed, c.fit, xs, out);
         }
     }
 }
@@ -646,6 +678,7 @@ pub(crate) struct KernelCache {
     pub bits: i32,
     pub seed: u32,
     pub rsd: f32,
+    pub mse: i32,
 }
 
 #[cfg(feature = "cuda")]
@@ -659,6 +692,7 @@ impl KernelCache {
             bits: c.layout.bits as i32,
             seed: c.seed,
             rsd: inv_sqrt(c.layout.d),
+            mse: i32::from(c.fit == Fit::Mse),
         }
     }
 }

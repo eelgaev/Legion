@@ -64,7 +64,7 @@ fn fill(
             let mut out = vec![0f32; cells * row];
             for i in 0..cells {
                 let cell = &mut raw[i * bytes..][..bytes];
-                c.layout.encode(c.seed, &x[i * row..][..row], cell);
+                c.layout.encode(c.seed, c.fit, &x[i * row..][..row], cell);
                 out[i * row..][..row].copy_from_slice(&c.layout.decode(c.seed, cell, false));
             }
             pool.set_bytes(&raw);
@@ -275,6 +275,7 @@ fn reads_and_codes() {
             bits: 4,
         },
         seed: 0,
+        fit: turboquant::Fit::Dot,
         ranks: 0,
     };
     assert_eq!(code(Some(c), ffi::ggml_type_GGML_TYPE_I8), Some(4));
