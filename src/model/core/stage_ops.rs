@@ -187,6 +187,19 @@ pub(crate) const PURE: &[&str] = &[
     "pool_key",
     "kv_append",
     "idx_append",
+    // TurboQuant caches (#1538): the writes, the rows unpacked to F16 and the paged attention,
+    // each one or several kernels on the compute stream picked by the node's shapes, parameters
+    // and the device's compute capability, the tables passed by value (a split step's scratch
+    // node launches nothing); and the cells a sparse step's rows are unpacked from (two
+    // kernels, also for other cache types). Left out, every sparse layer of a decode step cut
+    // its capture, and each cut waited for the weight read-ahead beside it
+    // (`read_ahead::settle`): 2.1 ms of Qwen4-35B-A3B's 11.1 ms on an L40S.
+    "tq_write",
+    "tq_rows",
+    "tq_paged_attn",
+    "tq_scratch",
+    "kv_picked",
+    "kv_count_up",
     // Selections on thread-block clusters (compute capability 9.0+): the QSA top-k and the
     // heads' greedy argmax, a kernel picked by the row length (#827).
     "cluster_topk",
