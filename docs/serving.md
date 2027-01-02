@@ -769,7 +769,7 @@ model's last layer is refused at load, as is one split over several files and on
 - Every architecture but GLM-DSA and Kimi K3, which refuse the flag. A vector is made for one model:
   width, layers and `model_hint` have to fit.
 - It works with `--tp 2` and over several machines (`--tp-rank`): every GPU loads the vector and steers the
-  summed outputs. GLM-5.3-Flash with `--tp-rank` or `--glm-parallel-decode` and models split over
+  summed outputs. GLM-5.3-Flash with `--glm-parallel-decode` and models split over
   machines by layers refuse the flag.
 - In Inkling 2 a layer is a slot of its loop: the core blocks have one for every pass. What an n-gram
   table or Engram adds to the streams isn't steered.

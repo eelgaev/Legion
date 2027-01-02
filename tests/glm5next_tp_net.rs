@@ -192,6 +192,108 @@ async fn two_ranks_draft_from_gathered_layers() {
     }
 }
 
+/// A control vector for every layer of the tiny model.
+fn vector(path: &std::path::Path) {
+    use legion::gguf::{GgufWriter, Value};
+    let mut w = GgufWriter::new();
+    let arch = Value::String("controlvector".into());
+    w.set("general.architecture", &arch).unwrap();
+    for il in 0..tiny::N_LAYER {
+        let v: Vec<u8> = (0..tiny::E as usize)
+            .flat_map(|i| (((i + il + 1) * 48 % 101) as f32 / 50.0 - 1.0).to_le_bytes())
+            .collect();
+        let name = format!("direction.{il}");
+        w.add_tensor(&name, legion::ggml::types::F32, &[tiny::E], &v)
+            .unwrap();
+    }
+    w.write(path).unwrap();
+}
+
+/// [`request`] steered by `factor`.
+fn steered_request(prompt: &str, factor: f64) -> GenerateRequest {
+    let mut r = request(prompt);
+    r.template_kwargs
+        .insert(legion::engine::CONTROL_VECTOR_KWARG.into(), factor.into());
+    r
+}
+
+/// A control vector over machines: off, on and a negative factor in shared steps give one rank's
+/// text, with all-reduces, with `--tp-seq-par` (each rank steers its share of the tokens by their
+/// own factors), with `--tp-overlap` (which steered steps leave out), both modes of a vector,
+/// and with a drafter that reads the steered layers, whole or split.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_ranks_steer_as_one() {
+    use legion::model::core::cvec::{Mode, Options};
+    let dir = tempfile::tempdir().unwrap();
+    let (path, v) = (dir.path().join("glm.gguf"), dir.path().join("v.gguf"));
+    tiny::write(&path, 11).unwrap();
+    vector(&v);
+    legion::tp_net::micro::set_min_cols(1);
+    let dflash = drafter(dir.path(), SpecKind::Dflash, vec![1, 3]);
+    for (mode, scale, spec) in [
+        (Mode::Add, 0.2, SpecConfig::default()),
+        (Mode::Project, 0.02, SpecConfig::default()),
+        (Mode::Add, 0.2, dflash),
+    ] {
+        let drafts = spec.draft.is_some();
+        let steered = |tp_net| LmConfig {
+            control_vector: Some(Options {
+                path: v.clone(),
+                scale,
+                layers: None,
+                mode: Some(mode),
+                default_on: false,
+                override_weights: false,
+            }),
+            max_seqs: 4,
+            spec: spec.clone(),
+            ..config(&path, tp_net)
+        };
+        let run = async |e: &LmEngine| {
+            let p = &prompts()[0];
+            let mut streams: Vec<_> = [0.0, 1.0, -0.7, 0.0]
+                .into_iter()
+                .map(|f| e.generate(steered_request(p, f)).unwrap())
+                .collect();
+            let mut out = Vec::new();
+            for s in &mut streams {
+                out.push(collect(s).await.0);
+            }
+            out
+        };
+        let one = run(&LmEngine::load(steered(None)).unwrap()).await;
+        assert!(one[0] == one[3], "{mode:?}: the plain replies differ");
+        assert!(one[0] != one[1] && one[1] != one[2], "{mode:?}: no effect");
+        for (seq_par, overlap, split) in [
+            (0, Overlap::Off, false),
+            (4, Overlap::Off, false),
+            (4, Overlap::Mixers, true),
+        ] {
+            let peers = free_ports(2);
+            let (lead, follower) = load_both(|rank| {
+                steered(Some(TpNetConfig {
+                    rank,
+                    peers: peers.clone(),
+                    timeout: Duration::from_secs(60),
+                    seq_par,
+                    overlap,
+                    head_split: split,
+                    draft_split: split && drafts,
+                    ..Default::default()
+                }))
+            })
+            .await;
+            let lead = lead.unwrap();
+            let what = format!("{mode:?}, drafts {drafts}, seq-par {seq_par}, {overlap:?}");
+            assert_eq!(run(&lead).await, one, "{what}");
+            assert_eq!(lead.stats().spec.drafted > 0, drafts, "{what}");
+            drop(lead);
+            let e = follower.join().unwrap().expect("rank 1 stops with rank 0");
+            assert!(e.contains("rank 0 disconnected"), "{what}: {e}");
+        }
+    }
+}
+
 /// Ranks given drafters that read other layers do not start: their steps would differ.
 #[tokio::test(flavor = "multi_thread")]
 async fn ranks_with_drafters_of_other_layers_are_refused() {
