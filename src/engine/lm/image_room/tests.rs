@@ -169,6 +169,24 @@ fn a_tower_in_vram_starts_without_history_there() {
     assert!(!host_only(true, false, 0));
 }
 
+/// LEG-1551: q4_0 rings of 16 chats fit beside the load's reserve and leave too little for a part
+/// of VRAM for each chat: the history goes to the host tier, as with F16, whose rings spilled at
+/// the load, and the server starts.
+#[test]
+fn small_rings_that_leave_no_room_spill_late() {
+    let share = |room, shares| slot_share(room, 16, SLOT, ROUND, false, shares);
+    assert!(spills_late(true, 0, 0, share(0, false)));
+    // Room for a few chunks, not one for each, and nothing can be shared.
+    assert!(spills_late(true, 0, 3 * ROUND, share(3 * ROUND, false)));
+    // Shared, or a part for each: the rings stay.
+    assert!(!spills_late(true, 0, 3 * ROUND, share(3 * ROUND, true)));
+    assert!(!spills_late(true, 0, 16 * ROUND, share(16 * ROUND, false)));
+    // No host tier: the load stops with its error. Images took the room, not the steps: as it was.
+    assert!(!spills_late(false, 0, 0, (0, 0)));
+    assert!(!spills_late(true, 1120, ROUND - 1, (0, 0)));
+    assert!(spills_late(true, 1120, 0, (0, 0)));
+}
+
 #[test]
 fn an_image_deep_in_a_chat_takes_chunks_once() {
     let line = ImageLine::through((16_384, 200 * MIB), (32_768, 300 * MIB));

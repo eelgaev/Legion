@@ -559,6 +559,17 @@ pub(crate) fn lazy_slot_cap(held: usize, n_seqs: usize) -> usize {
     held.saturating_sub(n_seqs * LAZY_CHUNK_BLOCKS)
 }
 
+/// Whether `blocks` KV blocks of every cache tensor of `cells` bytes a cell, split evenly over
+/// `n_dev` GPUs, are whole mapping granules of `gran` bytes on each. 64 blocks of a q8_0 row (17/16
+/// of a power of two) or a q4_0 row (9/8) may not be.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn whole_granules(cells: &[usize], n_dev: usize, gran: usize, blocks: usize) -> bool {
+    !cells.is_empty()
+        && (cells.iter()).all(|&b| {
+            b.is_multiple_of(n_dev) && (b / n_dev * blocks * KV_BLOCK).is_multiple_of(gran)
+        })
+}
+
 /// [`crate::residency::cuda::LAZY_CHUNK_ROWS`] in blocks.
 pub(crate) const LAZY_CHUNK_BLOCKS: usize = 4096 / KV_BLOCK;
 
@@ -569,11 +580,11 @@ const LEND_SAFETY: usize = 512 << 20;
 const _: () = assert!(LAZY_CHUNK_BLOCKS * KV_BLOCK == crate::residency::cuda::LAZY_CHUNK_ROWS);
 
 /// Gives a tensor-parallel stage's spilled decode state ([`state_spill`]) a new share of VRAM:
-/// what leaves `keep` bytes per GPU free, from the next [`Executor::resize_kv`] on. False when
-/// its state did not spill.
+/// what leaves `keep` bytes per GPU free, from the next [`Executor::resize_kv`] on, also where it
+/// had not spilled. False without tensor parallelism.
 #[cfg(feature = "cuda")]
 fn respill_tp(exec: &mut Executor, layout: &layout::Layout, keep: usize) -> Result<bool, String> {
-    if layout.tp_devices.is_empty() || !exec.kv_spilled(0) {
+    if layout.tp_devices.is_empty() {
         return Ok(false);
     }
     let buft = spill_buft(layout, exec.hp(), &layout.tp_devices, keep)?;
@@ -3723,7 +3734,7 @@ fn fit_tp_slots(
     let spec_k = sched.spec_k;
     let asked = cfg.ctx_size;
     let n_seqs = sched.max_seqs.max(1);
-    let slot_blocks = (asked + spec_k).div_ceil(KV_BLOCK).next_multiple_of(ROUND);
+    let mut slot_blocks = (asked + spec_k).div_ceil(KV_BLOCK).next_multiple_of(ROUND);
     exec.set_kv_slot_blocks(slot_blocks);
     let (small, slope, last, slopes) = line(exec)?;
     let compute = small + (slope * asked.saturating_sub(c0) as f64) as usize;
@@ -3807,9 +3818,20 @@ fn fit_tp_slots(
     };
     let all = n_seqs * slot_blocks;
     let (mut device, mut image_free) = device_for(all);
+    let auto = matches!(tier, TpTier::Auto(_));
+    // Rings that fitted beside the load's reserve (q4_0's) and leave, beside the measured buffers,
+    // less than a part for every slot: the history goes to the host tier, as where F16's rings
+    // spilled at the load, and of the rings what the buffers are short of.
+    let late = exec.kv_ring().is_some()
+        && image_room::spills_late(
+            auto,
+            image_step,
+            room(0),
+            image_room::slot_share(device, n_seqs, slot_blocks, ROUND, false, shares),
+        );
     // A spilled decode state (#1131) kept the load's reserve free, short of these buffers: its
     // rings take less VRAM, the buffers all they need; the slots then live in the host tier.
-    let was_spilled = device / n_seqs < ROUND && exec.kv_spilled(0);
+    let was_spilled = device / n_seqs < ROUND && (exec.kv_spilled(0) || late);
     let mut spilled = was_spilled;
     if was_spilled {
         let probe = |exec: &mut Executor| {
@@ -3892,10 +3914,9 @@ fn fit_tp_slots(
     *step_room = Some(steps);
     let n_blocks = n_seqs * slot_blocks;
     let dev = n_seqs * hbm_slot;
-    let host = n_blocks - dev;
+    let mut host = n_blocks - dev;
     let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
     let n_dev = layout.tp_devices.len().max(1);
-    let auto = matches!(tier, TpTier::Auto(_));
     if hbm_slot == 0 && lend == 0 && !image_room::host_only(auto, was_spilled, image_step) {
         return Err(LoadError::NoRoom(format!(
             "--kv-slots: no room for {ROUND} blocks of KV cache per sequence on the GPUs next to \
@@ -3952,6 +3973,15 @@ fn fit_tp_slots(
                         )));
                     }
                     exec.set_kv_slot_host_budget(Some(held));
+                    // Slots backed as they fill are whole granules each: longer ones where a
+                    // quantized row needs it, which takes addresses, no memory.
+                    slot_blocks = (slot_blocks..)
+                        .step_by(ROUND)
+                        .take(MAX_SLOT_ROUNDS)
+                        .find(|&b| slots_whole(exec, layout, b))
+                        .unwrap_or(slot_blocks);
+                    exec.set_kv_slot_blocks(slot_blocks);
+                    host = n_seqs * slot_blocks - dev;
                 }
             }
             // Given: the slots, not the flag, size it.
@@ -4024,8 +4054,17 @@ fn gpu_page_cache(gpus: &[crate::ggml::Device]) -> usize {
 /// Whether the sequence slots of a tensor-parallel cache can share VRAM in chunks (#1159):
 /// every cache tensor's chunk of [`LAZY_CHUNK_BLOCKS`] blocks on each GPU (its heads split
 /// evenly) is whole mapping granules (a q8_0 row's 17/16 of a power of two is not).
-#[cfg(feature = "cuda")]
 fn lend_fits(exec: &Executor, layout: &layout::Layout) -> bool {
+    slots_whole(exec, layout, LAZY_CHUNK_BLOCKS)
+}
+
+/// Rounds of 64 blocks a lazily backed slot may grow by until it is whole granules: a row of any
+/// even number of bytes is by then, over 2 MiB granules.
+const MAX_SLOT_ROUNDS: usize = 256;
+
+/// [`whole_granules`] for `blocks` blocks of this cache on these GPUs.
+#[cfg(feature = "cuda")]
+fn slots_whole(exec: &Executor, layout: &layout::Layout, blocks: usize) -> bool {
     let n = layout.tp_devices.len().max(1);
     let Some(gran) = layout
         .tp_devices
@@ -4035,16 +4074,11 @@ fn lend_fits(exec: &Executor, layout: &layout::Layout) -> bool {
     else {
         return false;
     };
-    let rows = LAZY_CHUNK_BLOCKS * KV_BLOCK;
-    let bytes = exec.kv_cell_tensor_bytes();
-    !bytes.is_empty()
-        && bytes
-            .iter()
-            .all(|&b| b % n == 0 && (b / n * rows) % gran == 0)
+    whole_granules(&exec.kv_cell_tensor_bytes(), n, gran, blocks)
 }
 
 #[cfg(not(feature = "cuda"))]
-fn lend_fits(_: &Executor, _: &layout::Layout) -> bool {
+fn slots_whole(_: &Executor, _: &layout::Layout, _: usize) -> bool {
     false
 }
 

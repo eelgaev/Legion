@@ -77,6 +77,8 @@ pub const LAZY_CHUNK_ROWS: usize = 4096;
 struct LazySlots {
     slot_rows: usize,
     node: u32,
+    /// The mapping granule ([`chunk_span`]).
+    gran: usize,
     /// Per tensor: its offset in the range, its row bytes and each slot's VRAM bytes.
     tensors: Vec<(usize, usize, usize)>,
     /// Per tensor and slot: the chunks backed past the slot's VRAM rows, in order (the shared
@@ -89,6 +91,18 @@ struct LazySlots {
     zeros: Vec<(usize, CUmemGenericAllocationHandle)>,
     /// The chunks with nothing mapped: no step may run until they are ([`tp_tier_mend`]).
     gaps: Gaps,
+}
+
+/// Where chunk `i` past a lazy slot's `vram` bytes of VRAM rows is mapped, from the slot's start
+/// (whole granules of `gran`), and its bytes. `chunk` bytes of rows need not be whole granules (a
+/// q8_0 row is 17/16 of a power of two, a q4_0 row 9/8): a granule that two chunks share goes to
+/// the first, so backed chunks cover their rows, and one that VRAM rows end in to the host.
+fn chunk_span(vram: usize, chunk: usize, gran: usize, i: usize) -> (usize, usize) {
+    let at = match i {
+        0 => vram / gran * gran,
+        _ => round_up(vram + i * chunk, gran),
+    };
+    (at, round_up(vram + (i + 1) * chunk, gran) - at)
 }
 
 impl LazySlots {
@@ -143,8 +157,9 @@ impl TierBuffer {
                     let (slot, chunk) = (l.slot_rows * row, LAZY_CHUNK_ROWS * row);
                     for (s, held) in l.chunks[t].iter().enumerate() {
                         // Its own chunks and the shared zeros past them, each mapped on its own.
-                        for at in (vram..slot).step_by(chunk) {
-                            cuMemUnmap(self.va + (off + s * slot + at) as u64, chunk);
+                        for i in 0..(slot - vram) / chunk {
+                            let (at, n) = chunk_span(vram, chunk, l.gran, i);
+                            cuMemUnmap(self.va + (off + s * slot + at) as u64, n);
                         }
                         for &(h, _) in held {
                             cuMemRelease(h);
@@ -275,6 +290,7 @@ unsafe extern "C" fn tier_alloc(
         lazy: (ty.lazy && !ty.alias).then(|| LazySlots {
             slot_rows: ty.slot_rows,
             node: ty.node,
+            gran: ty.gran,
             tensors: Vec::new(),
             chunks: Vec::new(),
             pool: Vec::new(),
@@ -398,8 +414,9 @@ unsafe extern "C" fn tier_init_tensor(
 
 /// A lazy type's tensor at `off` (`bytes`, whole granules; rows of `row` bytes; slots of
 /// `slot` bytes): each slot's VRAM rows mapped now, its host chunks to the shared zeros; the
-/// rows past the last whole slot (pad cells) on the host now. Chunks must be whole granules, so
-/// that each slot's memory is its own.
+/// rows past the last whole slot (pad cells) on the host now. Slots must be whole granules, so
+/// that each one's memory is its own; chunks too where the slots share VRAM ones, which go from
+/// one place to another ([`chunk_span`] places the others).
 fn lazy_init(
     b: &mut TierBuffer,
     ty: &TierType,
@@ -410,20 +427,26 @@ fn lazy_init(
 ) -> Result<(), String> {
     let vram = (ty.hbm_rows * row).min(slot);
     let chunk = LAZY_CHUNK_ROWS * row;
-    if chunk % ty.gran != 0 || slot % chunk != 0 || vram % chunk != 0 {
+    if slot % chunk != 0
+        || vram % chunk != 0
+        || slot % ty.gran != 0
+        || chunk < ty.gran
+        || (ty.lend > 0 && chunk % ty.gran != 0)
+    {
         return Err(format!(
-            "lazy KV slots of {slot} bytes ({vram} in VRAM) are not whole {chunk}-byte chunks \
-             of {}-byte granules",
-            ty.gran
+            "lazy KV slots of {slot} bytes ({vram} in VRAM, {} chunks shared) do not go into \
+             {chunk}-byte chunks over {}-byte granules",
+            ty.lend, ty.gran
         ));
     }
     let n_slots = bytes / slot;
     let device = (CU_MEM_LOCATION_TYPE_DEVICE, ty.device as i32);
-    let zero = b.zero_piece(chunk)?;
     for s in 0..n_slots {
-        b.map(off + s * slot, vram, device)?;
-        for at in (vram..slot).step_by(chunk) {
-            b.map_handle(off + s * slot + at, chunk, zero)?;
+        b.map(off + s * slot, vram / ty.gran * ty.gran, device)?;
+        for i in 0..(slot - vram) / chunk {
+            let (at, n) = chunk_span(vram, chunk, ty.gran, i);
+            let zero = b.zero_piece(n)?;
+            b.map_handle(off + s * slot + at, n, zero)?;
         }
     }
     let tail = n_slots * slot;
@@ -637,15 +660,20 @@ impl TierBuffer {
         let l = self.lazy.as_ref().expect("a lazy buffer");
         let (off, row, vram) = l.tensors[t];
         let chunk = LAZY_CHUNK_ROWS * row;
-        let base = off + slot * l.slot_rows * row + vram;
+        let (gran, base) = (l.gran, off + slot * l.slot_rows * row);
+        let span = |i: usize| {
+            let (at, n) = chunk_span(vram, chunk, gran, i);
+            (base + at, n)
+        };
         let host = host_location(l.node);
         // VRAM chunks past the target out to the host, the highest first.
         while self.slots().in_vram(t, slot) > target {
             let held = &self.slots().chunks[t][slot];
             let i = held.iter().rposition(|c| c.1).expect("a VRAM chunk");
             let old = held[i].0;
-            let h = new_piece(chunk, host)?;
-            if let Err(e) = self.move_chunk(base + i * chunk, chunk, old, h) {
+            let (at, bytes) = span(i);
+            let h = new_piece(bytes, host)?;
+            if let Err(e) = self.move_chunk(at, bytes, old, h) {
                 // SAFETY: the piece just made, mapped nowhere (the VRAM chunk stays in place).
                 unsafe { cuMemRelease(h) };
                 return Err(e);
@@ -657,10 +685,10 @@ impl TierBuffer {
         // New chunks: VRAM while under the target, else host memory. Those mapped are zeroed
         // even when a later one fails, so no slot holds rows that were never written.
         let have = self.slots().chunks[t][slot].len();
-        let zero = self.zero_piece(chunk)?;
         let mut failed = None;
         for i in have..n {
-            let at = base + i * chunk;
+            let (at, bytes) = span(i);
+            let zero = self.zero_piece(bytes)?;
             let vram_chunk = if self.slots().in_vram(t, slot) < target {
                 self.slots().pool[t].pop()
             } else {
@@ -668,7 +696,7 @@ impl TierBuffer {
             };
             let (h, lent) = match vram_chunk {
                 Some(h) => (h, true),
-                None => match new_piece(chunk, host) {
+                None => match new_piece(bytes, host) {
                     Ok(h) => (h, false),
                     Err(e) => {
                         failed = Some(e);
@@ -677,7 +705,7 @@ impl TierBuffer {
                 },
             };
             // On an error the zeros are back in place: the range stays readable.
-            if let Err(e) = self.swap(at, chunk, zero, h) {
+            if let Err(e) = self.swap(at, bytes, zero, h) {
                 if lent {
                     self.slots().pool[t].push(h);
                 } else {
@@ -689,12 +717,13 @@ impl TierBuffer {
             }
             self.slots().chunks[t][slot].push((h, lent));
         }
-        let added = self.slots().chunks[t][slot].len() - have;
-        if added > 0 {
-            let at = self.va + (base + have * chunk) as u64;
+        let now = self.slots().chunks[t][slot].len();
+        if now > have {
+            let (from, to) = (span(have).0, span(now).0);
+            let at = self.va + from as u64;
             // SAFETY: the chunks just mapped, which the device may access.
             rt(
-                unsafe { cudaMemset(at as *mut c_void, 0, added * chunk) },
+                unsafe { cudaMemset(at as *mut c_void, 0, to - from) },
                 "cudaMemset(KV tier)",
             )?;
         }
@@ -710,7 +739,8 @@ impl TierBuffer {
                 break;
             };
             let old = self.slots().chunks[t][slot][i].0;
-            if let Err(e) = self.move_chunk(base + i * chunk, chunk, old, h) {
+            let (at, bytes) = span(i);
+            if let Err(e) = self.move_chunk(at, bytes, old, h) {
                 // The host chunk stays in place; the VRAM chunk goes back to the pool.
                 self.slots().pool[t].push(h);
                 return Err(e);
@@ -895,15 +925,24 @@ fn trim(list: &[usize], slot: usize) -> Result<(), String> {
         rt(unsafe { cudaDeviceSynchronize() }, "cudaDeviceSynchronize")?;
         for t in 0..b.slots().tensors.len() {
             let (va, mut vmm) = (b.va, Vmm(b.device));
-            let chunk = LAZY_CHUNK_ROWS * b.slots().tensors[t].1;
-            let zero = b.zero_piece(chunk)?;
             let l = b.slots();
             let (off, row, vram) = l.tensors[t];
-            let base = off + slot * l.slot_rows * row + vram;
+            let (chunk, gran) = (LAZY_CHUNK_ROWS * row, l.gran);
+            let base = off + slot * l.slot_rows * row;
+            let span = |i: usize| {
+                let (at, n) = chunk_span(vram, chunk, gran, i);
+                (va + (base + at) as u64, n)
+            };
+            // The zeros that take each chunk's place, made with the slots.
+            let zeros = (0..l.chunks[t][slot].len())
+                .map(|i| b.zero_piece(span(i).1))
+                .collect::<Result<Vec<_>, _>>()?;
+            let l = b.slots();
             let chunks = std::mem::take(&mut l.chunks[t][slot]);
             for (i, &(h, lent)) in chunks.iter().enumerate() {
+                let (at, n) = span(i);
                 // SAFETY: the slot's own chunk, mapped on its own; a host one released.
-                unsafe { cuMemUnmap(va + (base + i * chunk) as u64, chunk) };
+                unsafe { cuMemUnmap(at, n) };
                 if lent {
                     l.pool[t].push(h);
                 } else {
@@ -911,9 +950,9 @@ fn trim(list: &[usize], slot: usize) -> Result<(), String> {
                     unsafe { cuMemRelease(h) };
                 }
             }
-            for i in 0..chunks.len() {
-                let at = va + (base + i * chunk) as u64;
-                if let Err(e) = l.gaps.fill(&mut vmm, at, chunk, zero) {
+            for (i, zero) in zeros.into_iter().enumerate() {
+                let (at, n) = span(i);
+                if let Err(e) = l.gaps.fill(&mut vmm, at, n, zero) {
                     tracing::warn!(slot, "part of a KV slot given back is not mapped yet: {e}");
                 }
             }
@@ -1055,7 +1094,7 @@ unsafe extern "C" fn tier_dev_buffer_type(
 }
 
 /// The mapping granule of CUDA device `device`'s tier buffers ([`tp_tier_devices`]): a lazy
-/// slot's chunks must be whole granules.
+/// slot must be whole granules, and its chunks where the slots share VRAM.
 pub fn tp_tier_granularity(device: usize) -> Option<usize> {
     let caps = caps(device)?;
     Some(caps.device_granularity.max(caps.host_granularity).max(256))
@@ -1163,3 +1202,6 @@ pub fn tp_tier_devices(
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests;
