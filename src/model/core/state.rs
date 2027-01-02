@@ -178,9 +178,8 @@ pub struct KvPool {
     compact: Vec<i64>,
     /// Per layer index: whether its own cache keeps K only (see [`KvPool`]).
     k_only: Vec<bool>,
-    /// Whether the architecture's attention ops need this pool's rows in F16
-    /// ([`super::Arch::reads_cache`]).
-    unpacks: bool,
+    /// Which of the architecture's attention steps read F16 copies of this pool's rows.
+    copies: super::unpack::Copies,
     /// The compact layers' V aliases over `ctx` or `tiers`, for the paged kernels (none over a
     /// meta buffer: see [`Self::compact_views`]), and the K-only layers' V aliases.
     views: Context,
@@ -599,6 +598,7 @@ impl KvPool {
         {
             c.index_names();
         }
+        let copies = super::unpack::copies(hp, types, buft.is_host());
         Ok(Self {
             alias,
             tiers,
@@ -628,7 +628,11 @@ impl KvPool {
             slot_blocks: 0,
             compact,
             k_only,
-            unpacks: super::unpack::unpacks(hp, types),
+            copies: super::unpack::Copies {
+                // `--kv-stage-tokens 0`: no copies of host blocks.
+                host: copies.host && stage_blocks > 0,
+                ..copies
+            },
             views,
         })
     }
@@ -1748,9 +1752,9 @@ impl KvPool {
         false
     }
 
-    /// Whether the attention reads F16 copies of this pool's rows ([`super::unpack`]).
-    pub(crate) fn unpacks(&self) -> bool {
-        self.unpacks
+    /// Which attention steps read F16 copies of this pool's rows ([`super::unpack`]).
+    pub(crate) fn copies(&self) -> super::unpack::Copies {
+        self.copies
     }
 
     /// Whether the cache layer `il` reads has a V of its own.
@@ -1841,10 +1845,11 @@ impl KvPool {
     fn tq_cache(&self, il: usize, kind: &str, ty: KvType) -> Option<super::turboquant::Cache> {
         let bits = ty.tq_bits()?;
         let (d, row) = self.dims(il);
+        let part = super::turboquant::part(d as usize).expect("a head TurboQuant stores");
         Some(super::turboquant::Cache {
             layout: super::turboquant::Layout {
-                d: d as usize,
-                n_kv: (row / d) as usize,
+                d: part,
+                n_kv: row as usize / part,
                 bits,
             },
             seed: self.source(il) as u32,

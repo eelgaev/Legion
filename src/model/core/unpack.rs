@@ -5,7 +5,8 @@
 //! into F16 first, by the same code that reads them for gathered attention
 //! ([`super::KvPool::f16_rows`]), and the kernel runs as it is on those: [`Pass::cache_reads`] gives the
 //! F16 rows with a block table (and selection) that finds them. A cache the kernels read comes back
-//! as it is, so nothing changes for it.
+//! as it is, so nothing changes for it, but for prompts over q8_0 / q4_0 on GPUs whose F16 prompt
+//! kernel is the faster one, and for chats with such rows in host memory ([`Copies`]).
 //!
 //! Two ways, whichever reads fewer rows:
 //!
@@ -20,8 +21,9 @@
 use std::os::raw::c_void;
 
 use super::paged;
-use super::{Group, GroupShape, Hparams, KV_BLOCK, KvType, KvTypes, Pass};
+use super::{Group, GroupShape, Hparams, KV_BLOCK, KvPool, KvType, KvTypes, Pass};
 use crate::ggml::{Context, ExternalOp, Tensor, ffi, types};
+use crate::model::qwen4::qsa_attn;
 
 #[cfg(test)]
 mod tests;
@@ -64,10 +66,63 @@ fn max_bytes() -> usize {
     MAX_BYTES
 }
 
-/// Whether `hp`'s attention reads F16 copies of a cache of `types`: its own ops do where they
-/// don't read it as it is ([`super::Arch::reads_cache`]).
-pub(crate) fn unpacks(hp: &Hparams, types: KvTypes) -> bool {
-    hp.arch.own_attention() && !hp.arch.reads_cache(hp, types)
+/// Which attention steps read F16 copies of a cache.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Copies {
+    /// Dense attention.
+    pub dense: bool,
+    /// Sparse attention of up to [`qsa_attn::DECODE_TOKENS`] tokens.
+    pub small: bool,
+    /// Sparse attention of more tokens: prompts.
+    pub prompts: bool,
+    /// Sparse attention of sequences with blocks in host memory ([`host_blocks`]).
+    pub host: bool,
+}
+
+impl Copies {
+    /// Whether some step does wherever its blocks lie.
+    pub fn any(self) -> bool {
+        self.dense || self.small || self.prompts
+    }
+
+    /// Whether a step of `tokens` tokens does.
+    fn step(self, sparse: bool, tokens: i64) -> bool {
+        match sparse {
+            false => self.dense,
+            true if tokens > qsa_attn::DECODE_TOKENS => self.prompts,
+            true => self.small,
+        }
+    }
+}
+
+/// The steps of `hp`'s own attention ops that read F16 copies of a cache of `types`: those that don't
+/// read it as it is ([`super::Arch::reads_cache`]), and on a GPU (`host` false) prompts the F16
+/// kernel reads faster ([`qsa_attn::copies_prompts`]).
+pub(crate) fn copies(hp: &Hparams, types: KvTypes, host: bool) -> Copies {
+    if !hp.arch.own_attention() {
+        return Copies::default();
+    }
+    let small = !hp.arch.reads_sparse_cache(hp, types);
+    let quantized = !host && qsa_attn::quantized(types);
+    Copies {
+        dense: !hp.arch.reads_cache(hp, types),
+        small,
+        prompts: small || (quantized && qsa_attn::copies_prompts()),
+        host: quantized && qsa_attn::copies_host(),
+    }
+}
+
+/// The [`GroupShape::host_copy`] of group `g` of shape `sh` over a q8_0 / q4_0 pool: 1 where its
+/// sparse attention reads F16 copies because a sequence has blocks in host memory. In place every
+/// token fetches its picks over the link for itself; the copies fetch each row once, or only the
+/// picked ones. A step without room for them reads in place.
+pub(crate) fn host_blocks(g: &Group<'_>, sh: &GroupShape, kv: &KvPool) -> usize {
+    let first = kv.hbm_blocks() as u32;
+    let far = |s: &super::SeqInput<'_>| {
+        let held = (s.n_past + sh.n_tok).div_ceil(KV_BLOCK).min(s.blocks.len());
+        s.blocks[..held].iter().any(|&b| b >= first)
+    };
+    (sh.table > 0 && sh.n_pool > 0 && g.seqs.iter().any(far)) as usize
 }
 
 /// Whether rows of `row` values in a cache of `types` are read by whole blocks only: ggml's CUDA
@@ -81,7 +136,7 @@ fn whole_blocks(types: KvTypes, has_v: bool, row: i64) -> bool {
 /// once, for the KV fit ([`super::Arch::step_context_bytes`]): one layer's. A group lists its longest
 /// sequence's positions for each of its sequences ([`Plan::Listed`]).
 pub(crate) fn step_bytes(hp: &Hparams, types: KvTypes, ctx: usize, seqs: usize) -> usize {
-    if !unpacks(hp, types) {
+    if !copies(hp, types, false).any() {
         return 0;
     }
     let budget = hp.arch.sparse_keys().map_or(0, |(top, _)| top);
@@ -189,7 +244,7 @@ impl<'a> Pass<'a> {
     ) -> CacheRead<'a> {
         let types = self.kv.types();
         let as_is = !types.has_tq() && paged::reads_types(types, quant_prefill);
-        if self.kv.unpacks() && !as_is {
+        if self.kv.copies().any() && !as_is {
             return self.cache_reads(il, gi, table, None)[0];
         }
         let (_, sh) = self.groups().nth(gi).expect("group index");
@@ -233,7 +288,9 @@ impl<'a> Pass<'a> {
         let (n, types) = (whole.n, kv.types());
         let has_v = kv.has_v(il);
         let f16 = types.k == KvType::F16 && (!has_v || types.v == KvType::F16);
-        let as_is = f16 || !kv.unpacks();
+        let copies = kv.copies();
+        let host = copies.host && sel.is_some() && sh.host_copy > 0;
+        let as_is = f16 || !(copies.step(sel.is_some(), n) || host);
         #[cfg(test)]
         let as_is = as_is && !TEST_COPY.get();
         if as_is {

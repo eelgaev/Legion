@@ -346,6 +346,12 @@ pub trait Arch: Debug + Send + Sync + Any {
         types.is_f16()
     }
 
+    /// [`Self::reads_cache`] of the sparse attention's ops alone, where the dense ones (a step within
+    /// the indexer's budget) read other types.
+    fn reads_sparse_cache(&self, hp: &Hparams, types: super::KvTypes) -> bool {
+        self.reads_cache(hp, types)
+    }
+
     /// Whether the attention runs on ops of the architecture's own, which take their cache rows
     /// from [`super::Pass::cache_reads`], rather than on the shared dense kernels.
     fn own_attention(&self) -> bool {

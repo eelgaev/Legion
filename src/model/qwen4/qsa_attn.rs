@@ -1682,6 +1682,39 @@ pub fn reads_types(types: crate::model::core::KvTypes) -> bool {
         || (types.k == Nvfp4 && types.v == Nvfp4)
 }
 
+/// Whether `types` are q8_0 / q4_0 K and V, which the kernels read in place or as F16 copies
+/// ([`crate::model::core::unpack`]), the same values either way.
+pub fn quantized(types: crate::model::core::KvTypes) -> bool {
+    use crate::model::core::KvType::{Q4_0, Q8_0};
+    matches!(types.k, Q8_0 | Q4_0) && matches!(types.v, Q8_0 | Q4_0)
+}
+
+/// `LEGION_DEBUG_QSA_COPY`, for A/B runs: no copies of [`quantized`] caches (0), or of prompts on
+/// every GPU (1).
+fn copy_override() -> Option<bool> {
+    match std::env::var("LEGION_DEBUG_QSA_COPY").as_deref() {
+        Ok("0") => Some(false),
+        Ok("1") => Some(true),
+        _ => None,
+    }
+}
+
+/// Whether prompt steps (more than [`DECODE_TOKENS`] tokens) read F16 copies of a [`quantized`] cache:
+/// where the device has a faster prompt kernel for F16.
+pub fn copies_prompts() -> bool {
+    #[cfg(feature = "cuda")]
+    // SAFETY: queries the current device.
+    let faster = || unsafe { cuda::legion_qsa_f16_prompts() == 1 };
+    #[cfg(not(feature = "cuda"))]
+    let faster = || false;
+    copy_override().unwrap_or_else(faster)
+}
+
+/// Whether steps read F16 copies of a [`quantized`] cache's rows in host memory.
+pub fn copies_host() -> bool {
+    copy_override().unwrap_or(true)
+}
+
 /// Whether the CUDA kernel supports an attention shape.
 pub fn supported(head_dim: i64, n_head: i64, n_head_kv: i64) -> bool {
     matches!(head_dim, 128 | 256)
@@ -2492,6 +2525,7 @@ mod cuda {
         pub fn legion_qsa_scores_sm7x() -> i32;
         pub fn legion_qsa_attn_mma256(dev: i32) -> i32;
         pub fn legion_qsa_scores_mma_ok(dev: i32) -> i32;
+        pub fn legion_qsa_f16_prompts() -> i32;
         pub fn legion_qsa_pool_mask_launch(p: *const PoolMask, stream: *mut c_void) -> i32;
         pub fn legion_qsa_select_launch(p: *const Select, stream: *mut c_void) -> i32;
         pub fn legion_qsa_attn_launch(p: *const Attn, stream: *mut c_void) -> i32;

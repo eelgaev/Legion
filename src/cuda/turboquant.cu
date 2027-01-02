@@ -201,34 +201,87 @@ __global__ void __launch_bounds__(128) tq_write(const TqCache c, const TqTables 
     }
 }
 
-// Head h of `cell` in the rotated basis into v[0, d) (shared memory), by the CTA.
-__device__ __forceinline__ void load_rotated(const TqCache & c, const float * g, const char * cell, int h, float * v) {
-    const int hb = c.d * c.bits / 8;
-    const float s = __fmul_rn(__half2float(*(const half *) (cell + (int64_t) c.n_kv * hb + 2 * h)), c.rsd);
-    const uint32_t * w = (const uint32_t *) (cell + (int64_t) h * hb);
-    for (int j = threadIdx.x; j < c.d; j += blockDim.x) {
-        v[j] = __fmul_rn(s, g[index_of(w + (j / 32) * c.bits, c.bits, j % 32)]);
+constexpr int ROWS_WARPS = 8;
+
+// A head a warp, ROWS_WARPS heads a block: head `it % n_kv` of cell `ids[i / per_id] * per_id + i %
+// per_id` (i = it / n_kv) as F16 in the original basis, at out row i / per_id, offset (i % per_id) *
+// D * n_kv. Lane l holds values l, l + 32, ..: the transform's strides below 32 are exchanges
+// between lanes, the others stay in a lane's registers (fwht_smem's order and bits, without shared
+// memory or barriers).
+template <int D, int BITS>
+__global__ void __launch_bounds__(32 * ROWS_WARPS)
+    tq_rows(const TqCache c, const TqTables tb, const int32_t * ids, int per_id, int64_t items, half * out, int64_t out_nb1) {
+    constexpr int R = D / 32, HB = D * BITS / 8;
+    __shared__ float g[16];
+    const int lane = threadIdx.x % 32;
+    if (threadIdx.x < (1 << BITS)) {
+        g[threadIdx.x] = centroids(tb, BITS)[threadIdx.x];
+    }
+    __syncthreads();
+    const int64_t it = (int64_t) blockIdx.x * ROWS_WARPS + threadIdx.x / 32;
+    if (it >= items) {
+        return;
+    }
+    const int h = it % c.n_kv;
+    const int64_t i = it / c.n_kv;
+    const int64_t id = i / per_id;
+    const int jj = i % per_id;
+    const char * cell = c.data + ((int64_t) ids[id] * per_id + jj) * c.cell;
+    const uint32_t * w = (const uint32_t *) (cell + (int64_t) h * HB);
+    const float s = __fmul_rn(__half2float(*(const half *) (cell + (int64_t) c.n_kv * HB + 2 * h)), c.rsd);
+    float v[R];
+    uint32_t wd[R][BITS];
+#pragma unroll
+    for (int r = 0; r < R; r++) {
+#pragma unroll
+        for (int p = 0; p < BITS; p++) {
+            wd[r][p] = w[r * BITS + p];
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; r++) {
+        int idx = 0;
+#pragma unroll
+        for (int p = 0; p < BITS; p++) {
+            idx |= ((wd[r][p] >> lane) & 1) << p;
+        }
+        v[r] = __fmul_rn(s, g[idx]);
+    }
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            const float y = __shfl_xor_sync(0xffffffffu, v[r], o);
+            v[r] = (lane & o) ? __fsub_rn(y, v[r]) : __fadd_rn(v[r], y);
+        }
+    }
+#pragma unroll
+    for (int o = 1; o < R; o <<= 1) {
+#pragma unroll
+        for (int r = 0; r < R; r++) {
+            if (!(r & o)) {
+                const float a = v[r], b = v[r + o];
+                v[r]     = __fadd_rn(a, b);
+                v[r + o] = __fsub_rn(a, b);
+            }
+        }
+    }
+    half * dst = (half *) ((char *) out + id * out_nb1) + ((int64_t) jj * c.n_kv + h) * D;
+#pragma unroll
+    for (int r = 0; r < R; r++) {
+        const int j = lane + 32 * r;
+        dst[j] = __float2half_rn(__fmul_rn(tq_sign(c.seed, j) * v[r], c.rsd));
     }
 }
 
-// Grid (n * per_id, n_kv), 128 threads: cell `ids[i / per_id] * per_id + i % per_id`'s head as F16
-// in the original basis, at out row i / per_id, offset (i % per_id) * d * n_kv.
-__global__ void __launch_bounds__(128) tq_rows(const TqCache c, const TqTables tb, const int32_t * ids, int per_id,
-                                                half * out, int64_t out_nb1) {
-    __shared__ float v[MAX_D];
-    __shared__ float g[16];
-    if (threadIdx.x < 16) {
-        g[threadIdx.x] = threadIdx.x < (1 << c.bits) ? centroids(tb, c.bits)[threadIdx.x] : 0.0f;
-    }
-    __syncthreads();
-    const int i = blockIdx.x, h = blockIdx.y;
-    const int id = i / per_id, jj = i % per_id;
-    const int64_t cell = (int64_t) ids[id] * per_id + jj;
-    load_rotated(c, g, c.data + cell * c.cell, h, v);
-    fwht_smem(v, c.d);
-    half * o = (half *) ((char *) out + id * out_nb1) + ((int64_t) jj * c.n_kv + h) * c.d;
-    for (int j = threadIdx.x; j < c.d; j += blockDim.x) {
-        o[j] = __float2half_rn(__fmul_rn(tq_sign(c.seed, j) * v[j], c.rsd));
+template <int D>
+void rows_launch(const TqCache & c, const TqTables & t, const int32_t * ids, int64_t items, int per_id, half * out,
+                 int64_t out_nb1, cudaStream_t st) {
+    const unsigned blocks = (unsigned) ((items + ROWS_WARPS - 1) / ROWS_WARPS);
+    if (c.bits == 3) {
+        tq_rows<D, 3><<<blocks, 32 * ROWS_WARPS, 0, st>>>(c, t, ids, per_id, items, out, out_nb1);
+    } else {
+        tq_rows<D, 4><<<blocks, 32 * ROWS_WARPS, 0, st>>>(c, t, ids, per_id, items, out, out_nb1);
     }
 }
 
@@ -738,11 +791,19 @@ int legion_tq_write(const TqCache * c, const TqTables * t, const float * x, int6
 
 int legion_tq_rows(const TqCache * c, const TqTables * t, const int32_t * ids, int32_t n, int32_t per_id, half * out,
                    int64_t out_nb1, void * stream) {
-    if (c->d > MAX_D || c->d % 32 != 0 || (c->bits != 3 && c->bits != 4)) {
+    if (c->bits != 3 && c->bits != 4) {
         return 1;
     }
-    if (n > 0) {
-        tq_rows<<<dim3(n * per_id, c->n_kv), 128, 0, (cudaStream_t) stream>>>(*c, *t, ids, per_id, out, out_nb1);
+    const int64_t items = (int64_t) n * per_id * c->n_kv;
+    cudaStream_t st = (cudaStream_t) stream;
+    if (items > 0) {
+        switch (c->d) {
+            case 64: rows_launch<64>(*c, *t, ids, items, per_id, out, out_nb1, st); break;
+            case 128: rows_launch<128>(*c, *t, ids, items, per_id, out, out_nb1, st); break;
+            case 256: rows_launch<256>(*c, *t, ids, items, per_id, out, out_nb1, st); break;
+            case 512: rows_launch<512>(*c, *t, ids, items, per_id, out, out_nb1, st); break;
+            default: return 1;
+        }
     }
     return cudaGetLastError() == cudaSuccess ? 0 : 2;
 }

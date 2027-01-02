@@ -692,6 +692,59 @@ ends (its tokens do not count). Every other model parses exactly as described ab
 GPU throughput of constrained requests (for example 32 concurrent JSON schema requests against the
 same batch unconstrained) has not been measured yet.
 
+### Chat memory in fewer bits
+
+`--cache-type-k` and `--cache-type-v` choose how the KV cache stores a chat. Smaller types hold more or
+longer chats in the same memory. The default is `f16`.
+
+| Type | Size of K and V against `f16` | When |
+|---|---:|---|
+| `f16` | 100% | memory is no problem |
+| `q8_0` | 53% | the first one to try: closest to `f16` |
+| `q4_0` | 28% | nearly twice the chats of `q8_0`, answers move a little more; the 4-bit type for NemoChonk |
+| `tq4` | 26% | the 4-bit type for Gemma 4; on Qwen4-35B-A3B as close as `q4_0`, but one chat writes slower |
+| `tq3` | 20% | the smallest, when nothing else fits |
+
+`tq4` and `tq3` are [TurboQuant](https://arxiv.org/abs/2504.19874) at 4 and 3 bits. Sparse attention
+also keeps index keys, always in `f16`, so the whole cache shrinks by less than the table says.
+
+NemoChonk-Nano-95B-A7B on two V100 16 GB, measured: bytes per token with the index keys, how far the answers
+move from `f16` (KL divergence, lower is better), and the speed in tokens per second.
+
+| Type | Bytes per token | KL at 2K / 8K / 32K | Reading 30K | Writing, 1 / 4 / 16 chats |
+|---|---:|---:|---:|---:|
+| `f16` | 12,288 | – | 1,777 | 71.7 / 165 / 167 |
+| `q4_0` | 6,400 | 0.004 / 0.007 / 0.008 | 1,800 | 71.5 / 160 / 166 |
+| `tq4` | 6,400 | 0.004 / 0.009 / 0.009 | 1,801 | 69.1 / 165 / 163 |
+| `tq3` | 5,888 | 0.013 / 0.025 / 0.025 | 1,728 | 69.7 / 165 / 170 |
+
+All of them found 8 of 8 facts hidden in an 88K chat. GLM-5.3-Flash takes 11,440 bytes per token with `tq4`
+instead of 19,712: its index keys are a large part. On Qwen4-35B-A3B `tq4` costs more speed: on an L40S
+it reads 32K at 7,808 tokens per second (`f16` 8,057), and writes one short chat at 92 (117) and twelve
+at 518 (570).
+
+```sh
+legion serve --model Qwen4-35B-A3B.gguf --device cuda --cache-type-k tq4 --cache-type-v tq4
+```
+
+They work with every model but DeepSeek-V4.1 (`f16` only), on one GPU or several, with `--tp`,
+`--tp-rank`, chat memory in system memory, the prefix cache, drafts and control vectors. K and V can have
+different types. With 3.5 bits per value, give V the larger share: on Gemma 4 31B `--cache-type-k tq3
+--cache-type-v tq4` stays closer to `f16` (KL 0.047) than `tq4` for K and `tq3` for V (0.065). `tq4` for
+both has 0.023, `tq3` for both 0.090, `q4_0` 0.026.
+
+GLM and Kimi K3 keep K and V in one row, in the type of `--cache-type-k`.
+
+TurboQuant is refused in four cases:
+
+- Heads (or GLM's and Kimi's rows) whose size isn't a multiple of 64: there are too few values to spread
+  the rounding over. Use `q4_0`.
+- `--kv-slots on`: slots save a copy that TurboQuant caches don't need. Leave it at `auto`.
+- `--gemma4-compact-global-kv` with a TurboQuant V, or with `--tp`: that flag packs values and a piece of
+  the keys into one row, which no kernel reads from TurboQuant codes.
+- `--attention paged` with heads other than 128, 256 or 512 on models without attention kernels of their
+  own. Leave it at `auto`.
+
 ### Control vectors
 
 `--control-vector FILE[:SCALE]` loads a small GGUF of per-layer directions and applies it to the
