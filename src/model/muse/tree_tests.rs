@@ -91,16 +91,21 @@ fn tree_rows_are_their_branches() {
         b.set_threads(1);
         b
     };
-    // One ends just before a block edge, so its tree crosses it.
+    // The paged path is equal to the bit. The gathered one rounds: up to 1.01e-4 off on x86 with
+    // AVX-512 (1.2e-4 on POWER9 after a kept path), where a plain line without any tree is 1.3e-4
+    // off between ggml's default and reference kernels; an unmasked row is 0.47 off.
     let limits = Limits {
         paged: 1e-5,
-        gather: 1e-4,
+        gather: 1e-3,
     };
+    // One ends just before a block edge, so its tree crosses it.
     rows_are_their_branches(&gguf, tiny::WINDOW as usize, [61, 130], &cpu, limits);
 }
 
 /// How far a tree's row may be from its branch, by the attention path. Without a tree too, the
-/// gathered path's matmuls round by where a row stands in the step, and a GPU's all do.
+/// gathered path's matmuls round by where a row stands in the step, and a GPU's all do. The
+/// gathered path also sums a tree's row with the masked ones between its own, and the F16 cache
+/// can make a whole step of its last bit.
 #[derive(Clone, Copy)]
 pub(crate) struct Limits {
     pub(crate) paged: f32,
@@ -216,13 +221,6 @@ pub(crate) fn rows_are_their_branches(
                     diff / scale.max(1.0)
                 })
                 .fold(0f32, f32::max)
-        };
-        // The gathered path sums a tree's row with the masked ones between its own, and the F16
-        // cache can make a whole step of its last bit: 1.2e-4 on POWER9, where the paged path
-        // is equal to the bit after the same moves and a wrong row is 0.56 off.
-        let limit = match attention {
-            Attention::Gather => limit.max(1e-3),
-            _ => limit,
         };
         // Rows 0 and 1 stand where they belong: no key moves. The last keep takes a row of
         // another branch at its end.
