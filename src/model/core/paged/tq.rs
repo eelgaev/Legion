@@ -17,6 +17,13 @@
 //!   `src/cuda/paged_attn/` read through their tiered-pool pieces (#352), unchanged: on every
 //!   GPU from sm_70 (the WMMA, m8n8k4 and mma.sync kernels all read F16).
 //!
+//! Long chats on a V100 (#1538, sm_70; other GPUs keep the above): the pieces go to the one-pass
+//! m8n8k4 kernel instead of the two-pass WMMA kernel, which walks a chat with one CTA per SM,
+//! K twice (2.8x the time of a global layer's chunk at 27K and 113K tokens); a short question
+//! ([`Direct::Volta`]) takes the direct kernel, which spreads over the GPU, where pieces give a
+//! few CTAs the whole chat to walk; and a decode step splits a query over up to
+//! [`SPLITS_VOLTA`] runs of blocks instead of 32, enough CTAs for its 80 SMs at one user.
+//!
 //! On the CPU, a reference implementation in F32 (tests).
 
 #[cfg(feature = "cuda")]
@@ -29,6 +36,21 @@ use crate::model::core::turboquant::{self, Cache};
 /// Most tokens per sequence a group may have to take the direct (decode) kernel; longer groups
 /// go through the staged prefill.
 pub const DIRECT_TOK: usize = 8;
+
+/// [`Direct::Volta`]: the most tokens per sequence of a group that takes the direct kernel on a
+/// V100, in a layer without a sliding window, and with one. Measured with one sequence and 16
+/// query heads over 2 and 8 kv heads (Gemma 4 31B's layers under `--tp 2`): the direct kernel's
+/// time grows with the tokens, the pieces' with the chat alone, and they meet near 48 tokens
+/// without a window (27K and 113K tokens cached) and near 20 with one. Both grow alike with
+/// the heads and the sequences, so tokens per sequence decide, as for [`DIRECT_TOK`]: a split
+/// by heads (`--tp`) takes the path of the whole.
+const VOLTA_DIRECT_TOK: usize = 32;
+const VOLTA_DIRECT_TOK_WINDOW: usize = 16;
+
+/// Most splits per query of the direct kernel on a V100 (elsewhere [`super::decode_splits`]'s
+/// 32): one user's step over 2 kv heads is 64 CTAs at 32, fewer than the SMs; at 64 a global
+/// layer's step takes 0.31 ms instead of 0.52 at 27K tokens (128: 0.34).
+const SPLITS_VOLTA: usize = 64;
 
 /// Bytes of F16 staging (K and V) a prefill group's scratch holds at most: pieces of as many
 /// blocks.
@@ -94,15 +116,28 @@ fn code(c: Option<Cache>, ty: ffi::ggml_type) -> Option<i32> {
     }
 }
 
+/// Which groups take the direct kernel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+enum Direct {
+    /// Up to [`DIRECT_TOK`] tokens per sequence: on every GPU.
+    Always,
+    /// A few more ([`VOLTA_DIRECT_TOK`]): on a V100, pieces elsewhere. The scratch holds
+    /// either.
+    Volta,
+    /// Pieces.
+    Never,
+}
+
 /// The scratch's parts, in F32 elements, after the output (`o - q` of them).
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 struct Plan {
-    /// Splits per query of the direct kernel.
+    /// Splits per query the direct kernel's partials have room for (a V100's count).
     splits: usize,
     /// Blocks per piece of the staged prefill.
     cap: usize,
-    direct: bool,
+    direct: Direct,
     /// Offsets: the contiguous (rotated) query, the rotated output, the splits' partials or
     /// the prefill's (m, l) rows, its I32 piece arrays, its F16 staging.
     q: usize,
@@ -114,23 +149,50 @@ struct Plan {
 }
 
 impl Plan {
-    fn new(d: usize, n_head: usize, n_kv: usize, n_tok: usize, n_seqs: usize, tw: usize) -> Self {
-        let qn = d * n_head * n_tok * n_seqs;
-        let direct = n_tok <= DIRECT_TOK;
-        let splits = super::decode_splits(n_seqs * n_tok, n_kv);
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        d: usize,
+        n_head: usize,
+        n_kv: usize,
+        n_tok: usize,
+        n_seqs: usize,
+        tw: usize,
+        window: usize,
+    ) -> Self {
+        let queries = n_tok * n_seqs;
+        let qn = d * n_head * queries;
+        let volta_tok = if window > 0 {
+            VOLTA_DIRECT_TOK_WINDOW
+        } else {
+            VOLTA_DIRECT_TOK
+        };
+        let direct = if n_tok <= DIRECT_TOK {
+            Direct::Always
+        } else if n_tok <= volta_tok {
+            Direct::Volta
+        } else {
+            Direct::Never
+        };
+        let splits = (super::DECODE_TARGET_CTAS / (queries * n_kv).max(1)).clamp(1, SPLITS_VOLTA);
         let kv_row = d * n_kv;
         let cap = (STAGE_BUDGET / (KV_BLOCK * kv_row * 2 * 2)).clamp(1, (tw * n_seqs).max(1));
         let a4 = |x: usize| x.next_multiple_of(4);
         let q = a4(qn);
         let o = a4(q + qn);
         let part = a4(o + qn);
-        let (ints, stage, len) = if direct {
-            let end = part + (d + 2) * splits * n_head * n_tok * n_seqs;
-            (end, end, end)
+        // The direct kernel's partials, and the pieces' parts: both start at `part`.
+        let partials = part + (d + 2) * splits * n_head * queries;
+        let (ints, stage, len) = if direct == Direct::Always {
+            (partials, partials, partials)
         } else {
-            let ints = a4(part + 2 * n_head * n_tok * n_seqs);
+            let ints = a4(part + 2 * n_head * queries);
             let stage = a4(ints + 2 * tw * n_seqs + n_seqs + 1 + cap);
-            (ints, stage, stage + cap * KV_BLOCK * kv_row)
+            let len = stage + cap * KV_BLOCK * kv_row;
+            if direct == Direct::Volta {
+                (ints, stage, len.max(partials))
+            } else {
+                (ints, stage, len)
+            }
         };
         Self {
             splits,
@@ -181,6 +243,7 @@ pub fn attention<'a>(
         n_tok as usize,
         n_seqs as usize,
         table.ne()[0] as usize,
+        window,
     );
     let params = [
         scale.to_bits() as i32,
@@ -299,7 +362,15 @@ impl Operands {
                 window: p[1] as usize,
                 ring: p[2] as usize,
                 seed: p[5] as u32,
-                plan: Plan::new(d, n_head, n_kv, n_tok, n_seqs, table.ne[0] as usize),
+                plan: Plan::new(
+                    d,
+                    n_head,
+                    n_kv,
+                    n_tok,
+                    n_seqs,
+                    table.ne[0] as usize,
+                    p[1] as usize,
+                ),
             }
         }
     }
@@ -524,6 +595,18 @@ unsafe fn cuda_tq_attn(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<()
     let out = if v_tq { at(pl.o) } else { o.dst };
     let ints = at(pl.ints) as *mut i32;
     let tw = o.table_width * o.n_seqs;
+    // A V100's own choices (#1538, the module's header), measured there only.
+    let volta = crate::model::dense_mv::compute_capability() == Some(70);
+    let direct = match pl.direct {
+        Direct::Always => true,
+        Direct::Volta => volta,
+        Direct::Never => false,
+    };
+    let splits = if volta {
+        pl.splits
+    } else {
+        (pl.splits).min(super::decode_splits(o.n_seqs * o.n_tok, o.n_kv))
+    };
     let mut a = TqAttn {
         q: qr,
         k: o.k,
@@ -547,7 +630,7 @@ unsafe fn cuda_tq_attn(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<()
         seed: o.seed,
         out,
         part: at(pl.part),
-        max_split: pl.splits as i32,
+        max_split: splits as i32,
         piece_blk: ints,
         piece_ent: unsafe { ints.add(tw) },
         piece_n: unsafe { ints.add(2 * tw) },
@@ -559,7 +642,7 @@ unsafe fn cuda_tq_attn(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<()
         v_stage: unsafe { (at(pl.stage) as *mut u16).add(pl.cap * KV_BLOCK * o.d * o.n_kv) },
     };
     let tables = turboquant::Tables::get();
-    if pl.direct {
+    if direct {
         check(unsafe { legion_tq_decode(&a, tables, stream) }, "tq decode")?;
     } else {
         // The staged pieces through the F16 prefill kernels (paged_attn.cu, unchanged).
@@ -617,15 +700,30 @@ unsafe fn cuda_tq_attn(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<()
         };
         // An upper bound on the pieces: every table entry walked (idle pieces return early).
         let pieces = tw.div_ceil(pl.cap).max(1);
+        // On a V100 the pieces' launches from this thread take the m8n8k4 one-pass kernel (what
+        // `--paged-prefill-m884` picks for F16 caches; their default stays the WMMA kernel).
+        if volta {
+            // SAFETY: sets a thread-local flag the launches below read.
+            unsafe { super::legion_paged_attn_set_prefill(1, 2) };
+        }
         for j in 0..pieces {
             a.piece = j as i32;
             p.piece = j as i32;
-            check(unsafe { legion_tq_stage(&a, tables, stream) }, "tq stage")?;
-            check(
-                unsafe { super::legion_paged_attn_launch(&p, stream) },
-                "tq prefill",
-            )?;
+            let rc =
+                check(unsafe { legion_tq_stage(&a, tables, stream) }, "tq stage").and_then(|()| {
+                    check(
+                        unsafe { super::legion_paged_attn_launch(&p, stream) },
+                        "tq prefill",
+                    )
+                });
+            if rc.is_err() {
+                // SAFETY: as above; the thread's choice ends with the op.
+                unsafe { super::legion_paged_attn_set_prefill(-1, 2) };
+                return rc;
+            }
         }
+        // SAFETY: as above.
+        unsafe { super::legion_paged_attn_set_prefill(-1, 2) };
     }
     if v_tq {
         let f = 4i64;
@@ -658,3 +756,6 @@ mod tests;
 
 #[cfg(test)]
 mod tp_tests;
+
+#[cfg(test)]
+mod long_tests;
