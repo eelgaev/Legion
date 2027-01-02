@@ -70,6 +70,13 @@ pub(crate) fn unpacks(hp: &Hparams, types: KvTypes) -> bool {
     hp.arch.own_attention() && !hp.arch.reads_cache(hp, types)
 }
 
+/// Whether rows of `row` values in a cache of `types` are read by whole blocks only: ggml's CUDA
+/// gather takes IQ4_NL in super-blocks of 256 values, which one position's row may not fill.
+fn whole_blocks(types: KvTypes, has_v: bool, row: i64) -> bool {
+    let iq4 = types.k == KvType::Iq4Nl || (has_v && types.v == KvType::Iq4Nl);
+    iq4 && row % 256 != 0
+}
+
 /// The most bytes of F16 rows a step of up to `seqs` sequences in contexts of `ctx` positions holds at
 /// once, for the KV fit ([`super::Arch::step_context_bytes`]): one layer's. A group lists its longest
 /// sequence's positions for each of its sequences ([`Plan::Listed`]).
@@ -77,20 +84,22 @@ pub(crate) fn step_bytes(hp: &Hparams, types: KvTypes, ctx: usize, seqs: usize) 
     if !unpacks(hp, types) {
         return 0;
     }
-    let cell = (0..hp.n_layer).filter(|&il| hp.owns_kv(il)).map(|il| {
+    let budget = hp.arch.sparse_keys().map_or(0, |(top, _)| top);
+    let layer = |il: usize| {
         let (d, heads) = hp.kv_dims(il);
-        (d * heads) as usize * 2 * if hp.kv_has_v(il) { 2 } else { 1 }
-    });
-    let cell = cell.max().unwrap_or(0);
-    let listed = |positions: usize| positions * seqs.max(1) * cell;
-    // Dense attention reads every position in one piece; with sparse attention only within the
-    // indexer's budget.
-    if hp.arch.index_dim() > 0 {
-        let budget = hp.arch.sparse_keys().map_or(0, |(top, _)| top);
-        listed(ctx).min(max_bytes()).max(listed(ctx.min(budget)))
-    } else {
-        listed(ctx)
-    }
+        let (row, has_v) = (d * heads, hp.kv_has_v(il));
+        let cell = row as usize * 2 * if has_v { 2 } else { 1 };
+        let listed = |positions: usize| positions * seqs.max(1) * cell;
+        // Dense attention reads every position in one piece; a sparse layer only within the
+        // indexer's budget, or where its rows can't be picked one by one.
+        if hp.arch.indexed(il) && !whole_blocks(types, has_v, row) {
+            listed(ctx).min(max_bytes()).max(listed(ctx.min(budget)))
+        } else {
+            listed(ctx)
+        }
+    };
+    let owners = (0..hp.n_layer).filter(|&il| hp.owns_kv(il));
+    owners.map(layer).max().unwrap_or(0)
 }
 
 /// The startup check of a cache of `types` for `hp`, the same for every model: a type is refused
@@ -248,6 +257,7 @@ impl<'a> Pass<'a> {
             let k = get("k", types.k);
             (k, if has_v { get("v", types.v) } else { k })
         };
+        let cap = cap.filter(|_| !whole_blocks(types, has_v, kv.row_values(il)));
         match plan(n, cap, width, listed, cell, max_bytes()) {
             Plan::Listed(width) => {
                 let t = ctx.view_2d(table, [width, n_seqs], table.nb()[1], 0);

@@ -110,4 +110,41 @@ fn the_fit_counts_every_sequence_of_a_group() {
     assert_eq!(step_bytes(&sparse, q8, 4096, 16), 16 * 4096 * cell);
     assert_eq!(step_bytes(&sparse, q8, 1 << 20, 16), MAX_BYTES);
     assert_eq!(step_bytes(&sparse, q8, 1 << 20, 512), 512 * 2048 * cell);
+    // IQ4_NL rows of 128 values are read by whole blocks, every position of them.
+    let iq4 = KvTypes {
+        k: KvType::Iq4Nl,
+        v: KvType::Iq4Nl,
+    };
+    assert_eq!(step_bytes(&sparse, iq4, 1 << 20, 16), (16 << 20) * cell);
+}
+
+/// A model with sparse and dense attention layers: the limit holds for the sparse ones only.
+#[test]
+fn the_fit_counts_a_dense_layer_beside_sparse_ones() {
+    use crate::gguf::GgufFile;
+    use crate::model::qwen4;
+    let bf16 = KvTypes {
+        k: KvType::Bf16,
+        v: KvType::Bf16,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("qwen4");
+    qwen4::tiny::write_cuda_indexer(&path, None, 5).unwrap();
+    let hp = || Hparams::from_gguf(&GgufFile::open(&path).unwrap()).unwrap();
+    let before = hp();
+    assert_eq!(step_bytes(&before, bf16, 1 << 20, 16), MAX_BYTES);
+
+    // Every second layer attends, not every fourth: layer 1 too, which has no compress ratio. The
+    // value's type and the value (u32 each) follow its key.
+    let mut bytes = std::fs::read(&path).unwrap();
+    let key = b"full_attention_interval";
+    let at = bytes.windows(key.len()).position(|w| w == key).unwrap() + key.len() + 4;
+    assert_eq!(bytes[at..at + 4], 4u32.to_le_bytes());
+    bytes[at..at + 4].copy_from_slice(&2u32.to_le_bytes());
+    std::fs::write(&path, bytes).unwrap();
+    let hp = hp();
+    assert!(hp.is_attention(1) && !hp.arch.indexed(1) && hp.arch.indexed(3));
+    let (d, heads) = hp.kv_dims(1);
+    let cell = (d * heads) as usize * 2 * 2;
+    assert_eq!(step_bytes(&hp, bf16, 1 << 20, 16), (16 << 20) * cell);
 }

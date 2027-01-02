@@ -233,7 +233,7 @@ fn copies_give_the_logits_of_the_cache() {
 #[ignore = "needs a GPU"]
 fn nemochonk_runs_every_cache_type_within_and_past_its_budget_on_a_gpu() {
     use crate::ggml::{DeviceKind, device_by_kind};
-    use crate::model::core::KvType::{Bf16, F16, Q4_0, Q8_0, Tq3, Tq4};
+    use crate::model::core::KvType::{Bf16, F16, Iq4Nl, Q4_0, Q8_0, Tq3, Tq4};
     let gpu = device_by_kind(DeviceKind::Gpu)
         .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
         .expect("a GPU");
@@ -263,7 +263,7 @@ fn nemochonk_runs_every_cache_type_within_and_past_its_budget_on_a_gpu() {
             .into()
     };
     let f16 = run(F16, F16);
-    let same = [Bf16, Q8_0, Q4_0, Tq3, Tq4].map(|ty| (ty, ty));
+    let same = [Bf16, Q8_0, Q4_0, Iq4Nl, Tq3, Tq4].map(|ty| (ty, ty));
     let pairs = [
         (F16, Q8_0),
         (Q4_0, F16),
