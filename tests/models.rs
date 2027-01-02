@@ -158,10 +158,13 @@ async fn slots_show_a_running_request() {
 
 #[tokio::test]
 async fn models_without_v1_is_the_same_list() {
+    let list = |uri: &str| Request::get(uri).body(Body::empty()).unwrap();
     // llama.cpp's `/models`, which LLM proxies (simple-llm-proxy) discover models with.
-    let (status, plain) = get("/models").await;
+    // Of one server: its models' `created` is when it started.
+    let app = app();
+    let (status, plain) = send_to(app.clone(), list("/models")).await;
     assert_eq!(status, StatusCode::OK);
-    let (_, v1) = get("/v1/models").await;
+    let (_, v1) = send_to(app, list("/v1/models")).await;
     assert_eq!(plain, v1);
 }
 
