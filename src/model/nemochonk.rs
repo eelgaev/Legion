@@ -562,6 +562,15 @@ impl Arch for NemoChonkParams {
         self.mixers.get(il) == Some(&Mixer::Attention)
     }
 
+    /// Dense attention within the indexer's budget: the paged kernels' types too.
+    fn reads_cache(&self, hp: &Hparams, types: crate::model::core::KvTypes) -> bool {
+        self.reads_sparse_cache(hp, types) && crate::model::core::paged::reads_types(types, false)
+    }
+
+    fn reads_sparse_cache(&self, _hp: &Hparams, types: crate::model::core::KvTypes) -> bool {
+        qsa_attn::reads_types(types)
+    }
+
     /// Of any cache type: what the kernels don't read is unpacked ([`Pass::cache_reads`]).
     fn paged(&self, m: &Model, kv: &KvPool) -> bool {
         use crate::model::core::Attention;

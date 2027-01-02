@@ -255,7 +255,9 @@ fn cell_layout() {
     assert_eq!(cell_bytes(256, 16, 4), 16 * 130);
     assert_eq!(cell_bytes(512, 4, 4), 1040);
     assert_eq!(cell_bytes(128, 1, 4), 80);
-    assert!(head_ok(64) && head_ok(512) && !head_ok(96) && !head_ok(1024));
+    let parts = [64, 128, 256, 512, 576, 192, 384, 1024].map(part);
+    assert_eq!(parts, [64, 128, 256, 512, 64, 64, 128, 512].map(Some));
+    assert_eq!([0, 32, 80, 96].map(part), [None; 4]);
     // A cell of 2 heads: encode, read a head back, decode.
     let l = Layout {
         d: 128,
@@ -368,18 +370,82 @@ fn startup_checks() {
         k: KvType::Tq4,
         v: KvType::Tq3,
     };
-    assert!(check(&hp, tq, 1, false).is_ok());
-    assert!(check(&hp, KvTypes::default(), 2, true).is_ok());
+    assert!(check(&hp, tq, 1, false, true).is_ok());
+    assert!(check(&hp, KvTypes::default(), 2, true, false).is_ok());
+    let err = |hp: &crate::model::core::Hparams, tp, slots, paged| {
+        check(hp, tq, tp, slots, paged).unwrap_err()
+    };
     // With tensor parallelism too, whatever the kv heads; not with slots.
     for tp in [2, 3, 4, 6] {
-        assert!(check(&hp, tq, tp, false).is_ok());
-        assert!(check(&hp, tq, tp, true).unwrap_err().contains("--kv-slots"));
+        assert!(check(&hp, tq, tp, false, false).is_ok());
+        assert!(err(&hp, tp, true, false).contains("--kv-slots"));
     }
-    assert!(check(&hp, tq, 1, true).unwrap_err().contains("--kv-slots"));
-    let small = hparams(64);
-    assert!(
-        check(&small, tq, 1, false)
-            .unwrap_err()
-            .contains("head size is 64")
-    );
+    assert!(err(&hp, 1, true, false).contains("--kv-slots"));
+    // Heads the paged kernels don't take are gathered, in parts of a power of two.
+    for d in [64, 192, 576] {
+        assert!(check(&hparams(d), tq, 1, false, false).is_ok());
+        assert!(err(&hparams(d), 1, false, true).contains("--attention paged"));
+    }
+    assert!(err(&hparams(96), 1, false, false).contains("head size is 96"));
+}
+
+/// The CUDA kernel gives the CPU's F16 rows bit for bit: every head size, cells and blocks, rows
+/// that don't fill the last launch block.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_rows_are_the_cpus() {
+    use crate::ggml::{Backend, ComputeAllocator, DeviceKind, device_by_kind};
+    let rows = |b: &mut Backend, c: Cache, data: &[u8], ids: &[i32], per_id: usize| {
+        let inputs = Context::new(4, 0);
+        let cell = c.layout.bytes();
+        let cache = inputs.new_tensor(types::I8, &[cell as i64, (data.len() / cell) as i64]);
+        let at = inputs.new_tensor(types::I32, &[ids.len() as i64]);
+        inputs.alloc_tensors(b.buffer_type()).unwrap();
+        cache.set_bytes(data);
+        at.set_bytes(&ids.iter().flat_map(|i| i.to_ne_bytes()).collect::<Vec<_>>());
+        let ctx = Context::new(16, 16);
+        let out = ctx.cast(rows_f16(&ctx, c, cache, at, per_id), types::F32);
+        let mut graph = ctx.new_graph(16);
+        graph.expand(out);
+        ctx.alloc_graph(&graph, ComputeAllocator::new(b.buffer_type()))
+            .unwrap();
+        b.compute(&graph).unwrap();
+        out.to_f32()
+    };
+    let mut cpu = Backend::cpu().unwrap();
+    let mut gpu = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("a GPU")
+        .init()
+        .unwrap();
+    for (d, n_kv) in [(64, 9), (128, 1), (128, 3), (256, 2), (512, 1)] {
+        for bits in [3, 4] {
+            let layout = Layout { d, n_kv, bits };
+            let (cells, row) = (192, d * n_kv);
+            let x = gaussian(cells * row, d as u64);
+            let mut data = vec![0u8; cells * layout.bytes()];
+            for (x, cell) in x.chunks(row).zip(data.chunks_mut(layout.bytes())) {
+                layout.encode(7, Fit::Dot, x, cell);
+            }
+            let c = Cache {
+                layout,
+                seed: 7,
+                fit: Fit::Dot,
+                ranks: 0,
+            };
+            for (ids, per_id) in [(&[5, 191, 0, 77, 5][..], 1), (&[2, 0][..], 64)] {
+                let want = rows(&mut cpu, c, &data, ids, per_id);
+                let got = rows(&mut gpu, c, &data, ids, per_id);
+                let same = want
+                    .iter()
+                    .zip(&got)
+                    .all(|(a, b)| a.to_bits() == b.to_bits());
+                assert!(
+                    same && want.len() == got.len(),
+                    "{layout:?}, {per_id} a row"
+                );
+            }
+        }
+    }
 }

@@ -7814,8 +7814,14 @@ impl LmEngine {
             if cfg.tp > 1 {
                 tp_cache_rows_fit(&hp, types, cfg.tp).map_err(LoadError::Device)?;
             }
-            crate::model::core::turboquant::check(&hp, types, cfg.tp, cfg.kv_slots == KvSlots::On)
-                .map_err(LoadError::Device)?;
+            crate::model::core::turboquant::check(
+                &hp,
+                types,
+                cfg.tp,
+                cfg.kv_slots == KvSlots::On,
+                cfg.attention == crate::model::core::Attention::Paged,
+            )
+            .map_err(LoadError::Device)?;
             crate::model::core::nvfp4_kv::check(
                 &hp,
                 types,

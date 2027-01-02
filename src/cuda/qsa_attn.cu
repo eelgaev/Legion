@@ -274,6 +274,9 @@ int legion_qsa_scores_exact_launch(const legion_qsa_scores_exact * p, void * str
 // 1 when device `dev` takes qsa_scores_mma_kernel (compute capability 8.0 or newer and code for
 // it in the binary).
 int legion_qsa_scores_mma_ok(int dev);
+// 1 when the current device's prompt kernel over an F16 cache is another than the one over q8_0 /
+// q4_0 (the m8n8k4 kernel): compute capability 8.0 and up, but for 12.x, whose kernel reads both.
+int legion_qsa_f16_prompts();
 
 // qsa_scores_dec (#1245): a decode step's pool scores (fewer tokens than ggml's 8-token tile)
 // bit for bit as ggml computes add(lightning_indexer(q, get_rows(cache, cells), w, mask), bias)
@@ -4298,6 +4301,10 @@ int legion_qsa_scores_exact_launch(const legion_qsa_scores_exact * p, void * str
         qsa_scores_exact_kernel<false><<<grid, 256, 0, st>>>(*p);
     }
     return cudaGetLastError() == cudaSuccess ? no_cand() : 2;
+}
+
+int legion_qsa_f16_prompts() {
+    return use_mma<256>() && use_gb<256>(0) != 3;
 }
 
 int legion_qsa_scores_mma_ok(int dev) {

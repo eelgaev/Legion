@@ -35,6 +35,12 @@ fn sizes_and_fit() {
     );
     assert!(KvType::Tq3.fits(128, 1024) && KvType::Tq4.fits(512, 2048));
     assert!(!KvType::Tq3.fits(96, 384) && !KvType::Tq4.fits(128, 192));
+    // Nine parts of 64: 32 (24) bytes and a norm each.
+    assert!(KvType::Tq4.fits(576, 576) && KvType::Tq3.fits(576, 576));
+    assert_eq!(
+        [KvType::Tq4, KvType::Tq3].map(|t| t.bytes(576, 576)),
+        [320, 240]
+    );
     let t = KvTypes {
         k: KvType::Q8_0,
         v: KvType::Q4_0,
@@ -50,15 +56,15 @@ fn sizes_and_fit() {
     assert_eq!(tq.row_bytes(128, 256), 8 * 34 + 112);
 }
 
-/// One attention layer, 64-wide heads, 2 kv heads (rows of 128 values).
-fn hparams() -> Hparams {
+/// One attention layer, `d`-wide heads, 2 kv heads.
+fn hparams(d: i64) -> Hparams {
     Hparams {
         n_layer: 1,
-        n_embd: 256,
+        n_embd: 4 * d,
         n_head: 4,
         n_head_kv: 2,
-        head_dim: 64,
-        n_rot: 64,
+        head_dim: d,
+        n_rot: d as i32,
         rope_sections: [0; 4],
         rope_freq_base: 1e4,
         n_ctx_train: 4096,
@@ -89,9 +95,10 @@ enum Read {
 }
 
 /// Writes `n` positions of noise through `set_rows` into a pool of `types`, gathers them back
-/// as the gather path does, and compares with quantize-then-dequantize of the same values.
-fn round_trip(backend: &mut Backend, types: KvTypes, read: Read, exact: bool) {
-    let hp = hparams();
+/// as the gather path does, and compares with quantize-then-dequantize of the same values. Heads
+/// of `d` values.
+fn round_trip(backend: &mut Backend, types: KvTypes, read: Read, exact: bool, d: i64) {
+    let hp = hparams(d);
     let n_blocks = 3;
     let kv = KvPool::new_ring(&hp, backend.buffer_type(), n_blocks, &[0], None, types).unwrap();
     let (d, n_kv_heads) = hp.kv_dims(0);
@@ -153,9 +160,10 @@ fn round_trip(backend: &mut Backend, types: KvTypes, read: Read, exact: bool) {
     let reference = |t: KvType, fit: Fit, x: &[f32]| -> Vec<f32> {
         let mut out = match t.tq_bits() {
             Some(bits) => {
+                let part = crate::model::core::turboquant::part(d as usize).unwrap();
                 let c = crate::model::core::turboquant::Layout {
-                    d: d as usize,
-                    n_kv: n_kv_heads as usize,
+                    d: part,
+                    n_kv: row / part,
                     bits,
                 };
                 let mut cell = vec![0u8; c.bytes()];
@@ -256,7 +264,12 @@ fn round_trips(backend: &mut Backend, exact: bool) {
             if !exact && iq4 && read != Read::Blocks {
                 continue;
             }
-            round_trip(backend, KvTypes { k, v }, read, exact);
+            round_trip(backend, KvTypes { k, v }, read, exact, 64);
+            if k.tq_bits().is_some() {
+                // GLM-5's and Kimi K3's rows: nine parts of 64. Not beside q8_0: in so many values
+                // one lies halfway between two steps, which ggml's POWER code rounds the other way.
+                round_trip(backend, KvTypes { k, v }, read, exact, 576);
+            }
         }
     }
 }

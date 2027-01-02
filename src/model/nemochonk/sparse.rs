@@ -236,6 +236,13 @@ impl Model {
             else {
                 unreachable!("a sparse attention of a paged group")
             };
+            // TurboQuant codes as they are.
+            let codes = paged::tq::reads(pass.kv.types());
+            if let Some(tq) = pass.kv.tq(il).filter(|_| codes) {
+                return Ok(paged::tq::attention(
+                    ctx, q, k, v, table, n_past, tq, scale, 0, 0,
+                ));
+            }
             let r = pass.dense_reads(il, gi, table, self.quant_prefill());
             let tier = pass.kv.paged_tier(il).filter(|_| !r.copied);
             return Ok(paged::attention_tiered(

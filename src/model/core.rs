@@ -809,7 +809,8 @@ pub struct GroupShape {
     pub(crate) depth: usize,
     /// Sparse attention over a pool with a host tier: the host blocks its sequences hold, padded,
     /// which each layer copies to VRAM once before it reads them ([`host_copy`], #1531). 0: they
-    /// are read in place.
+    /// are read in place. Over a q8_0 / q4_0 pool 1 where the rows are unpacked instead
+    /// ([`unpack::host_blocks`]).
     ///
     /// [`host_copy`]: crate::model::qwen4::qsa_attn::host_copy
     pub(crate) host_copy: usize,
@@ -1028,6 +1029,10 @@ pub(crate) fn with_kv(
         for (sh, g) in shape.iter_mut().zip(groups) {
             sh.host_copy = crate::model::qwen4::qsa_attn::host_copy::blocks(g, sh, kv);
         }
+    } else if kv.copies().host {
+        for (sh, g) in shape.iter_mut().zip(groups) {
+            sh.host_copy = unpack::host_blocks(g, sh, kv);
+        }
     }
     with_listed(&mut shape, groups, kv);
     let per = kv.slot_blocks() as u32;
@@ -1042,8 +1047,9 @@ pub(crate) fn with_kv(
 /// `shape`, of `groups` reading `kv`, with what they list of a cache whose rows are unpacked for the
 /// attention ([`GroupShape::listed`]).
 pub(crate) fn with_listed(shape: &mut [GroupShape], groups: &[Group<'_>], kv: &KvPool) {
-    if kv.unpacks() {
-        for (sh, g) in shape.iter_mut().zip(groups).filter(|(sh, _)| sh.table > 0) {
+    let any = kv.copies().any();
+    for (sh, g) in shape.iter_mut().zip(groups) {
+        if sh.table > 0 && (any || sh.host_copy > 0 && kv.copies().host) {
             sh.listed = unpack::listed_blocks(g, sh);
         }
     }
@@ -6739,7 +6745,7 @@ impl Model {
                     // TurboQuant caches (#552): their own op (the MTP head's take-in rows all
                     // computed; sparse layers read unpacked rows), where it reads the other half's
                     // type too.
-                    let codes = !pass.kv.unpacks() || paged::tq::reads(pass.kv.types());
+                    let codes = !pass.kv.copies().any() || paged::tq::reads(pass.kv.types());
                     if let Some(tq) = pass.kv.tq(il).filter(|_| iq.is_none() && codes) {
                         let window = if il == hp.n_layer { self.mtp_window } else { 0 };
                         let o = paged::tq::attention(

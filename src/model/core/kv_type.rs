@@ -38,11 +38,11 @@ pub enum KvType {
     #[value(name = "nvfp4")]
     Nvfp4,
     /// TurboQuant (arXiv 2504.19874), 3 bits per value + an F16 norm per head; head_dim a
-    /// power of two.
+    /// multiple of 64.
     #[value(name = "tq3")]
     Tq3,
     /// TurboQuant (arXiv 2504.19874), 4 bits per value + an F16 norm per head; head_dim a
-    /// power of two.
+    /// multiple of 64.
     #[value(name = "tq4")]
     Tq4,
 }
@@ -77,7 +77,10 @@ impl KvType {
     /// size, or of `d` for the TurboQuant types).
     pub fn bytes(self, d: usize, n: usize) -> usize {
         match self.tq_bits() {
-            Some(bits) => super::turboquant::cell_bytes(d, n / d.max(1), bits),
+            Some(bits) => {
+                let d = super::turboquant::part(d).unwrap_or(d.max(1));
+                super::turboquant::cell_bytes(d, n / d, bits)
+            }
             None => crate::ggml::row_size(self.ggml(), n),
         }
     }
@@ -104,10 +107,10 @@ impl KvType {
     }
 
     /// Whether `n`-wide rows of heads of `d` can be stored (a whole number of the type's
-    /// blocks; TurboQuant: whole heads of a power-of-two size, [`super::turboquant::head_ok`]).
+    /// blocks; TurboQuant: whole heads of a multiple of 64, [`super::turboquant::part`]).
     pub fn fits(self, d: usize, n: usize) -> bool {
         if self.tq_bits().is_some() {
-            return super::turboquant::head_ok(d) && n.is_multiple_of(d);
+            return super::turboquant::part(d).is_some() && n.is_multiple_of(d);
         }
         // SAFETY: a pure lookup.
         let block = unsafe { ffi::ggml_blck_size(self.ggml()) } as usize;

@@ -2,9 +2,9 @@
 //! Online Vector Quantization with Near-optimal Distortion Rate", arXiv 2504.19874, the MSE
 //! stage (TurboQuant_mse).
 //!
-//! Each (cell, kv head) vector `x` of `d` values (`d` a power of two) is stored as a scale `n`
-//! (F16; `||x||` corrected for the rounding, [`Fit`]) and `b` bits per value: the unit vector
-//! `x / ||x||` is rotated by a randomized
+//! Each (cell, kv head) vector `x` of `d` values (`d` a power of two; other heads in parts,
+//! [`part`]) is stored as a scale `n` (F16; `||x||` corrected for the rounding, [`Fit`]) and `b`
+//! bits per value: the unit vector `x / ||x||` is rotated by a randomized
 //! Hadamard transform `R = H D / sqrt(d)` (`H` the ±1 Walsh-Hadamard matrix, `D` a diagonal of
 //! ±1 signs from a fixed seed per layer, [`sign`]), which makes every coordinate close to
 //! `N(0, 1 / d)` whatever `x` is, and each coordinate is quantized to the nearest Lloyd-Max
@@ -40,9 +40,13 @@ use std::sync::OnceLock;
 
 use crate::ggml::{Carrier, Context, ExternalOp, Graph, Tensor, ffi, types};
 
-/// Whether a head of `d` values can be stored: a power of two the kernels take.
-pub fn head_ok(d: usize) -> bool {
-    matches!(d, 64 | 128 | 256 | 512)
+/// The values a head (or a whole latent row) of `d` is rotated and stored by: `d` itself where the
+/// kernels take it, else the largest power of two that divides it, at most 512: GLM-5's and Kimi
+/// K3's rows of 576 are nine parts of 64, each with its norm. The reads that undo the rotation
+/// ([`rows_f16`]) don't see the parts; the kernels that stay in it ([`super::paged::tq`]) take
+/// whole heads only. `None` under 64: too few values for the rotation to even them out.
+pub fn part(d: usize) -> Option<usize> {
+    (d > 0 && d.is_multiple_of(64)).then(|| 1 << d.trailing_zeros().min(9))
 }
 
 /// Bytes of one head's indices at `bits` per value.
@@ -429,17 +433,20 @@ impl Cache {
     }
 }
 
-/// The startup checks of TurboQuant caches in `types` for a model of `hp`, with `--tp tp` and
-/// sequence slots forced on (`slots`): every attention layer's head size 128, 256 or 512 (the
-/// attention kernels'; the format and the ops also take 64, for the tests); no sequence slots
-/// (read in place by ggml's flash attention, which does not read TurboQuant); no TurboQuant V
-/// under a compact cache, and with tensor parallelism no compact cache beside a TurboQuant one
-/// (the other layers page, and the compact ones' paged kernels do not run on a meta device).
+/// The startup checks of TurboQuant caches in `types` for a model of `hp`, with `--tp tp`,
+/// sequence slots forced on (`slots`) and `--attention paged` (`paged`), the same for dense and
+/// sparse attention: head sizes a multiple of 64 ([`part`]), and 128, 256 or 512 for the shared
+/// paged kernels (other sizes are gathered, or unpacked for an architecture's own ops); no
+/// sequence slots (they save the gather, which TurboQuant caches don't need: they are read in
+/// place); no TurboQuant V under a compact cache, and with tensor parallelism no compact cache
+/// beside a TurboQuant one (the other layers page, and the compact ones' paged kernels do not run
+/// on a meta device).
 pub fn check(
     hp: &super::Hparams,
     types: super::KvTypes,
     tp: usize,
     slots: bool,
+    paged: bool,
 ) -> Result<(), String> {
     if !types.has_tq() {
         return Ok(());
@@ -456,22 +463,31 @@ pub fn check(
     }
     if slots {
         return Err(format!(
-            "{name}: --kv-slots on reads the caches with ggml's flash attention, which does not \
-             read TurboQuant; leave --kv-slots at auto"
+            "{name}: --kv-slots on is not needed: slots save the copy that ggml's attention makes \
+             of a cache, and TurboQuant caches are read in place by Legion's own kernels; leave \
+             --kv-slots at auto"
         ));
     }
     for il in (0..hp.n_layer).filter(|&il| hp.owns_kv(il)) {
         let (d, _) = hp.kv_dims(il);
         if hp.compact_kv(il) > 0 && types.v.tq_bits().is_some() {
             return Err(format!(
-                "{name}: --gemma4-compact-global-kv stores layer {il}'s granules in the V type, \
-                 which TurboQuant cannot (they are not power-of-two heads); use another V type \
-                 or drop the flag"
+                "{name}: --gemma4-compact-global-kv keeps layer {il}'s values and a piece of its \
+                 keys in one row, of --cache-type-v's type, and no kernel reads that row from \
+                 TurboQuant codes; use another V type or drop the flag (tq4 without it is smaller \
+                 than F16 with it)"
             ));
         }
-        if !matches!(d, 128 | 256 | 512) {
+        if part(d as usize).is_none() {
             return Err(format!(
-                "{name}: layer {il}'s head size is {d}; TurboQuant caches need 128, 256 or 512"
+                "{name}: layer {il}'s head size is {d}; TurboQuant rotates heads in parts of a \
+                 power of two, 64 values or more, so it needs a multiple of 64; use q4_0"
+            ));
+        }
+        if paged && !hp.arch.own_attention() && !matches!(d, 128 | 256 | 512) {
+            return Err(format!(
+                "{name}: layer {il}'s head size is {d}, and --attention paged reads TurboQuant \
+                 heads of 128, 256 or 512; leave --attention at auto"
             ));
         }
     }

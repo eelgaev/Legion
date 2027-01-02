@@ -148,3 +148,26 @@ fn the_fit_counts_a_dense_layer_beside_sparse_ones() {
     let cell = (d * heads) as usize * 2 * 2;
     assert_eq!(step_bytes(&hp, bf16, 1 << 20, 16), (16 << 20) * cell);
 }
+
+/// Small sparse steps, prompts and dense attention each say for themselves whether they read copies.
+#[test]
+fn each_kind_of_step_has_its_own_rule() {
+    let n = crate::model::qwen4::qsa_attn::DECODE_TOKENS;
+    let prompts = Copies {
+        prompts: true,
+        ..Default::default()
+    };
+    assert!(prompts.any() && !Copies::default().any());
+    assert!(!prompts.step(true, n) && prompts.step(true, n + 1));
+    assert!(!prompts.step(false, n + 1));
+    let small = Copies {
+        small: true,
+        ..Default::default()
+    };
+    assert!(small.step(true, n) && !small.step(true, n + 1));
+    let dense = Copies {
+        dense: true,
+        ..Default::default()
+    };
+    assert!(dense.step(false, 1) && !dense.step(true, 1));
+}

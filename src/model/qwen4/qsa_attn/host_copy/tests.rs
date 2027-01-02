@@ -47,10 +47,14 @@ fn few_tokens_deep_in_a_text_read_in_place() {
     assert!(!worth(65, &[1_000, 100_000]));
 }
 
+fn cpu() -> crate::ggml::BufferType {
+    let cpu = crate::ggml::device_by_kind(crate::ggml::DeviceKind::Cpu);
+    cpu.unwrap().buffer_type()
+}
+
 /// A pool of `hp` that says its blocks from the third on are in host memory.
 fn tiered(hp: &Hparams, sparse_top: usize) -> KvPool {
-    let cpu = crate::ggml::device_by_kind(crate::ggml::DeviceKind::Cpu).unwrap();
-    let mut kv = KvPool::new(hp, cpu.buffer_type(), 1).unwrap();
+    let mut kv = KvPool::new(hp, cpu(), 1).unwrap();
     kv.pretend_tier(2, sparse_top);
     kv
 }
@@ -98,6 +102,23 @@ fn groups_that_write_read_in_place() {
     assert_eq!(copied(5, 17, true), 0);
     // As many sequences of one token.
     assert_eq!(copied(80, 1, false), 0);
+}
+
+/// Over a q8_0 / q4_0 pool every step that reads blocks in host memory unpacks them, a decode step
+/// and a verify group too; not one whose sequences lie in VRAM.
+#[test]
+fn quantized_rows_in_host_memory_are_unpacked() {
+    use crate::model::core::unpack::host_blocks;
+    let hp = super::super::tests::hparams(32, 2, 1);
+    let (near, far) = (KvPool::new(&hp, cpu(), 32).unwrap(), tiered(&hp, 0));
+    for (n_seqs, n_tok, verify) in [(1, 100, false), (4, 1, false), (5, 17, true)] {
+        with_group(n_seqs, n_tok, verify, |g, mut sh| {
+            assert_eq!(host_blocks(g, &sh, &far), 1);
+            assert_eq!(host_blocks(g, &sh, &near), 0);
+            sh.n_pool = 0;
+            assert_eq!(host_blocks(g, &sh, &far), 0);
+        });
+    }
 }
 
 /// The stages of a pipeline get the first one's shape: one whose GPU has no kernels that read
