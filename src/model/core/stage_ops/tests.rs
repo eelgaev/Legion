@@ -195,3 +195,19 @@ fn fp8_mixers_and_the_heads_experts_do_not_cut_a_capture() {
         assert!(listed(name, true) && listed(name, false), "{name}");
     }
 }
+
+/// A step over a TurboQuant cache stays one capture (#1538): each of these ops left out cut it
+/// at every attention layer, and a cut waits for the weight read-ahead beside it.
+#[test]
+fn turboquant_ops_do_not_cut_a_capture() {
+    for name in [
+        "tq_write",
+        "tq_rows",
+        "tq_paged_attn",
+        "tq_scratch",
+        "kv_picked",
+        "kv_count_up",
+    ] {
+        assert!(PURE.contains(&name), "{name}");
+    }
+}
