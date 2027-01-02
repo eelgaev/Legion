@@ -196,10 +196,13 @@ fn startup_checks() {
     };
     let half = KvTypes { k: nv.k, v: q4.v };
     refused(check(&hp, half, true, false, 1, None), "both");
-    refused(check(&hp, nv, false, false, 1, None), "sparse attention");
+    refused(
+        check(&hp, nv, false, false, 1, None),
+        "not every attention step",
+    );
     refused(check(&hp, nv, true, true, 1, None), "gather");
     refused(check(&hp, nv, true, false, 2, None), "--tp");
     refused(check(&hp, nv, true, false, 1, Some(false)), "12.x");
     hp.head_dim = 128;
-    refused(check(&hp, nv, true, false, 1, None), "head size 128");
+    refused(check(&hp, nv, true, false, 1, None), "this model's is 128");
 }

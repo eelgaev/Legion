@@ -1749,9 +1749,11 @@ struct EngineArgs {
     /// 256 MiB of a step's buffer with sparse attention, a layer's whole context otherwise.
     /// Models that keep K and V in one row (GLM, Kimi K3) have a K cache only. The sparse
     /// attention's index keys stay F16. tq3 / tq4: TurboQuant (#552, 3 or 4 bits per value and
-    /// an F16 norm per head, about 0.20 / 0.26 of F16's bytes), read by Legion's own paged
-    /// kernels on every GPU from sm_70 and by the gather path; head sizes 128, 256 or 512; not
-    /// with --kv-slots on, nor with --tp beside --gemma4-compact-global-kv.
+    /// an F16 norm per head, about 0.20 / 0.26 of F16's bytes), on every GPU from sm_70, with
+    /// dense and sparse attention (sparse attention unpacks the rows it picked), --tp, --tp-rank
+    /// and the host tier; head sizes a multiple of 64 (GLM-5's and Kimi K3's rows of 576 in nine
+    /// parts); not with --kv-slots on (not needed: read in place), nor with --tp beside
+    /// --gemma4-compact-global-kv.
     /// nvfp4 (#1516, both K and V; q4_0's size): for sparse attention at head size 256 on
     /// compute capability 12.x, whose prompt kernel multiplies the 4-bit keys without unpacking
     /// them; not with --tp > 1 or --attention gather.

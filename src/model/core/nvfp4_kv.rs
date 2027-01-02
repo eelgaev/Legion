@@ -56,11 +56,16 @@ pub fn check(
     if types.k != types.v {
         return refuse("K and V both, or neither");
     }
-    if !sparse || hp.head_dim != 256 {
+    if !sparse {
         return refuse(&format!(
-            "only the sparse attention kernels read it, at head size 256 ({} models here: head \
-             size {})",
-            hp.arch.name(),
+            "only qwen4exp's sparse attention kernels read it, and not every attention step of {} \
+             models runs on them",
+            hp.arch.name()
+        ));
+    }
+    if hp.head_dim != 256 {
+        return refuse(&format!(
+            "the sparse attention kernels read it at head size 256, and this model's is {}",
             hp.head_dim
         ));
     }
