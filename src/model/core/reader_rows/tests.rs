@@ -70,6 +70,8 @@ fn files() -> Files {
 fn executor(f: &Files, setup: &Setup) -> Executor {
     let mut b = Backend::cpu().unwrap();
     b.set_threads(1);
+    // Or a product would round by how many rows it has (see `same`).
+    b.set_use_ref(true);
     let mut m = Model::load(&f.model, |_| b.buffer_type()).unwrap();
     if setup.mtp {
         m.load_mtp(&f.assistant, |_| b.buffer_type()).unwrap();
@@ -197,20 +199,19 @@ fn apart(a: &[f32], b: &[f32]) -> f32 {
     (a.iter().zip(b)).fold(0f32, |m, (x, y)| m.max((x - y).abs())) / scale
 }
 
-/// Whether every logits row of `steps` is the same with rows left out and without: bit for bit
-/// (`exact`), or within rounding. The two runs' outputs, for more checks.
+/// Whether every logits row of `steps` is the same, bit for bit, with rows left out and without.
+/// The two runs' outputs, for more checks.
 ///
-/// Rounding: a top layer that runs on one row multiplies its matrices by ggml's dot products,
-/// on two or more by llamafile's `sgemm`, which adds the same products up in another order. So a
-/// step whose top part has at least two rows gives the same bits, and one with a single row
-/// those of a one-token step.
+/// On ggml's reference kernels: the default ones multiply a matrix by one row with dot products
+/// and by two or more with llamafile's `sgemm`, which adds the same products up in another order.
+/// Attention multiplies each group apart, so a group that keeps one row of many would round
+/// differently, whatever the other groups of the step keep.
 #[track_caller]
 fn same(
     f: &Files,
     setup: &Setup,
     steps: &[Vec<Parts>],
     top: &[Option<usize>],
-    exact: bool,
 ) -> [Vec<StepOutput>; 2] {
     let (all, some) = (run(f, setup, steps, false), run(f, setup, steps, true));
     assert!(all.iter().all(|(_, top)| top.is_none()));
@@ -220,8 +221,7 @@ fn same(
         assert_eq!(a.argmax, b.argmax, "step {i}");
         assert_eq!(a.rows.len(), b.rows.len(), "step {i}");
         for (r, (x, y)) in a.rows.iter().zip(&b.rows).enumerate() {
-            let d = apart(x, y);
-            assert!(d <= if exact { 0.0 } else { 1e-4 }, "step {i} row {r}: {d}");
+            assert!(x == y, "step {i} row {r}: {} apart", apart(x, y));
         }
     }
     [all, some].map(|v| v.into_iter().map(|(o, _)| o).collect())
@@ -255,10 +255,10 @@ fn a_prompts_last_row_as_before() {
             vec![decode(0..1)],
             vec![decode(0..1)],
         ];
-        same(&f, &s, &steps, &[Some(1), None, None], false);
-        // Its last two rows: `sgemm` either way.
+        same(&f, &s, &steps, &[Some(1), None, None]);
+        // Its last two rows.
         let steps = [vec![chunk(0, 40, Logits::Tail(2))], vec![decode(0..1)]];
-        same(&f, &s, &steps, &[Some(2), None], true);
+        same(&f, &s, &steps, &[Some(2), None]);
     }
 }
 
@@ -271,7 +271,7 @@ fn chunks_without_readers_fill_the_same_caches() {
         steps.push(vec![chunk(0, 8, Logits::All)]);
         steps.push(vec![decode(0..1)]);
         let top = [Some(0), Some(0), Some(0), Some(0), None, None];
-        same(&f, &s, &steps, &top, true);
+        same(&f, &s, &steps, &top);
     }
 }
 
@@ -297,7 +297,7 @@ fn several_chats_in_a_step() {
             vec![decode(1..4), chunk(0, 30, Logits::Greedy)],
             vec![decode(0..4)],
         ];
-        same(&f, &s, &steps, &[Some(7), Some(3), Some(4), None], true);
+        same(&f, &s, &steps, &[Some(7), Some(3), Some(4), None]);
     }
 }
 
@@ -317,7 +317,7 @@ fn verify_groups_stay_whole() {
                 vec![(0, 4, Logits::First(4)), (1, 4, Logits::First(2))],
             )],
         ];
-        same(&f, &s, &steps, &[Some(2), Some(5), None], true);
+        same(&f, &s, &steps, &[Some(2), Some(5), None]);
     }
 }
 
@@ -332,13 +332,13 @@ fn scored_tails() {
             vec![chunk(0, 40, Logits::Tail(30))],
             vec![chunk(0, 40, Logits::Tail(40))],
         ];
-        same(&f, &s, &steps, &[Some(0), Some(30), None], true);
+        same(&f, &s, &steps, &[Some(0), Some(30), None]);
         let steps = [vec![
             chunk(0, 120, Logits::Tail(super::super::TAIL_PIECE + 6)),
             chunk(1, 20, Logits::Last),
         ]];
         let n = super::super::TAIL_PIECE + 7;
-        same(&f, &s, &steps, &[Some(n)], true);
+        same(&f, &s, &steps, &[Some(n)]);
     }
 }
 
@@ -360,7 +360,7 @@ fn a_drafters_captured_rows_are_all_there() {
             hidden: hidden.clone(),
             ..Default::default()
         };
-        let [all, some] = same(&f, &s, &steps, &top, true);
+        let [all, some] = same(&f, &s, &steps, &top);
         for (a, b) in all.iter().zip(&some) {
             assert_eq!(b.hidden.len(), hidden.len());
             assert!(a.hidden == b.hidden, "captured {hidden:?}");
@@ -387,7 +387,7 @@ fn the_assistants_rows_are_at_their_places() {
             chunk(1, 7, Logits::Last),
         ],
     ];
-    let [all, some] = same(&f, &s, &steps, &[Some(0), Some(2), Some(2)], true);
+    let [all, some] = same(&f, &s, &steps, &[Some(0), Some(2), Some(2)]);
     let width = all[0].hidden[0].len() / 30;
     assert!(some[0].hidden[0].is_empty());
     for (step, rows) in [(1, vec![29, 41]), (2, vec![0, 23])] {
@@ -476,7 +476,7 @@ fn steered_sequences() {
             ],
             vec![decode(1..4), chunk(0, 24, Logits::Tail(2))],
         ];
-        let [_, steered] = same(&f, &s, &steps, &[Some(4), Some(5)], true);
+        let [_, steered] = same(&f, &s, &steps, &[Some(4), Some(5)]);
         s.steer = Vec::new();
         let plain = run(&f, &s, &steps, true);
         assert!(apart(&steered[0].rows[1], &plain[0].0.rows[1]) > 1e-3);
@@ -494,7 +494,7 @@ fn picture_rows() {
             vec![chunk(0, 20, Logits::None)],
             vec![chunk(0, 6, Logits::Tail(2))],
         ];
-        let [_, with] = same(&f, &s, &steps, &[Some(3), Some(0), Some(2)], true);
+        let [_, with] = same(&f, &s, &steps, &[Some(3), Some(0), Some(2)]);
         s.image = false;
         let without = run(&f, &s, &steps, true);
         assert!(apart(&with[2].rows[1], &without[2].0.rows[1]) > 1e-3);

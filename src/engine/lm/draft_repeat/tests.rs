@@ -211,7 +211,11 @@ async fn repeated_text_gives_the_plain_text_in_fewer_steps() {
             s.spec, s.spec_repeat
         );
         let r = s.spec_repeat;
-        assert!(r.rounds > 0 && r.accepted > r.rounds, "{r:?}");
+        // The other two take a match where the measured step times promise more tokens for it: on a
+        // busy CPU maybe never.
+        if fixed {
+            assert!(r.rounds > 0 && r.accepted > r.rounds, "{r:?}");
+        }
         assert!(r.accepted <= r.drafted);
         assert_eq!(run(&e, true).await, plain, "together");
     }
