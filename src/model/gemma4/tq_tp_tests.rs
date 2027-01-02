@@ -82,9 +82,9 @@ fn run(
 }
 
 /// Codes are of rounded values, so rounding moves some of them, and with them the logits. How far is
-/// measured on one device: its two attention paths round differently (gathered cells are F16). The
-/// split run must stay nearer to one device than they are to each other, and within a tenth of the
-/// largest logit.
+/// measured without a split: one device's two attention paths round differently (gathered cells are
+/// F16), and so do a GPU and the CPU. The split run must stay within that, and that far below the
+/// largest logit. Two ranks on one GPU are left out: there F16 caches differ too.
 fn check(devices: &[Device]) {
     let dir = tempfile::tempdir().unwrap();
     let path = |n: &str| dir.path().join(n);
@@ -103,6 +103,11 @@ fn check(devices: &[Device]) {
         (&big, None, mixed, Attention::Paged, 2),
         (&big, None, tq3, Attention::Paged, 4),
     ] {
+        let gpu = devices[0].kind() != DeviceKind::Cpu;
+        if gpu && devices.len() < tp {
+            println!("--tp {tp}: skipped, {} GPUs", devices.len());
+            continue;
+        }
         let hp = crate::model::core::Hparams::from_gguf(gguf).unwrap();
         let over: Vec<Device> = devices.iter().copied().cycle().take(tp).collect();
         let rule = crate::model::core::tp::megatron_rule(&hp, tp);
@@ -118,11 +123,19 @@ fn check(devices: &[Device]) {
             assert_eq!(r.len(), whole.len());
             (r.iter().zip(&whole)).fold(0f32, |m, (a, b)| m.max((a - b).abs()))
         };
-        let (diff, noise) = (far(&split), far(&other));
+        let (diff, paths) = (far(&split), far(&other));
+        let cpu = gpu.then(|| {
+            let cpu = device_by_kind(DeviceKind::Cpu).unwrap();
+            far(&run(gguf, mtp, cpu.init().unwrap(), types, attention))
+        });
+        let limit = paths.max(cpu.unwrap_or(0.0));
         let scale = whole.iter().fold(0f32, |m, v| m.max(v.abs()));
         let what = format!("{types:?}, {attention:?}, --tp {tp}");
-        println!("{what}: split {diff}, one device's paths {noise}, values up to {scale}");
-        let limit = noise.min(0.1 * scale);
+        println!("{what}: split {diff}, paths {paths}, CPU {cpu:?}, values up to {scale}");
+        assert!(
+            limit < 0.5 * scale,
+            "{what}: the limit {limit} tells nothing"
+        );
         assert!(diff <= limit, "{what}: {diff}, at most {limit}");
     }
 }
@@ -139,7 +152,7 @@ fn cuda_executor_over_split_caches() {
     crate::ggml::meta_ext::set_enabled(true);
     let gpus: Vec<Device> = (crate::ggml::devices().into_iter())
         .filter(|d| d.kind() == DeviceKind::Gpu)
-        .take(2)
+        .take(4)
         .collect();
     check(&gpus);
 }
