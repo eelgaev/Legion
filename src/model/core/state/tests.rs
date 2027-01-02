@@ -131,3 +131,5 @@ fn view_room_pad_gives_the_views_asked_for() {
     let overhead = unsafe { crate::ggml::ffi::ggml_tensor_overhead() };
     assert_eq!(100 * META_VIEWS_PER_TENSOR * overhead, 588_800);
 }
+
+mod every_arch;

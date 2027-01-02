@@ -113,38 +113,28 @@ pub fn prompt_step_cap(hp: &Hparams, ctx: usize, paged: bool) -> Option<usize> {
 }
 
 /// Whether a load's steps past the indexer's budget page (the sparse kernels, whose scores go
-/// in chunks) or gather, decided from its settings as `Model::paged_default` and
-/// `NemoChonkParams::sparse_pages` decide per step: `--attention paged`, or in `auto` a CUDA
-/// build whose KV pool sits on a GPU (`gpu_pool`, not `--device cpu`), of `types` both kernels
-/// read, and attention heads they take. The `paged` argument of [`prompt_step_cap`].
-pub fn steps_page(
-    hp: &Hparams,
-    attention: crate::model::core::Attention,
-    gpu_pool: bool,
-    types: crate::model::core::KvTypes,
-    quant_prefill: bool,
-) -> bool {
-    use crate::model::core::{Attention, paged};
-    let Some(p) = params(hp) else {
-        return false;
-    };
-    match attention {
+/// in chunks) or gather, decided from its settings as [`Arch::paged_for`] decides per step:
+/// `--attention paged`, or in `auto` a CUDA build whose KV pool sits on a GPU (`gpu_pool`, not
+/// `--device cpu`) and attention heads both kernels take. Whatever the cache's types: rows the
+/// kernels don't read are unpacked for them ([`crate::model::core::unpack`]). The `paged` argument
+/// of [`prompt_step_cap`].
+pub fn steps_page(hp: &Hparams, attention: crate::model::core::Attention, gpu_pool: bool) -> bool {
+    use crate::model::core::Attention;
+    params(hp).is_some_and(|p| match attention {
         Attention::Gather => false,
         Attention::Paged => true,
-        Attention::Auto => {
-            cfg!(feature = "cuda")
-                && gpu_pool
-                // F16 without asking the device (no CUDA call before the backend is made).
-                && (types.is_f16() || paged::reads_types(types, quant_prefill))
-                && (0..hp.n_layer).filter(|&il| hp.is_attention(il)).all(|il| {
-                    let (d, n_kv) = hp.kv_dims(il);
-                    paged::supported(d, hp.n_head, n_kv)
-                })
-                && qsa_attn::supported(hp.head_dim, hp.n_head, hp.n_head_kv)
-                && qsa_attn::reads_types(types)
-                && p.indexer.top_k <= qsa_attn::CUDA_MAX_TOP
-        }
-    }
+        Attention::Auto => dense_pages(hp, gpu_pool) && p.sparse_fits(hp),
+    })
+}
+
+/// Whether `auto` pages the steps within the indexer's budget.
+fn dense_pages(hp: &Hparams, gpu_pool: bool) -> bool {
+    cfg!(feature = "cuda")
+        && gpu_pool
+        && (0..hp.n_layer).filter(|&il| hp.is_attention(il)).all(|il| {
+            let (d, n_kv) = hp.kv_dims(il);
+            crate::model::core::paged::supported(d, hp.n_head, n_kv)
+        })
 }
 
 /// What one main-pass layer's mixer is.
@@ -451,15 +441,11 @@ impl NemoChonkParams {
         })
     }
 
-    /// Whether steps past the indexer's budget page ([`sparse`]): the sparse-attention kernels
-    /// take the shape (one KV head of up to 16 query heads), the cache's types and the
-    /// selection's size; a host pool (the CPU) runs the ops' CPU code, which takes any.
-    fn sparse_pages(&self, m: &Model, kv: &KvPool) -> bool {
-        let hp = &m.hp;
-        kv.is_host()
-            || (qsa_attn::supported(hp.head_dim, hp.n_head, hp.n_head_kv)
-                && qsa_attn::reads_types(kv.types())
-                && self.indexer.top_k <= qsa_attn::CUDA_MAX_TOP)
+    /// Whether the sparse-attention kernels take the shape (one KV head of up to 16 query heads)
+    /// and the selection's size.
+    fn sparse_fits(&self, hp: &Hparams) -> bool {
+        qsa_attn::supported(hp.head_dim, hp.n_head, hp.n_head_kv)
+            && self.indexer.top_k <= qsa_attn::CUDA_MAX_TOP
     }
 }
 
@@ -576,14 +562,25 @@ impl Arch for NemoChonkParams {
         self.mixers.get(il) == Some(&Mixer::Attention)
     }
 
+    /// Of any cache type: what the kernels don't read is unpacked ([`Pass::cache_reads`]).
+    fn paged(&self, m: &Model, kv: &KvPool) -> bool {
+        use crate::model::core::Attention;
+        match m.attention_mode() {
+            Attention::Gather => false,
+            Attention::Paged => true,
+            Attention::Auto => dense_pages(&m.hp, !kv.is_host()),
+        }
+    }
+
     /// Paged attention wherever the model's steps page: dense while a group's sequences see
     /// at most the indexer's budget of positions (exactly the selection's attention), the
     /// sparse kernels past it ([`Self::sparse_paged`]). Where those do not take the load, a
     /// step past the budget gathers its keys and masks them with the indexer's selection
-    /// ([`Self::sparse_mask`]).
+    /// ([`Self::sparse_mask`]). A host pool (the CPU) runs the ops' CPU code, which takes any.
     fn paged_for(&self, m: &Model, kv: &KvPool, groups: &[Group<'_>]) -> bool {
-        m.paged_default(kv)
-            && (self.sparse_pages(m, kv)
+        self.paged(m, kv)
+            && (kv.is_host()
+                || self.sparse_fits(&m.hp)
                 || groups.iter().all(|g| {
                     g.seqs
                         .iter()

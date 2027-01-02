@@ -148,6 +148,7 @@ pub(crate) mod tp_ep;
 pub mod traffic;
 pub mod tree;
 pub mod turboquant;
+pub(crate) mod unpack;
 pub(crate) mod verify_inv;
 mod window_attn;
 
@@ -812,6 +813,9 @@ pub struct GroupShape {
     ///
     /// [`host_copy`]: crate::model::qwen4::qsa_attn::host_copy
     pub(crate) host_copy: usize,
+    /// Paged attention over a cache its kernels don't read: the block-table entries per sequence
+    /// whose rows may be unpacked ([`unpack`]), padded. 0: none, or the whole table.
+    pub(crate) listed: usize,
     /// Gather attention over a pool of sequence slots ([`KvPool::slot_span`]): each
     /// sequence's slot, whose span attention reads in place. Empty otherwise.
     pub(crate) kv_slots: Vec<u32>,
@@ -904,6 +908,7 @@ impl GroupShape {
             pick_all: arch.is_some_and(|a| a.group_picks_all(g)),
             depth: arch.map_or(0, |a| a.group_depth(g)),
             host_copy: 0,
+            listed: 0,
             kv_slots: Vec::new(),
             par: false,
             pair: false,
@@ -1024,6 +1029,7 @@ pub(crate) fn with_kv(
             sh.host_copy = crate::model::qwen4::qsa_attn::host_copy::blocks(g, sh, kv);
         }
     }
+    with_listed(&mut shape, groups, kv);
     let per = kv.slot_blocks() as u32;
     if per > 0 && shape.iter().all(|g| g.table == 0) {
         for (sh, g) in shape.iter_mut().zip(groups) {
@@ -1031,6 +1037,16 @@ pub(crate) fn with_kv(
         }
     }
     shape
+}
+
+/// `shape`, of `groups` reading `kv`, with what they list of a cache whose rows are unpacked for the
+/// attention ([`GroupShape::listed`]).
+pub(crate) fn with_listed(shape: &mut [GroupShape], groups: &[Group<'_>], kv: &KvPool) {
+    if kv.unpacks() {
+        for (sh, g) in shape.iter_mut().zip(groups).filter(|(sh, _)| sh.table > 0) {
+            sh.listed = unpack::listed_blocks(g, sh);
+        }
+    }
 }
 
 /// Of the last [`swa_span`] positions a step of `n_tok` tokens after `n_past` gathers, those
@@ -2527,6 +2543,11 @@ impl Model {
     /// loaded in the same process cannot change this one's attention path.
     pub fn set_quant_prefill(&mut self, on: bool) {
         self.quant_prefill = on;
+    }
+
+    /// As [`Self::set_quant_prefill`] set it.
+    pub(crate) fn quant_prefill(&self) -> bool {
+        self.quant_prefill
     }
 
     /// MTP drafts from now on over the first `n` tokens of the vocabulary only (0: all; see
@@ -6716,8 +6737,10 @@ impl Model {
                     let (k, v) = pass.kv.pools(il);
                     let tier = pass.kv.paged_tier(il);
                     // TurboQuant caches (#552): their own op (the MTP head's take-in rows all
-                    // computed; sparse layers do not read them, which startup checks).
-                    if let Some(tq) = pass.kv.tq(il).filter(|_| iq.is_none()) {
+                    // computed; sparse layers read unpacked rows), where it reads the other half's
+                    // type too.
+                    let codes = !pass.kv.unpacks() || paged::tq::reads(pass.kv.types());
+                    if let Some(tq) = pass.kv.tq(il).filter(|_| iq.is_none() && codes) {
                         let window = if il == hp.n_layer { self.mtp_window } else { 0 };
                         let o = paged::tq::attention(
                             ctx,
@@ -6734,6 +6757,13 @@ impl Model {
                         outs.push(ctx.reshape_2d(o, d * hp.n_head, nt * ns));
                         continue;
                     }
+                    let (k, v, table, tier) = match iq {
+                        Some(_) => (k, v, table, tier),
+                        None => {
+                            let r = pass.dense_reads(il, gi, table, self.quant_prefill);
+                            (r.k, r.v, r.table, tier.filter(|_| !r.copied))
+                        }
+                    };
                     let o = match iq {
                         Some(iq) => {
                             hp.arch

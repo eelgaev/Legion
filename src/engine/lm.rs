@@ -6597,16 +6597,14 @@ impl LmEngine {
         }
 
         // NemoChonk past its indexer's budget on the gather path (`--attention gather`, tensor
-        // parallelism, `--device cpu`, a cache or heads the kernels do not take): prompt steps
-        // whose dense scores fit. Paged steps score in chunks.
+        // parallelism, `--device cpu`, heads the kernels do not take): prompt steps whose dense
+        // scores fit. Paged steps score in chunks.
         let nc_cap = |hp: &crate::model::core::Hparams| {
             let paged = cfg.tp <= 1
                 && crate::model::nemochonk::steps_page(
                     hp,
                     cfg.attention,
                     matches!(cfg.device, DeviceChoice::Cuda),
-                    cfg.cache_types,
-                    cfg.paged_quant_prefill,
                 );
             crate::model::nemochonk::prompt_step_cap(hp, cfg.ctx_size, paged)
         };
@@ -7785,26 +7783,25 @@ impl LmEngine {
         // Sliding-window layers keep a ring of their window per sequence, where attention
         // reads the cache in place (paged); a sequence's step is at most a prompt chunk.
         let window = hp.arch.swa_window();
-        // A quantized cache: the paged kernels dequantize q8_0 and q4_0 on sm_80+, the sparse
-        // attention kernels on every GPU (K and V both quantized, #263); the gather path every
-        // type.
+        // A quantized cache: the paged kernels dequantize q8_0 and q4_0 on sm_80+, the gather path
+        // every type. Attention ops of a model's own (sparse attention, MLA) read every type: as it
+        // is, or unpacked to F16 first (`core::unpack`).
         let types = cfg.cache_types;
         let sparse = hp.arch.index_dim() > 0;
         let gpu_reads = !device.is_some()
-            || if sparse {
-                hp.arch.sparse_reads(&hp, types)
-            } else {
-                crate::model::core::paged::reads_types(types, cfg.paged_quant_prefill)
-            };
+            || hp.arch.own_attention()
+            || crate::model::core::paged::reads_types(types, cfg.paged_quant_prefill);
         if !types.is_f16() {
-            if sparse && cfg.attention != crate::model::core::Attention::Gather && !gpu_reads {
-                return Err(LoadError::Device(format!(
-                    "{} models' sparse attention reads --cache-type-k / --cache-type-v F16, or \
-                     q8_0 / q4_0 / nvfp4 for both (not {:?} / {:?})",
-                    hp.arch.name(),
-                    types.k,
-                    types.v
-                )));
+            crate::model::core::unpack::check(&hp, types).map_err(LoadError::Device)?;
+            if types.v != crate::model::core::KvType::F16
+                && (0..hp.n_layer).all(|il| !hp.kv_has_v(il))
+            {
+                tracing::info!(
+                    "--cache-type-v {:?} has nothing to apply to: {} keeps K and V in one row, in \
+                     --cache-type-k's type",
+                    types.v,
+                    hp.arch.name()
+                );
             }
             if cfg.attention == crate::model::core::Attention::Paged && !gpu_reads {
                 return Err(LoadError::Device(format!(
@@ -7822,7 +7819,7 @@ impl LmEngine {
             crate::model::core::nvfp4_kv::check(
                 &hp,
                 types,
-                sparse && hp.arch.sparse_reads(&hp, types),
+                sparse && hp.arch.reads_cache(&hp, types),
                 cfg.attention == crate::model::core::Attention::Gather,
                 tp_pair::degree(&cfg),
                 // Every stage's GPU: a layer split may mix generations.
@@ -7966,6 +7963,7 @@ impl LmEngine {
         let ctx_step = || {
             hp.arch
                 .step_context_bytes(&hp, fit_ctx.get(), step_tokens.get())
+                + crate::model::core::unpack::step_bytes(&hp, types, fit_ctx.get(), max_seqs)
         };
         // `--compute-headroom auto` (#1396): the pool starts at one block, the steps' buffers
         // are measured beside it and the pool is then sized to what they leave

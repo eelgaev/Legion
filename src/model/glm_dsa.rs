@@ -410,6 +410,10 @@ impl Arch for GlmDsaParams {
         m.attention_mode() != Attention::Gather
     }
 
+    fn own_attention(&self) -> bool {
+        true
+    }
+
     fn paged_for(&self, m: &Model, kv: &KvPool, _groups: &[Group<'_>]) -> bool {
         self.paged(m, kv)
     }
@@ -706,11 +710,6 @@ impl Model {
         let p = self.dsa();
         let hp = &self.hp;
         let n = pass.n;
-        if pass.kv.types().k.ggml() != types::F16 {
-            return Err(ModelError::Unsupported(
-                "GLM-5's MLA rows in a cache type other than F16".into(),
-            ));
-        }
         let (nh, dq, dr) = (hp.n_head, p.k_nope + p.k_rot, p.kv_lora + p.k_rot);
         let es = pass.pos.element_size();
         let pos_all = ctx.view_2d(pass.pos, [n, 1], n as usize * es, 0);
@@ -756,15 +755,11 @@ impl Model {
             false,
         );
         let kr = ctx.reshape_2d(kr, p.k_rot, n);
-        let cache = pass.kv.pools(il).0;
         let cells = pass.write_cells(il);
-        let w_lat = glm_ops::cache_rows(ctx, cache, lat, cells, 0);
-        let w_rot = glm_ops::cache_rows(ctx, cache, kr, cells, p.kv_lora);
-        {
+        let written = {
             let mut graph = pass.graph.borrow_mut();
-            graph.expand(w_lat);
-            graph.expand(w_rot);
-        }
+            pass.kv.write_row(ctx, &mut graph, il, &[lat, kr], cells)
+        };
         let scale = 1.0 / (dq as f32).sqrt();
         let qb = q.nb();
         let mut outs = Vec::new();
@@ -777,17 +772,18 @@ impl Model {
             let ng = sh.tokens() as i64;
             let pos = ctx.view_2d(pass.pos, [ng, 1], ng as usize * es, off as usize * es);
             let qg = ctx.view_3d(q, [dr, nh, ng], [qb[1], qb[2]], off as usize * qb[2]);
+            let r = pass.cache_reads(il, gi, table, None)[0];
             let o = kimi_ops::attn(
                 ctx,
                 qg,
-                cache,
-                table,
+                r.k,
+                r.table,
                 pos,
                 sh.n_tok as i64,
                 p.kv_lora,
                 scale,
                 KV_BLOCK as i64,
-                &[w_lat, w_rot],
+                &written,
             );
             outs.push(ctx.reshape_2d(o, p.kv_lora * nh, ng));
         }

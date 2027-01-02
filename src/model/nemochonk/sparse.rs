@@ -236,12 +236,16 @@ impl Model {
             else {
                 unreachable!("a sparse attention of a paged group")
             };
-            let tier = pass.kv.paged_tier(il);
+            let r = pass.dense_reads(il, gi, table, self.quant_prefill());
+            let tier = pass.kv.paged_tier(il).filter(|_| !r.copied);
             return Ok(paged::attention_tiered(
-                ctx, q, k, v, table, n_past, scratch, scale, 0, 0, tier,
+                ctx, q, r.k, r.v, r.table, n_past, scratch, scale, 0, 0, tier,
             ));
         }
         let sel = self.nemochonk_select(pass, il, gi, iq)?;
+        if let Some(o) = qsa_attn::unpacked(pass, il, gi, q, table, sel) {
+            return Ok(o);
+        }
         let table = qsa_attn::host_copy::table(pass, gi, [k, v], table);
         let span = (sh.depth as i64 * qsa_attn::pass_positions() as i64).min(i32::MAX as i64);
         Ok(qsa_attn::attention_within(

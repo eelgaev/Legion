@@ -318,6 +318,7 @@ fn build_cuda_kernels(ggml: &Path) {
         "src/cuda/expert_mv/dispatch.cu",
         "src/cuda/paged_attn/dispatch.cu",
         "src/cuda/shim.cu",
+        "src/cuda/kv_unpack.cu",
         "src/cuda/qsa_attn.cu",
         "src/cuda/moe_gemm.cu",
         "src/cuda/qwen4_hc.cu",

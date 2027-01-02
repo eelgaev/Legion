@@ -2640,12 +2640,14 @@ impl Executor {
         // A sparse head's groups list their key pools as the target's do.
         let arch = &*self.model.hp.arch;
         let sparse = arch.mtp_sparse().then_some(arch);
-        let shape = batch_shape(groups, paged.then_some(self.max_seq_blocks), sparse);
+        let mut shape = batch_shape(groups, paged.then_some(self.max_seq_blocks), sparse);
         if shares {
-            with_kv(shape, groups, &self.last().kv)
-        } else {
-            shape
+            return with_kv(shape, groups, &self.last().kv);
         }
+        if let Some(kv) = &self.mtp_kv {
+            crate::model::core::with_listed(&mut shape, groups, kv);
+        }
+        shape
     }
 
     /// Kept-graph re-initializations on the stages' meta backends so far, and the tensors they

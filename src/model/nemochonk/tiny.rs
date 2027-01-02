@@ -41,8 +41,20 @@ pub fn n_vocab() -> i64 {
     (256 + SPECIAL_TOKENS.len()) as i64
 }
 
+/// The attention's head size, the indexer's heads and theirs.
+const SIZES: (i64, i64, i64) = (HEAD, IDX_HEADS, IDX_DIM);
+/// The model's own, which the GPU kernels take.
+const GPU_SIZES: (i64, i64, i64) = (128, 4, 128);
+
 /// The tiny model's tensors for `seed`: name, shape (ggml order), F32 values.
 pub fn tensors(seed: u64) -> Vec<(String, Vec<i64>, Vec<f32>)> {
+    tensors_sized(seed, SIZES)
+}
+
+fn tensors_sized(
+    seed: u64,
+    (head, idx_heads, idx_dim): (i64, i64, i64),
+) -> Vec<(String, Vec<i64>, Vec<f32>)> {
     let mut rng = Rng::new(seed);
     let mut out = Vec::new();
     let mut add = |name: String, shape: &[i64], scale: f32, bias: f32| {
@@ -66,27 +78,27 @@ pub fn tensors(seed: u64) -> Vec<(String, Vec<i64>, Vec<f32>)> {
         add(t("hc_attn_write.weight"), &[hc], 0.2, 0.4);
         add(t("hc_attn_mix.weight"), &[hc, hc], 0.2, 0.3);
         if MIXERS[il] {
-            add(t("attn_q.weight"), &[E, N_HEAD * HEAD], w(E), 0.0);
-            add(t("attn_k.weight"), &[E, HEAD], w(E), 0.0);
-            add(t("attn_v.weight"), &[E, HEAD], w(E), 0.0);
+            add(t("attn_q.weight"), &[E, N_HEAD * head], w(E), 0.0);
+            add(t("attn_k.weight"), &[E, head], w(E), 0.0);
+            add(t("attn_v.weight"), &[E, head], w(E), 0.0);
             add(
                 t("attn_output.weight"),
-                &[N_HEAD * HEAD, E],
-                w(N_HEAD * HEAD),
+                &[N_HEAD * head, E],
+                w(N_HEAD * head),
                 0.0,
             );
             add(t("indexer.q_norm.weight"), &[E], 0.1, 1.0);
             add(t("indexer.q_norm.bias"), &[E], 0.1, 0.0);
-            add(t("indexer.k_norm.weight"), &[IDX_DIM], 0.1, 1.0);
-            add(t("indexer.k_norm.bias"), &[IDX_DIM], 0.1, 0.0);
+            add(t("indexer.k_norm.weight"), &[idx_dim], 0.1, 1.0);
+            add(t("indexer.k_norm.bias"), &[idx_dim], 0.1, 0.0);
             add(
                 t("indexer.attn_q_b.weight"),
-                &[E, IDX_DIM * IDX_HEADS],
+                &[E, idx_dim * idx_heads],
                 w(E),
                 0.0,
             );
-            add(t("indexer.attn_k.weight"), &[E, IDX_DIM], w(E), 0.0);
-            add(t("indexer.proj.weight"), &[E, IDX_HEADS], w(E), 0.0);
+            add(t("indexer.attn_k.weight"), &[E, idx_dim], w(E), 0.0);
+            add(t("indexer.proj.weight"), &[E, idx_heads], w(E), 0.0);
         } else {
             let (h, d, v, r) = (GDP_HEADS, D_KEY, D_VALUE, RANK);
             add(t("attn_q.weight"), &[E, h * d], w(E), 0.0);
@@ -193,7 +205,13 @@ pub fn mtp_tensors(seed: u64) -> Vec<(String, Vec<i64>, Vec<f32>)> {
 
 /// Writes the tiny model to `path`, its indexer picking `top_k` positions.
 pub fn write(path: impl AsRef<Path>, seed: u64, top_k: u32) -> Result<(), GgufError> {
-    write_file(path.as_ref(), tensors(seed), top_k, false, false)
+    write_file(path.as_ref(), tensors(seed), SIZES, top_k, false, false)
+}
+
+/// [`write`] in the sizes the GPU kernels take.
+pub fn write_for_gpu(path: impl AsRef<Path>, seed: u64, top_k: u32) -> Result<(), GgufError> {
+    let t = tensors_sized(seed, GPU_SIZES);
+    write_file(path.as_ref(), t, GPU_SIZES, top_k, false, false)
 }
 
 /// A control vector of its own in `dir`: a direction for every layer, `seed`'s, added at twice a
@@ -229,8 +247,8 @@ pub fn write_with_mtp(
     seed: u64,
     top_k: u32,
 ) -> Result<(), GgufError> {
-    write_file(path.as_ref(), tensors(seed), top_k, true, false)?;
-    write_file(mtp.as_ref(), mtp_tensors(seed), top_k, true, false)
+    write_file(path.as_ref(), tensors(seed), SIZES, top_k, true, false)?;
+    write_file(mtp.as_ref(), mtp_tensors(seed), SIZES, top_k, true, false)
 }
 
 /// A Pixtral tower's tokens, as [`write_for_images`]'s tokenizer has them (from id 259 on).
@@ -263,13 +281,28 @@ pub fn write_for_images(
         }
         tensors
     };
-    write_file(path.as_ref(), wider(tensors(seed)), top_k, true, true)?;
-    write_file(mtp.as_ref(), wider(mtp_tensors(seed)), top_k, true, true)
+    write_file(
+        path.as_ref(),
+        wider(tensors(seed)),
+        SIZES,
+        top_k,
+        true,
+        true,
+    )?;
+    write_file(
+        mtp.as_ref(),
+        wider(mtp_tensors(seed)),
+        SIZES,
+        top_k,
+        true,
+        true,
+    )
 }
 
 fn write_file(
     path: &Path,
     tensors: Vec<(String, Vec<i64>, Vec<f32>)>,
+    (head, idx_heads, idx_dim): (i64, i64, i64),
     top_k: u32,
     mtp: bool,
     images: bool,
@@ -309,8 +342,8 @@ fn write_file(
         "attention.head_count_kv",
         per_layer(&|il| MIXERS.get(il).copied().unwrap_or(true) as u32),
     )?;
-    key("attention.key_length", u(HEAD as u32))?;
-    key("attention.value_length", u(HEAD as u32))?;
+    key("attention.key_length", u(head as u32))?;
+    key("attention.value_length", u(head as u32))?;
     key("rope.freq_base", Value::F32(10_000.0))?;
     key("attention.layer_norm_rms_epsilon", Value::F32(RMS_EPS))?;
     key("attention.layer_norm_epsilon", Value::F32(1e-6))?;
@@ -321,8 +354,8 @@ fn write_file(
     key("expert_weights_norm", Value::Bool(true))?;
     key("expert_gating_func", u(2))?;
     key("moe_latent_size", u(LATENT as u32))?;
-    key("attention.indexer.head_count", u(IDX_HEADS as u32))?;
-    key("attention.indexer.key_length", u(IDX_DIM as u32))?;
+    key("attention.indexer.head_count", u(idx_heads as u32))?;
+    key("attention.indexer.key_length", u(idx_dim as u32))?;
     key("attention.indexer.top_k", u(top_k))?;
     key("ssm.conv_kernel", u(D_CONV as u32))?;
     key("ssm.group_count", u(GDP_HEADS as u32))?;

@@ -496,7 +496,7 @@ fn write_tiny_files() {
 
 /// The weights of [`cuda_tiny_matches_the_cpu`].
 #[cfg(feature = "cuda")]
-const GPU_SEED: u64 = 7;
+const GPU_SEED: u64 = 8;
 
 #[cfg(feature = "cuda")]
 fn gpu_backend() -> Backend {
@@ -516,7 +516,7 @@ fn gpu_backend() -> Backend {
 /// Not on [`SEED`]'s weights: there the looped model's slot 5 has two experts 7e-5 apart in
 /// score for token 21, and a prompt step's rounding moves the scores by up to some 1e-3. An L40S
 /// picks the other expert, a GB10 the CPU's; the token's logits then differ by half their scale.
-/// [`GPU_SEED`]'s closest choice, over both forms, is 1.6e-3 apart.
+/// [`GPU_SEED`]'s choices hold on an L40S.
 #[cfg(feature = "cuda")]
 #[test]
 #[ignore = "needs a GPU"]
