@@ -1670,7 +1670,7 @@ impl KvPool {
         let n = k.ne()[2];
         let (_, row) = self.dims(il);
         for (kind, x, ty) in [("k", k, self.types.k), ("v", v, self.types.v)] {
-            if let Some(c) = self.tq_cache(il, ty).filter(|c| c.ranks > 0) {
+            if let Some(c) = self.tq_cache(il, kind, ty).filter(|c| c.ranks > 0) {
                 // By heads, as each device writes its own.
                 super::turboquant::write(ctx, graph, c, self.tensor(kind, il), x, cells);
                 continue;
@@ -1694,7 +1694,7 @@ impl KvPool {
     ) {
         #[cfg(test)]
         let x = super::unpack::test_round(ctx, kind, x);
-        match self.tq_cache(il, ty) {
+        match self.tq_cache(il, kind, ty) {
             // TurboQuant: Legion's kernel, in place of set_rows.
             Some(c) => super::turboquant::write(ctx, graph, c, self.tensor(kind, il), x, cells),
             None if ty == KvType::Nvfp4 => {
@@ -1836,9 +1836,9 @@ impl KvPool {
         (view(0), view(r))
     }
 
-    /// The TurboQuant cache of type `ty` layer `il` reads, if `ty` is one: its layout, and its
-    /// rotation's seed (the cache's layer).
-    fn tq_cache(&self, il: usize, ty: KvType) -> Option<super::turboquant::Cache> {
+    /// The TurboQuant cache of type `ty` layer `il` reads as its `kind` ("k" or "v"), if `ty` is
+    /// one: its layout, and its rotation's seed (the cache's layer).
+    fn tq_cache(&self, il: usize, kind: &str, ty: KvType) -> Option<super::turboquant::Cache> {
         let bits = ty.tq_bits()?;
         let (d, row) = self.dims(il);
         Some(super::turboquant::Cache {
@@ -1848,6 +1848,11 @@ impl KvPool {
                 bits,
             },
             seed: self.source(il) as u32,
+            fit: if kind == "k" {
+                super::turboquant::Fit::Dot
+            } else {
+                super::turboquant::Fit::Mse
+            },
             ranks: super::turboquant::ranks(self.devices, row / d),
         })
     }
@@ -1855,8 +1860,8 @@ impl KvPool {
     /// Layer `il`'s K and V TurboQuant caches (`None` for a ggml type), or `None` if neither
     /// is one: such a layer's paged attention is [`super::paged::tq`]'s.
     pub fn tq(&self, il: usize) -> Option<super::paged::tq::TqCaches> {
-        let k = self.tq_cache(il, self.types.k);
-        let v = self.tq_cache(il, self.types.v);
+        let k = self.tq_cache(il, "k", self.types.k);
+        let v = self.tq_cache(il, "v", self.types.v);
         (k.is_some() || v.is_some()).then_some(super::paged::tq::TqCaches { k, v })
     }
 
@@ -1871,7 +1876,7 @@ impl KvPool {
         ids: Tensor<'a>,
         per_id: usize,
     ) -> Option<Tensor<'a>> {
-        let c = self.tq_cache(il, ty)?;
+        let c = self.tq_cache(il, kind, ty)?;
         let pool = self.tensor(kind, self.source(il));
         Some(super::turboquant::rows_f16(ctx, c, pool, ids, per_id))
     }
