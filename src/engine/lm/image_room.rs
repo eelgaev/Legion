@@ -439,6 +439,19 @@ pub(crate) fn host_only(auto: bool, was_spilled: bool, image_step: usize) -> boo
     auto && (was_spilled || image_step > 0)
 }
 
+/// Whether sliding-window rings that are all in VRAM may spill after all: the history gets no
+/// part there (`share`, [`slot_share`]), and a host tier (`auto`) can hold it. They give up what
+/// the step buffers are short of, if anything. Where images take the room ([`host_only`]) only
+/// if the buffers are short (`room` blocks fit beside them).
+pub(crate) fn spills_late(
+    auto: bool,
+    image_step: usize,
+    room: usize,
+    share: (usize, usize),
+) -> bool {
+    auto && share == (0, 0) && (image_step == 0 || room == 0)
+}
+
 /// Whether the step buffers go after an image's step: when the image grew them (`before`: their
 /// bytes ahead of its first step) or the slots' history gave VRAM up for them (`given`).
 /// Nothing of an image stays in VRAM once its tokens are read.

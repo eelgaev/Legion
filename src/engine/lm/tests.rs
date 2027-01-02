@@ -1901,6 +1901,22 @@ fn lazily_backed_slots_leave_a_chunk_each_for_rounding() {
     assert_eq!(lazy_slot_cap(100, 16), 0);
 }
 
+/// LEG-1551: a slot of Gemma 4 31B's 262,144 tokens (and its drafts) over two GPUs, in 2 MiB
+/// granules: whole with F16, only from 294,912 tokens on with q8_0 and q4_0.
+#[test]
+fn quantized_slots_are_whole_granules_when_longer() {
+    let whole = |cells: &[usize], tokens| whole_granules(cells, 2, 2 << 20, tokens / KV_BLOCK);
+    let (f16, q8, q4) = (4096, 2176, 1152);
+    for chunk in [4096, 266_240] {
+        assert!(whole(&[f16, f16], chunk));
+        assert!(!whole(&[q8, q8], chunk) && !whole(&[q4, q4], chunk) && !whole(&[f16, q8], chunk));
+    }
+    for cells in [[q8, q8], [q4, q4], [f16, q8], [q8, q4]] {
+        assert!(whole(&cells, 294_912));
+    }
+    assert!(!whole(&[], 4096) && !whole(&[4097], 294_912));
+}
+
 #[test]
 fn slot_prompt_copies_fit_in_the_asked_contexts_buffer() {
     // A mixed steps' buffer of 396 MiB at 32768 growing 3 KiB per position, 442 MiB with the
