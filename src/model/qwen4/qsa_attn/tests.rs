@@ -995,6 +995,48 @@ fn cuda_scores_take_32_heads() {
     }
 }
 
+/// On CUDA: a decode or verify step's scores in one launch (`qsa_scores_few_kernel`) have the
+/// prompt kernel's bits at 1 to 20 tokens and pool counts around its tiles. For compute
+/// capability 12.x (the GB10), where the kernel is used.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU (compute capability 12.x)"]
+fn cuda_scores_of_few_tokens_keep_the_bits() {
+    let mut gpu = few_tokens_gpu();
+    for n_pool in [1usize, 31, 127, 129, 513, 2500] {
+        for ng in [1usize, 2, 4, 5, 8, 9, 20] {
+            let t = super::bench::scores_few_ms(&mut gpu, n_pool, ng, 1, 1);
+            for (kernel, _, bits) in &t {
+                assert_eq!(*bits, t[0].2, "{kernel}: {n_pool} pools, {ng} tokens");
+            }
+        }
+    }
+}
+
+/// On CUDA: the launcher takes `qsa_scores_few_kernel` for up to 16 tokens, over GLM-5.3-Flash's
+/// 32 heads in less than half the prompt kernel's time.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU (compute capability 12.x); timing"]
+fn cuda_scores_of_few_tokens_are_faster() {
+    let mut gpu = few_tokens_gpu();
+    for ng in [1usize, 2, 4, 5, 8, 9, 16] {
+        let t = super::bench::scores_few_ms(&mut gpu, 2500, ng, 3, 2);
+        let (prompt, auto) = (t[0].1, t[2].1);
+        assert!(auto < 0.5 * prompt, "{ng} tokens: {auto} ms, was {prompt}");
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn few_tokens_gpu() -> crate::ggml::Backend {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU")
+        .init()
+        .unwrap()
+}
+
 #[test]
 fn cpu_scores_match_lightning_indexer() {
     let (op, reference, _, _) = scores_case(&mut cpu(), 200, 20, 4, 0);

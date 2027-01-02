@@ -6,7 +6,6 @@ use super::*;
 use crate::ggml::{Backend, ComputeAllocator, Graph};
 use crate::model::core::KV_BLOCK;
 
-const N_HEAD: i64 = 64;
 const D: i64 = 512;
 const KPOOL: usize = 4;
 const TOP_POOLS: usize = 512;
@@ -94,12 +93,15 @@ pub struct Timing {
     pub bits: u64,
 }
 
-/// Times [`mla_attn_prompt`] on `backend` at Maya-S's shape: `n_tok` tokens at the end of an
+/// Times [`mla_attn_prompt`] on `backend` at GLM-5.3-Flash's shape (`n_head` heads: 64, 32 a
+/// rank of two): `n_tok` tokens at the end of an
 /// `n_ctx` context with the selections of [`selections`], the latents in an F16 cache whose
 /// blocks the table lists in reverse. Each round runs every kernel of `kernels` in turn, one
 /// warm-up call and `reps` timed ones.
+#[allow(clippy::too_many_arguments)]
 pub fn prompt_ms(
     backend: &mut Backend,
+    n_head: i64,
     n_ctx: usize,
     n_tok: usize,
     reps: usize,
@@ -109,7 +111,7 @@ pub fn prompt_ms(
 ) -> Vec<Timing> {
     let n_blocks = n_ctx.div_ceil(KV_BLOCK);
     let data = Context::new(8, 0);
-    let q = data.new_tensor(types::F32, &[D, N_HEAD, n_tok as i64]);
+    let q = data.new_tensor(types::F32, &[D, n_head, n_tok as i64]);
     let cache = data.new_tensor(types::F16, &[D, (n_blocks * KV_BLOCK) as i64]);
     let table = data.new_tensor(types::I32, &[n_blocks as i64, 1]);
     let sel = data.new_tensor(types::I32, &[1 + CAP as i64, n_tok as i64]);
