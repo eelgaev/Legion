@@ -13,7 +13,7 @@ use crate::engine::{
     Engine, GenerateRequest, Message, Prompt, Role, SamplingParams, TokenEvent, TokenLogprob,
     TokenStream,
 };
-use crate::model::core::cvec;
+use crate::model::core::{KV_BLOCK, cvec};
 use crate::model::nemochonk::tiny;
 use crate::spec::{SpecConfig, SpecKind};
 
@@ -110,6 +110,105 @@ async fn a_short_request_leaves_a_long_chat_its_cache() {
     let (cold, none) = ask(&engine(&model, 2048, None), &next, 24).await;
     assert_eq!(none, 0);
     assert_eq!(got, cold, "a resumed turn gives a full read's bits");
+}
+
+/// #804: the lent tail is the end of the blocks in VRAM, and a host tier follows it. Two long
+/// chats at once take it, and when it goes back (to NaNs) they move to the tier: each one's next
+/// turn resumes with a full read's bits, a short chat between them or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn chats_on_a_lent_tail_move_to_the_host_tier() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("m.gguf");
+    tiny::write(&model, 5, 4096).unwrap();
+    // 64 blocks: 8 kept, 24 lent, 32 of the tier; each chat takes 14.
+    let e = LmEngine::load(LmConfig {
+        kv_tier_dry: Some(2048),
+        ..config(&model, 4096, Some(512))
+    })
+    .unwrap();
+    let chats = ['a', 'b'].map(|tag| text(tag, 840));
+    tokio::join!(ask(&e, &chats[0], 8), ask(&e, &chats[1], 8));
+    for (i, chat) in chats.iter().enumerate() {
+        assert_eq!(ask(&e, &text(['c', 'd'][i], 100), 8).await.1, 0);
+        let next = format!("{chat} And then?");
+        let (got, cached) = ask(&e, &next, 24).await;
+        assert_eq!(cached, 832, "chat {i}: its full blocks");
+        let (cold, _) = ask(&engine(&model, 4096, None), &next, 24).await;
+        assert_eq!(got, cold, "chat {i}");
+    }
+}
+
+/// A short chat after one that fills the kept blocks and part of the lent tail: the long chat moves
+/// off the tail for it, and both read on with the same bits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_short_chat_moves_a_long_one_off_the_lent_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("m.gguf");
+    tiny::write(&model, 5, 4096).unwrap();
+    // 128 blocks: 40 kept, 24 lent, 64 of the tier; the long chat takes 51.
+    let e = LmEngine::load(LmConfig {
+        kv_tier_dry: Some(4096),
+        kv_cache_tokens: Some(8192),
+        ..config(&model, 4096, Some(2560))
+    })
+    .unwrap();
+    let (long, short) = (text('a', 3200), text('b', 100));
+    ask(&e, &long, 8).await;
+    let plain = engine(&model, 4096, None);
+    let (got, _) = ask(&e, &short, 24).await;
+    assert_eq!(got, ask(&plain, &short, 24).await.0);
+    let next = format!("{long} And then?");
+    let (got, cached) = ask(&e, &next, 24).await;
+    assert_eq!(cached, 3200, "the long chat's full blocks");
+    assert_eq!(got, ask(&engine(&model, 4096, None), &next, 24).await.0);
+}
+
+/// A reply alone that fills the mapped part of the tail while system memory has no block for it: the
+/// rest of the tail is mapped for it. It ended with an error, with 20 blocks of VRAM lent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_takes_the_lent_tail_when_system_memory_is_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("m.gguf");
+    tiny::write(&model, 5, 4096).unwrap();
+    // 64 blocks: 8 kept, 24 lent, and no memory for the 32 of the tier; the reply takes 20.
+    let e = LmEngine::load(LmConfig {
+        kv_tier_dry: Some(2048),
+        ..config(&model, 4096, Some(512))
+    })
+    .unwrap();
+    *e.faults().tier_ends.lock().unwrap() = Some(2048 / KV_BLOCK as u32);
+    let (got, _) = ask(&e, &text('a', 100), 1_150).await;
+    let (plain, _) = ask(&engine(&model, 4096, None), &text('a', 100), 1_150).await;
+    assert_eq!(got, plain);
+}
+
+/// A short prompt moves an idle long chat off the lent tail, and a long prompt comes while it is read:
+/// that one takes the tail, mapped still, where system memory has no block. It waited and was read
+/// again, or ended with an error.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_prompt_takes_the_tail_that_a_short_one_left() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = dir.path().join("m.gguf");
+    tiny::write(&model, 5, 4096).unwrap();
+    // 128 blocks: 40 kept, 24 lent, and no memory for the 64 of the tier; a long chat takes 51.
+    let e = LmEngine::load(LmConfig {
+        kv_tier_dry: Some(4096),
+        kv_cache_tokens: Some(8192),
+        // The short prompt is read in several steps.
+        max_batch_tokens: 64,
+        prefill_chunk: 64,
+        ..config(&model, 4096, Some(2560))
+    })
+    .unwrap();
+    *e.faults().tier_ends.lock().unwrap() = Some(4096 / KV_BLOCK as u32);
+    ask(&e, &text('a', 3200), 8).await;
+    let (short, long) = (text('b', 400), text('c', 3200));
+    let both = (start(&e, &short, 8), start(&e, &long, 8));
+    let both = tokio::join!(finish(both.0), finish(both.1));
+    assert_eq!(e.stats().preemptions, 0, "one was read again");
+    let plain = engine(&model, 4096, None);
+    assert_eq!(both.0.0, ask(&plain, &short, 8).await.0);
+    assert_eq!(both.1.0, ask(&plain, &long, 8).await.0);
 }
 
 /// A pool of one context, and a next turn whose `max_tokens` fills it: the chat's own partly

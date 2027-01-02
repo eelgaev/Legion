@@ -71,7 +71,11 @@ pub(super) fn apply(
 pub(super) struct KvLend {
     /// Blocks always mapped.
     pub(super) keep: usize,
-    n_blocks: usize,
+    /// Where the tail ends: the pool's blocks, or those in VRAM before a KV host tier's.
+    pub(super) n_blocks: usize,
+    /// A KV host tier follows the tail: what is cached on the tail moves there when it goes back
+    /// ([`super::Worker::kv_tail_to_tier`]), and no host pieces keep it (#1196).
+    pub(super) tiered: bool,
     /// Whether the blocks past `keep` are mapped now.
     pub(super) grown: bool,
     /// Per stage's GPU, `(CUDA index, bytes)`: what the blocks past `keep` take when mapped;
@@ -110,6 +114,34 @@ pub(super) struct KvLend {
     /// [`Self::dry`]: the pools keep all their memory; a shrink overwrites what it would have
     /// unmapped, the blocks listed here, and a grow zeroes them as new memory is.
     dry: Option<Vec<usize>>,
+}
+
+/// The VRAM a grow of the tail leaves free for a long prompt's step: `long`, what the lend set
+/// aside, or `idle`, where no lend was needed. Of `long` nothing where each step is `cut` to what is
+/// free ([`super::Worker::fit_big_step`]): the tail comes first there, and the step takes the rest. A
+/// prompt step that reads KV from host memory took 14 to 65 s instead of 4 on one L40S.
+pub(super) fn tail_reserve(cut: bool, long: usize, idle: Option<usize>) -> usize {
+    let long = if cut { 0 } else { long };
+    long.max(idle.unwrap_or(0))
+}
+
+/// Before a grow that maps `need` ([`KvLend::vram_need`]) and leaves `reserve` free: where the free
+/// VRAM (`free`) is short of that on some GPU, the kept prompt steps' buffers go, which the next
+/// step allocates again at the size that then fits. The last step of a long prompt held 10 GB on
+/// one L40S when a second one came, and 2 GB of its KV went to host memory. The bytes freed.
+pub(super) fn clear_steps(
+    exec: &mut Executor,
+    need: &[(usize, usize, usize)],
+    reserve: usize,
+    free: impl Fn(usize) -> Option<usize>,
+) -> Result<usize, String> {
+    let short = (need.iter().filter(|x| x.1 > 0)).any(|&(device, n, floor)| {
+        free(device).is_some_and(|f| f < n.saturating_add(floor).saturating_add(reserve))
+    });
+    if !short {
+        return Ok(0);
+    }
+    exec.drop_prompt_steps().map_err(|e| e.to_string())
 }
 
 /// The first device of `need` (`(CUDA index, bytes to map, --keep-vram-free)`) whose free VRAM
@@ -254,10 +286,30 @@ const SLOW_SHRINK: Duration = Duration::from_secs(1);
 /// most of a second before the first token).
 pub(super) const TIER_HOLD: Duration = Duration::from_secs(300);
 
+/// The tokens of a KV host tier the lend does not go beside by default: all of a given one's, none
+/// of an automatic one's (`grows`), which follows the lent tail ([`tail_end`]).
+pub(super) fn given_tier(host_tokens: usize, grows: bool) -> usize {
+    if grows { 0 } else { host_tokens }
+}
+
+/// Where the lent tail of a cache of `n_blocks` blocks ends, and whether a KV host tier follows
+/// it: at the cache's end, or beside an automatic tier (`grows`) at that of its `hbm_blocks` in
+/// VRAM. `None`, no lend: a given tier, or one on only one of a pair's ranks (`one_tier`), as both
+/// ranks lend their tails, up to the same block, or neither.
+pub(super) fn tail_end(
+    hbm_blocks: usize,
+    n_blocks: usize,
+    grows: bool,
+    one_tier: bool,
+) -> Option<(usize, bool)> {
+    let tiered = grows && hbm_blocks < n_blocks;
+    (!one_tier && (tiered || hbm_blocks == n_blocks)).then_some((hbm_blocks, tiered))
+}
+
 /// Whether the KV pool's tail is lent to the expert cache with no flag for the bounded host
 /// tier (`tier`: this load has one): `--kv-vmm` / `--no-kv-vmm` not given (`asked`), the VRAM
 /// expert cache (`cache`) on one stage, no tensor parallelism or second machine (`shared`),
-/// no KV host tier (`host_tokens`).
+/// no KV host tier (`host_tokens`) but an automatic one that grows, which the caller leaves out.
 pub(super) fn tier_default(
     tier: bool,
     asked: Option<bool>,
@@ -274,6 +326,41 @@ pub(super) fn tier_default(
 /// [`TIER_HOLD`] ago (`idle`). Nothing cached on it: it is lent again at once.
 pub(super) fn tier_holds(tier: bool, in_use: bool, idle: Duration) -> bool {
     tier && in_use && idle < TIER_HOLD
+}
+
+/// Whether the tail stays mapped beside a KV host tier (`tiered`) for the chats cached on it
+/// (`in_use`): as long as none writes (`decoding`). A next turn then starts in VRAM (0.4 s with
+/// 104K tokens, not 1.4 to 1.8), and a short chat takes the VRAM back with its first step.
+pub(super) fn waits_on_tail(tiered: bool, in_use: bool, decoding: usize) -> bool {
+    tiered && in_use && decoding == 0
+}
+
+/// The most blocks from `keep` to `all` that `fits` takes; it takes fewer wherever it takes more.
+fn most_blocks(keep: usize, all: usize, fits: impl Fn(usize) -> bool) -> usize {
+    let (mut low, mut high) = (keep, all);
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        match fits(mid) {
+            true => low = mid,
+            false => high = mid - 1,
+        }
+    }
+    low
+}
+
+/// Where a tail mapped in parts up to `mapped` ends next: at `ahead`, with blocks for the replies
+/// past those `needed`, or at most at `cap`. `None`: not worth a lend, as it is there already or
+/// the cap leaves fewer than [`super::KV_REOPEN_LEAST`] of the blocks needed.
+pub(super) fn map_to(mapped: usize, needed: usize, ahead: usize, cap: usize) -> Option<usize> {
+    let to = ahead.min(cap);
+    let worth = to >= needed || to >= mapped + super::KV_REOPEN_LEAST;
+    (to > mapped && worth).then_some(to)
+}
+
+/// Whether a prompt leaves the mapped tail to the expert cache beside a KV host tier: none of its
+/// cached blocks is there (`own`), and the `want` blocks it takes fit the `keep` kept ones.
+pub(super) fn leaves_tail(own: usize, want: usize, keep: usize) -> bool {
+    own == 0 && want <= keep
 }
 
 /// Whether the bounded host tier's lend makes room for `need` more blocks by evicting cached
@@ -458,13 +545,14 @@ impl KvLend {
     /// under a real lend, and a shrink fills those no host piece keeps with NaNs, so a read of
     /// one shows. A piece is one block; every held block fits the host budget. `None` when
     /// `keep` covers the pool.
-    pub(super) fn dry(exec: &Executor, keep: usize, n_blocks: usize) -> Option<Self> {
+    pub(super) fn dry(exec: &Executor, keep: usize, n_blocks: usize, tiered: bool) -> Option<Self> {
         if keep >= n_blocks {
             return None;
         }
         let mut lend = Self {
             keep,
             n_blocks,
+            tiered,
             grown: true,
             leave: Vec::new(),
             tails: vec![Tail {
@@ -474,7 +562,8 @@ impl KvLend {
             host_budget: usize::MAX,
             host_held: 0,
             host_ok: true,
-            partial: false,
+            // As beside an automatic host tier.
+            partial: tiered,
             mapped: n_blocks,
             stages: Vec::new(),
             vram_reserve: Vec::new(),
@@ -506,12 +595,13 @@ impl KvLend {
     ///
     /// `partial` (the bounded host tier, #37): a sequence past `keep` maps only the pieces
     /// the blocks it needs are in ([`Self::grow`]).
-    #[allow(clippy::too_many_arguments)]
+    ///
+    /// `tiered`: a KV host tier follows the `n_blocks` blocks ([`Self::tiered`]).
     pub(super) fn at_load(
         exec: &Executor,
         layout: &layout::Layout,
         keep: usize,
-        n_blocks: usize,
+        (n_blocks, tiered): (usize, bool),
         partial: bool,
         keep_vram_free: usize,
     ) -> Result<Option<(Self, Vec<usize>)>, LoadError> {
@@ -521,6 +611,7 @@ impl KvLend {
         let mut lend = Self {
             keep,
             n_blocks,
+            tiered,
             grown: true,
             leave: Vec::new(),
             tails: Vec::new(),
@@ -546,10 +637,10 @@ impl KvLend {
         let host_ok = exec.kv_block_tensors().into_iter().flatten().all(host_ok);
         let available = crate::residency::lookup_table::MemInfo::read().available;
         let host_budget = default_host_budget(bytes.iter().sum(), available);
-        lend.host_budget = if host_ok { host_budget } else { 0 };
+        lend.host_budget = if host_ok && !tiered { host_budget } else { 0 };
         lend.share = HostShare::new(lend.host_budget, &HOST_SHARES);
         lend.host_ok = host_ok;
-        if host_budget > 0 && !host_ok {
+        if host_budget > 0 && !host_ok && !tiered {
             tracing::warn!(
                 "the GPUs cannot map host memory into the KV pools; cached chats past the kept \
                  tokens are evicted when the tail goes back to the expert cache"
@@ -559,7 +650,16 @@ impl KvLend {
             .map(|((d, _), &b)| (d.and_then(cuda_index), b, 0))
             .collect();
         lend.leave = lend.leave_now();
-        if partial {
+        if tiered {
+            tracing::info!(
+                device_tokens = n_blocks * KV_BLOCK,
+                vram_tokens = keep * KV_BLOCK,
+                lent_mib = ?bytes.iter().map(|b| b >> 20).collect::<Vec<_>>(),
+                "KV cache: of each GPU's device_tokens the first vram_tokens stay in VRAM; the rest \
+                 (lent_mib a GPU) serves the expert cache until a sequence needs it; when it goes \
+                 back, the chats cached on it move to the KV host tier"
+            );
+        } else if partial {
             tracing::info!(
                 pool_tokens = n_blocks * KV_BLOCK,
                 vram_tokens = keep * KV_BLOCK,
@@ -601,6 +701,12 @@ impl KvLend {
     /// may map part of the rest.
     pub(super) fn shape(&self) -> (usize, bool) {
         (self.keep, self.partial)
+    }
+
+    /// The blocks in system memory whose index keys still find VRAM beside the mapped tail: those
+    /// its chats move to when it goes, and `more`.
+    pub(super) fn key_blocks(&self, more: usize) -> usize {
+        self.n_blocks - self.keep + more
     }
 
     /// Whether every block of the pools has memory behind it (no grow maps more).
@@ -697,6 +803,21 @@ impl KvLend {
         need
     }
 
+    /// The blocks a [`Self::grow`] may map up to for the tail to take at most its `room` on each
+    /// CUDA device ([`Executor::kv_tail_room`]).
+    pub(super) fn blocks_within(&self, exec: &Executor, room: &[(usize, usize, usize)]) -> usize {
+        let on = |d: usize| self.stages.iter().filter(move |s| s.0 == Some(d));
+        let has = |d: usize| on(d).map(|s| s.2).sum::<usize>();
+        // With the keys no more than the whole tail: a long prompt's steps have the rest.
+        let all = |d: usize| on(d).map(|s| s.1).sum::<usize>();
+        most_blocks(self.keep, self.n_blocks, |blocks| {
+            (self.vram_need(exec, blocks).iter()).all(|&(d, n, _)| {
+                (room.iter().find(|r| r.0 == d))
+                    .is_none_or(|r| has(d) + n <= r.1.min(all(d).saturating_sub(r.2)))
+            })
+        })
+    }
+
     /// Whether every GPU has the VRAM of a [`Self::grow`] to `blocks` free now, with `room` bytes
     /// and its `--keep-vram-free` still free after it: then the expert cache keeps all of its own.
     pub(super) fn fits_free(&self, exec: &Executor, blocks: usize, room: usize) -> bool {
@@ -704,6 +825,27 @@ impl KvLend {
             && self.stages.iter().all(|s| s.0.is_some())
             && (self.vram_need(exec, blocks).iter())
                 .all(|&(d, n, floor)| free_vram(d).is_some_and(|f| f >= n + floor + room))
+    }
+
+    /// [`clear_steps`] for a [`Self::grow`] to `blocks`, beside an automatic host tier.
+    pub(super) fn make_way(
+        &self,
+        exec: &mut Executor,
+        reserve: usize,
+        blocks: usize,
+    ) -> Result<(), String> {
+        if !self.tiered || self.dry.is_some() {
+            return Ok(());
+        }
+        let need = self.vram_need(exec, blocks);
+        let freed = clear_steps(exec, &need, reserve, free_vram)?;
+        if freed > 0 {
+            tracing::debug!(
+                mib = freed >> 20,
+                "the last prompt steps' buffers freed for the KV pools' tail"
+            );
+        }
+        Ok(())
     }
 
     /// Maps the blocks past `keep` again: zeroed, or with the bytes a shrink kept in host
@@ -726,12 +868,14 @@ impl KvLend {
         reserve: usize,
         blocks: usize,
     ) -> Result<(usize, usize, usize), String> {
+        let blocks = self.grow_to(blocks);
         if let Some(gone) = &mut self.dry {
-            dry_fill(exec, &std::mem::take(gone), 0);
-            (self.grown, self.mapped, self.host_held) = (true, self.n_blocks, 0);
+            let (back, left) = gone.iter().partition(|&&b| b < blocks);
+            *gone = left;
+            dry_fill(exec, &Vec::from_iter(back), 0);
+            (self.grown, self.mapped, self.host_held) = (true, blocks, 0);
             return Ok((0, 0, 0));
         }
-        let blocks = self.grow_to(blocks);
         let n_blocks = self.n_blocks;
         let upto_of = |t: crate::ggml::Tensor<'_>| upto(t, blocks, n_blocks);
         // Where a grow has no host fallback, `--keep-vram-free` is checked for the whole grow

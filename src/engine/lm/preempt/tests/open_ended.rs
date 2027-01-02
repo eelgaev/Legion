@@ -10,18 +10,23 @@ use crate::engine::{
 use crate::model::qwen35::tiny::{self, TinyConfig};
 use crate::spec::{SpecConfig, SpecKind};
 
-const CTX: usize = 256;
+pub(super) const CTX: usize = 256;
 
-fn load(dir: &std::path::Path, spec: SpecConfig, kv_tokens: usize) -> LmEngine {
-    load_groups(dir, spec, kv_tokens, 0)
+pub(super) fn load(dir: &std::path::Path, spec: SpecConfig, kv_tokens: usize) -> LmEngine {
+    load_with(dir, spec, kv_tokens, |_| {})
 }
 
-/// With `groups` above 1: two stages and that many decoding groups in flight.
-fn load_groups(
+/// Two stages and two decoding groups in flight.
+pub(super) fn groups(cfg: &mut LmConfig) {
+    cfg.layer_split = vec![1];
+    cfg.pipeline_groups = 2;
+}
+
+pub(super) fn load_with(
     dir: &std::path::Path,
     spec: SpecConfig,
     kv_tokens: usize,
-    groups: usize,
+    set: impl FnOnce(&mut LmConfig),
 ) -> LmEngine {
     let path = dir.join("tiny.gguf");
     let cfg = TinyConfig {
@@ -30,7 +35,7 @@ fn load_groups(
         ..Default::default()
     };
     tiny::write(&path, &cfg).unwrap();
-    LmEngine::load(LmConfig {
+    let mut cfg = LmConfig {
         model_name: Some("tiny".into()),
         ctx_size: CTX,
         threads: 1,
@@ -38,14 +43,13 @@ fn load_groups(
         use_ref: true,
         spec,
         kv_cache_tokens: Some(kv_tokens),
-        layer_split: if groups > 1 { vec![1] } else { vec![] },
-        pipeline_groups: groups,
         ..LmConfig::new(path, DeviceChoice::Cpu)
-    })
-    .unwrap()
+    };
+    set(&mut cfg);
+    LmEngine::load(cfg).unwrap()
 }
 
-fn mtp() -> SpecConfig {
+pub(super) fn mtp() -> SpecConfig {
     SpecConfig {
         kind: SpecKind::Mtp,
         k: 3,
@@ -55,7 +59,19 @@ fn mtp() -> SpecConfig {
 }
 
 /// Greedy, never stopping by itself: the reply ends at its limit.
-async fn run(e: &LmEngine, prompt: &str, max_tokens: u32) -> (String, Usage) {
+pub(super) async fn run(e: &LmEngine, prompt: &str, max_tokens: u32) -> (String, Usage) {
+    match try_run(e, prompt, max_tokens).await {
+        (text, Ok(usage)) => (text, usage),
+        (_, Err(e)) => panic!("{e}"),
+    }
+}
+
+/// [`run`], or the text before an error and the error.
+pub(super) async fn try_run(
+    e: &LmEngine,
+    prompt: &str,
+    max_tokens: u32,
+) -> (String, Result<Usage, String>) {
     let mut s = e
         .generate(GenerateRequest {
             model: "tiny".into(),
@@ -79,14 +95,14 @@ async fn run(e: &LmEngine, prompt: &str, max_tokens: u32) -> (String, Usage) {
     loop {
         match s.next().await.expect("a finish") {
             TokenEvent::Text(t) => text += &t,
-            TokenEvent::Finished { usage, .. } => return (text, usage),
-            TokenEvent::Error(e) => panic!("{e}"),
+            TokenEvent::Finished { usage, .. } => return (text, Ok(usage)),
+            TokenEvent::Error(e) => return (text, Err(e.to_string())),
             _ => {}
         }
     }
 }
 
-const PROMPTS: [&str; 4] = ["the lazy dog", "a quick fox", "one red hen", "my old cat"];
+pub(super) const PROMPTS: [&str; 4] = ["the lazy dog", "a quick fox", "one red hen", "my old cat"];
 
 /// More replies than the pool holds, each growing past what it reserved to the end of the
 /// context: some are preempted, and every one ends with the text it has alone.
@@ -158,7 +174,7 @@ async fn replies_grow_in_groups_in_flight() {
         let dir = tempfile::tempdir().unwrap();
         let mut alone = Vec::new();
         {
-            let e = load_groups(dir.path(), spec.clone(), 8 * CTX, 2);
+            let e = load_with(dir.path(), spec.clone(), 8 * CTX, groups);
             for p in PROMPTS {
                 alone.push(run(&e, p, REST_OF_CONTEXT).await.0);
             }
@@ -168,7 +184,7 @@ async fn replies_grow_in_groups_in_flight() {
             }
             assert_eq!(e.stats().preemptions, 0);
         }
-        let e = load_groups(dir.path(), spec, 2 * CTX, 2);
+        let e = load_with(dir.path(), spec, 2 * CTX, groups);
         let all = PROMPTS.map(|p| run(&e, p, REST_OF_CONTEXT));
         let together = futures::future::join_all(all).await;
         assert!(e.stats().preemptions > 0, "they ran one after another");

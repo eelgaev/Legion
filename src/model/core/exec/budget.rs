@@ -80,6 +80,10 @@ impl Executor {
         if budget == 0 || self.cache_lent {
             return;
         }
+        // And what the expert cache gave the steps since ([`StepsGrow`]).
+        let grown =
+            (self.steps_grow.as_ref()).map_or(0, |g| g.at(s, self.stages[s].kv.keys_upto(0)));
+        let budget = budget + grown;
         let st = &mut self.stages[s];
         if st.backend.is_meta() {
             return;

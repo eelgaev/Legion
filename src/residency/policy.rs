@@ -577,6 +577,18 @@ fn top<T>(v: &mut Vec<T>, n: usize, mut cmp: impl FnMut(&T, &T) -> std::cmp::Ord
     v.sort_unstable_by(cmp);
 }
 
+/// The most of a layer's slots that hold their experts against the chats'
+/// ([`LayerSlots::set_protect`]) where a long prompt has no KV tail to take VRAM back for and so
+/// keeps most of the slots (#1528).
+/// What it keeps with one (35% of Qwen4-35B-A3B's on 20.5 GiB of VRAM): with 73% held, one user's
+/// chat found 97.0% of its experts in VRAM instead of 98.4% and wrote 6% slower.
+pub const PROTECT_SHARE: f32 = 1.0 / 3.0;
+
+/// The slots of `n_slots` that hold their experts, of `keep` a long prompt keeps, at most `share`.
+pub fn protected(keep: usize, n_slots: usize, share: f32) -> usize {
+    keep.min((n_slots as f32 * share) as usize)
+}
+
 /// When to swap.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SwapRule {
@@ -1051,6 +1063,28 @@ pub fn even_cuts(
         }
     }
     Some(cuts)
+}
+
+/// The fewest slots each staged layer of `layers` can keep through a lend, in their order: its
+/// slots then are two allocations that split at a mapping granule (`gran`), with at least one whole
+/// slot before the split in every kind ([`layer_kept`]). 0 where a layer is too small for that.
+/// For a card whose planned long step needs more than a lend of every slot frees: [`auto_keep`]
+/// keeps none there, and a layer of one allocation gives its slots whole or not at all. Qwen4-35B-A3B
+/// held to 23 GB of an L40S: 8 of 41 layers had no slots beside a 104K chat, and it wrote 62 tok/s
+/// instead of 78.
+pub fn least_keep(layers: &[LendLayer], gran: usize) -> Vec<usize> {
+    let kept = |l: &LendLayer, keep: usize| {
+        let per_kind = std::array::from_fn(|k| {
+            let b = l.bytes[k];
+            let first = (l.slots * b).next_multiple_of(gran) - l.slots * b;
+            let split = (first + keep * b) / gran * gran;
+            kept_slots(first, split, b, l.over[k], l.slots)
+        });
+        layer_kept(per_kind, l.stub_gate)
+    };
+    (layers.iter().filter(|l| l.staged))
+        .map(|l| (1..l.slots).find(|&k| kept(l, k) > 0).unwrap_or(0))
+        .collect()
 }
 
 /// Returns the keep, and [`auto_keep`]'s byte-count keep (the same unless it was lowered).

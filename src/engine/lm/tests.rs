@@ -1721,6 +1721,29 @@ fn saved_states_go_to_host_memory_with_the_expert_cache_on_discrete_gpus() {
     assert!(!saved_states_host(true, true, 8, false, 1, None));
 }
 
+/// #1528: an automatic count of saved states that system memory does not hold is halved down to the
+/// eight of before; a given one (`least` the same) is that or an error.
+#[test]
+fn an_automatic_count_of_saved_states_takes_what_there_is() {
+    let tried = std::cell::RefCell::new(Vec::new());
+    let fits = |most: usize| {
+        let tried = &tried;
+        move |n: usize| {
+            tried.borrow_mut().push(n);
+            if n <= most { Ok(n) } else { Err("no memory") }
+        }
+    };
+    assert_eq!(states_that_fit(32, LEAST_STATES, fits(40)), Ok((32, 32)));
+    assert_eq!(states_that_fit(32, LEAST_STATES, fits(20)), Ok((16, 16)));
+    assert_eq!(states_that_fit(12, LEAST_STATES, fits(8)), Ok((8, 8)));
+    tried.borrow_mut().clear();
+    assert_eq!(states_that_fit(32, LEAST_STATES, fits(7)), Err("no memory"));
+    assert_eq!(*tried.borrow(), [32, 16, 8]);
+    tried.borrow_mut().clear();
+    assert!(states_that_fit(32, 32, fits(20)).is_err());
+    assert_eq!(*tried.borrow(), [32]);
+}
+
 /// #1263: a context that does not fit beside the saved states in VRAM moves them to the host,
 /// only when it then fits; a context that fits keeps them where they were.
 #[test]

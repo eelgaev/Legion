@@ -244,6 +244,9 @@ fn load_fixture() -> LoadReport {
             host_tokens: 98304,
             staging_tokens: 16384,
             host_auto: true,
+            host_grows: false,
+            full_chats: 1,
+            max_seqs: 1,
             types: "f16/f16".into(),
             bytes_per_token: 40960,
             rings: None,
@@ -302,7 +305,7 @@ Memory
 
 KV cache
   context 131,072 tokens (model native) · types f16/f16 · 40.0 KiB per token
-  32,768 tokens in device memory · host tier 98,304 tokens (auto), staged through 16,384 device tokens
+  32,768 tokens in device memory · host tier 98,304 tokens (auto), staged through 16,384 device tokens · 1 of 1 full-length chats fit
 
 Experts
   256 per layer, 8 per token · host memory, hottest cached in VRAM

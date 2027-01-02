@@ -45,7 +45,7 @@ fn a_drafter_on_one_gpu_leaves_both_the_same_pool() {
     assert_eq!(sizes, [device(4096), device(4097)]);
     for (size, agreed) in both(sizes) {
         assert_eq!(size, device(4096));
-        assert!(!agreed.tier);
+        assert!(!agreed.one_tier);
     }
     // A context both GPUs hold: the drafts' block stays.
     let sizes = [3.52, 7.5].map(|g| alone(gib(g), block, 65_536, 3));
@@ -67,7 +67,7 @@ fn a_host_tier_on_one_gpu_counts() {
     };
     let got = both([tiered, device(4097)]);
     assert_eq!(got.map(|a| a.0), [tiered, device(4096)]);
-    assert!(got.iter().all(|(_, a)| a.tier && a.total == 4096));
+    assert!(got.iter().all(|(_, a)| a.one_tier && a.total == 4096));
     // The smaller pool cuts the tier, not the device's blocks.
     let got = both([tiered, device(3500)]);
     let cut = Size {
@@ -75,6 +75,18 @@ fn a_host_tier_on_one_gpu_counts() {
         host: 500,
     };
     assert_eq!(got.map(|a| a.0), [cut, device(3500)]);
+}
+
+/// With a tier on both GPUs its blocks start at the same one: rank 0 names them, and on a roomier
+/// rank 1 its first ones were the lent tail, with no memory behind them (a crash).
+#[test]
+fn two_host_tiers_start_at_the_same_block() {
+    let [a, b] = [(1110, 32_776), (1113, 32_776)].map(|(device, host)| Size { device, host });
+    for sizes in [[a, b], [b, a]] {
+        let got = both(sizes);
+        assert_eq!(got.map(|g| g.0), [a; 2]);
+        assert!(got.iter().all(|(_, g)| !g.one_tier));
+    }
 }
 
 /// A rank whose load failed, with an error or a panic, leaves nobody waiting.

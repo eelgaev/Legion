@@ -67,7 +67,7 @@ pub use ops::set_on as set_ops;
 pub use ops::set_router;
 mod sparse;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 #[cfg(test)]
 pub(crate) mod tiny;
 mod tp;
@@ -574,6 +574,10 @@ impl Arch for NemoChonkParams {
 
     fn indexed(&self, il: usize) -> bool {
         self.mixers.get(il) == Some(&Mixer::Attention)
+    }
+
+    fn raw_keys_alone(&self) -> bool {
+        true
     }
 
     /// Paged attention wherever the model's steps page: dense while a group's sequences see

@@ -354,15 +354,13 @@ fn an_image_waits_out_a_long_step_where_the_expert_cache_gives_the_vram() {
     assert!(desk.cached && !Desk::new(false).cached && !desk.is_clear());
     std::thread::scope(|s| {
         let image = s.spawn(|| (desk.ask(7, 3), desk.is_clear()));
-        let (want, n) = loop {
-            if let Some(o) = desk.order() {
+        let (want, steps, n) = loop {
+            if let Some(o) = desk.order_and_steps() {
                 break o;
             }
             std::thread::yield_now();
         };
-        assert_eq!(want, 7);
-        // The steps' share now, not the one it counted.
-        assert_eq!(desk.want_beside(want, 10), 14);
+        assert_eq!((want, steps), (7, 3));
         // The worker runs no step until it is read.
         desk.clear(true);
         desk.done(n);

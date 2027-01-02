@@ -20,6 +20,7 @@ struct VmmType {
 static VMM_TYPES: Registry<VmmType> = Registry(Mutex::new(Vec::new()));
 
 /// What backs a piece of a tensor.
+#[derive(Clone)]
 enum Back {
     /// Nothing: lent by [`kv_vmm_unmap`].
     None,
@@ -31,14 +32,17 @@ enum Back {
 }
 
 /// A tensor's piece: offset in the buffer, bytes, what backs it.
+#[derive(Clone)]
 struct Piece {
     off: usize,
     n: usize,
     back: Back,
 }
 
-/// A buffer: a reserved range, mapped tensor by tensor as ggml places them.
-struct VmmBuffer {
+/// A buffer: a reserved range, mapped tensor by tensor as ggml places them; or the VRAM part of
+/// a tiered range, whose owner reserves and frees it.
+#[derive(Clone)]
+pub(super) struct VmmBuffer {
     device: usize,
     va: CUdeviceptr,
     size: usize,
@@ -47,11 +51,44 @@ struct VmmBuffer {
 }
 
 impl VmmBuffer {
-    fn release(&mut self) {
-        // SAFETY: only what this buffer mapped and reserved.
-        unsafe {
-            for p in &mut self.maps {
-                match std::mem::replace(&mut p.back, Back::None) {
+    /// The first `size` bytes of the range at `va`, nothing of them mapped yet.
+    pub(super) fn part(device: usize, va: CUdeviceptr, size: usize) -> Self {
+        let maps = Vec::new();
+        Self {
+            device,
+            va,
+            size,
+            maps,
+        }
+    }
+
+    /// Maps all of it, in pieces of at most [`KV_VMM_CHUNK`] bytes.
+    pub(super) fn map_all(&mut self, gran: usize) -> Result<(), String> {
+        (pieces(0, self.size, gran, KV_VMM_CHUNK).into_iter())
+            .try_for_each(|(at, n)| self.map(at, n))
+    }
+
+    /// The pieces that have memory: offset and bytes.
+    pub(super) fn mapped(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        (self.maps.iter())
+            .filter(|p| !matches!(p.back, Back::None))
+            .map(|p| (p.off, p.n))
+    }
+
+    /// Sets every byte that has memory to `v` (the device is the caller's).
+    pub(super) fn fill(&self, v: u8) {
+        for (off, n) in self.mapped() {
+            // SAFETY: a mapped piece of this buffer.
+            unsafe { cudaMemset((self.va + off as u64) as *mut c_void, v as c_int, n) };
+        }
+    }
+
+    /// Unmaps and frees every piece; the last use of the buffer.
+    pub(super) fn unmap_all(&self) {
+        for p in &self.maps {
+            // SAFETY: only what this buffer mapped.
+            unsafe {
+                match p.back.clone() {
                     Back::None => {}
                     Back::Vram(h) => {
                         cuMemUnmap(self.va + p.off as u64, p.n);
@@ -63,8 +100,14 @@ impl VmmBuffer {
                     }
                 }
             }
-            cuMemAddressFree(self.va, self.size);
         }
+    }
+
+    fn release(&mut self) {
+        self.unmap_all();
+        self.maps.clear();
+        // SAFETY: the range this buffer reserved.
+        unsafe { cuMemAddressFree(self.va, self.size) };
     }
 
     /// Backs `n` bytes at `off` with new VRAM and lets the device use them.
@@ -173,6 +216,7 @@ unsafe fn map_host(device: usize, va: CUdeviceptr, hp: &HostPiece) -> Result<(),
 // bytes never pass the budget its caller gives.
 
 /// A host piece: its handle, its own range and bytes, the device that reads it.
+#[derive(Clone)]
 struct HostPiece {
     device: usize,
     h: CUmemGenericAllocationHandle,
@@ -288,7 +332,8 @@ pub fn kv_vmm_host_ok(t: Tensor<'_>) -> bool {
     dg > 0 && hg > 0 && dg.is_multiple_of(hg)
 }
 
-/// The `--kv-vmm` buffer of tensor `t` and its offset in it, if `t` lives in one.
+/// The `--kv-vmm` buffer of tensor `t` and its offset in it, if `t` lives in one, or the pieces
+/// of a tiered tensor's VRAM part ([`TieredBuffer::pieces`]).
 fn vmm_of(t: Tensor<'_>) -> Option<(&'static mut VmmBuffer, usize)> {
     // SAFETY: reading a live tensor's buffer; a buffer whose type is a registered VmmType has
     // a VmmBuffer as its context.
@@ -297,6 +342,11 @@ fn vmm_of(t: Tensor<'_>) -> Option<(&'static mut VmmBuffer, usize)> {
         let buffer = (*raw).buffer;
         if buffer.is_null() || !(*raw).view_src.is_null() {
             return None;
+        }
+        if let Some(b) = tiered_of(t) {
+            let p = (*b).pieces.as_mut()?;
+            let off = ((*raw).data as u64 - p.va) as usize;
+            return Some((p, off));
         }
         let buft = (*buffer).buft;
         let ours = VMM_TYPES
@@ -836,9 +886,7 @@ unsafe extern "C" fn vmm_clear(buffer: ffi::ggml_backend_buffer_t, v: u8) {
     // SAFETY: the mapped pieces only (the rest of the range has no memory behind it).
     unsafe {
         cudaSetDevice(b.device as c_int);
-        for p in b.maps.iter().filter(|p| !matches!(p.back, Back::None)) {
-            cudaMemset((b.va + p.off as u64) as *mut c_void, v as c_int, p.n);
-        }
+        b.fill(v);
         cudaDeviceSynchronize();
     }
 }

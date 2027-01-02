@@ -33,8 +33,9 @@ use std::time::{Duration, Instant};
 /// ([`Request::TpKvCopy`], #1472). 21: the ranks' kernel flags are compared
 /// ([`Request::TpSettings`], #1484). 22: the ranks agree how many ring copies they
 /// make ([`Request::RingRoom`], #1490). 23: a split head's sampled rows
-/// ([`Request::TpHeadRows`], #1540).
-const VERSION: u32 = 23;
+/// ([`Request::TpHeadRows`], #1540). 24: the host tier's memory is pinned on every rank
+/// ([`Request::TpKvBack`], #1528).
+const VERSION: u32 = 24;
 
 /// The node settings of a `legion serve` (`--node-rank`, `--node-peer`, `--node-split`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -281,6 +282,10 @@ pub enum Request {
     TpKvGrow {
         reserve: u64,
     },
+    /// Pins the KV host tier's memory up to block `blocks`, as rank 0 is about to.
+    TpKvBack {
+        blocks: u64,
+    },
     /// Gives that tail back to the expert cache: the pieces holding blocks `held` stay in host
     /// memory.
     TpKvShrink {
@@ -451,6 +456,11 @@ pub enum Reply {
     RingRoom {
         slots: u32,
     },
+    /// The answer to a [`Request::TpKvBack`]: the KV blocks from the first on that have memory on
+    /// this rank, at least those asked for.
+    Backed {
+        blocks: u64,
+    },
     Error(String),
 }
 
@@ -481,12 +491,14 @@ const K_TP_KV_COPY: u32 = 24;
 const K_TP_SETTINGS: u32 = 25;
 const K_RING_ROOM: u32 = 26;
 const K_TP_HEAD_ROWS: u32 = 27;
+const K_TP_KV_BACK: u32 = 28;
 const R_HELLO: u32 = 101;
 const R_DONE: u32 = 102;
 const R_STEP: u32 = 103;
 const R_ERROR: u32 = 104;
 const R_DRAFTS: u32 = 105;
 const R_RING_ROOM: u32 = 106;
+const R_BACKED: u32 = 107;
 
 /// A frame being built: its kind, a header and an optional bulk of floats sent as is.
 pub struct Frame {
@@ -815,6 +827,10 @@ impl Request {
                 head.extend_from_slice(&reserve.to_le_bytes());
                 K_TP_KV_GROW
             }
+            Request::TpKvBack { blocks } => {
+                head.extend_from_slice(&blocks.to_le_bytes());
+                K_TP_KV_BACK
+            }
             Request::TpKvShrink { held } => {
                 put_u32s(&mut head, &held);
                 K_TP_KV_SHRINK
@@ -986,6 +1002,7 @@ impl Request {
                 r.u64()?,
             ])?),
             K_TP_KV_GROW => Request::TpKvGrow { reserve: r.u64()? },
+            K_TP_KV_BACK => Request::TpKvBack { blocks: r.u64()? },
             K_TP_KV_SHRINK => Request::TpKvShrink { held: r.u32s()? },
             K_TP_KV_COPY => {
                 let n = r.u32()? as usize;
@@ -1067,6 +1084,10 @@ impl Reply {
                 put_u32(&mut head, slots);
                 R_RING_ROOM
             }
+            Reply::Backed { blocks } => {
+                head.extend_from_slice(&blocks.to_le_bytes());
+                R_BACKED
+            }
             Reply::Step { argmax, rows, ms } => {
                 put_u32s(&mut head, &argmax);
                 head.extend_from_slice(&ms.to_le_bytes());
@@ -1117,6 +1138,7 @@ impl Reply {
             }
             R_DONE => Reply::Done,
             R_RING_ROOM => Reply::RingRoom { slots: r.u32()? },
+            R_BACKED => Reply::Backed { blocks: r.u64()? },
             R_STEP => {
                 let argmax = r.u32s()?;
                 let ms = f32::from_le_bytes(r.take(4)?.try_into().expect("4 bytes"));

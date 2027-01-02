@@ -373,6 +373,7 @@ fn a_failed_shrink_leaves_no_tail_to_hand_out() {
         dry: None,
         keep: 4,
         n_blocks: 10,
+        tiered: false,
         grown: true,
         leave: vec![(0, 64)],
         tails: Vec::new(),
@@ -511,4 +512,112 @@ fn blocks_move_to_the_tail_as_far_as_the_host_budget_goes() {
     assert_eq!(movable(8, 179, bytes), 4);
     assert_eq!(movable(8, 100, bytes), 0);
     assert_eq!(movable(0, 0, bytes), 0);
+}
+
+/// #804 gave every automatic cache a growing host tier, and the expert cache lost the KV pools'
+/// tail to it: the lend goes beside such a tier, not beside a given one.
+#[test]
+fn the_tail_is_lent_beside_an_automatic_host_tier() {
+    assert_eq!(given_tier(4096, true), 0);
+    assert_eq!(given_tier(4096, false), 4096);
+    assert_eq!(tail_end(100, 1000, true, false), Some((100, true)));
+    assert_eq!(tail_end(100, 1000, true, true), None);
+    assert_eq!(tail_end(100, 1000, false, false), None);
+    assert_eq!(tail_end(1000, 1000, false, false), Some((1000, false)));
+    assert_eq!(tail_end(1000, 1000, true, false), Some((1000, false)));
+    assert_eq!(tail_end(1000, 1000, false, true), None);
+}
+
+#[test]
+fn a_tail_takes_the_blocks_that_fit_its_room() {
+    // 10 bytes a block past the 8 kept ones.
+    let fits = |room: usize| move |b: usize| (b - 8) * 10 <= room;
+    assert_eq!(most_blocks(8, 40, fits(105)), 18);
+    assert_eq!(most_blocks(8, 40, fits(9)), 8);
+    assert_eq!(most_blocks(8, 40, fits(1000)), 40);
+}
+
+/// A 101K chat had all of a 262K tail mapped: 5.0 GiB less for the experts instead of 1.5.
+#[test]
+fn a_tail_is_mapped_as_far_as_the_chats_need() {
+    assert_eq!(map_to(512, 1600, 1664, 4096), Some(1664));
+    assert_eq!(
+        map_to(512, 1600, 1664, 1620),
+        Some(1620),
+        "fewer for the reply"
+    );
+    assert_eq!(map_to(512, 1600, 1664, 1200), Some(1200), "what there is");
+    assert_eq!(map_to(512, 1600, 1664, 600), None, "too little of it");
+    assert_eq!(map_to(1664, 1600, 1664, 4096), None, "mapped already");
+}
+
+/// A short chat after a long one took its blocks on the long one's tail, and wrote 7-14% slower.
+#[test]
+fn a_short_chat_leaves_the_tail_to_the_experts() {
+    assert!(leaves_tail(0, 34, 512));
+    assert!(!leaves_tail(3, 34, 512), "its own blocks are there");
+    assert!(!leaves_tail(0, 513, 512), "it needs the tail");
+}
+
+#[test]
+fn a_long_chats_tail_stays_while_nobody_writes() {
+    assert!(waits_on_tail(true, true, 0));
+    assert!(!waits_on_tail(true, true, 1));
+    assert!(!waits_on_tail(true, false, 0));
+    assert!(!waits_on_tail(false, true, 0));
+}
+
+/// Three chats of 140K tokens at once on one L40S: the last step's 10 GB held the VRAM of the second
+/// one's tail, and prompt steps read 2 GB of KV from host memory.
+#[test]
+fn a_kept_steps_buffer_makes_way_for_the_tail() {
+    use crate::ggml::Backend;
+    use crate::model::core::{Attention, Group, Logits, Model, SeqInput};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tiny.gguf");
+    crate::model::gemma4::tiny::write(&path, 3).unwrap();
+    let gguf = crate::gguf::GgufFile::open(&path).unwrap();
+    let mut b = Backend::cpu().unwrap();
+    b.set_threads(1);
+    let m = Model::load(&gguf, |_| b.buffer_type()).unwrap();
+    let mut exec = Executor::new(m, b, 8, 2, 0).unwrap();
+    exec.set_attention(Attention::Gather);
+    let blocks: Vec<u32> = (0..8).collect();
+    let prompt: Vec<u32> = (0..40).map(|i| (i * 7 + 3) % 50).collect();
+    exec.step(&[Group {
+        slot: 0,
+        verify: false,
+        seqs: vec![SeqInput {
+            tokens: &prompt,
+            n_past: 0,
+            blocks: &blocks,
+            ring: 0,
+            logits: Logits::Greedy,
+            media: None,
+            tree: None,
+        }],
+    }])
+    .unwrap();
+    let held = exec.compute_bytes_all();
+    let free = |_: usize| Some(10 * MIB);
+    // Room for the tail, its floor and the reserve, or nothing to map: the buffer stays.
+    for (n, reserve) in [(6 * MIB, MIB), (0, 99 * MIB)] {
+        let freed = clear_steps(&mut exec, &[(0, n, 3 * MIB)], reserve, free).unwrap();
+        assert_eq!((freed, exec.compute_bytes_all()), (0, held));
+    }
+    // Short of the tail on the second GPU alone.
+    let need = [(0, MIB, 0), (1, 11 * MIB, 0)];
+    let freed = clear_steps(&mut exec, &need, 0, free).unwrap();
+    assert!(freed > 0, "{held}");
+    assert_eq!(exec.compute_bytes_all(), held - freed);
+}
+
+/// The reserve of a lend measured before the tail was mapped kept its KV out of VRAM.
+#[test]
+fn a_step_that_is_cut_leaves_the_tail_its_vram() {
+    assert_eq!(tail_reserve(true, 10_240 * MIB, None), 0);
+    // Steps sized once a lend (layer splits, `--tp`) keep what was measured for them.
+    assert_eq!(tail_reserve(false, 10_240 * MIB, None), 10_240 * MIB);
+    // Without a lend: what the refill leaves.
+    assert_eq!(tail_reserve(true, 0, Some(512 * MIB)), 512 * MIB);
 }

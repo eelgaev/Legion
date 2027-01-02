@@ -621,3 +621,18 @@ fn cached_len_counts_whole_blocks_and_is_no_use() {
     assert_eq!(cache.evict(&mut pool, 1), 2);
     assert_eq!(cache.cached_len(&[1, 2, 3, 4, 5, 6]), 2);
 }
+
+/// #1528: what may move out of the fast blocks: the oldest entries' first, never what a
+/// sequence reads too or what is past them.
+#[test]
+fn blocks_held_below_come_oldest_first() {
+    let mut cache = RadixCache::new(2);
+    let mut pool = BlockPool::new(8, 2);
+    let a = insert(&mut cache, &mut pool, &[1, 2, 3, 4]);
+    let b = insert(&mut cache, &mut pool, &[5, 6, 7, 8]);
+    check_match(&mut cache, &[1, 2, 3, 4], &a);
+    assert_eq!(cache.held_below(&pool, 8), [b[0], b[1], a[0], a[1]]);
+    assert_eq!(cache.held_below(&pool, b[0].0), a);
+    pool.incref(b[0]);
+    assert_eq!(cache.held_below(&pool, 8), [b[1], a[0], a[1]]);
+}
