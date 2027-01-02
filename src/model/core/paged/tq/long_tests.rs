@@ -164,6 +164,9 @@ fn gpu_paths_match_the_cpu_op() {
             let m884 = m884_launches() > before;
             let (want, _) = run(&mut cpu, &c, ty, 1);
             assert_eq!(got.len(), want.len());
+            // `f32::max` below drops NaN.
+            let finite = got.iter().chain(&want).all(|x| x.is_finite());
+            assert!(finite, "{c:?} {ty:?}: not finite");
             let max = want.iter().fold(0f32, |m, v| m.max(v.abs()));
             let diff = (got.iter().zip(&want)).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
             // The prompt kernels round Q and P to F16; the direct kernel is F32.
