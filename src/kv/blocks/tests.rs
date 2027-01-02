@@ -523,3 +523,68 @@ fn frees_allocatable_follows_the_slow_limit() {
     assert!(!pool.frees_allocatable(BlockId(2)));
     assert!(BlockPool::slotted(2, 4, 16).frees_allocatable(BlockId(7)));
 }
+
+/// #1528: no memory for the blocks past the slow limit: they stop counting as free until there is.
+#[test]
+fn a_closed_pool_promises_nothing_past_its_limit() {
+    let mut pool = BlockPool::with_fast(8, 16, 2);
+    pool.set_slow_limit(5);
+    assert_eq!((pool.free_blocks(), pool.allocatable()), (8, 5));
+    assert_eq!(pool.close_past_limit(), 5);
+    assert_eq!((pool.free_blocks(), pool.allocatable()), (5, 5));
+    let held: Vec<BlockId> = (0..5).map(|_| pool.allocate().unwrap()).collect();
+    assert!(pool.allocate().is_none());
+    assert!(pool.decref(held[4]));
+    assert_eq!((pool.free_blocks(), pool.allocatable()), (1, 1));
+    pool.open_past_limit();
+    assert_eq!((pool.free_blocks(), pool.allocatable()), (4, 1));
+}
+
+#[test]
+fn a_moved_block_takes_the_free_one_it_was_copied_to() {
+    let mut pool = BlockPool::with_fast(6, 16, 3);
+    let held: Vec<BlockId> = (0..4).map(|_| pool.allocate().unwrap()).collect();
+    assert!(pool.fast_free().is_empty() && !pool.take_fast(BlockId(1)));
+    assert!(pool.decref(held[1]));
+    assert_eq!(pool.fast_free(), [1]);
+    assert!(pool.take_fast(BlockId(1)) && !pool.take_fast(BlockId(1)));
+    assert_eq!(
+        (pool.ref_count(BlockId(1)), pool.free_fast_blocks()),
+        (1, 0)
+    );
+}
+
+/// The fast blocks' end lent to the expert cache beside a host tier: free, but handed out by
+/// nobody until it is back, then after the free blocks below it, lowest first.
+#[test]
+fn lent_fast_blocks_are_free_but_not_handed_out() {
+    // 0..2 kept, 2..5 lent, 5..8 the host tier's.
+    let mut pool = BlockPool::with_fast(8, 16, 5);
+    pool.set_fast(2);
+    assert_eq!((pool.free_blocks(), pool.allocatable()), (8, 5));
+    assert_eq!(pool.free_fast_blocks(), 2);
+    let got: Vec<u32> = (0..5).map(|_| pool.allocate().unwrap().0).collect();
+    assert_eq!(got, [0, 1, 5, 6, 7]);
+    assert_eq!(pool.allocate(), None);
+    assert_eq!((pool.free_blocks(), pool.slow_in_use()), (3, 3));
+    assert_eq!(
+        (pool.fast_for(0), pool.fast_for(2), pool.fast_for(9)),
+        (2, 4, 5)
+    );
+    pool.set_fast(pool.fast_for(2));
+    assert_eq!(pool.allocate(), Some(BlockId(2)));
+    pool.set_fast(8);
+    assert_eq!(pool.fast_blocks(), 5, "no further than it was made");
+    assert_eq!(pool.allocate(), Some(BlockId(3)));
+    // Lent again with one in use: freed, it goes to neither list.
+    pool.decref(BlockId(2));
+    pool.set_fast(2);
+    assert_eq!(pool.used_in(2..5), [3]);
+    assert!(!pool.frees_allocatable(BlockId(3)));
+    pool.decref(BlockId(3));
+    assert_eq!((pool.free_blocks(), pool.allocate()), (3, None));
+    pool.decref(BlockId(6));
+    assert_eq!(pool.allocate(), Some(BlockId(6)));
+    pool.set_fast(5);
+    assert_eq!((pool.free_blocks(), pool.allocatable()), (3, 3));
+}

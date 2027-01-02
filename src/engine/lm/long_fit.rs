@@ -32,6 +32,7 @@ pub(super) fn fit_step(
     mut plan: impl FnMut(usize) -> Option<(usize, usize)>,
 ) -> usize {
     let mut tokens = want;
+    let mut last: Option<(usize, usize)> = None;
     for tries in 0.. {
         if tokens <= MIN_FIT {
             return MIN_FIT.min(want);
@@ -42,9 +43,19 @@ pub(super) fn fit_step(
         if need <= room {
             return tokens;
         }
-        // The need is a constant and an amount per token: in proportion fits, mostly at once.
+        // In proportion fits where the need is mostly an amount per token. Beside a big constant
+        // part it does not: then by the line through the last two plans.
+        let share = (tokens as u128 * room as u128 / need as u128) as usize;
+        let line = last
+            .and_then(|(t, n)| Some((t.checked_sub(tokens)?, n.checked_sub(need)?)))
+            .filter(|&(_, grows)| grows > 0)
+            .map(|(more, grows)| {
+                let over = (need - room) as u128 * more as u128;
+                tokens.saturating_sub(over.div_ceil(grows as u128) as usize)
+            });
+        last = Some((tokens, need));
         let next = if tries < PLANS {
-            (tokens as u128 * room as u128 / need as u128) as usize
+            share.min(line.unwrap_or(share))
         } else {
             tokens / 2
         };

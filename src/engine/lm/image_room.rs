@@ -122,12 +122,6 @@ impl Desk {
         self.lock().prompt_waits
     }
 
-    /// The worker's: `want` of the order that waits with `steps` bytes for the steps' buffers
-    /// instead of what it counted for them.
-    pub fn want_beside(&self, want: usize, steps: usize) -> usize {
-        want.saturating_sub(self.lock().steps).saturating_add(steps)
-    }
-
     /// The worker's, before [`Self::done`]: whether it runs no step until the image is read.
     pub fn clear(&self, clear: bool) {
         self.lock().clear = clear;
@@ -149,8 +143,14 @@ impl Desk {
 
     /// The worker's: the order not answered yet, and its number.
     pub fn order(&self) -> Option<(usize, u64)> {
+        self.order_and_steps().map(|(want, _, n)| (want, n))
+    }
+
+    /// [`Self::order`] with the bytes that its `want` counts for the steps' buffers between the
+    /// two, of the same order: another image may place the next one at any time.
+    pub fn order_and_steps(&self) -> Option<(usize, usize, u64)> {
         let o = self.lock();
-        (o.done < o.placed).then_some((o.want, o.placed))
+        (o.done < o.placed).then_some((o.want, o.steps, o.placed))
     }
 
     /// The worker's: no image is being read or waits for memory.

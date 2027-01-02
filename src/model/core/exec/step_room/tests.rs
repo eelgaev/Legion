@@ -1,6 +1,6 @@
 use crate::ggml::{Backend, Context, types};
 
-use super::{Kind, StepRoom, missing, next_dropped, slots_went};
+use super::{Kind, StepRoom, StepsGrow, missing, next_dropped, slots_went};
 
 const MIB: usize = 1 << 20;
 
@@ -15,6 +15,20 @@ fn a_buffer_misses_what_neither_free_vram_nor_the_old_buffer_gives() {
     // It fits the old one: only the pool's room counts.
     assert_eq!(short(300, 400, 64), 0);
     assert_eq!(short(300, 400, 20), 44);
+}
+
+/// The steps' buffers grow with the blocks in use past those the cache was sized for, per stage.
+#[test]
+fn steps_take_more_as_chats_fill_system_memory() {
+    let g = StepsGrow {
+        from: 4097,
+        all: 33_887,
+        bytes: vec![505 << 20, 0],
+    };
+    assert_eq!((g.at(0, 1_111), g.at(0, 4_097)), (0, 0));
+    assert_eq!(g.at(0, 4_097 + (33_887 - 4_097) / 2), (505 << 20) / 2);
+    assert_eq!((g.at(0, 33_887), g.at(0, 99_999)), (505 << 20, 505 << 20));
+    assert_eq!((g.at(1, 33_887), g.at(2, 33_887)), (0, 0));
 }
 
 /// An error on the way leaves some slots without VRAM and out of the tables: graphs built to read
@@ -285,4 +299,70 @@ fn the_cache_has_an_images_vram_back_on_a_gpu_fuller_than_planned() {
     r.image_tried = Some(900 * MIB);
     assert_eq!(r.image_back(900 * MIB, 1_228 * MIB), None);
     assert_eq!(r.image_back(964 * MIB, 1_228 * MIB), Some(1_228 * MIB));
+}
+
+/// The cache of an MTP head that attends sparsely (Qwen4-35B-A3B's) gets its index keys with the
+/// last stage's, so the expert cache gives the VRAM of both. Only the stages' were counted.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU; note: the driver must map host NUMA memory"]
+fn a_sparse_heads_index_keys_take_vram_with_the_last_stages() {
+    use crate::model::core::{Executor, KvPool, KvTier, Model};
+
+    let gpu = crate::ggml::gpu_device().expect("no GPU").init().unwrap();
+    let caps = crate::residency::cuda::caps(0).expect("CUDA0");
+    if !caps.host_numa_vmm || caps.host_numa_id < 0 {
+        eprintln!("skipped: no host NUMA memory through cuMemCreate on this driver");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tiny.gguf");
+    crate::model::qwen4::tiny::write_cuda_indexer(&path, None, 13).unwrap();
+    let cpu = Backend::cpu().unwrap().buffer_type();
+    let buft = gpu.buffer_type();
+    let gguf = crate::gguf::GgufFile::open(&path).unwrap();
+    let m = Model::load(&gguf, |t| {
+        match t.name.starts_with("per_layer_token_embd") {
+            true => cpu,
+            false => buft,
+        }
+    })
+    .unwrap();
+    let hp = m.hp.clone();
+    let il = (0..hp.n_layer)
+        .find(|&il| hp.owns_kv(il) && hp.arch.indexed(il))
+        .expect("an indexed layer");
+    let n_blocks = 2 + 4 * 512;
+    let tier = KvTier {
+        grow_blocks: 256,
+        grow_keys: true,
+        lends: false,
+        device: 0,
+        node: caps.host_numa_id as u32,
+        hbm_blocks: 2,
+        stage_blocks: 0,
+        split: None,
+        alias: None,
+    };
+    let mut e = Executor::new(m, gpu, 4, 1, 0).unwrap();
+    e.set_kv_tiers(vec![Some(tier)]);
+    e.resize_kv(n_blocks).unwrap();
+    let stage = e.kv_keys_to_come()[0];
+    assert!(stage > 0);
+    // The tiny head's own layer is dense: a sparse one's cache in its place.
+    let types = Default::default();
+    let head = KvPool::new_tiered(&hp, buft, n_blocks, &[il], None, types, Some(tier)).unwrap();
+    let (all, now) = head.keys_at(n_blocks);
+    assert!(all > now);
+    e.mtp_kv = Some(head);
+    assert_eq!(e.kv_keys_to_come(), [stage + all - now]);
+    // The first piece has its keys: 512 blocks are a granule.
+    e.back_kv_host(2 + 512).unwrap();
+    let left = e.kv_keys_to_come()[0];
+    assert!(left > 0 && left < stage + all - now);
+    // None of them waits where the cache cannot give it.
+    e.back_kv_keys().unwrap();
+    assert_eq!(e.kv_keys_to_come(), [0]);
+    let (all, now) = e.mtp_kv.as_ref().unwrap().keys_at(n_blocks);
+    assert_eq!(all, now);
 }

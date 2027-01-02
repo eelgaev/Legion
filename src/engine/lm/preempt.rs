@@ -44,6 +44,7 @@ use std::time::Instant;
 use super::pipe::Pipe;
 use super::stream::Outbox;
 use super::{FinishReason, Job, KV_BLOCK, Placement, Pool, Seq, Worker, kv_fit};
+use crate::engine::EngineError;
 use crate::engine::queue::{SchedulingPolicy, Ticket, WaitQueue};
 use crate::engine::saved_states::save_points;
 
@@ -176,6 +177,12 @@ impl Worker {
         self.exec.kv_slot_blocks() == 0
     }
 
+    /// Whether any sequence may be preempted, one with a limit too: `on-demand`, and while a KV
+    /// host tier still has to grow and may find no memory ([`Self::kv_short`]).
+    pub(super) fn reads_again(&self) -> bool {
+        self.on_demand() || self.kv_host.is_some()
+    }
+
     /// The blocks admission reserves for a prompt of `len` tokens whose whole length needs
     /// `need`; `open_ended`: a request without a limit.
     pub(super) fn admit_blocks(&self, len: usize, need: usize, open_ended: bool) -> usize {
@@ -224,33 +231,9 @@ impl Worker {
             if self.free_cached(want) {
                 break;
             }
-            let policy = self.scheduling;
             // Under `reserve` a request with a limit keeps what it reserved.
-            let all = self.on_demand();
-            let rank = |s: &Seq<'_>| victim_rank(policy, &s.ticket, s.n_past);
-            let victim = (decoding.iter().enumerate())
-                .map(|(i, s)| (s, true, i))
-                .chain((prefilling.iter().enumerate()).map(|(i, s)| (s, false, i)))
-                .filter(|(s, ..)| all || s.open_ended)
-                .map(|(s, was_decoding, i)| (rank(s), was_decoding, i))
-                .max_by_key(|c| c.0);
-            let Some((_, was_decoding, i)) = victim else {
+            if !self.preempt_one(self.on_demand(), decoding, prefilling, waiting)? {
                 break;
-            };
-            if !was_decoding {
-                let seq = prefilling.remove(i);
-                self.preempt(seq, false, waiting);
-                continue;
-            }
-            let seq = decoding.swap_remove(i);
-            self.preempt(seq, true, waiting);
-            // The last decode slot fills the hole, as when a sequence finishes.
-            if i < decoding.len() {
-                let last = decoding.len();
-                decoding[i].slot = i;
-                self.exec
-                    .copy_states(&[(Pool::Seq, last, Pool::Seq, i)])
-                    .map_err(|e| e.to_string())?;
             }
         }
         for seq in decoding.iter_mut().chain(pipe.seqs_mut()) {
@@ -283,6 +266,44 @@ impl Worker {
             }
         }
         want <= self.unreserved()
+    }
+
+    /// Preempts the first victim ([`victim_rank`]) of `all` sequences or those without a limit;
+    /// `false`: there is none. Groups in flight are drained first ([`Self::pipe_drain`]).
+    pub(super) fn preempt_one<'t>(
+        &mut self,
+        all: bool,
+        decoding: &mut Vec<Seq<'t>>,
+        prefilling: &mut Vec<Seq<'t>>,
+        waiting: &mut WaitQueue<Waiting<'t>>,
+    ) -> Result<bool, String> {
+        let policy = self.scheduling;
+        let rank = |s: &Seq<'_>| victim_rank(policy, &s.ticket, s.n_past);
+        let victim = (decoding.iter().enumerate())
+            .map(|(i, s)| (s, true, i))
+            .chain((prefilling.iter().enumerate()).map(|(i, s)| (s, false, i)))
+            .filter(|(s, ..)| all || s.open_ended)
+            .map(|(s, was_decoding, i)| (rank(s), was_decoding, i))
+            .max_by_key(|c| c.0);
+        let Some((_, was_decoding, i)) = victim else {
+            return Ok(false);
+        };
+        if !was_decoding {
+            let seq = prefilling.remove(i);
+            self.preempt(seq, false, waiting);
+            return Ok(true);
+        }
+        let seq = decoding.swap_remove(i);
+        self.preempt(seq, true, waiting);
+        // The last decode slot fills the hole, as when a sequence finishes.
+        if i < decoding.len() {
+            let last = decoding.len();
+            decoding[i].slot = i;
+            self.exec
+                .copy_states(&[(Pool::Seq, last, Pool::Seq, i)])
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(true)
     }
 
     /// Takes `seq` out of the batch: frees its cache, ring and slot and requeues it with what
@@ -337,8 +358,26 @@ impl Worker {
         if let Some(since) = seq.paused_since.take() {
             seq.preempt_ms += since.elapsed().as_secs_f64() * 1e3;
         }
+        self.reopen_kv(seq.need.saturating_sub(self.pool_blocks()));
         let len = seq.prompt.len();
         let take = self.admit_blocks(len, seq.need, seq.open_ended);
+        // More than the cache has since its tier in system memory found no more: refused as a
+        // new request of that size is, or it waits for good and those behind it too.
+        if take > self.pool_blocks() {
+            if let Some(since) = seq.hydrating_since.take() {
+                seq.hydrate_ms += since.elapsed().as_secs_f64() * 1e3;
+            }
+            let mut hydrate = seq.hydrate.take();
+            if hydrate.is_some() {
+                self.hydrate_abort(&mut hydrate, false);
+            }
+            let e = EngineError::KvOverflow {
+                need: take * KV_BLOCK,
+                holds: self.pool_blocks() * KV_BLOCK,
+            };
+            seq.active.fail(&mut self.outbox, e.to_string());
+            return Resume::Failed;
+        }
         // A preemption that was still hydrating resumes its task; `cache_key` borrows the
         // sequence, so the task travels through a local for the call.
         let mut hydrate = seq.hydrate.take();

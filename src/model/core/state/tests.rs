@@ -131,3 +131,130 @@ fn view_room_pad_gives_the_views_asked_for() {
     let overhead = unsafe { crate::ggml::ffi::ggml_tensor_overhead() };
     assert_eq!(100 * META_VIEWS_PER_TENSOR * overhead, 588_800);
 }
+
+/// A growing tier's range: the pieces mapped so far and the gaps between them (#1528).
+#[test]
+fn a_growing_range_is_cut_where_its_memory_ends() {
+    let maps = vec![(48, 16), (16, 8), (0, 16)];
+    assert_eq!(
+        parts_of(1000, 64, maps),
+        vec![
+            (1000, 1016, true),
+            (1016, 1024, true),
+            (1024, 1048, false),
+            (1048, 1064, true)
+        ]
+    );
+    assert_eq!(
+        parts_of(0, 8, vec![(0, 4)]),
+        vec![(0, 4, true), (4, 8, false)]
+    );
+}
+
+#[test]
+fn a_piece_of_a_growing_tier_is_whole_granules() {
+    let g = 2 << 20;
+    // 256 bytes a cell: 128 blocks a granule; 100 doubles past what divides, so 64 x 2.
+    assert_eq!(grow_piece(128, 1024, &[256, 256], g), Some(128));
+    assert_eq!(grow_piece(64, 1024, &[256], g), Some(128));
+    // The smallest row decides; a tier of one piece is pinned at once.
+    assert_eq!(grow_piece(128, 1024, &[256, 64], g), Some(512));
+    assert_eq!(grow_piece(128, 128, &[256], g), None);
+    assert_eq!(grow_piece(100, 1024, &[256], g), None);
+}
+
+/// A pool of 4 blocks in VRAM and `pieces` pieces of a growing tier, with rows of `width` values.
+#[cfg(feature = "cuda")]
+fn grown_pool(width: usize, types: KvTypes, piece: usize, pieces: usize) -> Option<KvPool> {
+    let caps = crate::residency::cuda::caps(0).expect("CUDA0");
+    if !caps.host_numa_vmm || caps.host_numa_id < 0 {
+        eprintln!("skipped: no host NUMA memory through cuMemCreate on this driver");
+        return None;
+    }
+    let backend = crate::ggml::gpu_device()
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    let hp = Hparams {
+        n_head: 4,
+        n_head_kv: 4,
+        head_dim: width as i64 / 4,
+        ..hparams()
+    };
+    let tier = KvTier {
+        grow_blocks: piece,
+        grow_keys: false,
+        lends: false,
+        device: 0,
+        node: caps.host_numa_id as u32,
+        hbm_blocks: 4,
+        stage_blocks: 0,
+        split: None,
+        alias: None,
+    };
+    let n = 4 + piece * pieces;
+    let buft = backend.buffer_type();
+    Some(KvPool::new_tiered(&hp, buft, n, &[1], None, types, Some(tier)).unwrap())
+}
+
+/// Rows of a quantized type that are no multiple of 512 values: ggml pads a tensor of them by a
+/// row, which has room past the last piece and is not laid over the next one.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU; note: the driver must map host NUMA memory"]
+fn padded_rows_grow_piece_by_piece() {
+    let q8 = KvTypes {
+        k: crate::model::core::KvType::Q8_0,
+        v: crate::model::core::KvType::Q8_0,
+    };
+    // 272 bytes a row: 2,048 blocks are whole granules of 2 MiB.
+    let piece = 2048;
+    let Some(mut kv) = grown_pool(256, q8, piece, 3) else {
+        return;
+    };
+    assert_eq!(kv.backed_blocks(), 4);
+    assert_eq!(kv.backed_upto(5), 4 + piece);
+    for p in 1..=3 {
+        kv.back_host(5 + (p - 1) * piece).unwrap();
+        // The last piece has its memory from the start: with the second all have.
+        assert_eq!(
+            kv.backed_blocks(),
+            4 + if p == 1 { piece } else { 3 * piece }
+        );
+        for t in [kv.pools(1).0, kv.pools(1).1] {
+            let row = t.nbytes() / (kv.n_blocks() * KV_BLOCK);
+            let at = (4 + p * piece) * KV_BLOCK * row - row;
+            let bytes: Vec<u8> = (0..row).map(|i| (i * 7 + p) as u8).collect();
+            t.set_bytes_at(at, &bytes);
+            assert!(t.bytes_at(at, row) == bytes);
+        }
+    }
+}
+
+/// A piece that cannot be mapped for one cache is mapped for none, so the next try can.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU; note: the driver must map host NUMA memory"]
+fn a_piece_that_fails_leaves_nothing_mapped() {
+    use crate::residency::cuda;
+    let piece = 2048;
+    let Some(mut kv) = grown_pool(256, KvTypes::default(), piece, 3) else {
+        return;
+    };
+    assert_eq!(kv.tiers.len(), 2);
+    // Something lies where V's first piece goes.
+    let g = kv.grow.as_ref().unwrap();
+    let v = &g.caches[1..];
+    let other = KvPool::host_arena(g.device, g.node, v, piece, false, true).unwrap();
+    let host = other.tensor(&format!("host_{}", v[0].0)).unwrap();
+    let t = kv.tiers[1].tensor(&v[0].0).unwrap();
+    let n = cuda::tiered_rows_back(t, 0, host).unwrap();
+    assert!(kv.back_host(5).is_err());
+    assert_eq!(kv.backed_blocks(), 4);
+    let t = kv.tiers[1]
+        .tensor(&kv.grow.as_ref().unwrap().caches[1].0)
+        .unwrap();
+    cuda::tiered_rows_undo(t, n);
+    kv.back_host(5).unwrap();
+    assert_eq!(kv.backed_blocks(), 4 + piece);
+}

@@ -66,6 +66,18 @@ fn a_big_constant_part_still_ends_in_a_step_that_fits() {
     assert!(need <= room && got > MIN_FIT, "{got}");
 }
 
+/// NemoChonk on one 16 GB V100: 0.48 MiB a token beside 511 MiB, with 1,027 MiB free. In proportion
+/// alone four plans were not enough, and steps halved to 512 tokens where 1,024 fit.
+#[test]
+fn a_big_constant_part_does_not_halve_the_step() {
+    let mut plans = 0;
+    let got = fit_step(4_096, |t| {
+        plans += 1;
+        Some((511 * MIB + t * 500_000, 1_027 * MIB))
+    });
+    assert_eq!((got, plans), (1_024, 3));
+}
+
 #[test]
 fn nothing_fits_or_nothing_is_known() {
     // Down to the smallest, which spills as before.

@@ -1106,3 +1106,38 @@ fn relu_clamp_node_splits_over_cpu_workers() {
         assert_eq!(got, want, "{n} values on {threads} threads");
     }
 }
+
+/// The tiny model's, for the KV pool's tests.
+pub(crate) fn tiny_hparams(dir: &tempfile::TempDir) -> crate::model::core::Hparams {
+    crate::model::core::Hparams::from_gguf(&tiny_model(dir, 7, 8)).unwrap()
+}
+
+/// The indexer's pools are single positions: its cache holds the raw keys alone, and what the KV
+/// fit counts a block, and a block in system memory keeps in VRAM, is what the pool allocates.
+#[test]
+fn the_index_cache_has_no_pooled_half() {
+    use crate::model::core::{Hparams, KV_BLOCK, KvPool, KvTypes};
+    let dir = tempfile::tempdir().unwrap();
+    let hp = Hparams::from_gguf(&tiny_model(&dir, 7, 8)).unwrap();
+    let il = (0..hp.n_layer)
+        .find(|&il| hp.owns_kv(il) && hp.arch.indexed(il))
+        .expect("an indexed layer");
+    let backend = crate::ggml::Backend::cpu().unwrap();
+    let pool = KvPool::new_layers(&hp, backend.buffer_type(), 3, &[il]).unwrap();
+    let key = 2 * hp.arch.index_dim() as usize;
+    assert_eq!(pool.idx_cache(il).nb()[1], key);
+    assert_eq!(
+        KvPool::layer_block_bytes(&hp, il, KvTypes::default()),
+        pool.bytes_per_block()
+    );
+    assert_eq!(
+        KvPool::host_block_vram(&hp, il..il + 1),
+        key * KV_BLOCK,
+        "a cell's key"
+    );
+    // Its pools' keys are the raw ones.
+    let ctx = crate::ggml::Context::new(4, 0);
+    let (raw, pooled) = pool.idx_rows(&ctx, il);
+    assert_eq!(raw.ne(), pooled.ne());
+    assert_eq!((raw.ne()[0] as usize * 2, raw.nb()[1]), (key, key));
+}

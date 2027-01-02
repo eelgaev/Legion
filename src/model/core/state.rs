@@ -127,7 +127,9 @@ impl KvRing {
 /// GB10 slowed every later kernel's weight reads by ~5% at that depth. The scratch cells are
 /// then the last of `kpool` cells each, so every pool key written keeps its own rows. The
 /// indexer cache then holds the raw keys alone, `[indexer dim, cells + scratch]` (its pooled
-/// half would go unused: half its bytes, 256 a cell and layer for 128-wide keys).
+/// half would go unused: half its bytes, 256 a cell and layer for 128-wide keys). So does an
+/// arch whose pools are single positions ([`crate::model::core::arch::Arch::raw_keys_alone`],
+/// NemoChonk): its scores read the raw keys.
 pub struct KvPool {
     /// The tiered caches again, in the alias meta buffer over the same memory
     /// ([`KvTier::alias`]); the MTP head's slot views read them. Dropped before `tiers`.
@@ -136,9 +138,14 @@ pub struct KvPool {
     /// tiered range whose host part is a piece of `arena`. Dropped before the arena.
     tiers: Vec<Context>,
     /// The host tier's memory: pinned on the GPU's NUMA node. Only held (the tiered ranges
-    /// map it).
-    #[allow(dead_code)]
-    arena: Option<Context>,
+    /// map it). One context, or with `grow` one per piece pinned so far.
+    arenas: Vec<Context>,
+    /// A host tier pinned as its blocks are needed ([`KvTier::grow_blocks`]).
+    grow: Option<HostGrow>,
+    /// Its blocks in VRAM can be lent ([`KvTier::lends`]).
+    lends: bool,
+    /// The host blocks' index keys that take VRAM as these do ([`KvTier::grow_keys`]).
+    keys: Option<KeyGrow>,
     ctx: Context,
     /// Blocks `0..hbm_blocks` are in VRAM; the rest in the host tier.
     hbm_blocks: usize,
@@ -207,6 +214,16 @@ pub struct KvTier {
     /// host blocks into before reading them (a piece of the step's host blocks at a time; see
     /// [`super::paged::Tier`]). 0: none, prefill reads the host blocks in place.
     pub stage_blocks: usize,
+    /// The host blocks are pinned as they are needed, about this many at a time
+    /// ([`KvPool::back_host`]); 0: all of them when the pool is made. Not with `split`.
+    pub grow_blocks: usize,
+    /// With `grow_blocks`: the index keys that host blocks leave in VRAM take it as those are
+    /// pinned, not when the pool is made (NemoChonk, 16 chats of 65,536 tokens: 2 GiB). The caller
+    /// makes the room ([`KvPool::keys_at`]). Not packed pool keys (Qwen4-35B-A3B: a tenth of that).
+    pub grow_keys: bool,
+    /// With `grow_blocks`: the blocks in VRAM are mapped in pieces, so that their end can be lent to
+    /// the expert cache ([`KvPool::block_tensors`]).
+    pub lends: bool,
     /// A tensor-parallel cache's tier (#317): the meta buffer type whose per-GPU slices keep
     /// their first `hbm_blocks` blocks in VRAM and the rest on each GPU's host node
     /// ([`crate::residency::cuda::tp_tier_devices`]). `None`: one GPU's cache, tiered through
@@ -215,6 +232,151 @@ pub struct KvTier {
     /// With `split` and sequence slots: an alias of its buffer type, whose buffers are the
     /// same memory (`crate::residency::cuda::tp_tier_devices`), for the MTP head's views.
     pub alias: Option<SplitTier>,
+}
+
+/// A host tier pinned piece by piece ([`KvTier::grow_blocks`]).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+struct HostGrow {
+    device: usize,
+    node: u32,
+    /// The host blocks of a piece, and where the last one (with every cache's rows past its
+    /// cells) starts: that one has its memory from the start.
+    piece: usize,
+    last: usize,
+    /// Host blocks from the first one on that have memory.
+    backed: usize,
+    caches: Vec<CacheTensor>,
+}
+
+/// The blocks backed once `want` of `all` have to be: whole pieces of `piece`, all from `last` on.
+fn pieces_upto(want: usize, (piece, last, all): (usize, usize, usize)) -> usize {
+    match want > last {
+        true => all,
+        false => want.div_ceil(piece) * piece,
+    }
+}
+
+/// The index keys of a growing host tier's blocks ([`KvTier::grow_keys`]).
+struct KeyGrow {
+    /// The host blocks of a piece and where the last one starts, as [`HostGrow`]'s.
+    piece: usize,
+    last: usize,
+    host_blocks: usize,
+    /// Host blocks from the first one on whose keys have memory; as many had it at the start.
+    backed: usize,
+    first: usize,
+    /// The blocks past a block that its keys reach into: 1 with packed pool keys
+    /// ([`KvPool::pkey_shift`]).
+    over: usize,
+    caches: Vec<CacheTensor>,
+    /// What the ranges in [`KvPool::tiers`] map.
+    #[cfg(feature = "cuda")]
+    mem: Vec<crate::residency::cuda::DeviceMem>,
+}
+
+impl KeyGrow {
+    /// The host blocks backed once `want` of them have to be: whole pieces, all from the last on.
+    fn upto(&self, want: usize) -> usize {
+        pieces_upto(self.reach(want), (self.piece, self.last, self.host_blocks)).max(self.backed)
+    }
+
+    /// The host blocks that the keys of `want` blocks are in, those of the last one in VRAM too.
+    fn reach(&self, want: usize) -> usize {
+        (want + self.over).min(self.host_blocks)
+    }
+
+    /// The host blocks whose keys have all their memory.
+    fn usable(&self) -> usize {
+        match self.backed == self.host_blocks {
+            true => self.backed,
+            false => self.backed - self.over,
+        }
+    }
+
+    /// VRAM for the keys of the first `want` host blocks: whole pieces.
+    #[cfg(feature = "cuda")]
+    fn back_upto(&mut self, tiers: &[Context], want: usize) -> Result<(), String> {
+        while self.backed < self.reach(want) {
+            if self.backed < self.last {
+                self.back(tiers, self.backed, self.piece, false)?;
+                self.backed += self.piece;
+            }
+            if self.backed >= self.last {
+                self.backed = self.host_blocks;
+            }
+        }
+        Ok(())
+    }
+
+    /// The bytes of VRAM that the first `blocks` host blocks' keys took since the pool was made
+    /// (the last piece has its own from the start).
+    fn bytes(&self, blocks: usize) -> usize {
+        let row = |c: &CacheTensor| crate::ggml::row_size(c.1, c.2 as usize);
+        blocks.min(self.last).saturating_sub(self.first)
+            * KV_BLOCK
+            * self.caches.iter().map(row).sum::<usize>()
+    }
+
+    /// VRAM for the keys of `blocks` host blocks from `from` on (`end`: and the scratch rows).
+    #[cfg(feature = "cuda")]
+    fn back(
+        &mut self,
+        tiers: &[Context],
+        from: usize,
+        blocks: usize,
+        end: bool,
+    ) -> Result<(), String> {
+        // One that found no memory before goes on where it stopped.
+        let done = self.mem.len() % self.caches.len();
+        for (name, _, _, extra) in &self.caches[done..] {
+            let t = (tiers.iter().find_map(|c| c.tensor(name))).expect("a tiered cache");
+            let rows = blocks * KV_BLOCK + if end { *extra as usize } else { 0 };
+            (self.mem).push(crate::residency::cuda::tiered_rows_vram(
+                t,
+                from * KV_BLOCK,
+                rows,
+                end,
+            )?);
+        }
+        Ok(())
+    }
+}
+
+/// The range of `total` bytes at `va` as `(start, end, mapped)`, cut where `maps` (offset and
+/// bytes of what is mapped, disjoint) start and end.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn parts_of(va: usize, total: usize, mut maps: Vec<(usize, usize)>) -> Vec<(usize, usize, bool)> {
+    maps.sort_unstable();
+    let (mut out, mut end) = (Vec::new(), 0);
+    for (at, n) in maps {
+        if at > end {
+            out.push((va + end, va + at, false));
+        }
+        out.push((va + at, va + at + n, true));
+        end = at + n;
+    }
+    if end < total {
+        out.push((va + end, va + total, false));
+    }
+    out
+}
+
+/// The host blocks of a piece of a tier that grows by about `want` of them: as few times more,
+/// doubling, as make every cache's piece whole granules of `grain` bytes (`rows`: the bytes of
+/// a cell in each). `None` where a piece would be the whole tier of `host_blocks`.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn grow_piece(want: usize, host_blocks: usize, rows: &[usize], grain: usize) -> Option<usize> {
+    let mut piece = want.max(1);
+    while piece < host_blocks {
+        if rows
+            .iter()
+            .all(|r| (piece * KV_BLOCK * r).is_multiple_of(grain.max(1)))
+        {
+            return Some(piece);
+        }
+        piece *= 2;
+    }
+    None
 }
 
 /// The buffer type of a tensor-parallel cache's host tier (see [`KvTier::split`]).
@@ -391,7 +553,8 @@ impl KvPool {
     /// through the same pointer wherever it lives ([`crate::residency::cuda::tiered_rows`]).
     /// The indexer's raw keys go with them where its pool keys are packed apart: a step reads
     /// the raw keys of the pools it completes, nothing else. Rings and the pool keys, which
-    /// every token's scores read, stay in VRAM. CUDA only.
+    /// every token's scores read, stay in VRAM ([`KvTier::grow_keys`]: as the tier grows). CUDA
+    /// only.
     pub fn new_tiered(
         hp: &Hparams,
         buft: BufferType,
@@ -418,6 +581,7 @@ impl KvPool {
             0,
         );
         let mut host_tensors: Vec<CacheTensor> = Vec::new();
+        let mut key_tensors: Vec<CacheTensor> = Vec::new();
         let cells = (n_blocks.max(1) * KV_BLOCK) as i64;
         let idx_dim = hp.arch.index_dim();
         let pkey = Self::pkey_pool(hp);
@@ -485,20 +649,28 @@ impl KvPool {
             if hp.arch.indexed(il) {
                 let scratch = (QSA_SCRATCH * pkey.max(1)) as i64;
                 // With packed pool keys the raw keys alone: the pooled half would go unused.
-                let idx_row = if pkey > 0 { idx_dim } else { 2 * idx_dim };
+                let alone = pkey > 0 || hp.arch.raw_keys_alone();
+                let idx_row = if alone { idx_dim } else { 2 * idx_dim };
                 let name = format!("cache_idx-{il}");
                 if pkey > 0 && tier.is_some_and(|t| t.split.is_none()) {
                     // The scratch rows end the arena's part.
                     host_tensors.push((name, types::F16, idx_row, scratch));
+                } else if tier.is_some_and(|t| t.grow_keys && t.grow_blocks > 0) {
+                    key_tensors.push((name, types::F16, idx_row, scratch));
                 } else {
                     ctx.new_tensor(types::F16, &[idx_row, cells + scratch])
                         .named(&name);
                 }
                 if pkey > 0 {
                     // The last scratch key reaches `kpool - 1` rows past the scratch cells.
-                    let width = idx_dim / pkey as i64;
-                    ctx.new_tensor(types::F16, &[width, cells + scratch + pkey as i64])
-                        .named(&format!("cache_pkey-{il}"));
+                    let (width, past) = (idx_dim / pkey as i64, scratch + pkey as i64);
+                    let name = format!("cache_pkey-{il}");
+                    if tier.is_some_and(|t| t.grow_keys && t.grow_blocks > 0 && t.split.is_none()) {
+                        key_tensors.push((name, types::F16, width, past));
+                    } else {
+                        ctx.new_tensor(types::F16, &[width, cells + past])
+                            .named(&name);
+                    }
                 }
             }
         }
@@ -560,12 +732,32 @@ impl KvPool {
         let allocated = ctx.alloc_tensors(buft);
         drop(plan);
         allocated?;
-        let (tiers, arena) = match tier {
+        let mut keys = None;
+        let (tiers, arenas, grow) = match tier {
             Some(KvTier {
                 split: Some(split), ..
-            }) => (vec![Self::split_tier(split, &host_tensors, cells)?], None),
-            Some(t) => Self::host_tier(t, host_blocks, &host_tensors)?,
-            None => (Vec::new(), None),
+            }) => (
+                vec![Self::split_tier(split, &host_tensors, cells)?],
+                Vec::new(),
+                None,
+            ),
+            Some(t) => {
+                // Packed pool keys are narrow: their pieces are longer ([`Self::key_tier`]).
+                let with = if pkey > 0 { &[][..] } else { &key_tensors };
+                let mut made = Self::host_tier(t, host_blocks, &host_tensors, with)?;
+                if !key_tensors.is_empty() {
+                    let piece = made.2.as_ref().map(|g| (g.piece, usize::from(pkey > 0)));
+                    keys = Some(Self::key_tier(
+                        t,
+                        host_blocks,
+                        piece,
+                        key_tensors,
+                        &mut made.0,
+                    )?);
+                }
+                made
+            }
+            None => (Vec::new(), Vec::new(), None),
         };
         let alias = match tier {
             Some(KvTier {
@@ -599,7 +791,10 @@ impl KvPool {
         Ok(Self {
             alias,
             tiers,
-            arena,
+            arenas,
+            lends: grow.is_some() && tier.is_some_and(|t| t.lends),
+            grow,
+            keys,
             ctx,
             hbm_blocks: tier.map_or(n_blocks.max(1), |t| t.hbm_blocks),
             sparse_top: tier
@@ -916,10 +1111,7 @@ impl KvPool {
             .filter_map(|(il, d)| d.map(|(_, row)| (il, row as usize)))
             .map(|(il, row)| {
                 let idx = self.idx_tensor(il).map_or(0, |t| t.nb()[1])
-                    + self
-                        .ctx
-                        .tensor(&format!("cache_pkey-{il}"))
-                        .map_or(0, |t| t.nb()[1]);
+                    + self.pkey_tensor(il).map_or(0, |t| t.nb()[1]);
                 (self.cell_bytes(il, row) + idx) * KV_BLOCK
             })
             .sum()
@@ -947,7 +1139,7 @@ impl KvPool {
             if let Some(t) = self.idx_tensor(il) {
                 out.push(t.nb()[1]);
             }
-            if let Some(t) = self.ctx.tensor(&format!("cache_pkey-{il}")) {
+            if let Some(t) = self.pkey_tensor(il) {
                 out.push(t.nb()[1]);
             }
         }
@@ -981,7 +1173,7 @@ impl KvPool {
             } else if let Some(e) = self.tiered_base(&format!("cache_idx-{il}"), device) {
                 out.push(e);
             }
-            if let Some(t) = self.ctx.tensor(&format!("cache_pkey-{il}")) {
+            if let Some(t) = self.pkey_tensor(il) {
                 // A block's pool keys start `pkey - 1` rows into it ([`Self::pkey_shift`]).
                 let mut e = self.plain_base(&t, device);
                 e.dev += self.pkey_shift(&t);
@@ -989,7 +1181,7 @@ impl KvPool {
                 out.push(e);
             }
         }
-        if self.tiers.is_empty() || self.arena.is_some() {
+        if self.tiers.is_empty() || (!self.arenas.is_empty() && self.grow.is_none()) {
             debug_assert_eq!(
                 out.iter().map(|e| e.stride).sum::<usize>(),
                 self.bytes_per_block(),
@@ -1001,10 +1193,12 @@ impl KvPool {
 
     /// [`Self::block_template`]'s entry of the tiered cache `name`: its VRAM blocks in the
     /// range's addresses, its arena blocks in the arena tensor (CPU addresses). `None` without
-    /// an arena: a tensor-parallel tier, which [`Executor::conv_tiers_addressable`] keeps out.
+    /// one arena over all of them ([`Self::grow`], which the cold tier's loads do without), or
+    /// without any: a tensor-parallel tier, which [`Executor::conv_tiers_addressable`] keeps out.
     fn tiered_base(&self, name: &str, device: u32) -> Option<ConvBlockBase> {
         let t = self.tiers.iter().find_map(|c| c.tensor(name))?;
-        let ht = self.arena.as_ref()?.tensor(&format!("host_{name}"))?;
+        let arena = self.arenas.first().filter(|_| self.grow.is_none())?;
+        let ht = arena.tensor(&format!("host_{name}"))?;
         // SAFETY: both contexts are allocated and live as long as the pool.
         let (dev, host) = unsafe { (t.data_addr() as usize, ht.data_addr() as usize) };
         Some(ConvBlockBase {
@@ -1019,6 +1213,12 @@ impl KvPool {
     /// Layer `il`'s indexer cache, in VRAM or a tiered range, if the layer has one.
     fn idx_tensor(&self, il: usize) -> Option<Tensor<'_>> {
         let name = format!("cache_idx-{il}");
+        (self.ctx.tensor(&name)).or_else(|| self.tiers.iter().find_map(|c| c.tensor(&name)))
+    }
+
+    /// Layer `il`'s packed pool keys, if it has them, as [`Self::idx_tensor`].
+    fn pkey_tensor(&self, il: usize) -> Option<Tensor<'_>> {
+        let name = format!("cache_pkey-{il}");
         (self.ctx.tensor(&name)).or_else(|| self.tiers.iter().find_map(|c| c.tensor(&name)))
     }
 
@@ -1068,7 +1268,7 @@ impl KvPool {
                 t.set_bytes_at(b * cellb, &bytes[at..at + cellb]);
                 at += cellb;
             }
-            if let Some(t) = self.ctx.tensor(&format!("cache_pkey-{il}")) {
+            if let Some(t) = self.pkey_tensor(il) {
                 let cellb = KV_BLOCK * t.nb()[1];
                 t.set_bytes_at(b * cellb + self.pkey_shift(&t), &bytes[at..at + cellb]);
                 at += cellb;
@@ -1082,7 +1282,7 @@ impl KvPool {
     /// the same way. An error where a sequence's keys are not one cell a position in each of
     /// them (sparse attention's pool keys) or not in one GPU's reach (a tensor-parallel tier).
     pub(super) fn cell_tensors(&self) -> Result<Vec<(Tensor<'_>, bool)>, String> {
-        if self.idx_dim > 0 || (!self.tiers.is_empty() && self.arena.is_none()) {
+        if self.idx_dim > 0 || (!self.tiers.is_empty() && self.arenas.is_empty()) {
             return Err("this KV cache's keys cannot be moved one by one".into());
         }
         let mut all: Vec<_> = (self.block_walk().into_iter())
@@ -1097,14 +1297,15 @@ impl KvPool {
     }
 
     /// Copies block `from` over block `to` for each pair, in every tensor of the pool that holds
-    /// blocks ([`Self::block_walk`]'s), on `backend`; no block is in two pairs. Not with a host
-    /// tier (false: nothing copied).
+    /// blocks ([`Self::block_walk`]'s), on `backend`; no block is in two pairs. Also between a
+    /// GPU's memory and its host tier, one range of addresses; not with a tensor-parallel tier
+    /// (false: nothing copied).
     pub fn copy_blocks(
         &self,
         backend: &mut Backend,
         pairs: &[(u32, u32)],
     ) -> Result<bool, GgmlError> {
-        if !self.tiers.is_empty() {
+        if !self.tiers.is_empty() && self.arenas.is_empty() {
             return Ok(false);
         }
         // `(from, to, blocks)`: neighbours that move together are one copy.
@@ -1123,7 +1324,10 @@ impl KvPool {
             } else {
                 &["k", "v", "idx"]
             };
-            let at = |kind: &str| self.ctx.tensor(&format!("cache_{kind}-{il}"));
+            let at = |kind: &str| {
+                let name = format!("cache_{kind}-{il}");
+                (self.ctx.tensor(&name)).or_else(|| self.tiers.iter().find_map(|c| c.tensor(&name)))
+            };
             tensors.extend(kinds.iter().filter_map(|k| at(k)).map(|t| (t, 0)));
             tensors.extend(at("pkey").map(|t| (t, self.pkey_shift(&t))));
         }
@@ -1195,7 +1399,7 @@ impl KvPool {
                 io.write_bytes_parts_at(backend, t, b * cellb, &pieces);
                 at += cellb;
             }
-            if let Some(t) = self.ctx.tensor(&format!("cache_pkey-{il}")) {
+            if let Some(t) = self.pkey_tensor(il) {
                 let cellb = KV_BLOCK * t.nb()[1];
                 pieces.clear();
                 pieces.extend(blocks.iter().map(|bytes| &bytes[at..at + cellb]));
@@ -1310,6 +1514,20 @@ impl KvPool {
         all - row_bytes(f16) * KV_BLOCK + row_bytes(types) * KV_BLOCK
     }
 
+    /// Of a block in system memory, the bytes that stay in VRAM over the layers `layers`: every
+    /// prompt step scores the pool keys of the whole chat, so only packed ones leave their raw
+    /// keys to the tier (see [`Self::new_tiered`]).
+    pub fn host_block_vram(hp: &Hparams, layers: std::ops::Range<usize>) -> usize {
+        let attn = Self::attention_layers(hp, layers);
+        let n_idx = attn.iter().filter(|&&il| hp.arch.indexed(il)).count();
+        let key = hp.arch.index_dim() as usize * 2;
+        let cell = match Self::pkey_pool(hp) {
+            0 => Self::idx_cell_bytes(hp),
+            k => key / k,
+        };
+        n_idx * cell * KV_BLOCK
+    }
+
     /// Bytes per block over the layers `layers`.
     pub fn block_bytes_layers(hp: &Hparams, layers: std::ops::Range<usize>) -> usize {
         let attn = Self::attention_layers(hp, layers);
@@ -1347,6 +1565,7 @@ impl KvPool {
     fn idx_cell_bytes(hp: &Hparams) -> usize {
         let key = hp.arch.index_dim() as usize * 2;
         match Self::pkey_pool(hp) {
+            0 if hp.arch.raw_keys_alone() => key,
             0 => 2 * key,
             k => key + key / k,
         }
@@ -1367,6 +1586,10 @@ impl KvPool {
             // SAFETY: a view in `ctx` no graph has read yet; its rows stay inside the cache.
             unsafe { (*view.raw()).ne[1] = rows };
             return (raw, view);
+        }
+        if t.ne()[0] == d {
+            // Pools of one position: a pool's key is its raw key.
+            return (raw, raw);
         }
         (raw, ctx.view_2d(t, [d, rows], nb1, half))
     }
@@ -1420,8 +1643,8 @@ impl KvPool {
         plain.then(|| (self.tensor("k", il), self.tensor("v", il)))
     }
 
-    /// Layer `il`'s indexer cache (F16 `[2 × indexer dim, rows]`, or `[indexer dim, rows]` with
-    /// packed pool keys) for a kernel that writes it directly: `None` in host memory or with a
+    /// Layer `il`'s indexer cache (F16 `[2 × indexer dim, rows]`, or `[indexer dim, rows]` without
+    /// a pooled half) for a kernel that writes it directly: `None` in host memory or with a
     /// host tier.
     pub fn direct_idx(&self, il: usize) -> Option<Tensor<'_>> {
         (!self.host && self.tiers.is_empty()).then(|| self.tensor("idx", il))
@@ -1429,7 +1652,7 @@ impl KvPool {
 
     /// Writes the raw keys `raw` (F32 `[indexer dim, n]`) to cells `cells` of layer `il`'s
     /// indexer cache: with a zero pool-key half (ggml's `fill` and `concat`, as llama.cpp writes
-    /// the rows) where the cache has one, alone with packed pool keys.
+    /// the rows) where the cache has one, else alone.
     pub fn idx_write<'a>(
         &'a self,
         ctx: &'a Context,
@@ -1466,26 +1689,28 @@ impl KvPool {
         (self.tensor("k", src), self.tensor("v", src))
     }
 
-    /// Layer `il`'s indexer cache (`[2 × index_dim, cells + scratch]`; `[index_dim, ...]` with
-    /// packed pool keys).
+    /// Layer `il`'s indexer cache (`[2 × index_dim, cells + scratch]`; `[index_dim, ...]` without
+    /// a pooled half).
     pub fn idx_cache(&self, il: usize) -> Tensor<'_> {
         self.tensor("idx", il)
     }
 
     /// The tensors of this pool's own memory whose rows are its cells, block by block, from
     /// row 0 (pad or scratch rows past the cells): every non-ring layer's K, V and indexer
-    /// cache (not an alias), none with a host tier. A `--kv-vmm` lend (#814) gives back the
-    /// memory of their rows past a block.
+    /// cache (not an alias), none with a host tier but one that [`KvTier::lends`]. A
+    /// `--kv-vmm` lend (#814) gives back the memory of their rows past a block, with a tier up
+    /// to [`Self::hbm_blocks`].
     pub fn block_tensors(&self) -> Vec<Tensor<'_>> {
-        if !self.tiers.is_empty() {
+        if !self.tiers.is_empty() && !self.lends {
             return Vec::new();
         }
         let own =
             (0..self.dims.len()).filter(|&il| self.dims[il].is_some() && !self.ring_layers[il]);
         own.flat_map(|il| {
-            ["k", "v", "idx"]
-                .into_iter()
-                .filter_map(move |kind| self.ctx.tensor(&format!("cache_{kind}-{il}")))
+            ["k", "v", "idx"].into_iter().filter_map(move |kind| {
+                let name = format!("cache_{kind}-{il}");
+                (self.ctx.tensor(&name)).or_else(|| self.tiers.iter().find_map(|c| c.tensor(&name)))
+            })
         })
         .collect()
     }
@@ -1540,39 +1765,126 @@ impl KvPool {
     }
 
     /// The host tier's tensors: per cache, `host_blocks` blocks of rows in a pinned arena on
-    /// the GPU's node, then a tiered range of the VRAM blocks before them.
+    /// the GPU's node, then a tiered range of the VRAM blocks before them. With
+    /// [`KvTier::grow_blocks`] only the last piece of them has memory, the rest waits for
+    /// [`Self::back_host`].
     #[cfg(feature = "cuda")]
     #[allow(clippy::type_complexity)]
     fn host_tier(
         t: KvTier,
         host_blocks: usize,
         caches: &[CacheTensor],
-    ) -> Result<(Vec<Context>, Option<Context>), GgmlError> {
+        keys: &[CacheTensor],
+    ) -> Result<(Vec<Context>, Vec<Context>, Option<HostGrow>), GgmlError> {
         use crate::residency::cuda;
-        let alloc = |msg: String| GgmlError::Alloc {
-            bytes: 0,
-            buffer: format!("KV host tier on node {}: {msg}", t.node),
-        };
-        let arena_buft = cuda::host_arena(t.node, &[t.device]).map_err(alloc)?;
-        let arena = Context::new(caches.len().max(1), 0);
-        let host_cells = (host_blocks * KV_BLOCK) as i64;
-        for (name, ty, row, extra) in caches {
-            arena
-                .new_tensor(*ty, &[*row, host_cells + extra])
-                .named(&format!("host_{name}"));
+        let fail = |msg: String| Self::tier_error(t.node, msg);
+        let vram = t.hbm_blocks * KV_BLOCK;
+        if t.grow_blocks > 0 {
+            let grain = cuda::tiered_grain(t.node, &[t.device]).map_err(fail)?;
+            let rows: Vec<usize> = (caches.iter().chain(keys))
+                .map(|c| crate::ggml::row_size(c.1, c.2 as usize))
+                .collect();
+            // A lent one is mapped this way too where it is one piece.
+            let piece = grow_piece(t.grow_blocks, host_blocks, &rows, grain)
+                .or(t.lends.then_some(host_blocks));
+            if let Some(piece) = piece {
+                let last = (host_blocks - 1) / piece * piece;
+                let mut tiers = Vec::new();
+                for (name, ty, row, extra) in caches {
+                    let cells = (vram, host_blocks * KV_BLOCK + *extra as usize);
+                    tiers.push(cuda::tiered_rows_grown(
+                        t.device, grain, *ty, *row, cells, name, t.lends,
+                    )?);
+                }
+                let grow = HostGrow {
+                    device: t.device,
+                    node: t.node,
+                    piece,
+                    last,
+                    backed: if last == 0 { host_blocks } else { 0 },
+                    caches: caches.to_vec(),
+                };
+                let end = Self::host_piece(&grow, &tiers, last, host_blocks - last, true)?;
+                return Ok((tiers, vec![end], Some(grow)));
+            }
         }
-        arena.alloc_tensors(arena_buft)?;
+        let arena = Self::host_arena(t.device, t.node, caches, host_blocks, true, false)?;
         let mut tiers = Vec::new();
         for (name, ..) in caches {
             let host = arena.tensor(&format!("host_{name}")).expect("just made");
-            tiers.push(cuda::tiered_rows(
-                t.device,
-                host,
-                t.hbm_blocks * KV_BLOCK,
-                name,
-            )?);
+            tiers.push(cuda::tiered_rows(t.device, host, vram, name)?);
         }
-        Ok((tiers, Some(arena)))
+        Ok((tiers, vec![arena], None))
+    }
+
+    #[cfg(feature = "cuda")]
+    fn tier_error(node: u32, msg: String) -> GgmlError {
+        GgmlError::Alloc {
+            bytes: 0,
+            buffer: format!("KV host tier on node {node}: {msg}"),
+        }
+    }
+
+    /// Pinned memory for `blocks` host blocks of every cache (`end`: and their rows past the
+    /// cells). `bare`: as bytes, for a piece of a range: a quantized tensor of its own gets a
+    /// padded row more, which would lie over the next piece. The last piece has the range's.
+    #[cfg(feature = "cuda")]
+    fn host_arena(
+        device: usize,
+        node: u32,
+        caches: &[CacheTensor],
+        blocks: usize,
+        end: bool,
+        bare: bool,
+    ) -> Result<Context, GgmlError> {
+        let buft = crate::residency::cuda::host_arena(node, &[device])
+            .map_err(|e| Self::tier_error(node, e))?;
+        let arena = Context::new(caches.len().max(1), 0);
+        for (name, ty, row, extra) in caches {
+            let cells = (blocks * KV_BLOCK) as i64 + if end { *extra } else { 0 };
+            let t = if bare {
+                let pad = if end {
+                    crate::residency::cuda::row_padding(*ty, *row)
+                } else {
+                    0
+                };
+                let bytes = crate::ggml::row_size(*ty, *row as usize) * cells as usize + pad;
+                arena.new_tensor(crate::ggml::ffi::ggml_type_GGML_TYPE_I8, &[bytes as i64])
+            } else {
+                arena.new_tensor(*ty, &[*row, cells])
+            };
+            t.named(&format!("host_{name}"));
+        }
+        arena.alloc_tensors(buft)?;
+        Ok(arena)
+    }
+
+    /// Pins the piece of `blocks` host blocks from `from` on and maps it in `tiers`: of every
+    /// cache, or with an error of none.
+    #[cfg(feature = "cuda")]
+    fn host_piece(
+        g: &HostGrow,
+        tiers: &[Context],
+        from: usize,
+        blocks: usize,
+        end: bool,
+    ) -> Result<Context, GgmlError> {
+        let arena = Self::host_arena(g.device, g.node, &g.caches, blocks, end, true)?;
+        let mut done = Vec::new();
+        for ((name, ..), tier) in g.caches.iter().zip(tiers) {
+            let host = arena.tensor(&format!("host_{name}")).expect("just made");
+            let t = tier.tensor(name).expect("a tiered cache");
+            match crate::residency::cuda::tiered_rows_back(t, from * KV_BLOCK, host) {
+                Ok(n) => done.push((t, n)),
+                Err(e) => {
+                    for (t, n) in done {
+                        crate::residency::cuda::tiered_rows_undo(t, n);
+                    }
+                    return Err(Self::tier_error(g.node, e));
+                }
+            }
+        }
+        Ok(arena)
     }
 
     #[cfg(not(feature = "cuda"))]
@@ -1581,11 +1893,181 @@ impl KvPool {
         _: KvTier,
         _: usize,
         _: &[CacheTensor],
-    ) -> Result<(Vec<Context>, Option<Context>), GgmlError> {
+        _: &[CacheTensor],
+    ) -> Result<(Vec<Context>, Vec<Context>, Option<HostGrow>), GgmlError> {
         Err(GgmlError::Alloc {
             bytes: 0,
             buffer: "a KV host tier needs CUDA".into(),
         })
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    fn key_tier(
+        _: KvTier,
+        _: usize,
+        _: Option<(usize, usize)>,
+        _: Vec<CacheTensor>,
+        _: &mut Vec<Context>,
+    ) -> Result<KeyGrow, GgmlError> {
+        unreachable!("no host tier without CUDA")
+    }
+
+    /// The index keys' ranges, added to `tiers`: the VRAM blocks' and the last piece's memory, the
+    /// other pieces' as [`Self::back_keys`] asks (`piece`: a host piece's blocks, of which a keys'
+    /// one is as many as make whole granules, and [`KeyGrow::over`]; `None`: all of it now, the
+    /// tier is one piece).
+    #[cfg(feature = "cuda")]
+    fn key_tier(
+        t: KvTier,
+        host_blocks: usize,
+        piece: Option<(usize, usize)>,
+        caches: Vec<CacheTensor>,
+        tiers: &mut Vec<Context>,
+    ) -> Result<KeyGrow, GgmlError> {
+        use crate::residency::cuda;
+        let fail = |msg: String| Self::tier_error(t.node, msg);
+        let grain = cuda::tiered_grain(t.node, &[t.device]).map_err(fail)?;
+        for (name, ty, row, extra) in &caches {
+            let cells = (
+                t.hbm_blocks * KV_BLOCK,
+                host_blocks * KV_BLOCK + *extra as usize,
+            );
+            tiers.push(cuda::tiered_rows_grown(
+                t.device, grain, *ty, *row, cells, name, t.lends,
+            )?);
+        }
+        let rows: Vec<usize> = (caches.iter())
+            .map(|c| crate::ggml::row_size(c.1, c.2 as usize))
+            .collect();
+        let over = piece.map_or(0, |p| p.1);
+        let piece = piece.and_then(|p| grow_piece(p.0, host_blocks, &rows, grain));
+        let piece = piece.unwrap_or(host_blocks);
+        let last = (host_blocks - 1) / piece * piece;
+        let mut keys = KeyGrow {
+            piece,
+            last,
+            host_blocks,
+            backed: if last == 0 { host_blocks } else { 0 },
+            first: 0,
+            over,
+            caches,
+            mem: Vec::new(),
+        };
+        keys.back(tiers, last, host_blocks - last, true)
+            .and_then(|()| keys.back_upto(tiers, 0))
+            .map_err(fail)?;
+        keys.first = keys.backed;
+        Ok(keys)
+    }
+
+    /// The bytes of VRAM that index keys have taken since the pool was made once its first `blocks`
+    /// blocks have memory ([`Self::back_host`], [`KvTier::grow_keys`]), and have taken so far.
+    pub fn keys_at(&self, blocks: usize) -> (usize, usize) {
+        (self.keys.as_ref()).map_or((0, 0), |k| {
+            let host = blocks.min(self.n_blocks).saturating_sub(self.hbm_blocks);
+            (k.bytes(k.upto(host)), k.bytes(k.backed))
+        })
+    }
+
+    /// The blocks whose keys have VRAM once the pool's first `blocks` blocks' do: whole pieces.
+    pub fn keys_upto(&self, blocks: usize) -> usize {
+        (self.keys.as_ref()).map_or(self.n_blocks, |k| {
+            let host = blocks.min(self.n_blocks).saturating_sub(self.hbm_blocks);
+            self.hbm_blocks + k.upto(host)
+        })
+    }
+
+    /// Gives the index keys of the pool's first `blocks` blocks their VRAM.
+    #[cfg(feature = "cuda")]
+    pub fn back_keys(&mut self, blocks: usize) -> Result<(), GgmlError> {
+        let want = blocks.min(self.n_blocks).saturating_sub(self.hbm_blocks);
+        let Some(k) = self.keys.as_mut() else {
+            return Ok(());
+        };
+        k.back_upto(&self.tiers, want)
+            .map_err(|e| GgmlError::External(format!("index keys: {e}")))
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    pub fn back_keys(&mut self, _: usize) -> Result<(), GgmlError> {
+        Ok(())
+    }
+
+    /// Blocks from the first on that have memory, their index keys too: all of them, but for a
+    /// host tier pinned as it is needed.
+    pub fn backed_blocks(&self) -> usize {
+        let rows = (self.grow.as_ref()).map_or(self.n_blocks, |g| self.hbm_blocks + g.backed);
+        let keys = (self.keys.as_ref()).map_or(self.n_blocks, |k| self.hbm_blocks + k.usable());
+        rows.min(keys)
+    }
+
+    /// [`Self::backed_blocks`] once the first `blocks` blocks have memory ([`Self::back_host`]),
+    /// for the rows in system memory: whole pieces. `blocks` where nothing grows.
+    pub fn backed_upto(&self, blocks: usize) -> usize {
+        let Some(g) = &self.grow else {
+            return blocks;
+        };
+        let host = self.n_blocks - self.hbm_blocks;
+        let want = blocks.min(self.n_blocks).saturating_sub(self.hbm_blocks);
+        self.hbm_blocks + pieces_upto(want, (g.piece, g.last, host)).max(g.backed)
+    }
+
+    /// The address ranges `(what, start, end)` of the pool's buffers, those of a host tier's parts
+    /// that have no memory yet named so.
+    pub(crate) fn addresses(&self) -> Vec<(&'static str, usize, usize)> {
+        let mut out = Vec::new();
+        for ctx in self.tiers.iter().chain([&self.ctx]) {
+            for (name, a, b) in ctx.placed_tensors() {
+                let (what, bare) = match name.as_str() {
+                    n if n.starts_with("stage_") => ("staging", "staging without memory"),
+                    n if n.contains("idx") || n.contains("pkey") => {
+                        ("index keys", "index keys without memory")
+                    }
+                    _ => ("KV", "KV without memory"),
+                };
+                #[cfg(feature = "cuda")]
+                if let Some((va, total, maps)) =
+                    (ctx.tensor(&name)).and_then(crate::residency::cuda::grown_maps)
+                {
+                    let named = |(at, end, has)| (if has { what } else { bare }, at, end);
+                    out.extend(parts_of(va, total, maps).into_iter().map(named));
+                    continue;
+                }
+                let _ = bare;
+                out.push((what, a, b));
+            }
+        }
+        out
+    }
+
+    /// Pins host blocks until the first `blocks` blocks of the pool have memory, whole pieces
+    /// at a time. An error leaves those that have it as they are.
+    #[cfg(feature = "cuda")]
+    pub fn back_host(&mut self, blocks: usize) -> Result<(), GgmlError> {
+        self.back_keys(blocks)?;
+        let host_blocks = self.n_blocks - self.hbm_blocks;
+        let want = blocks.min(self.n_blocks).saturating_sub(self.hbm_blocks);
+        let Some(g) = self.grow.as_mut() else {
+            return Ok(());
+        };
+        while g.backed < want {
+            if g.backed >= g.last {
+                g.backed = host_blocks;
+                break;
+            }
+            let piece = Self::host_piece(g, &self.tiers, g.backed, g.piece, false);
+            self.arenas.push(piece?);
+            g.backed += g.piece;
+        }
+        if g.backed >= g.last {
+            g.backed = host_blocks;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    pub fn back_host(&mut self, _: usize) -> Result<(), GgmlError> {
+        Ok(())
     }
 
     /// Blocks in VRAM (the rest are in the host tier), or every block without one.
@@ -1606,6 +2088,11 @@ impl KvPool {
     pub(crate) fn pretend_tier(&mut self, hbm_blocks: usize, sparse_top: usize) {
         self.hbm_blocks = hbm_blocks;
         self.sparse_top = sparse_top;
+    }
+
+    /// Sets [`Self::sparse_top`]; returns the one before.
+    pub(crate) fn set_sparse_top(&mut self, top: usize) -> usize {
+        std::mem::replace(&mut self.sparse_top, top)
     }
 
     /// The host tier layer `il` reads through, for paged attention: `None` without one, or for

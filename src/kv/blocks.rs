@@ -25,12 +25,17 @@ pub struct BlockPool {
     block_size: u32,
     ref_counts: Vec<u32>,
     free: Vec<BlockId>,
-    /// Free blocks from `fast` on, below `slow_limit` (the ones that can be handed out).
+    /// Free blocks from `slow_from` on, below `slow_limit` (the ones that can be handed out).
     free_slow: Vec<BlockId>,
     fast: u32,
+    /// Where the others start: `fast`, but while the fast blocks' end is lent
+    /// ([`Self::set_fast`]). None between the two is handed out; the free ones count as free.
+    slow_from: u32,
     /// Blocks from here on are not handed out ([`Self::set_slow_limit`]): the pool's size by
     /// default. The free ones among them still count in [`Self::free_blocks`].
     slow_limit: u32,
+    /// The blocks past it have no memory to get ([`Self::close_past_limit`]): not free either.
+    closed: bool,
     /// Blocks per slot of a slotted pool ([`Self::slotted`]); 0 otherwise.
     slot_blocks: u32,
     /// A slotted pool's free blocks (it keeps no free lists).
@@ -56,7 +61,9 @@ impl BlockPool {
             free: (0..fast).rev().map(BlockId).collect(),
             free_slow: (fast..num_blocks).rev().map(BlockId).collect(),
             fast,
+            slow_from: fast,
             slow_limit: num_blocks,
+            closed: false,
             slot_blocks: 0,
             slotted_free: 0,
             slotted_cap: 0,
@@ -92,32 +99,80 @@ impl BlockPool {
         self.slot_blocks
     }
 
+    /// How many blocks are handed out before the rest.
+    pub fn fast_blocks(&self) -> u32 {
+        self.fast
+    }
+
     /// Free blocks among the fast ones.
     pub fn free_fast_blocks(&self) -> u32 {
         self.free.len() as u32
     }
 
-    /// Blocks from `fast` on that are allocated (0 for a slotted pool).
-    pub fn slow_in_use(&self) -> u32 {
-        if self.slot_blocks > 0 {
-            return 0;
+    /// Lends the fast blocks from `fast` on, or has them back up to there (at most those the pool
+    /// was made with): a KV pool whose VRAM blocks' end serves the expert cache beside a host
+    /// tier. The blocks it adds are handed out after the free ones below, lowest first. Those
+    /// in use stay so.
+    pub fn set_fast(&mut self, fast: u32) {
+        let fast = fast.min(self.slow_from);
+        if fast > self.fast {
+            let added: Vec<BlockId> = ((self.fast..fast).rev())
+                .filter(|&b| self.ref_counts[b as usize] == 0)
+                .map(BlockId)
+                .collect();
+            self.free.splice(0..0, added);
+        } else {
+            self.free.retain(|b| b.0 < fast);
         }
-        let slow = (self.ref_counts.len() as u32).saturating_sub(self.fast);
-        // The free ones past the limit are not in `free_slow` (#37).
-        slow - self.free_slow.len() as u32 - self.free_past_limit()
+        self.fast = fast;
     }
 
-    /// The allocated blocks from `fast` on, ascending (none for a slotted pool).
-    pub fn slow_used(&self) -> Vec<u32> {
-        if self.slot_blocks > 0 {
-            return Vec::new();
-        }
-        (self.fast..self.ref_counts.len() as u32)
+    /// The lowest end of the fast blocks ([`Self::set_fast`]) at which `need` of them are free, or
+    /// all there are.
+    pub fn fast_for(&self, need: u32) -> u32 {
+        let more = need.saturating_sub(self.free_fast_blocks()) as usize;
+        let Some(nth) = more.checked_sub(1) else {
+            return self.fast;
+        };
+        (self.fast..self.slow_from)
+            .filter(|&b| self.ref_counts[b as usize] == 0)
+            .nth(nth)
+            .map_or(self.slow_from, |b| b + 1)
+    }
+
+    /// The allocated blocks of `blocks`, ascending.
+    pub fn used_in(&self, blocks: std::ops::Range<u32>) -> Vec<u32> {
+        blocks
             .filter(|&b| self.ref_counts[b as usize] > 0)
             .collect()
     }
 
-    /// The free blocks from `fast` on that can be handed out, ascending.
+    /// The free blocks between the fast ones and the others: lent ([`Self::set_fast`]).
+    fn free_lent(&self) -> u32 {
+        (self.ref_counts[self.fast as usize..self.slow_from as usize].iter())
+            .filter(|&&c| c == 0)
+            .count() as u32
+    }
+
+    /// Blocks past the fast ones that are allocated (0 for a slotted pool).
+    pub fn slow_in_use(&self) -> u32 {
+        if self.slot_blocks > 0 {
+            return 0;
+        }
+        let slow = (self.ref_counts.len() as u32).saturating_sub(self.slow_from);
+        // The free ones past the limit are not in `free_slow` (#37).
+        slow - self.free_slow.len() as u32 - self.free_past_limit()
+    }
+
+    /// The allocated blocks past the fast ones, ascending (none for a slotted pool).
+    pub fn slow_used(&self) -> Vec<u32> {
+        if self.slot_blocks > 0 {
+            return Vec::new();
+        }
+        self.used_in(self.slow_from..self.ref_counts.len() as u32)
+    }
+
+    /// The free blocks past the fast ones that can be handed out, ascending.
     pub fn slow_free(&self) -> Vec<u32> {
         let mut out: Vec<u32> = self.free_slow.iter().map(|b| b.0).collect();
         out.sort_unstable();
@@ -135,6 +190,23 @@ impl BlockPool {
         true
     }
 
+    /// The free fast blocks, ascending.
+    pub fn fast_free(&self) -> Vec<u32> {
+        let mut out: Vec<u32> = self.free.iter().map(|b| b.0).collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// [`Self::take_slow`] for a free fast block.
+    pub fn take_fast(&mut self, b: BlockId) -> bool {
+        let Some(i) = self.free.iter().position(|&x| x == b) else {
+            return false;
+        };
+        self.free.remove(i);
+        self.ref_counts[b.0 as usize] = 1;
+        true
+    }
+
     pub fn block_size(&self) -> u32 {
         self.block_size
     }
@@ -146,11 +218,16 @@ impl BlockPool {
                 .slotted_free
                 .min(self.slotted_cap.saturating_sub(in_use));
         }
-        (self.free.len() + self.free_slow.len()) as u32 + self.free_past_limit()
+        let past = if self.closed {
+            0
+        } else {
+            self.free_past_limit()
+        };
+        self.allocatable() + self.free_lent() + past
     }
 
     /// Free blocks that can be handed out now: [`Self::free_blocks`] but those past the slow
-    /// limit ([`Self::set_slow_limit`]).
+    /// limit ([`Self::set_slow_limit`]) and the lent ones ([`Self::set_fast`]).
     pub fn allocatable(&self) -> u32 {
         if self.slot_blocks > 0 {
             return self.free_blocks();
@@ -160,7 +237,7 @@ impl BlockPool {
 
     /// The free blocks from the slow limit on.
     fn free_past_limit(&self) -> u32 {
-        let from = self.slow_limit.max(self.fast) as usize;
+        let from = self.slow_limit.max(self.slow_from) as usize;
         (self.ref_counts.get(from..).unwrap_or_default().iter())
             .filter(|&&c| c == 0)
             .count() as u32
@@ -177,8 +254,8 @@ impl BlockPool {
             return;
         }
         let n = self.ref_counts.len() as u32;
-        let limit = limit.clamp(self.fast, n);
-        let old = self.slow_limit.clamp(self.fast, n);
+        let limit = limit.clamp(self.slow_from, n);
+        let old = self.slow_limit.clamp(self.slow_from, n);
         if limit > old {
             let added: Vec<BlockId> = (old..limit)
                 .rev()
@@ -190,6 +267,20 @@ impl BlockPool {
             self.free_slow.retain(|b| b.0 < limit);
         }
         self.slow_limit = limit;
+    }
+
+    /// The slow limit does not rise for now (no memory for the blocks past it): the blocks past it
+    /// stop counting as free, so nothing is promised them, until [`Self::open_past_limit`]. How
+    /// many blocks the pool then has.
+    pub fn close_past_limit(&mut self) -> u32 {
+        self.closed = true;
+        self.slow_limit
+            .clamp(self.slow_from, self.ref_counts.len() as u32)
+    }
+
+    /// Undoes [`Self::close_past_limit`].
+    pub fn open_past_limit(&mut self) {
+        self.closed = false;
     }
 
     /// The slow limit ([`Self::set_slow_limit`]).
@@ -210,7 +301,7 @@ impl BlockPool {
             return self.slow_limit;
         }
         let mut more = need - have;
-        for b in self.slow_limit.max(self.fast)..n {
+        for b in self.slow_limit.max(self.slow_from)..n {
             if self.ref_counts[b as usize] == 0 {
                 more -= 1;
                 if more == 0 {
@@ -259,7 +350,7 @@ impl BlockPool {
                 self.slotted_free += 1;
             } else if b.0 < self.fast {
                 self.free.push(b);
-            } else if b.0 < self.slow_limit {
+            } else if b.0 >= self.slow_from && b.0 < self.slow_limit {
                 self.free_slow.push(b);
             }
             true
@@ -269,10 +360,10 @@ impl BlockPool {
     }
 
     /// Whether freeing `b` makes it [`Self::allocatable`] ([`Self::decref`]): a slotted pool's
-    /// block, or one below the fast blocks' end or the slow limit (one past the limit waits for
-    /// the limit to rise).
+    /// block, a fast one, or one past those below the slow limit (one past the limit waits for
+    /// the limit to rise, a lent one for its memory).
     pub fn frees_allocatable(&self, b: BlockId) -> bool {
-        self.slot_blocks > 0 || b.0 < self.fast || b.0 < self.slow_limit
+        self.slot_blocks > 0 || b.0 < self.fast || (b.0 >= self.slow_from && b.0 < self.slow_limit)
     }
 
     pub fn ref_count(&self, b: BlockId) -> u32 {

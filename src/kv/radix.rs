@@ -287,6 +287,36 @@ impl RadixCache {
         out
     }
 
+    /// The blocks below `first` that only this cache holds, the least recently used entries'
+    /// first: what may move out of the fast memory ([`Self::rename`]) for a running sequence.
+    pub fn held_below(&self, pool: &BlockPool, first: u32) -> Vec<BlockId> {
+        let mut nodes: Vec<_> = (self.nodes.values()).filter(|n| n.locks == 0).collect();
+        nodes.sort_by_key(|n| n.last_access);
+        (nodes.iter())
+            .flat_map(|n| n.blocks.iter().copied())
+            .filter(|&b| b.0 < first && pool.ref_count(b) == 1)
+            .collect()
+    }
+
+    /// The blocks of `range` that only this cache and the saved states with the partly filled blocks
+    /// `tails` hold, ascending: what may move to other blocks between steps.
+    pub fn held_in(
+        &self,
+        pool: &BlockPool,
+        range: std::ops::Range<u32>,
+        tails: impl Iterator<Item = BlockId>,
+    ) -> Vec<BlockId> {
+        let mut holders = std::collections::BTreeMap::new();
+        let own = (self.nodes.values().filter(|n| n.locks == 0)).flat_map(|n| &n.blocks);
+        for b in own.copied().chain(tails).filter(|b| range.contains(&b.0)) {
+            *holders.entry(b.0).or_insert(0) += 1;
+        }
+        (holders.into_iter())
+            .filter(|&(b, n)| pool.ref_count(BlockId(b)) == n)
+            .map(|(b, _)| BlockId(b))
+            .collect()
+    }
+
     /// Whether entry `id` holds a block from `first` on, or has longer ones that all do.
     fn needs_past(&self, id: usize, first: u32) -> bool {
         // Entries still to look at; a branch ends at the first one holding such a block.
@@ -320,7 +350,12 @@ impl RadixCache {
     /// prefixes under it (they cannot stay without it): a KV pool giving its blocks past
     /// `first` back (`--kv-vmm-keep`). Returns the blocks freed.
     pub fn evict_from(&mut self, pool: &mut BlockPool, first: u32) -> u32 {
-        let past = |node: &Node| node.blocks.iter().any(|b| b.0 >= first);
+        self.evict_in(pool, first..u32::MAX)
+    }
+
+    /// [`Self::evict_from`] for the blocks of `range` alone.
+    pub fn evict_in(&mut self, pool: &mut BlockPool, range: std::ops::Range<u32>) -> u32 {
+        let past = |node: &Node| node.blocks.iter().any(|b| range.contains(&b.0));
         let mut freed = 0;
         loop {
             // Unlocked leaves at or under an entry with such a block.
