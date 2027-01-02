@@ -311,8 +311,8 @@ fn written(backend: &mut crate::ggml::Backend, c: Cache, rows: &[f32]) -> Vec<u8
 #[test]
 #[ignore = "needs a GPU"]
 fn cuda_write_stores_the_references_bytes() {
-    use crate::ggml::{Backend, DeviceKind, device_by_kind};
-    let mut gpu = device_by_kind(DeviceKind::Gpu).unwrap().init().unwrap();
+    use crate::ggml::Backend;
+    let mut gpu = crate::ggml::gpu_device().unwrap().init().unwrap();
     let mut cpu = Backend::cpu().unwrap();
     for d in [128usize, 256, 512] {
         // Seven rows of two heads and a row of zeros.

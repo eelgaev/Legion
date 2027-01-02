@@ -2136,6 +2136,14 @@ pub fn det_salt(deterministic: bool, prompt_len: usize) -> Vec<u8> {
     salt
 }
 
+/// The signature's cache types. TurboQuant rows name what their stored scale is (LEG-1538: fitted
+/// to the rounded values, `fit`): rows with the plain norm of before, which read a little short,
+/// stay foreign.
+pub(crate) fn quant_tag(types: crate::model::core::KvTypes) -> String {
+    let scale = if types.has_tq() { " fit" } else { "" };
+    format!("{types:?}{scale}")
+}
+
 /// The signature digest's part under `--deterministic` ([`Signature::digest`]): `-det` and a
 /// short hash of the step settings (`plan`, the engine's resolved prompt-step sizes, grid,
 /// pipelining and long-prompt settings). Blocks written without `--deterministic` (other graph
