@@ -6577,6 +6577,18 @@ impl LmEngine {
         let template = template_src
             .map(|src| compile_template(&src, &tokenizer))
             .transpose()?;
+        // Once for both ranks of `--tp-per-gpu`.
+        if cfg.residency.deterministic
+            && cfg.tp_pair.as_ref().is_none_or(|p| p.rank == 0)
+            && template.as_ref().is_some_and(|t| t.reads_date())
+        {
+            tracing::info!(
+                "--deterministic: the chat template writes today's date (UTC) into the prompt, so \
+                 the same chat can get another text tomorrow; fix the date in the request where \
+                 the template takes one (Muse Glimmer 1.5: chat_template_kwargs \
+                 {{\"current_date\": \"2026-01-01\"}})"
+            );
+        }
         // What the template can do, probed once (#1421): `/props`, `/v1/models` and the
         // request's `reasoning_effort` read it.
         let (template_caps, effort_switch, reasoning) =
