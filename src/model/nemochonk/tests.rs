@@ -175,11 +175,10 @@ fn prompt_steps_fit_the_context() {
     // Paged steps score in chunks.
     assert_eq!(prompt_step_cap(&hp, 1 << 24, true), None);
     // Which steps page: `--attention` decides, and in auto a host pool (`--device cpu`) gathers.
-    use crate::model::core::{Attention, KvTypes};
-    let f16 = KvTypes::default();
-    assert!(!steps_page(&hp, Attention::Gather, true, f16, false));
-    assert!(steps_page(&hp, Attention::Paged, false, f16, false));
-    assert!(!steps_page(&hp, Attention::Auto, false, f16, false));
+    use crate::model::core::Attention;
+    assert!(!steps_page(&hp, Attention::Gather, true));
+    assert!(steps_page(&hp, Attention::Paged, false));
+    assert!(!steps_page(&hp, Attention::Auto, false));
 }
 
 /// The listing: none within the budget, every position of every sequence plus a spare entry
@@ -1104,5 +1103,48 @@ fn relu_clamp_node_splits_over_cpu_workers() {
             .collect();
         let got: Vec<u32> = ours.to_f32().iter().map(|v| v.to_bits()).collect();
         assert_eq!(got, want, "{n} values on {threads} threads");
+    }
+}
+
+/// On a GPU every cache type pages, past the indexer's budget too: a gathered step there scores
+/// every position densely (46 GiB for 8,192 tokens of a 128K context).
+#[test]
+#[ignore = "needs a GPU"]
+fn every_cache_type_pages_past_the_budget_on_a_gpu() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    use crate::model::core::KvType::{Bf16, F16, Q4_0, Q8_0, Tq3, Tq4};
+    use crate::model::core::{KvPool, KvTypes, Logits, SeqInput};
+    let gpu = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("a GPU");
+    let gpu = gpu.init().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let g = tiny_model(&dir, 3, 8);
+    let cpu = Backend::cpu().unwrap();
+    let mut m = Model::load(&g, |_| cpu.buffer_type()).unwrap();
+    // Heads the kernels take (the tiny model's are 64 wide); nothing is computed.
+    m.hp.head_dim = 128;
+    let layers: Vec<usize> = (0..m.hp.n_layer)
+        .filter(|&il| m.hp.is_attention(il))
+        .collect();
+    let tokens = [1u32; 20];
+    let past = Group {
+        slot: 0,
+        seqs: vec![SeqInput {
+            tokens: &tokens,
+            n_past: 0,
+            blocks: &[0],
+            ring: 0,
+            logits: Logits::Last,
+            media: None,
+            tree: None,
+        }],
+        verify: false,
+    };
+    let same = [F16, Bf16, Q8_0, Q4_0, Tq3, Tq4].map(|ty| (ty, ty));
+    for (k, v) in same.into_iter().chain([(F16, Q8_0), (Q4_0, F16)]) {
+        let types = KvTypes { k, v };
+        let kv = KvPool::new_ring(&m.hp, gpu.buffer_type(), 2, &layers, None, types).unwrap();
+        assert!(m.paged_for(&kv, std::slice::from_ref(&past)), "{types:?}");
     }
 }
