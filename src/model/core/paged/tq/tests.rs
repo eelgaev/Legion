@@ -310,9 +310,9 @@ fn volta_plan() {
     assert_eq!(Plan::new(512, 32, 4, 32, 1, 2048, 0).direct, Direct::Volta);
     assert_eq!(Plan::new(512, 32, 4, 33, 1, 2048, 0).direct, Direct::Never);
     // One user's decode step over 2 kv heads: 64 splits; 16 users: the 512 CTAs as before.
-    assert_eq!(global(1, 1).splits, 64);
-    assert_eq!(global(1, 16).splits, 16);
-    assert_eq!(local(1, 1).splits, 64);
+    assert_eq!(most_splits(Some(70), 1, 2), 64);
+    assert_eq!(most_splits(Some(70), 16, 2), 16);
+    assert_eq!(most_splits(Some(70), 1, 8), 64);
     // A group for either path: the pieces' parts as without the direct kernel, and room for
     // its partials from the same place.
     let (p, n) = (global(32, 1), Plan::new(512, 16, 2, 33, 1, 2048, 0));
@@ -324,4 +324,32 @@ fn volta_plan() {
     // A short table: the partials are the bigger part.
     let p = Plan::new(512, 16, 2, 32, 1, 1, 0);
     assert_eq!(p.len, p.part + (512 + 2) * 8 * 16 * 32);
+}
+
+/// Splits per query by GPU: an L40S fills itself with one or two users' step and keeps the usual
+/// count from 256 CTAs on, other GPUs keep it throughout, and the scratch has room for each.
+#[test]
+fn splits_by_gpu() {
+    for (queries, n_kv, ada) in [(1, 1, 128), (1, 2, 128), (2, 2, 64), (4, 2, 32), (8, 2, 32)] {
+        assert_eq!(
+            most_splits(Some(89), queries, n_kv),
+            ada,
+            "{queries} {n_kv}"
+        );
+        assert_eq!(most_splits(Some(80), queries, n_kv), 32);
+        assert_eq!(most_splits(None, queries, n_kv), 32);
+    }
+    assert_eq!(most_splits(Some(89), 16, 2), 16);
+    assert_eq!(most_splits(Some(89), 12, 8), 5);
+    for queries in [1, 2, 3, 4, 7, 12, 16, 64, 600] {
+        for n_kv in [1, 2, 8, 32] {
+            let room = Plan::new(128, 32, n_kv, 1, queries, 2048, 0).splits;
+            for cc in [None, Some(70), Some(75), Some(80), Some(89), Some(120)] {
+                assert!(
+                    most_splits(cc, queries, n_kv) <= room,
+                    "{cc:?} {queries} {n_kv}"
+                );
+            }
+        }
+    }
 }

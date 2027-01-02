@@ -22,7 +22,9 @@
 //! K twice (2.8x the time of a global layer's chunk at 27K and 113K tokens); a short question
 //! ([`Direct::Volta`]) takes the direct kernel, which spreads over the GPU, where pieces give a
 //! few CTAs the whole chat to walk; and a decode step splits a query over up to
-//! [`SPLITS_VOLTA`] runs of blocks instead of 32, enough CTAs for its 80 SMs at one user.
+//! [`SPLITS_VOLTA`] runs of blocks instead of 32, enough CTAs for its 80 SMs at one user. On an
+//! L40S (sm_89) a decode step of one or two users splits it over up to [`SPLITS_ADA`]
+//! ([`most_splits`]).
 //!
 //! On the CPU, a reference implementation in F32 (tests).
 
@@ -51,6 +53,29 @@ const VOLTA_DIRECT_TOK_WINDOW: usize = 16;
 /// 32): one user's step over 2 kv heads is 64 CTAs at 32, fewer than the SMs; at 64 a global
 /// layer's step takes 0.31 ms instead of 0.52 at 27K tokens (128: 0.34).
 const SPLITS_VOLTA: usize = 64;
+
+/// The same on compute capability 8.9 (an L40S, 142 SMs), for launches of up to [`CTAS_ADA`]
+/// CTAs: a global layer's step of one user with 32 query heads over 2 kv heads takes 0.114 ms at
+/// 128 splits instead of 0.229 at 32 with 27K tokens cached (64: 0.129), 0.324 instead of 0.844
+/// with 113K.
+const SPLITS_ADA: usize = 128;
+
+/// Above this many CTAs more splits cost time on an L40S: four users' step over 2 kv heads takes
+/// 0.36 ms at 512 CTAs, 0.31 at 256 (27K tokens cached).
+const CTAS_ADA: usize = 256;
+
+/// Most splits per query of a launch of the direct kernel over `queries` queries and `n_kv` kv
+/// heads on a GPU of compute capability `cc`; at most [`Plan::splits`].
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn most_splits(cc: Option<i32>, queries: usize, n_kv: usize) -> usize {
+    let ctas = (queries * n_kv).max(1);
+    let usual = super::decode_splits(queries, n_kv);
+    match cc {
+        Some(70) => (super::DECODE_TARGET_CTAS / ctas).clamp(1, SPLITS_VOLTA),
+        Some(89) => usual.max((CTAS_ADA / ctas).min(SPLITS_ADA)),
+        _ => usual,
+    }
+}
 
 /// Bytes of F16 staging (K and V) a prefill group's scratch holds at most: pieces of as many
 /// blocks.
@@ -133,7 +158,7 @@ enum Direct {
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 struct Plan {
-    /// Splits per query the direct kernel's partials have room for (a V100's count).
+    /// Splits per query the direct kernel's partials have room for: [`most_splits`] of any GPU.
     splits: usize,
     /// Blocks per piece of the staged prefill.
     cap: usize,
@@ -173,7 +198,7 @@ impl Plan {
         } else {
             Direct::Never
         };
-        let splits = (super::DECODE_TARGET_CTAS / (queries * n_kv).max(1)).clamp(1, SPLITS_VOLTA);
+        let splits = (super::DECODE_TARGET_CTAS / (queries * n_kv).max(1)).clamp(1, SPLITS_ADA);
         let kv_row = d * n_kv;
         let cap = (STAGE_BUDGET / (KV_BLOCK * kv_row * 2 * 2)).clamp(1, (tw * n_seqs).max(1));
         let a4 = |x: usize| x.next_multiple_of(4);
@@ -596,17 +621,14 @@ unsafe fn cuda_tq_attn(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<()
     let ints = at(pl.ints) as *mut i32;
     let tw = o.table_width * o.n_seqs;
     // A V100's own choices (#1538, the module's header), measured there only.
-    let volta = crate::model::dense_mv::compute_capability() == Some(70);
+    let cc = crate::model::dense_mv::compute_capability();
+    let volta = cc == Some(70);
     let direct = match pl.direct {
         Direct::Always => true,
         Direct::Volta => volta,
         Direct::Never => false,
     };
-    let splits = if volta {
-        pl.splits
-    } else {
-        (pl.splits).min(super::decode_splits(o.n_seqs * o.n_tok, o.n_kv))
-    };
+    let splits = (pl.splits).min(most_splits(cc, o.n_seqs * o.n_tok, o.n_kv));
     let mut a = TqAttn {
         q: qr,
         k: o.k,
