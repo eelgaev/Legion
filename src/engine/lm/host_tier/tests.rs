@@ -49,6 +49,21 @@ fn capped_by_the_tightest_node() {
     );
 }
 
+/// Gemma 4 31B with tq4 on two V100s: 20,800 bytes a token, 16 chats of 262,144 tokens.
+#[test]
+fn finished_chats_get_the_rest_as_far_as_memory_goes() {
+    let (want, device, block) = (16 * 4097, 4373, 20_800 * KV_BLOCK as u64);
+    let on = |free| blocks_for_finished(want, device, &[node(block, free, 256)]);
+    assert_eq!(on(190), want - device);
+    // 60 GiB free less a tenth of the node.
+    let some = on(60);
+    assert_eq!(some as u64, (34.4 * GIB as f64) as u64 / block);
+    assert_eq!(on(20), 0, "the margin takes it");
+    // VRAM holds them all.
+    assert_eq!(blocks_for_finished(4000, 4373, &[node(block, 190, 256)]), 0);
+    assert_eq!(blocks_for_finished(want, device, &[]), 0);
+}
+
 #[test]
 fn an_error_when_not_even_a_context_fits() {
     let small = node(1 << 30, 20, 32);

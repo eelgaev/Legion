@@ -141,6 +141,12 @@ pub(crate) fn budget_blocks(nodes: &[Node]) -> usize {
         .unwrap_or(0)
 }
 
+/// The host blocks for finished chats where every context fits in the `device` blocks: the rest of
+/// `want` (every sequence at full context), capped by the nodes' budgets; 0: none.
+pub(crate) fn blocks_for_finished(want: usize, device: usize, nodes: &[Node]) -> usize {
+    budget_blocks(nodes).min(want.saturating_sub(device))
+}
+
 /// The host blocks for an automatic tier: none when a context fits (`fit` device blocks against
 /// `ctx_blocks`), else the rest of `want` (the automatic pool) past the `device` blocks, capped
 /// by the nodes' budgets ([`node_budget`]). An error when not even a context fits that way;
