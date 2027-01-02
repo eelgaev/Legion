@@ -521,6 +521,7 @@ through the same tiles). What does change the output:
 | `--qsa-topk-ggml`: ggml's radix `top_k` picks between scores tied exactly at the threshold in the order its threads arrive. | off | refused (the gather path, e.g. with `--attention gather` or a KV cache in host memory, still picks with ggml's `top_k`) |
 | `--spec-draft-tree`: how many rows a round verifies, and as a tree or a line, is picked from measured step times. | off | refused |
 | `--spec-draft-repeat`: how many repeated tokens a round adds is picked from measured step times. | off | allowed: every match is taken whole, up to its rows |
+| A chat template that writes the current date into the prompt (Muse Glimmer 1.5's): the prompt, and with it the text, changes at midnight UTC. | today's date | the date in the request, where the template takes one: `"chat_template_kwargs": {"current_date": "2026-01-01"}` for Muse Glimmer 1.5 (`--deterministic` logs a note at start) |
 | A positive `--spec-draft-temperature`: the stochastic drafts of all requests draw from one RNG. | `0` | refused |
 | `--itl-target` / `--ttft-target` / `--decode-floor`: measured times and deadlines move prompt cuts and the order. | off | refused |
 

@@ -203,3 +203,24 @@ fn a_system_message_after_a_result() {
         assert_eq!(caps.system_after_result, takes, "{name}");
     }
 }
+
+/// Muse Glimmer 1.5's template writes today's date unless the request gives one; Qwen4's has none.
+#[test]
+fn a_date_in_the_request_replaces_todays() {
+    let muse = fixture("muse15", "<|begin_of_text|>", "<|eot|>");
+    assert!(muse.reads_date());
+    assert!(!fixture("qwen4", "", "<|im_end|>").reads_date());
+    let render = |date: Option<&str>| {
+        let kwargs = date.map(|d| ("current_date".to_string(), d.into()));
+        let user = [crate::engine::Message {
+            role: Some(crate::engine::Role::User),
+            content: "hi".into(),
+            ..Default::default()
+        }];
+        (muse.render(None, &user, &[], true, &kwargs.into_iter().collect())).unwrap()
+    };
+    assert!(render(None).contains("Current date: 2"));
+    let (a, b) = (render(Some("2026-01-01")), render(Some("2026-01-02")));
+    assert!(a.contains("Current date: 2026-01-01."));
+    assert_eq!(a.replace("2026-01-01", "2026-01-02"), b);
+}

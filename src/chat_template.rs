@@ -100,6 +100,14 @@ impl ChatTemplate {
         self
     }
 
+    /// Whether the template may write the current date into the prompt (`strftime_now`): the same
+    /// request then has another prompt, and another greedy text, on another day.
+    pub fn reads_date(&self) -> bool {
+        self.env
+            .get_template(TEMPLATE_NAME)
+            .is_ok_and(|t| t.undeclared_variables(false).contains("strftime_now"))
+    }
+
     /// Renders the conversation. `system`, if set, becomes a leading system message. `kwargs`
     /// are extra template variables such as `enable_thinking`; the built-in variables
     /// (`messages`, `tools`, `add_generation_prompt`, `bos_token`, `eos_token`) win over them.

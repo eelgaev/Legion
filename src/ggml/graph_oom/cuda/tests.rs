@@ -42,7 +42,11 @@ fn replays_graphs_with_and_without_edges() {
             }
             assert_eq!(cudaStreamEndCapture(stream, &mut graph), 0);
             assert_eq!(ordered(d, graph).map(|o| o.len()).ok(), Some(fills));
-            assert_eq!(replayable(d, graph), Ok(Kernels::default()));
+            let no_kernel = Kernels {
+                nodes: fills,
+                ..Default::default()
+            };
+            assert_eq!(replayable(d, graph), Ok(no_kernel));
             assert!(replay(d, graph, stream).is_ok());
             assert_eq!(cudaStreamSynchronize(stream), 0);
             let mut out = [0xffu8; N];
@@ -53,6 +57,54 @@ fn replays_graphs_with_and_without_edges() {
             out
         };
         assert_eq!(got, [fills as u8; N], "{fills} nodes");
+    }
+}
+
+/// A captured graph without a node (ggml makes them of a step's parts that compute nothing) stands
+/// in for itself when no memory is found: its launches do nothing, and an update to a graph with
+/// nodes has ggml instantiate that one.
+#[test]
+#[ignore = "needs a GPU"]
+fn an_empty_graph_needs_no_memory() {
+    // SAFETY: a stream, a buffer and captured graphs of this test's, freed at its end.
+    unsafe {
+        let mut stream: Stream = std::ptr::null_mut();
+        let mut p: *mut c_void = std::ptr::null_mut();
+        assert_eq!(cudaStreamCreate(&mut stream), 0);
+        assert_eq!(cudaMalloc(&mut p, 4), 0);
+        let capture = |fills: usize| {
+            let mut graph: Graph = std::ptr::null_mut();
+            assert_eq!(cudaStreamBeginCapture(stream, 0), 0);
+            for _ in 0..fills {
+                assert_eq!(cudaMemsetAsync(p, 1, 4, stream), 0);
+            }
+            assert_eq!(cudaStreamEndCapture(stream, &mut graph), 0);
+            graph
+        };
+        let (empty, also, fill) = (capture(0), capture(0), capture(2));
+        let mut exec: Exec = std::ptr::null_mut();
+        NO_MEMORY.with(|n| n.set(true));
+        assert_eq!(__wrap_cudaGraphInstantiate(&mut exec, empty, 0), SUCCESS);
+        NO_MEMORY.with(|n| n.set(false));
+        let s = standin(exec).expect("a stand-in handle");
+        // Never tried again, however often it is launched.
+        for _ in 0..super::super::RETRY_EVERY {
+            assert_eq!(__wrap_cudaGraphLaunch(exec, stream), SUCCESS);
+        }
+        assert_eq!(lock(&s).exec, 0);
+        let mut info = [0 as c_int; 8];
+        let update = |graph, info: &mut [c_int; 8]| {
+            __wrap_cudaGraphExecUpdate(exec, graph, info.as_mut_ptr())
+        };
+        assert_eq!(update(also, &mut info), SUCCESS);
+        assert_eq!(update(fill, &mut info), UPDATE_FAILURE);
+        assert_eq!(__wrap_cudaGraphExecDestroy(exec), SUCCESS);
+        assert!(standin(exec).is_none());
+        for graph in [empty, also, fill] {
+            cudaGraphDestroy(graph);
+        }
+        cudaFree(p);
+        cudaStreamDestroy(stream);
     }
 }
 
@@ -97,6 +149,7 @@ fn replays_a_cooperative_kernel_bit_for_bit() {
                 // SAFETY: the graph ggml holds; its one kernel.
                 let k = unsafe { replayable(driver().unwrap(), s.graph as Graph) };
                 let one = Kernels {
+                    nodes: 1,
                     all: 1,
                     cooperative: 1,
                 };
@@ -171,6 +224,7 @@ fn lists_edges_that_carry_data() {
         assert_eq!(cudaStreamEndCapture(stream, &mut graph), 0);
         assert_eq!(d.edges.list(graph).ok().map(|e| e.len()), Some(3));
         let four = Kernels {
+            nodes: 4,
             all: 4,
             cooperative: 0,
         };

@@ -38,11 +38,12 @@ unsafe extern "C" {
 
 /// A graph ggml holds a stand-in handle for: the captured graph its launches replay (0 once the
 /// handle is destroyed), the real executable graph once an instantiation worked again (0 until
-/// then), and the launches.
+/// then), the launches, and whether the graph has no node: its launches do nothing then.
 struct Standin {
     graph: usize,
     exec: usize,
     launches: u64,
+    empty: bool,
 }
 
 /// The stand-in handles ggml holds, and their count, read without the lock. The list's lock is
@@ -136,15 +137,18 @@ pub unsafe extern "C" fn __wrap_cudaGraphInstantiate(
         graph: graph as usize,
         exec: 0,
         launches: 0,
+        empty: kernels.nodes == 0,
     };
     lock(&STANDINS).push((handle, Arc::new(Mutex::new(new))));
     LIVE.fetch_add(1, Ordering::Relaxed);
-    // Every shape of every step while the GPU stays full (thousands of lines, #1523).
+    // Every shape of every step while the GPU stays full (thousands of lines, #1523). A graph of
+    // no node or one runs no slower by itself: not said, and the next one that does is.
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    let said = crate::ggml::gpu_full::due(&mut lock(&LAST));
+    let said = kernels.nodes > 1 && crate::ggml::gpu_full::due(&mut lock(&LAST));
     if said {
         tracing::warn!(
             device,
+            nodes = kernels.nodes,
             kernels = kernels.all,
             cooperative = kernels.cooperative,
             "CUDA graph instantiation out of memory: this step shape runs without a CUDA graph \
@@ -172,6 +176,9 @@ pub unsafe extern "C" fn __wrap_cudaGraphLaunch(exec: Exec, stream: Stream) -> c
     let mut s = lock(&s);
     if s.graph == 0 {
         return INVALID_HANDLE;
+    }
+    if s.empty {
+        return SUCCESS;
     }
     s.launches += 1;
     if s.exec == 0 && retry_now(s.launches) && has_room() {
@@ -221,14 +228,17 @@ pub unsafe extern "C" fn __wrap_cudaGraphExecUpdate(
         }
         if s.exec == 0 {
             // A graph its launches replay: only one they can (as checked at the
-            // instantiation). Else the update fails, and ggml instantiates it anew.
+            // instantiation). Else the update fails, and ggml instantiates it anew. So it does
+            // where a graph without a node gets some: the GPU may have room for them.
             // SAFETY: a captured graph ggml holds.
-            let ok = driver().is_some_and(|d| unsafe { replayable(d, graph) }.is_ok());
-            if !ok {
-                tracing::warn!(
-                    "a step without its CUDA graph took a graph it cannot replay: \
-                     instantiated anew"
-                );
+            let new = driver().and_then(|d| unsafe { replayable(d, graph) }.ok());
+            if new.is_none_or(|k| s.empty && k.nodes > 0) {
+                if new.is_none() {
+                    tracing::warn!(
+                        "a step without its CUDA graph took a graph it cannot replay: \
+                         instantiated anew"
+                    );
+                }
                 if !info.is_null() {
                     // SAFETY: as below: `cudaGraphExecUpdateError`.
                     unsafe { *info = 1 };
@@ -755,9 +765,10 @@ impl KernelLaunch {
     }
 }
 
-/// A graph's kernel nodes: all, and the cooperative ones among them.
+/// A graph's nodes, its kernel nodes, and the cooperative ones among them (child graphs' too).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Kernels {
+    nodes: usize,
     all: usize,
     cooperative: usize,
 }
@@ -775,6 +786,7 @@ unsafe fn replayable(d: &Driver, graph: Graph) -> Result<Kernels, String> {
         // SAFETY: a node of the graph.
         unsafe { ok((d.node_type)(node, &mut t), "cuGraphNodeGetType") }
             .map_err(|e| e.to_string())?;
+        kernels.nodes += 1;
         match t {
             CHILD => {
                 let mut g: Graph = std::ptr::null_mut();
@@ -783,6 +795,7 @@ unsafe fn replayable(d: &Driver, graph: Graph) -> Result<Kernels, String> {
                     .map_err(|e| e.to_string())?;
                 // SAFETY: as above.
                 let k = unsafe { replayable(d, g) }?;
+                kernels.nodes += k.nodes;
                 kernels.all += k.all;
                 kernels.cooperative += k.cooperative;
             }
