@@ -7956,7 +7956,7 @@ impl LmEngine {
         let ctx_step = || {
             hp.arch
                 .step_context_bytes(&hp, fit_ctx.get(), step_tokens.get())
-                + crate::model::core::unpack::step_bytes(&hp, types, fit_ctx.get())
+                + crate::model::core::unpack::step_bytes(&hp, types, fit_ctx.get(), max_seqs)
         };
         // `--compute-headroom auto` (#1396): the pool starts at one block, the steps' buffers
         // are measured beside it and the pool is then sized to what they leave

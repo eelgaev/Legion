@@ -84,3 +84,30 @@ fn picked_rows_are_the_same_on_a_gpu() {
         .expect("a GPU");
     picks(gpu.init().unwrap());
 }
+
+/// A dense group lists its longest sequence's positions for every sequence; sparse attention stays
+/// under its limit, but within its budget it is dense.
+#[test]
+fn the_fit_counts_every_sequence_of_a_group() {
+    use crate::gguf::GgufFile;
+    use crate::model::{glm_dsa, nemochonk};
+    let q8 = KvTypes {
+        k: KvType::Q8_0,
+        v: KvType::Q8_0,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (dense, sparse) = (dir.path().join("dense"), dir.path().join("sparse"));
+    glm_dsa::tiny::write_gguf(&dense, 5, glm_dsa::tiny::Form::Plain).unwrap();
+    nemochonk::tiny::write(&sparse, 5, 2048).unwrap();
+    let hp = |p| Hparams::from_gguf(&GgufFile::open(p).unwrap()).unwrap();
+    let (dense, sparse) = (hp(&dense), hp(&sparse));
+    let one = step_bytes(&dense, q8, 4096, 1);
+    assert!(one > 0);
+    assert_eq!(step_bytes(&dense, q8, 4096, 16), 16 * one);
+    assert_eq!(step_bytes(&dense, KvTypes::default(), 4096, 16), 0);
+    // K and V of 128 values each.
+    let cell = 2 * 128 * 2;
+    assert_eq!(step_bytes(&sparse, q8, 4096, 16), 16 * 4096 * cell);
+    assert_eq!(step_bytes(&sparse, q8, 1 << 20, 16), MAX_BYTES);
+    assert_eq!(step_bytes(&sparse, q8, 1 << 20, 512), 512 * 2048 * cell);
+}

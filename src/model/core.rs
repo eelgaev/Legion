@@ -2545,6 +2545,11 @@ impl Model {
         self.quant_prefill = on;
     }
 
+    /// As [`Self::set_quant_prefill`] set it.
+    pub(crate) fn quant_prefill(&self) -> bool {
+        self.quant_prefill
+    }
+
     /// MTP drafts from now on over the first `n` tokens of the vocabulary only (0: all; see
     /// `--spec-draft-vocab`).
     pub fn set_draft_vocab(&mut self, n: usize) {
@@ -6732,8 +6737,10 @@ impl Model {
                     let (k, v) = pass.kv.pools(il);
                     let tier = pass.kv.paged_tier(il);
                     // TurboQuant caches (#552): their own op (the MTP head's take-in rows all
-                    // computed; sparse layers do not read them, which startup checks).
-                    if let Some(tq) = pass.kv.tq(il).filter(|_| iq.is_none()) {
+                    // computed; sparse layers read unpacked rows), where it reads the other half's
+                    // type too.
+                    let codes = !pass.kv.unpacks() || paged::tq::reads(pass.kv.types());
+                    if let Some(tq) = pass.kv.tq(il).filter(|_| iq.is_none() && codes) {
                         let window = if il == hp.n_layer { self.mtp_window } else { 0 };
                         let o = paged::tq::attention(
                             ctx,
@@ -6750,6 +6757,13 @@ impl Model {
                         outs.push(ctx.reshape_2d(o, d * hp.n_head, nt * ns));
                         continue;
                     }
+                    let (k, v, table, tier) = match iq {
+                        Some(_) => (k, v, table, tier),
+                        None => {
+                            let r = pass.dense_reads(il, gi, table, self.quant_prefill);
+                            (r.k, r.v, r.table, tier.filter(|_| !r.copied))
+                        }
+                    };
                     let o = match iq {
                         Some(iq) => {
                             hp.arch
