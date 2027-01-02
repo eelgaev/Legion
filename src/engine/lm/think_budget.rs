@@ -404,7 +404,7 @@ pub(super) fn effort_kwargs(
         },
         Some(v) if e.outcome(v) == Some(&Outcome::Rejected) => {
             return Err(format!(
-                "reasoning_effort `{v}` is not supported by this model's chat template (levels: {})",
+                "reasoning_effort `{v}` is not supported by this model's chat template (supported levels: {})",
                 caps.reasoning_effort_levels.join(", ")
             ));
         }
@@ -414,6 +414,17 @@ pub(super) fn effort_kwargs(
         kwargs.insert(k.into(), value.clone());
     }
     Ok(())
+}
+
+/// Logs that a refused effort was left out ([`crate::engine::EFFORT_FALLBACK_KWARG`]); `refused` is
+/// [`effort_kwargs`]' error. Once per message: such a client sends the level with every request.
+pub(super) fn warn_refused(refused: &str) {
+    static SAID: std::sync::Mutex<std::collections::BTreeSet<String>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.insert(refused.into()) {
+        tracing::warn!("{refused}; /v1/responses leaves it out");
+    }
 }
 
 /// Anthropic's effort levels, lowest first.
@@ -505,6 +516,8 @@ pub(super) fn effort_budget(effort: &str) -> Option<u32> {
     }
 }
 
+#[cfg(test)]
+mod effort_tests;
 #[cfg(test)]
 mod off_tests;
 #[cfg(test)]

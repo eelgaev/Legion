@@ -14,9 +14,9 @@ use crate::api::{anthropic, openai};
 use crate::engine::queue::Scheduling;
 use crate::engine::sampling_defaults::SamplingDefaults;
 use crate::engine::{
-    BUDGET_KWARG, CONTROL_VECTOR_KWARG, EFFORT_KWARG, GenerateRequest, ImageInput, MAX_LOGPROBS,
-    MAX_PROMPT_LOGPROBS_LAST, MAX_PROMPT_LOGPROBS_TOP, Message, OFF_KWARG, Prompt, PromptLogprobs,
-    REST_OF_CONTEXT, Role, SamplingParams, ToolCall,
+    BUDGET_KWARG, CONTROL_VECTOR_KWARG, EFFORT_FALLBACK_KWARG, EFFORT_KWARG, GenerateRequest,
+    ImageInput, MAX_LOGPROBS, MAX_PROMPT_LOGPROBS_LAST, MAX_PROMPT_LOGPROBS_TOP, Message,
+    OFF_KWARG, Prompt, PromptLogprobs, REST_OF_CONTEXT, Role, SamplingParams, ToolCall,
 };
 
 mod tool_choice;
@@ -428,6 +428,10 @@ fn thinking(
         ),
     };
     set_off(kwargs, off);
+    // Thinking on wins: an effort of `none` would still refuse the request or close the reasoning.
+    if thinking == Some(true) && effort.is_some_and(is_off) {
+        kwargs.remove(EFFORT_KWARG);
+    }
     Ok(thinking)
 }
 
@@ -1129,6 +1133,9 @@ fn responses_finish(
     responses_finish_with_system(state, req, system, messages, agent_items)
 }
 
+/// The levels of OpenAI's `reasoning.effort`, without `none`.
+const STANDARD_EFFORTS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+
 fn responses_finish_with_system(
     state: &AppState,
     req: &openai::ResponsesRequest,
@@ -1148,6 +1155,15 @@ fn responses_finish_with_system(
     }
     let tools = agent_items.tools(&mut template_kwargs, &mut messages)?;
     let effort = req.reasoning.as_ref().and_then(|r| r.effort.as_deref());
+    // `reasoning: {"effort": ...}`, as `reasoning_effort` on chat completions.
+    if let Some(effort) = effort {
+        template_kwargs.insert(EFFORT_KWARG.into(), effort.into());
+        // Some clients send a level nobody chose: one of OpenAI's that the template refuses is
+        // left out, any other word stays a 400.
+        if STANDARD_EFFORTS.contains(&effort) {
+            template_kwargs.insert(EFFORT_FALLBACK_KWARG.into(), true.into());
+        }
+    }
     let thinking = thinking(&mut template_kwargs, effort)?;
     // `none` has no effect here, as before.
     let choice = (req.tool_choice.as_ref()).filter(|c| tool_choice::kind(c) != Some("none"));
@@ -1539,6 +1555,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(r.thinking, Some(true));
+        assert!(!r.template_kwargs.contains_key(EFFORT_KWARG));
     }
 
     #[tokio::test]

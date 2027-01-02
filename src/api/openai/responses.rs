@@ -102,7 +102,7 @@ impl<'de> Deserialize<'de> for ResponsesRequest {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ReasoningConfig {
-    /// `none | minimal | low | medium | high`
+    /// As `reasoning_effort` on chat completions.
     pub effort: Option<String>,
 }
 

@@ -205,6 +205,11 @@ pub enum ResponseFormat {
 /// (Inkling-2's as sent, GLM-5.3's in its own levels), so other templates render as before.
 pub const EFFORT_KWARG: &str = "legion.reasoning_effort";
 
+/// `true` when a [`EFFORT_KWARG`] level the template refuses is left out, with a warning, instead
+/// of failing the request: `/v1/responses`' standard levels, which clients send without being
+/// asked to (Hermes Agent: `medium`). Carried like [`BUDGET_KWARG`] and taken out before rendering.
+pub const EFFORT_FALLBACK_KWARG: &str = "legion.reasoning_effort_fallback";
+
 /// The [`GenerateRequest::template_kwargs`] key that carries a request's thinking budget (a
 /// number of reasoning tokens, `thinking_budget_tokens` or Anthropic's `budget_tokens`). Not a
 /// template variable either: the engine takes it out before rendering, and once the reply's
