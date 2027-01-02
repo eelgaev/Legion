@@ -2,6 +2,7 @@
 //! by `tests/glm5next.rs`).
 
 use super::*;
+use crate::ggml::ffi;
 use crate::gguf::{GgufWriter, Value};
 use crate::model::core::{KV_BLOCK, KvPool, KvTypes};
 
@@ -295,6 +296,31 @@ fn draft_ids_add_the_number_tokens_past_the_first_rows() {
 
 /// A GLM-5.3-Flash file of three DSA layers and `nextn` MTP layers with the tensors `names`.
 fn tiny(path: &std::path::Path, nextn: u32, experts: u32, names: &[String]) -> GgufFile {
+    let tensors: Vec<_> = names.iter().map(|n| (n.clone(), types::F32)).collect();
+    tiny_typed(path, nextn, experts, &tensors)
+}
+
+/// The tensors of a head file for [`tiny_typed`]'s models, its routed experts of type `experts`.
+pub(crate) fn tiny_head(experts: ffi::ggml_type) -> Vec<(String, ffi::ggml_type)> {
+    (mtp::HEAD_TENSORS.iter())
+        .map(|t| {
+            let ty = if t.contains("_exps.") {
+                experts
+            } else {
+                types::F32
+            };
+            (format!("blk.3.{t}"), ty)
+        })
+        .collect()
+}
+
+/// [`tiny`] with a type (F32 or BF16) per tensor.
+pub(crate) fn tiny_typed(
+    path: &std::path::Path,
+    nextn: u32,
+    experts: u32,
+    tensors: &[(String, ffi::ggml_type)],
+) -> GgufFile {
     let mut w = GgufWriter::new();
     let blocks = 3 + nextn;
     let limits = (0..blocks).map(|il| Value::F32(10.0 + il as f32)).collect();
@@ -335,8 +361,9 @@ fn tiny(path: &std::path::Path, nextn: u32, experts: u32, names: &[String]) -> G
     ] {
         w.set(&format!("glm5-next.{k}"), &Value::U32(v)).unwrap();
     }
-    for name in names {
-        w.add_tensor(name, types::F32, &[2, 2], &[0; 16]).unwrap();
+    for (name, ty) in tensors {
+        let bytes = if *ty == types::BF16 { 8 } else { 16 };
+        w.add_tensor(name, *ty, &[2, 2], &vec![0; bytes]).unwrap();
     }
     w.write(path).unwrap();
     GgufFile::open(path).unwrap()

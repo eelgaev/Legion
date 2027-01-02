@@ -1426,6 +1426,49 @@ fn placement_budgets_the_named_mtp_head() {
     assert_eq!(layout::mtp_stage_bytes(&head, host_embd, 1), 307);
 }
 
+/// The sizes of a GLM-5.3-Flash `--spec-draft` head are those of the tensors `load_mtp` loads:
+/// without its copies of the embeddings and the output head where the model has them.
+#[test]
+fn a_named_heads_shared_copies_count_only_when_loaded() {
+    use crate::ggml::types;
+    use crate::model::glm5next::tests::{tiny_head, tiny_typed};
+    let dir = tempfile::tempdir().unwrap();
+    let block = tiny_head(types::BF16);
+    let mut all = block.clone();
+    all.extend(
+        NAMED_HEAD_SHARED
+            .iter()
+            .map(|n| (n.to_string(), types::F32)),
+    );
+    let head = dir.path().join("head.gguf");
+    tiny_typed(&head, 1, 4, &all);
+    let counted = |model: &[&str]| {
+        let path = dir.path().join("model.gguf");
+        let model: Vec<_> = model.iter().map(|n| (n.to_string(), types::F32)).collect();
+        let gguf = tiny_typed(&path, 0, 4, &model);
+        let hp = Hparams::from_gguf(&gguf).unwrap();
+        let mut cfg = LmConfig::new(&path, DeviceChoice::Cpu);
+        cfg.spec.kind = crate::spec::SpecKind::Mtp;
+        cfg.spec.draft = Some(head.clone());
+        let named = named_mtp_head(&cfg, &gguf, &hp).unwrap().unwrap();
+        let mut names: Vec<String> = named.into_iter().map(|t| t.name).collect();
+        names.sort();
+        names
+    };
+    let want = |extra: &[&str]| {
+        let mut names: Vec<String> = block.iter().map(|t| t.0.clone()).collect();
+        names.extend(extra.iter().map(|n| n.to_string()));
+        names.sort();
+        names
+    };
+    assert_eq!(counted(NAMED_HEAD_SHARED), want(&[]));
+    // What the model lacks loads from the head's file.
+    assert_eq!(
+        counted(&["token_embd.weight", "output.weight"]),
+        want(&["output_norm.weight"])
+    );
+}
+
 /// A qwen4exp `--spec-draft` head may carry only its MTP block and the shared tensors (#1394):
 /// the forms of Basalt packs, safetensors heads and head GGUFs pass, anything else is refused
 /// by name.

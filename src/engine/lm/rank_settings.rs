@@ -123,8 +123,6 @@ const ON_BY_DEFAULT: &[Compared] = switches!(on_by_default:
 
 /// The other flags: values, and what the load works out.
 const VALUES: &[Compared] = &[
-    // An MTP head of its own file: each rank computes its share of the head's layer.
-    ("--spec-draft", |r| flag(r.model.mtp_weights().is_some())),
     ("--nvfp4-act", |r| named(r.cfg.nvfp4_act)),
     ("--fp8-act", |r| named(r.cfg.fp8_act)),
     ("--nvfp4-mm", |r| named(r.cfg.nvfp4_mm)),
@@ -218,13 +216,17 @@ const VALUES: &[Compared] = &[
         let kind = if v == Some(true) { "bf16" } else { "f32" };
         (kind.into(), v.is_some())
     }),
-    // The ranks' exchanges differ, and the first prompt hangs, where the captures do (#1541).
+    // An MTP head of its own file: each rank computes its share of the head's layer. Else the
+    // layers a drafter reads: the ranks' exchanges differ, and the first prompt hangs, where the
+    // captures do (#1541).
     ("--spec-draft", |r| {
-        let value = match r.captures {
-            [] => "reads no layers".into(),
-            layers => format!("reads layers {layers:?}"),
+        let head = r.model.mtp_weights().is_some();
+        let value = match (head, r.captures) {
+            (true, _) => "an MTP head".into(),
+            (_, []) => "reads no layers".into(),
+            (_, layers) => format!("reads layers {layers:?}"),
         };
-        (value, !r.captures.is_empty())
+        (value, head || !r.captures.is_empty())
     }),
     ("--qsa-topk-ggml", |r| flag(r.cfg.qsa_topk_ggml)),
     ("--qsa-attn-half", |r| {

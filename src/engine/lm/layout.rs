@@ -46,8 +46,9 @@ pub(super) struct Layout {
     /// the owning GPU's node, cached on the GPUs.
     pub glm_par: bool,
     /// Routed-expert stacks in device memory whatever the mode: GLM-5.3-Flash's BF16 MTP
-    /// experts when the head drafts (#560), which the expert tier does not run. On an
-    /// integrated GPU that is the memory a host arena would take, without a cache copy.
+    /// experts when the head drafts (#560), its own or a `--spec-draft` head's, which the expert
+    /// tier does not run. On an integrated GPU that is the memory a host arena would take,
+    /// without a cache copy.
     pub device_exps: Vec<String>,
 }
 
@@ -86,9 +87,12 @@ pub(super) fn mtp_stage_bytes(
 
 /// The BF16 routed-expert stacks of the blocks past the decoder's `n_layer` (GLM-5.3-Flash's
 /// MTP block as the NVFP4 release ships it, #560).
-pub(super) fn mtp_bf16_experts(tensors: &[TensorInfo], n_layer: usize) -> Vec<String> {
+pub(super) fn mtp_bf16_experts<'a>(
+    tensors: impl IntoIterator<Item = &'a TensorInfo>,
+    n_layer: usize,
+) -> Vec<String> {
     tensors
-        .iter()
+        .into_iter()
         .filter(|t| {
             t.ggml_type == crate::ggml::types::BF16
                 && t.name.contains("_exps.")
@@ -96,6 +100,30 @@ pub(super) fn mtp_bf16_experts(tensors: &[TensorInfo], n_layer: usize) -> Vec<St
         })
         .map(|t| t.name.clone())
         .collect()
+}
+
+/// The bytes of the `--spec-draft` head `head`'s BF16 experts that stay in device memory
+/// ([`Layout::device_exps`]).
+pub(super) fn head_experts_bytes(head: &[TensorInfo], device_exps: &[String]) -> u64 {
+    (head.iter().filter(|t| device_exps.contains(&t.name)))
+        .map(|t| t.size)
+        .sum()
+}
+
+/// For the error of a stage that does not fit: its [`head_experts_bytes`] and the `room` they
+/// must leave, "" without any.
+pub(super) fn head_experts_note(bytes: u64, room: u64) -> String {
+    if bytes == 0 {
+        return String::new();
+    }
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    format!(
+        " ({:.1} GiB of them the BF16 experts of --spec-draft's head, which the expert cache does \
+         not take: a head with quantized experts needs less) and {:.1} GiB beside them \
+         (--compute-headroom, --keep-vram-free)",
+        gib(bytes),
+        gib(room)
+    )
 }
 
 /// The layer index of a tensor name (`blk.<il>.`), if it belongs to a layer.
@@ -246,7 +274,7 @@ impl Layout {
             .as_ref()
             .is_none_or(|n| !(drafting_mtp && n.rank == 0));
         let named = if loads_head {
-            super::named_mtp_head(cfg, &hp)?
+            super::named_mtp_head(cfg, gguf, &hp)?
         } else {
             None
         };
@@ -362,7 +390,7 @@ impl Layout {
             && super::drafts_with_mtp_head(&cfg.spec)
             && crate::model::glm5next::params(&hp).is_some()
         {
-            mtp_bf16_experts(&tensors, hp.n_layer)
+            mtp_bf16_experts(tensors.iter().chain(&named), hp.n_layer)
         } else {
             Vec::new()
         };
@@ -394,7 +422,7 @@ impl Layout {
             // A `--spec-draft` head runs on the last stage, its embeddings copy included.
             last_extra += named
                 .iter()
-                .filter(|t| is_dev(t, host_exps) || t.name == "token_embd.weight")
+                .filter(|t| counted(t) || t.name == "token_embd.weight")
                 .map(|t| t.size)
                 .sum::<u64>();
             // Over two machines this machine's last stage need not hold the head: by bytes.
@@ -470,9 +498,25 @@ impl Layout {
                 .sum::<u64>()
                 + mtp_stage_bytes(&named, |n| me.mtp_device_stage(n), i);
             let free = d.memory().0 as u64;
-            if need > free {
+            // A named head's BF16 experts take the VRAM the cache would leave for the steps: refused
+            // here rather than after the load, when an allocation fails.
+            let last = i + 1 == me.stages.len();
+            let head_exps = if last {
+                head_experts_bytes(&named, &me.device_exps)
+            } else {
+                0
+            };
+            let room = if head_exps > 0 {
+                (cfg.compute_headroom)
+                    .saturating_add(super::reserve_on(d.kind(), cfg.keep_vram_free))
+                    as u64
+            } else {
+                0
+            };
+            if need.saturating_add(room) > free {
+                let note = head_experts_note(head_exps, room);
                 return Err(LoadError::Device(format!(
-                    "{} needs {:.1} GiB for its weights on stage {i}, {} has {:.1} GiB free",
+                    "{} needs {:.1} GiB for its weights on stage {i}{note}, {} has {:.1} GiB free",
                     cfg.model_path.display(),
                     need as f64 / (1u64 << 30) as f64,
                     d.description(),

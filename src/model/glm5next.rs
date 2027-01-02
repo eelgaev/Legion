@@ -28,7 +28,7 @@ mod mtp;
 pub mod ops;
 pub mod par;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 pub mod tiny;
 mod tp_overlap;
 

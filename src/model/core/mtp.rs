@@ -13,7 +13,7 @@ use crate::gguf::{GgufFile, TensorInfo};
 use crate::weights::Weights;
 
 use super::state::KvPool;
-use super::{GroupShape, Inputs, Model, ModelError, StatePool};
+use super::{ArchRef, GroupShape, Inputs, Model, ModelError, StatePool};
 
 /// Which weights the MTP head drafts with (`--spec-draft-head-type`). Drafts only: every token
 /// is verified by the full model, so the output does not depend on it.
@@ -74,6 +74,16 @@ pub struct MtpConv<'a> {
     pub mask: Tensor<'a>,
 }
 
+/// The tensors of an MTP head's own file that [`Model::load_mtp`] leaves out: copies of the
+/// target's own, which the head of `arch` reads from the target ([`super::Arch::mtp_head_skips`])
+/// where the target has them (`has`).
+pub(crate) fn head_skips(arch: &ArchRef, has: impl Fn(&str) -> bool) -> Vec<String> {
+    (arch.mtp_head_skips().iter())
+        .filter(|name| has(name))
+        .map(|name| name.to_string())
+        .collect()
+}
+
 impl Model {
     /// Whether the weights include an MTP head (in the model's GGUF, or added by
     /// [`Self::load_mtp`]).
@@ -89,11 +99,7 @@ impl Model {
         place: impl Fn(&TensorInfo) -> BufferType,
     ) -> Result<(), ModelError> {
         self.hp.arch = self.hp.arch.mtp_head(&self.hp, gguf)?;
-        // Copies of the target's own tensors the head reads from the target: not loaded.
-        let skip: Vec<String> = (self.hp.arch.mtp_head_skips().iter())
-            .filter(|name| self.weights.get(name).is_some())
-            .map(|name| name.to_string())
-            .collect();
+        let skip = head_skips(&self.hp.arch, |name| self.weights.get(name).is_some());
         let opts = crate::load_io::Options {
             skip: &skip,
             ..crate::load_io::Options::configured()

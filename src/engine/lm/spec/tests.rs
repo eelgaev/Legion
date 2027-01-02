@@ -390,6 +390,38 @@ mod drawn {
         LmEngine::load(cfg).unwrap()
     }
 
+    /// `--glm-parallel-mtp` is ignored with a `--spec-draft` file, so it does not refuse drawn
+    /// drafts there; without one it does.
+    #[test]
+    fn an_ignored_glm_parallel_mtp_does_not_refuse_draws() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = |draft: Option<std::path::PathBuf>| {
+            let path = dir.path().join("tiny.gguf");
+            let cfg = TinyConfig {
+                seed: 7,
+                mtp: true,
+                ..Default::default()
+            };
+            tiny::write(&path, &cfg).unwrap();
+            LmEngine::load(LmConfig {
+                ctx_size: 256,
+                threads: 1,
+                use_ref: true,
+                glm_parallel_mtp: true,
+                spec: SpecConfig {
+                    draft,
+                    ..mtp(1.0, 0.0)
+                },
+                ..LmConfig::new(path, DeviceChoice::Cpu)
+            })
+            .err()
+            .map(|e| e.to_string())
+        };
+        let why = load(None).expect("refused");
+        assert!(why.contains("--glm-parallel-mtp"), "{why}");
+        assert_eq!(load(Some(dir.path().join("tiny.gguf"))), None);
+    }
+
     fn mtp(draft_temperature: f32, p_min: f32) -> SpecConfig {
         SpecConfig {
             kind: SpecKind::Mtp,

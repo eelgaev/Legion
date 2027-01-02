@@ -75,6 +75,76 @@ fn glm_mtp_bf16_experts_stay_on_the_device() {
     );
 }
 
+/// A stage that a named head's BF16 experts do not fit says so; any other head adds nothing.
+#[test]
+fn a_named_heads_bf16_experts_are_named_when_they_do_not_fit() {
+    use crate::ggml::types;
+    let t = |name: &str, ty| TensorInfo {
+        name: name.into(),
+        ggml_type: ty,
+        shape: vec![1 << 29],
+        file_index: 0,
+        offset: 0,
+        size: 1 << 30,
+    };
+    let head = |ty| {
+        [
+            t("blk.45.nextn.eh_proj.weight", types::BF16),
+            t("blk.45.ffn_up_exps.weight", ty),
+            t("blk.45.ffn_down_exps.weight", ty),
+        ]
+    };
+    let bytes = |h: &[TensorInfo]| head_experts_bytes(h, &mtp_bf16_experts(h, 45));
+    assert_eq!(bytes(&head(types::BF16)), 2 << 30);
+    assert_eq!(bytes(&head(types::Q4_K)), 0);
+    let why = head_experts_note(2 << 30, 3 << 29);
+    for part in ["2.0 GiB", "1.5 GiB", "--spec-draft", "--compute-headroom"] {
+        assert!(why.contains(part), "{why}");
+    }
+    assert_eq!(head_experts_note(0, 0), "");
+}
+
+/// With the expert cache, a named GLM head's BF16 experts go to the GPU, where the FFN runs them,
+/// not to the host arena, whose experts the cache takes and the FFN then refuses. Quantized ones
+/// go to the arena.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn a_named_heads_bf16_experts_stay_out_of_the_expert_cache() {
+    use crate::engine::lm::{DeviceChoice, LmConfig};
+    use crate::ggml::types;
+    use crate::model::glm5next::tests::{tiny_head, tiny_typed};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("model.gguf");
+    let names = ["token_embd.weight", "output.weight", "output_norm.weight"];
+    let gguf = tiny_typed(&path, 0, 4, &names.map(|n| (n.into(), types::F32)));
+    let plan = |ty, headroom: Option<usize>| {
+        let head = dir.path().join("head.gguf");
+        let file = tiny_typed(&head, 1, 4, &tiny_head(ty));
+        let mut cfg = LmConfig::new(&path, DeviceChoice::Cuda);
+        cfg.residency.mode = ExpertMode::Cache;
+        cfg.spec.kind = crate::spec::SpecKind::Mtp;
+        cfg.spec.draft = Some(head);
+        cfg.compute_headroom = headroom.unwrap_or(cfg.compute_headroom);
+        let l = Layout::plan(&cfg, &gguf).map_err(|e| e.to_string())?;
+        assert_eq!(l.mode, ExpertMode::Cache);
+        let gpu = l.stages[0].0.unwrap().buffer_type();
+        Ok::<_, String>(["up", "gate", "down"].map(|k| {
+            let t = file.tensor(&format!("blk.3.ffn_{k}_exps.weight")).unwrap();
+            l.place_mtp(&t) == gpu
+        }))
+    };
+    assert_eq!(plan(types::BF16, None), Ok([true; 3]));
+    assert_eq!(plan(types::F32, None), Ok([false; 3]));
+    // Without room for the steps beside them the load is refused; other heads as before.
+    let why = plan(types::BF16, Some(1 << 40)).unwrap_err();
+    assert!(
+        why.contains("the BF16 experts of --spec-draft's head"),
+        "{why}"
+    );
+    assert_eq!(plan(types::F32, Some(1 << 40)), Ok([false; 3]));
+}
+
 #[test]
 fn embd_on_host_only_for_the_tier_gpu() {
     // The host tier's one GPU with an LM head of its own: the embeddings go to host memory.

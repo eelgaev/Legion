@@ -1420,28 +1420,42 @@ pub(crate) fn without_replaced_head(
         .collect()
 }
 
-/// The tensors of the head `--spec-draft` names, as [`Model::load_mtp`] loads them (every
-/// tensor of the file, shared ones such as an `output.weight` included; this rank's share
-/// under tensor parallelism over machines, [`tp_node::mtp_share`]), when `--spec mtp` drafts
-/// with it on a model that [`takes_named_head`] (#1394). A head that does not fit `hp` is an
+/// The tensors of the head `--spec-draft` names, as [`Model::load_mtp`] loads them (without the
+/// copies of `target`'s own it leaves out, [`head_skips`]; this rank's share under tensor
+/// parallelism over machines, [`tp_node::mtp_share`]), when `--spec mtp` drafts with it on a
+/// model that [`takes_named_head`] (#1394). A head that does not fit `hp` is an
 /// error here, before the model loads. Only for the machine that loads the head: the caller
 /// keeps rank 0 of a node split, whose head runs on rank 1, from reading the file.
 ///
 /// [`Model::load_mtp`]: crate::model::core::Model::load_mtp
+/// [`head_skips`]: crate::model::core::mtp::head_skips
 pub(crate) fn named_mtp_head(
     cfg: &LmConfig,
+    target: &GgufFile,
     hp: &crate::model::core::Hparams,
 ) -> Result<Option<Vec<crate::gguf::TensorInfo>>, LoadError> {
     Ok(match &cfg.spec.draft {
         Some(path) if drafts_with_mtp_head(&cfg.spec) && takes_named_head(hp.arch.name()) => {
             let head = tp_node::mtp_share(cfg, open_mtp_draft(path, cfg, hp)?, hp)?;
-            hp.arch
+            let arch = hp
+                .arch
                 .mtp_head(hp, &head)
                 .map_err(|e| LoadError::Device(format!("--spec-draft {}: {e}", path.display())))?;
-            Some(head.tensors())
+            let skip =
+                crate::model::core::mtp::head_skips(&arch, |name| target.tensor(name).is_some());
+            let mut tensors = head.tensors();
+            tensors.retain(|t| !skip.contains(&t.name));
+            Some(tensors)
         }
         _ => None,
     })
+}
+
+/// Whether `--glm-parallel-mtp` is in effect: not with a head named by `--spec-draft`, as the
+/// shards are cut from the model's own MTP layer, which that head replaces.
+fn splits_mtp_head(cfg: &LmConfig) -> bool {
+    let named = drafts_with_mtp_head(&cfg.spec) && cfg.spec.draft.is_some();
+    cfg.glm_parallel_mtp && !named
 }
 
 /// Whether prefix caching's saved states go to pinned host memory (#441): with the expert cache
@@ -5029,10 +5043,8 @@ fn glm_par_plan(
         .tensor(&format!("blk.{}.ffn_gate_inp.weight", hp.n_layer))
         .is_some();
     let drafting = drafts_with_mtp_head(&cfg.spec);
-    // Its shards are cut from the model's own layer, which a `--spec-draft` head replaces.
-    let named = drafting && cfg.spec.draft.is_some();
-    let mtp = cfg.glm_parallel_mtp && drafting && head_layer && !named;
-    if cfg.glm_parallel_mtp && named {
+    let mtp = splits_mtp_head(cfg) && drafting && head_layer;
+    if cfg.glm_parallel_mtp && !splits_mtp_head(cfg) {
         tracing::warn!("--glm-parallel-mtp ignored: --spec-draft's head runs on the last GPU");
     } else if cfg.glm_parallel_mtp && !mtp {
         tracing::warn!("--glm-parallel-mtp ignored: the MTP head is not drafting");
@@ -7203,7 +7215,7 @@ impl LmEngine {
         // keeps its cache and drafts there; this rank drafts through the link.
         let head_on_peer = layout.node.as_ref().is_some_and(|s| s.head_on_peer());
         if mtp && cfg.spec.draft_temperature > 0.0 {
-            let par = cfg.glm_parallel_mtp;
+            let par = splits_mtp_head(&cfg);
             if let Some(why) = spec::undrawn(layout.node.is_some(), par, cfg.draft_vocab_conv) {
                 return Err(LoadError::Device(why));
             }
