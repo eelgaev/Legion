@@ -523,3 +523,30 @@ fn frees_allocatable_follows_the_slow_limit() {
     assert!(!pool.frees_allocatable(BlockId(2)));
     assert!(BlockPool::slotted(2, 4, 16).frees_allocatable(BlockId(7)));
 }
+
+/// A cached block's new place among the fast ones, as [`BlockPool::take_slow`] past them.
+#[test]
+fn free_fast_blocks_are_taken_by_number() {
+    let mut pool = BlockPool::with_fast(5, 4, 3);
+    let mut table = BlockTable::new();
+    table.append(&mut pool, 16).unwrap();
+    assert_eq!((pool.fast_blocks(), pool.fast_free()), (3, vec![]));
+    let far = *table.blocks().last().unwrap();
+    assert!(far.0 >= 3);
+    let gone = table.blocks()[0];
+    pool.incref(gone);
+    assert!(!pool.take_fast(gone), "in use");
+    pool.decref(gone);
+    let mut other = BlockTable::from_shared(&mut pool, &[]);
+    table.truncate(&mut pool, 4);
+    assert_eq!(pool.fast_free().len(), 2);
+    let near = BlockId(pool.fast_free()[1]);
+    assert!(pool.take_fast(near) && !pool.take_fast(near) && !pool.take_fast(far));
+    assert_eq!((pool.ref_count(near), pool.fast_free().len()), (1, 1));
+    other.rename(&[(far, near)].into());
+    table.rename(&[(gone, near)].into());
+    pool.decref(gone);
+    assert_eq!(table.blocks(), [near]);
+    table.release(&mut pool);
+    assert_eq!(pool.free_blocks(), 5);
+}

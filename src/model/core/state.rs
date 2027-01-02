@@ -1112,7 +1112,8 @@ impl KvPool {
         backend: &mut Backend,
         pairs: &[(u32, u32)],
     ) -> Result<bool, GgmlError> {
-        if !self.tiers.is_empty() {
+        // A split tier's tensors hold both parts' rows, each GPU's in one range.
+        if !self.tiers.is_empty() && self.arena.is_some() {
             return Ok(false);
         }
         // `(from, to, blocks)`: neighbours that move together are one copy.
@@ -1131,7 +1132,10 @@ impl KvPool {
             } else {
                 &["k", "v", "idx"]
             };
-            let at = |kind: &str| self.ctx.tensor(&format!("cache_{kind}-{il}"));
+            let at = |kind: &str| {
+                let name = format!("cache_{kind}-{il}");
+                (self.ctx.tensor(&name)).or_else(|| self.tiers.iter().find_map(|c| c.tensor(&name)))
+            };
             tensors.extend(kinds.iter().filter_map(|k| at(k)).map(|t| (t, 0)));
             tensors.extend(at("pkey").map(|t| (t, self.pkey_shift(&t))));
         }

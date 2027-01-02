@@ -92,6 +92,11 @@ impl BlockPool {
         self.slot_blocks
     }
 
+    /// How many blocks are handed out before the rest.
+    pub fn fast_blocks(&self) -> u32 {
+        self.fast
+    }
+
     /// Free blocks among the fast ones.
     pub fn free_fast_blocks(&self) -> u32 {
         self.free.len() as u32
@@ -127,10 +132,27 @@ impl BlockPool {
     /// Allocates the free block `b` from `fast` on, with a reference count of one: a cached
     /// block's new place ([`super::radix::RadixCache::rename`]). False if it cannot be handed out.
     pub fn take_slow(&mut self, b: BlockId) -> bool {
-        let Some(i) = self.free_slow.iter().position(|&x| x == b) else {
+        let Some(i) = self.free_slow.iter().rposition(|&x| x == b) else {
             return false;
         };
         self.free_slow.remove(i);
+        self.ref_counts[b.0 as usize] = 1;
+        true
+    }
+
+    /// The free fast blocks, ascending.
+    pub fn fast_free(&self) -> Vec<u32> {
+        let mut out: Vec<u32> = self.free.iter().map(|b| b.0).collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// [`Self::take_slow`] for a free fast block.
+    pub fn take_fast(&mut self, b: BlockId) -> bool {
+        let Some(i) = self.free.iter().rposition(|&x| x == b) else {
+            return false;
+        };
+        self.free.remove(i);
         self.ref_counts[b.0 as usize] = 1;
         true
     }
@@ -323,6 +345,16 @@ impl BlockTable {
     pub fn replace_last(&mut self, pool: &mut BlockPool, block: BlockId) {
         let last = self.blocks.last_mut().expect("a table with blocks");
         pool.decref(std::mem::replace(last, block));
+    }
+
+    /// Replaces each block that is a key of `to` by its value: its contents were copied there,
+    /// and the caller moves the reference.
+    pub fn rename(&mut self, to: &std::collections::HashMap<BlockId, BlockId>) {
+        for b in &mut self.blocks {
+            if let Some(&new) = to.get(b) {
+                *b = new;
+            }
+        }
     }
 
     pub fn num_tokens(&self) -> u32 {

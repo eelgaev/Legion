@@ -75,12 +75,31 @@ pub(crate) struct Faults {
     pub nan_after: std::sync::Mutex<Option<(usize, usize)>>,
     /// The next step's end waits until the other end is dropped (before the other faults are read).
     pub hold: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    /// The next copy of a finished chat's blocks fails.
+    pub kv_copy_fails: std::sync::atomic::AtomicBool,
+    /// Blocks of finished chats moved out of VRAM, and back.
+    pub kv_moved: [std::sync::atomic::AtomicUsize; 2],
     /// The next step's end panics.
     pub panic: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(test)]
 impl Faults {
+    /// A copy of finished chats' blocks, `back` to VRAM: counted, or failed as a test asked.
+    pub(super) fn kv_copy<E>(
+        &self,
+        copied: Result<bool, E>,
+        blocks: usize,
+        back: bool,
+    ) -> Result<bool, E> {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.kv_copy_fails.swap(false, Relaxed) {
+            return Ok(false);
+        }
+        self.kv_moved[usize::from(back)].fetch_add(blocks, Relaxed);
+        copied
+    }
+
     /// [`Worker::finish_step`]'s output with what is to break.
     pub(super) fn apply(
         &self,

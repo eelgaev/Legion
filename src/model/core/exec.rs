@@ -2083,7 +2083,9 @@ impl Executor {
     /// copied) where another process holds some of the layers, or with a host tier. An error: some
     /// rank may have copied nothing or a part, so `from` stays the one to read on all of them.
     pub fn copy_kv_blocks(&mut self, pairs: &[(u32, u32)]) -> Result<bool, ModelError> {
-        let tiered = self.kv_tiers.iter().any(Option::is_some);
+        // A tensor-parallel tier's tensors hold both parts' rows, but for slots' (an alias).
+        let tiered =
+            (self.kv_tiers.iter().flatten()).any(|t| t.split.is_none() || t.alias.is_some());
         if self.remote.is_some() || tiered {
             return Ok(false);
         }

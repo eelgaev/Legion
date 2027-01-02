@@ -45,6 +45,7 @@ mod host_tier;
 mod host_time;
 mod image_room;
 mod kv_fit;
+mod kv_moves;
 mod kv_vmm;
 mod layout;
 mod lend_again;
@@ -2222,6 +2223,9 @@ pub struct LmConfig {
     /// For tests: `--kv-vmm-keep`'s bookkeeping with this many kept tokens over pools that keep
     /// their memory, so it runs without a GPU ([`kv_vmm::KvLend::dry`]).
     pub kv_lend_dry: Option<usize>,
+    /// For tests: the cache's tokens past these count as a KV host tier's ([`kv_moves`]), so
+    /// finished chats move without a GPU.
+    pub kv_tier_dry: Option<usize>,
     /// Saved recurrent states for prefix caching; 0 turns prefix caching off.
     pub prefix_cache_states: usize,
     /// Which saved state goes when they are all taken (`--prefix-cache-drop`).
@@ -2863,6 +2867,7 @@ impl LmConfig {
             conv_hydrate_tasks: 4,
             conv_hydrate_fan: false,
             kv_lend_dry: None,
+            kv_tier_dry: None,
             prefix_cache_states: 8,
             prefix_cache_drop: DropRule::default(),
             prefix_cache_interval: 0,
@@ -3532,6 +3537,29 @@ fn fit_tp_cache(
             );
         host = match &tier {
             TpTier::Blocks(h) => *h,
+            // A paged TurboQuant cache whose context fits: finished chats wait in the tier
+            // ([`kv_moves`]), so as much of every sequence's as the nodes' budgets hold.
+            TpTier::Auto(nodes)
+                if device >= ctx_blocks
+                    && paged
+                    && cfg.cache_types.has_tq()
+                    && cfg.prefix_cache_states > 0 =>
+            {
+                let host = host_tier::blocks_for_finished(want, device, nodes);
+                if device + host < want {
+                    tracing::info!(
+                        "KV cache: room for {} tokens, {} of them in system memory, where \
+                         {max_seqs} chats of {asked} could take {}; past it the least recently \
+                         used are read again. {}",
+                        (device + host) * KV_BLOCK,
+                        host * KV_BLOCK,
+                        want * KV_BLOCK,
+                        host_tier::room_note(nodes),
+                        max_seqs = sched.max_seqs,
+                    );
+                }
+                host
+            }
             TpTier::Auto(nodes) => {
                 host_tier::auto_host_blocks(device, ctx_blocks, want, device, nodes)
                     .map_err(LoadError::Device)?
@@ -4029,7 +4057,8 @@ enum TpTier {
     /// `--kv-host-tokens`, in blocks.
     Blocks(usize),
     /// Automatic: only when one context does not fit in the GPUs, sized as
-    /// [`host_tier::auto_host_blocks`] does on these nodes.
+    /// [`host_tier::auto_host_blocks`] does on these nodes, or for a TurboQuant cache's finished
+    /// chats ([`kv_moves`]).
     Auto(Vec<host_tier::Node>),
 }
 
@@ -8852,6 +8881,15 @@ impl LmEngine {
                         budget * KV_BLOCK,
                         host_tier::speed_note(link)
                     );
+                } else if auto_tier && hbm_blocks * KV_BLOCK >= cfg.ctx_size + spec_k {
+                    tracing::info!(
+                        "KV cache: GPU memory holds {} tokens, system memory {} more ({gib:.1} GiB \
+                         pinned on NUMA node(s) {nodes:?}): finished chats move there when running \
+                         ones need the room, and back when they go on. --kv-host-tokens sets its \
+                         size, 0 turns it off",
+                        hbm_blocks * KV_BLOCK,
+                        host_blocks * KV_BLOCK,
+                    );
                 } else if auto_tier {
                     let link = tier_link(&layout);
                     tracing::warn!(
@@ -9583,6 +9621,9 @@ impl LmEngine {
             );
             exec.set_remote(remote);
         }
+        if let Some(tokens) = cfg.kv_tier_dry {
+            hbm_blocks = tokens / KV_BLOCK;
+        }
         if let Some(tokens) = cfg.kv_lend_dry
             && kv_lend.is_none()
         {
@@ -10268,6 +10309,8 @@ impl LmEngine {
                 }
                 pool
             },
+            kv_moves: hbm_blocks < n_blocks
+                && (local_tp && paged && types.has_tq() || cfg.kv_tier_dry.is_some()),
             kv_lend,
             refit,
             refit_go: refit_go.clone(),
@@ -11192,6 +11235,8 @@ struct Worker {
     image_retry: Option<Instant>,
     /// When a slot left in two places was last put right ([`Self::settle_slots`]).
     settle_retry: Option<Instant>,
+    /// Finished chats' blocks move between VRAM and the KV host tier ([`kv_moves`]).
+    kv_moves: bool,
     /// Max tokens per sequence.
     max_ctx: usize,
     /// Blocks promised to admitted sequences and not yet allocated: admission only counts free
@@ -12468,6 +12513,7 @@ impl Worker {
         if let Err(e) = self.exec.mend_kv_slots() {
             return Placement::Failed(e);
         }
+        self.kv_to_vram(prompt);
         let len = prompt.len();
         // Longest cached prefix with a saved state, block-aligned, leaving at least one prompt
         // token to compute (its logits start the reply). A model without recurrent state
@@ -13872,6 +13918,7 @@ impl Worker {
             let need = n.div_ceil(KV_BLOCK).saturating_sub(before);
             self.kv_make_room(need, resume)?;
         }
+        self.kv_to_host(n.div_ceil(KV_BLOCK).saturating_sub(before));
         if self.pool.slot_blocks() > 0 {
             seq.table
                 .append_in(&mut self.pool, (n - have) as u32, seq.kv_slot)
