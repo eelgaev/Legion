@@ -44,8 +44,9 @@ impl Case {
     }
 }
 
-/// A pool of `n_blocks` blocks of type `ty` holding the same block of noise over and over.
-fn pool(backend: &Backend, c: &Case, ty: KvType, n_blocks: usize) -> KvPool {
+/// A pool of `n_blocks` blocks of type `ty`: with `distinct` noise of its own in every block (a
+/// block read from the wrong place shows), else the same block over and over (quick to fill).
+fn pool(backend: &Backend, c: &Case, ty: KvType, n_blocks: usize, distinct: bool) -> KvPool {
     let (d, n_head, n_kv, ..) = c.shape();
     let hp = hparams(d as i64, n_head as i64, n_kv as i64);
     let types = kv(ty, ty);
@@ -53,36 +54,51 @@ fn pool(backend: &Backend, c: &Case, ty: KvType, n_blocks: usize) -> KvPool {
     let row = d * n_kv;
     let (kp, vp) = pool.pools(0);
     for (t, seed) in [(kp, 1), (vp, 2)] {
-        let x = noise(KV_BLOCK * row, seed);
-        let block: Vec<u8> = match pool.tq(0) {
-            Some(tq) => {
-                let cache = tq.any();
-                let bytes = cache.layout.bytes();
-                let mut raw = vec![0u8; KV_BLOCK * bytes];
-                for (x, cell) in x.chunks_exact(row).zip(raw.chunks_exact_mut(bytes)) {
-                    cache.layout.encode(cache.seed, cache.fit, x, cell);
+        let block = |b: usize| -> Vec<u8> {
+            let x = noise(KV_BLOCK * row, seed + 10 * b as u64);
+            match pool.tq(0) {
+                Some(tq) => {
+                    let cache = tq.any();
+                    let bytes = cache.layout.bytes();
+                    let mut raw = vec![0u8; KV_BLOCK * bytes];
+                    for (x, cell) in x.chunks_exact(row).zip(raw.chunks_exact_mut(bytes)) {
+                        cache.layout.encode(cache.seed, cache.fit, x, cell);
+                    }
+                    raw
                 }
-                raw
-            }
-            None => {
-                let mut h = vec![0u16; x.len()];
-                // SAFETY: equal lengths.
-                unsafe { ffi::ggml_fp32_to_fp16_row(x.as_ptr(), h.as_mut_ptr(), x.len() as i64) };
-                h.iter().flat_map(|v| v.to_ne_bytes()).collect()
+                None => {
+                    let mut h = vec![0u16; x.len()];
+                    // SAFETY: equal lengths.
+                    unsafe {
+                        ffi::ggml_fp32_to_fp16_row(x.as_ptr(), h.as_mut_ptr(), x.len() as i64)
+                    };
+                    h.iter().flat_map(|v| v.to_ne_bytes()).collect()
+                }
             }
         };
-        t.set_bytes(&block.repeat(n_blocks));
+        let bytes = if distinct {
+            (0..n_blocks).flat_map(block).collect()
+        } else {
+            block(0).repeat(n_blocks)
+        };
+        t.set_bytes(&bytes);
     }
     pool
 }
 
 /// The op's output over a cache of type `ty` (F16: the paged op) and milliseconds per run
-/// (the best of two rounds of `reps`).
-fn run(backend: &mut Backend, c: &Case, ty: KvType, reps: usize) -> (Vec<f32>, f64) {
+/// (the best of two rounds of `reps`). `distinct`: see [`pool`].
+fn run(
+    backend: &mut Backend,
+    c: &Case,
+    ty: KvType,
+    reps: usize,
+    distinct: bool,
+) -> (Vec<f32>, f64) {
     let (d, n_head, n_kv, window, ring) = c.shape();
     let blocks = (c.n_past + c.n_tok).div_ceil(KV_BLOCK);
     let per_seq = if ring > 0 { ring } else { blocks };
-    let kvp = pool(backend, c, ty, per_seq * c.n_seqs);
+    let kvp = pool(backend, c, ty, per_seq * c.n_seqs, distinct);
     let (kp, vp) = kvp.pools(0);
     let ctx = Context::new(64, 64);
     let (dd, nh) = (d as i64, n_head as i64);
@@ -160,9 +176,9 @@ fn gpu_paths_match_the_cpu_op() {
     for (c, pieces) in cases {
         for ty in [KvType::Tq4, KvType::Tq3] {
             let before = m884_launches();
-            let (got, _) = run(&mut gpu, &c, ty, 1);
+            let (got, _) = run(&mut gpu, &c, ty, 1, true);
             let m884 = m884_launches() > before;
-            let (want, _) = run(&mut cpu, &c, ty, 1);
+            let (want, _) = run(&mut cpu, &c, ty, 1, true);
             assert_eq!(got.len(), want.len());
             // `f32::max` below drops NaN.
             let finite = got.iter().chain(&want).all(|x| x.is_finite());
@@ -204,7 +220,7 @@ fn long_chat_timing() {
                 };
                 let reps = if n_tok >= 512 { 2 } else { 10 };
                 let ms = [KvType::F16, KvType::Tq4, KvType::Tq3]
-                    .map(|ty| run(&mut backend, &c, ty, reps).1);
+                    .map(|ty| run(&mut backend, &c, ty, reps, false).1);
                 println!(
                     "tq_long {} {n_past} {n_tok} {n_seqs}: {:.3} {:.3} {:.3}",
                     if local { "local" } else { "global" },
