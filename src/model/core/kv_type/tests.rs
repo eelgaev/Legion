@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::ggml::{Backend, ComputeAllocator, Context, types};
+use crate::model::core::turboquant::Fit;
 use crate::model::core::{Hparams, KV_BLOCK, KvPool};
 
 #[test]
@@ -149,7 +150,7 @@ fn round_trip(backend: &mut Backend, types: KvTypes, read: Read, exact: bool) {
 
     // The reference: ggml's quantize and dequantize of each row (TurboQuant: the Rust
     // reference's), then F16 as the gather does.
-    let reference = |t: KvType, x: &[f32]| -> Vec<f32> {
+    let reference = |t: KvType, fit: Fit, x: &[f32]| -> Vec<f32> {
         let mut out = match t.tq_bits() {
             Some(bits) => {
                 let c = crate::model::core::turboquant::Layout {
@@ -160,7 +161,7 @@ fn round_trip(backend: &mut Backend, types: KvTypes, read: Read, exact: bool) {
                 let mut cell = vec![0u8; c.bytes()];
                 x.chunks(row)
                     .flat_map(|r| {
-                        c.encode(0, r, &mut cell);
+                        c.encode(0, fit, r, &mut cell);
                         c.decode(0, &cell, false)
                     })
                     .collect()
@@ -203,14 +204,14 @@ fn round_trip(backend: &mut Backend, types: KvTypes, read: Read, exact: bool) {
         // over the head by the inverse transform).
         KvType::Tq3 | KvType::Tq4 => 0.15,
     };
-    let want = |t: KvType, x: &[f32]| {
+    let want = |t: KvType, fit: Fit, x: &[f32]| {
         if t == KvType::Iq4Nl {
             x.to_vec()
         } else {
-            reference(t, x)
+            reference(t, fit, x)
         }
     };
-    let (kw, vw) = (want(types.k, &kd), want(types.v, &vd));
+    let (kw, vw) = (want(types.k, Fit::Dot, &kd), want(types.v, Fit::Mse, &vd));
     let kg = kr.to_f32();
     for (i, (a, b)) in kg.iter().zip(&kw).enumerate() {
         assert!(

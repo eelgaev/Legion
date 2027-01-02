@@ -1960,3 +1960,18 @@ fn forget_drops_stored_and_queued_chains() {
     assert!(!blob_path(&dir, &chain(1)).exists() && !state_path(&dir, &chain(2)).exists());
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Blocks kept before TurboQuant's fitted scale carry the bare types and stay foreign; those of the
+/// other cache types keep their signature.
+#[test]
+fn only_turboquant_blocks_name_their_scale() {
+    use crate::model::core::{KvType, KvTypes};
+    let plain = |t: KvTypes| format!("{t:?}");
+    let of = |k, v| KvTypes { k, v };
+    for t in [of(KvType::F16, KvType::F16), of(KvType::Q8_0, KvType::Q4_0)] {
+        assert_eq!(quant_tag(t), plain(t));
+    }
+    for t in [of(KvType::Tq4, KvType::Tq4), of(KvType::F16, KvType::Tq3)] {
+        assert_ne!(quant_tag(t), plain(t));
+    }
+}

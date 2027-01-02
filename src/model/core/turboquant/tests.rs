@@ -145,7 +145,7 @@ fn mse_per_unit_vector() {
         for x in all.chunks(d) {
             let len = x.iter().map(|a| a * a).sum::<f32>().sqrt();
             let u: Vec<f32> = x.iter().map(|a| a / len).collect();
-            let nb = encode_head(5, bits, &u, &mut words);
+            let nb = encode_head(5, bits, Fit::Mse, &u, &mut words);
             let back = decode_head(5, bits, &words, nb, d);
             total += u
                 .iter()
@@ -168,10 +168,8 @@ fn bit_planes_and_scale() {
     let x = gaussian(d, 2);
     for bits in [3u32, 4] {
         let mut words = vec![0u32; d * bits as usize / 32];
-        let nb = encode_head(9, bits, &x, &mut words);
-        // The norm, as F16.
+        let nb = encode_head(9, bits, Fit::Dot, &x, &mut words);
         let len = x.iter().map(|a| a * a).sum::<f32>().sqrt();
-        assert!((f32_of(nb) - len).abs() < 1e-3 * len);
         // Each value's index: the cell of its rotated coordinate (scaled to unit variance).
         let (g, t) = Tables::get().of(bits);
         let z = rotate(9, &x);
@@ -195,9 +193,56 @@ fn bit_planes_and_scale() {
     }
     // A zero head: norm 0, decodes to zeros.
     let mut words = vec![0u32; 12];
-    let nb = encode_head(0, 3, &[0.0; 128], &mut words);
+    let nb = encode_head(0, 3, Fit::Dot, &[0.0; 128], &mut words);
     assert_eq!(f32_of(nb), 0.0);
     assert!(decode_head(0, 3, &words, nb, 128).iter().all(|&v| v == 0.0));
+}
+
+#[test]
+fn scale_corrects_the_rounding() {
+    // `Fit::Dot`: every decoded row's dot product with its original is ||x||², so that with a
+    // query has no bias, and its error spreads less than with the plain norm. `Fit::Mse`: no other
+    // scale gives a smaller error.
+    let (d, n) = (256, 2000);
+    let (x, y) = (gaussian(d * n, 21), gaussian(d * n, 22));
+    let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| (a * b) as f64).sum::<f64>();
+    for bits in [3u32, 4] {
+        let mut w = vec![0u32; d * bits as usize / 32];
+        let (mut plain, mut fitted) = (0f64, 0f64);
+        for (x, y) in x.chunks(d).zip(y.chunks(d)) {
+            let xx = dot(x, x);
+            let scale = encode_head(5, bits, Fit::Dot, x, &mut w);
+            let back = decode_head(5, bits, &w, scale, d);
+            assert!((dot(x, &back) / xx - 1.0).abs() < 1e-3, "{bits} bits");
+            // A query near the row: half of it, and noise.
+            let q: Vec<f32> = x.iter().zip(y).map(|(x, y)| 0.5 * x + 0.87 * y).collect();
+            fitted += (dot(&q, &back) - dot(&q, x)).powi(2);
+            let norm = decode_head(5, bits, &w, f16(xx.sqrt() as f32), d);
+            plain += (dot(&q, &norm) - dot(&q, x)).powi(2);
+
+            let scale = f32_of(encode_head(5, bits, Fit::Mse, x, &mut w));
+            let error = |s: f32| {
+                let back = decode_head(5, bits, &w, f16(s), d);
+                back.iter()
+                    .zip(x)
+                    .map(|(a, b)| ((a - b) as f64).powi(2))
+                    .sum::<f64>()
+            };
+            let e = error(scale);
+            assert!(
+                e <= error(scale * 1.01) && e <= error(scale * 0.99),
+                "{bits} bits"
+            );
+        }
+        eprintln!(
+            "{bits} bits: squared dot error {:.3} of the plain norm's",
+            fitted / plain
+        );
+        assert!(
+            fitted < 0.75 * plain,
+            "{bits} bits: {fitted} against {plain}"
+        );
+    }
 }
 
 #[test]
@@ -219,9 +264,9 @@ fn cell_layout() {
     };
     let x = gaussian(256, 4);
     let mut cell = vec![0u8; l.bytes()];
-    l.encode(3, &x, &mut cell);
+    l.encode(3, Fit::Mse, &x, &mut cell);
     let mut w = vec![0u32; 16];
-    let n1 = encode_head(3, 4, &x[128..], &mut w);
+    let n1 = encode_head(3, 4, Fit::Mse, &x[128..], &mut w);
     assert_eq!(l.head(&cell, 1), (w.clone(), n1));
     assert_eq!(
         &l.decode(3, &cell, false)[128..],
@@ -233,6 +278,59 @@ fn cell_layout() {
     );
     // The padding stays zero.
     assert!(cell[2 * 64 + 4..].iter().all(|&b| b == 0));
+}
+
+/// The bytes [`write`] stores on `backend` for `rows` (`d × n_kv` values each), a cell per row.
+#[cfg(feature = "cuda")]
+fn written(backend: &mut crate::ggml::Backend, c: Cache, rows: &[f32]) -> Vec<u8> {
+    let row = c.layout.d * c.layout.n_kv;
+    let n = (rows.len() / row) as i64;
+    let bytes = c.cell_bytes() as i64;
+    let fixed = Context::new(4, 0);
+    let cache = fixed.new_tensor(types::I8, &[bytes, n]);
+    let x = fixed.new_tensor(types::F32, &[row as i64, n]);
+    let cells = fixed.new_tensor(types::I32, &[n]);
+    fixed.alloc_tensors(backend.buffer_type()).unwrap();
+    cache.set_bytes(&vec![0; (bytes * n) as usize]);
+    x.set_f32(rows);
+    cells.set_i32(&(0..n as i32).collect::<Vec<_>>());
+    let ctx = Context::new(16, 16);
+    let mut graph = ctx.new_graph(16);
+    write(&ctx, &mut graph, c, cache, x, cells);
+    ctx.alloc_graph(
+        &graph,
+        crate::ggml::ComputeAllocator::new(backend.buffer_type()),
+    )
+    .unwrap();
+    backend.compute(&graph).unwrap();
+    backend.synchronize();
+    cache.bytes()
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_write_stores_the_references_bytes() {
+    use crate::ggml::Backend;
+    let mut gpu = crate::ggml::gpu_device().unwrap().init().unwrap();
+    let mut cpu = Backend::cpu().unwrap();
+    for d in [128usize, 256, 512] {
+        // Seven rows of two heads and a row of zeros.
+        let mut rows = gaussian(d * 2 * 7, d as u64);
+        rows.resize(d * 2 * 8, 0.0);
+        for (bits, fit) in [(3, Fit::Dot), (3, Fit::Mse), (4, Fit::Dot), (4, Fit::Mse)] {
+            let layout = Layout { d, n_kv: 2, bits };
+            let c = Cache {
+                layout,
+                seed: 5,
+                fit,
+                ranks: 0,
+            };
+            let want = written(&mut cpu, c, &rows);
+            assert!(want[..layout.bytes()].iter().any(|&b| b > 0));
+            assert!(written(&mut gpu, c, &rows) == want, "{c:?}");
+        }
+    }
 }
 
 /// One attention layer of `head_dim`-wide heads, 8 query and 2 kv heads.

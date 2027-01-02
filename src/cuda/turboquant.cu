@@ -4,14 +4,15 @@
 //
 // A cache cell: per kv head, d * bits / 8 bytes of indices (bit planes per group of 32 values:
 // `bits` u32 words, bit l of word p = bit p of the index of value 32 * group + l), then the
-// heads' norms (F16), padded to 16 bytes. Value i of a head is n * g[idx_i] / sqrt(d) in the
+// heads' scales n (F16: the norm, corrected for the rounding, turboquant::Fit), padded to 16
+// bytes. Value i of a head is n * g[idx_i] / sqrt(d) in the
 // rotated basis of R = H D / sqrt(d) (H the +-1 Walsh-Hadamard matrix, D the layer's signs).
 //
 // Kernels:
 // - tq_write: a step's K or V rows into the cache, in place of set_rows. One CTA per (head,
 //   row): the signs, the norm (32 partial sums, then their sum: the Rust reference's order), an
 //   in-place Walsh-Hadamard transform in shared memory, each value's index by its boundaries,
-//   the bit planes by warp ballots.
+//   the bit planes by warp ballots, the scale from the values' and centroids' dot products.
 // - tq_rows: cells dequantized to F16 in the original basis (the gather attention path).
 // - tq_transform: a query rotated (R q), copied, or an output rotated back (R^T o).
 // - tq_decode + tq_combine: flash-decoding over the paged blocks (one query per sequence and
@@ -44,7 +45,8 @@ struct TqCache {
     int64_t cell;  // bytes per cell
     int32_t d, n_kv, bits;
     uint32_t seed;
-    float rsd;  // 1 / sqrt(d)
+    float rsd;    // 1 / sqrt(d)
+    int32_t mse;  // the scale's correction: 0 Fit::Dot (K), 1 Fit::Mse (V)
 };
 
 // paged::tq::TqAttn.
@@ -112,6 +114,27 @@ __device__ void fwht_smem(float * x, int n) {
     __syncthreads();
 }
 
+// a . b over [0, n) in shared memory in turboquant::dot's order, by the whole CTA: 32 partial sums,
+// then their sum, on thread 0 (0 on the others).
+__device__ float dot_smem(const float * a, const float * b, int n, float * part) {
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float s = 0.0f;
+        for (int j = threadIdx.x; j < n; j += 32) {
+            s = __fadd_rn(s, __fmul_rn(a[j], b[j]));
+        }
+        part[threadIdx.x] = s;
+    }
+    __syncthreads();
+    float s = 0.0f;
+    if (threadIdx.x == 0) {
+        for (int l = 0; l < 32; l++) {
+            s = __fadd_rn(s, part[l]);
+        }
+    }
+    return s;
+}
+
 __device__ __forceinline__ const float * centroids(const TqTables & t, int bits) {
     return bits == 3 ? t.g3 : t.g4;
 }
@@ -132,6 +155,7 @@ __device__ __forceinline__ int index_of(const uint32_t * w, int bits, int sh) {
 __global__ void __launch_bounds__(128) tq_write(const TqCache c, const TqTables tb, const float * x, int64_t x_nb1,
                                                  const int32_t * cells) {
     __shared__ float v[MAX_D];
+    __shared__ float cent[MAX_D];
     __shared__ float part[32];
     __shared__ float s_inv;
     const int h = blockIdx.x, d = c.d;
@@ -143,27 +167,14 @@ __global__ void __launch_bounds__(128) tq_write(const TqCache c, const TqTables 
     for (int j = threadIdx.x; j < d; j += blockDim.x) {
         v[j] = tq_sign(c.seed, j) * xs[j];
     }
-    __syncthreads();
-    if (threadIdx.x < 32) {
-        float s = 0.0f;
-        for (int j = threadIdx.x; j < d; j += 32) {
-            s = __fadd_rn(s, __fmul_rn(v[j], v[j]));
-        }
-        part[threadIdx.x] = s;
-    }
-    __syncthreads();
+    const float n = __fsqrt_rn(dot_smem(v, v, d, part));  // on thread 0
     const int hb = d * c.bits / 8;
     char * out = (char *) c.data + cell * c.cell;
     if (threadIdx.x == 0) {
-        float s = 0.0f;
-        for (int l = 0; l < 32; l++) {
-            s = __fadd_rn(s, part[l]);
-        }
-        const float n = __fsqrt_rn(s);
         s_inv = n > 0.0f ? __fdiv_rn(1.0f, n) : 0.0f;
-        *(half *) (out + (int64_t) c.n_kv * hb + 2 * h) = __float2half_rn(n);
     }
     fwht_smem(v, d);
+    const float * g = centroids(tb, c.bits);
     const float * bounds = c.bits == 3 ? tb.t3 : tb.t4;
     const int nb = (1 << c.bits) - 1;
     uint32_t * words = (uint32_t *) (out + (int64_t) h * hb);
@@ -174,12 +185,19 @@ __global__ void __launch_bounds__(128) tq_write(const TqCache c, const TqTables 
         for (int k = 0; k < nb; k++) {
             idx += z > bounds[k];
         }
+        v[j]    = z;
+        cent[j] = g[idx];
         for (int p = 0; p < c.bits; p++) {
             const uint32_t w = __ballot_sync(0xffffffffu, (idx >> p) & 1);
             if (j % 32 == 0) {
                 words[(j / 32) * c.bits + p] = w;
             }
         }
+    }
+    const float zg = dot_smem(v, cent, d, part);
+    const float fit = c.mse ? __fdiv_rn(zg, dot_smem(cent, cent, d, part)) : __fdiv_rn((float) d, zg);
+    if (threadIdx.x == 0) {
+        *(half *) (out + (int64_t) c.n_kv * hb + 2 * h) = __float2half_rn(n > 0.0f ? __fmul_rn(n, fit) : 0.0f);
     }
 }
 

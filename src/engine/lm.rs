@@ -10140,7 +10140,7 @@ impl LmEngine {
                         );
                         format!("{cells}{plan}{det}")
                     },
-                    quant: format!("{:?}", exec.kv_types()),
+                    quant: conv_tier::quant_tag(exec.kv_types()),
                     block_bytes: exec.kv_block_bytes() as u64,
                     block_tokens: KV_BLOCK as u32,
                 };
