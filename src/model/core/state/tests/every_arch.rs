@@ -91,6 +91,12 @@ fn every_v_cache_is_read() {
     assert!(unread.is_empty(), "nothing reads the V of {unread:?}");
 }
 
+/// Every logit of `rows` is a number: `f32::max` and `f32::min` pass a NaN distance over.
+fn finite(rows: &[Vec<f32>], name: &str, types: KvTypes) {
+    let all = rows.iter().flatten().all(|x| x.is_finite());
+    assert!(all, "{name} {types:?}: logits that are no numbers");
+}
+
 /// How far `b` is from `a`, over `a`'s size.
 fn distance(a: &[f32], b: &[f32]) -> f32 {
     let sum = |v: &mut dyn Iterator<Item = f32>| v.map(|x| x * x).sum::<f32>().sqrt();
@@ -146,6 +152,7 @@ fn every_architecture_runs_every_cache_type() {
                 continue;
             }
             let got = run(types);
+            finite(&got, name, types);
             let from = |want: &[Vec<f32>]| -> Vec<f32> {
                 want.iter().zip(&got).map(|(a, b)| distance(a, b)).collect()
             };
@@ -156,6 +163,7 @@ fn every_architecture_runs_every_cache_type() {
                 unpack::TEST_ROUND.set(Some(types));
                 let rounded = run(KvTypes::default());
                 unpack::TEST_ROUND.set(None);
+                finite(&rounded, name, types);
                 (from(&rounded).into_iter().fold(0.0, f32::max), 1e-3)
             };
             if !(d < far) {
@@ -215,5 +223,63 @@ fn copies_give_the_logits_of_the_cache() {
         let got = next_logits(&m, f16, None);
         unpack::TEST_COPY.set(false);
         assert_eq!(want, got, "{name}");
+    }
+}
+
+/// Every cache type, and pairs of two, runs on a GPU from a chat's first tokens on: dense attention
+/// within the indexer's budget, whose kernels read fewer types than the sparse ones past it. The
+/// logits stay near those of an F16 cache.
+#[test]
+#[ignore = "needs a GPU"]
+fn nemochonk_runs_every_cache_type_within_and_past_its_budget_on_a_gpu() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    use crate::model::core::KvType::{Bf16, F16, Q4_0, Q8_0, Tq3, Tq4};
+    let gpu = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("a GPU");
+    let mut gpu = gpu.init().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nemochonk.gguf");
+    nemochonk::tiny::write_for_gpu(&path, 3, 2048).unwrap();
+    let g = GgufFile::open(&path).unwrap();
+    let m = Model::load(&g, |_| gpu.buffer_type()).unwrap();
+    let layers: Vec<usize> = (0..m.hp.n_layer)
+        .filter(|&il| m.hp.is_attention(il))
+        .collect();
+    let tokens: Vec<u32> = (0..2400).map(|i| (i * 13 + 2) % 55).collect();
+    let mut run = |k, v| -> Vec<Vec<f32>> {
+        let mut st = m.new_state(gpu.buffer_type(), 2432).unwrap();
+        let types = KvTypes { k, v };
+        st.kv = KvPool::new_ring(&m.hp, gpu.buffer_type(), 38, &layers, None, types).unwrap();
+        let (mut alloc, mut at) = (None, 0);
+        // Prompts of 20, 100 and 1,000 tokens and a written one, then past 2,048 positions.
+        [20, 1, 100, 1000, 1, 900, 200, 1]
+            .map(|n| {
+                let step = &tokens[at..at + n];
+                at += n;
+                let out = m.forward(&mut gpu, &mut alloc, &mut st, step, false);
+                out.unwrap_or_else(|e| panic!("{types:?} at {at}: {e}"))
+            })
+            .into()
+    };
+    let f16 = run(F16, F16);
+    let same = [Bf16, Q8_0, Q4_0, Tq3, Tq4].map(|ty| (ty, ty));
+    let pairs = [
+        (F16, Q8_0),
+        (Q4_0, F16),
+        (Bf16, F16),
+        (Tq4, Q8_0),
+        (Tq4, Bf16),
+        (Q4_0, Tq3),
+    ];
+    for (k, v) in same.into_iter().chain(pairs) {
+        let got = run(k, v);
+        finite(&got, "nemochonk", KvTypes { k, v });
+        let off: Vec<f32> = f16.iter().zip(&got).map(|(a, b)| distance(a, b)).collect();
+        // Rounding can flip a tiny random model's routing at one step, not at all of them.
+        for part in off.chunks(5) {
+            let near = part.iter().copied().fold(f32::INFINITY, f32::min);
+            assert!(near < 0.8, "{k:?}/{v:?}: {off:?} from F16's logits");
+        }
     }
 }

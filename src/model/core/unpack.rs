@@ -19,6 +19,7 @@
 #[cfg(feature = "cuda")]
 use std::os::raw::c_void;
 
+use super::paged;
 use super::{Group, GroupShape, Hparams, KV_BLOCK, KvType, KvTypes, Pass};
 use crate::ggml::{Context, ExternalOp, Tensor, ffi, types};
 
@@ -69,9 +70,10 @@ pub(crate) fn unpacks(hp: &Hparams, types: KvTypes) -> bool {
     hp.arch.own_attention() && !hp.arch.reads_cache(hp, types)
 }
 
-/// The most bytes of F16 rows a step over `ctx` positions holds at once, for the KV fit
-/// ([`super::Arch::step_context_bytes`]): one layer's.
-pub(crate) fn step_bytes(hp: &Hparams, types: KvTypes, ctx: usize) -> usize {
+/// The most bytes of F16 rows a step of up to `seqs` sequences in contexts of `ctx` positions holds at
+/// once, for the KV fit ([`super::Arch::step_context_bytes`]): one layer's. A group lists its longest
+/// sequence's positions for each of its sequences ([`Plan::Listed`]).
+pub(crate) fn step_bytes(hp: &Hparams, types: KvTypes, ctx: usize, seqs: usize) -> usize {
     if !unpacks(hp, types) {
         return 0;
     }
@@ -79,12 +81,15 @@ pub(crate) fn step_bytes(hp: &Hparams, types: KvTypes, ctx: usize) -> usize {
         let (d, heads) = hp.kv_dims(il);
         (d * heads) as usize * 2 * if hp.kv_has_v(il) { 2 } else { 1 }
     });
-    let all = ctx * cell.max().unwrap_or(0);
-    // Dense attention reads every position in one piece.
+    let cell = cell.max().unwrap_or(0);
+    let listed = |positions: usize| positions * seqs.max(1) * cell;
+    // Dense attention reads every position in one piece; with sparse attention only within the
+    // indexer's budget.
     if hp.arch.index_dim() > 0 {
-        all.min(max_bytes())
+        let budget = hp.arch.sparse_keys().map_or(0, |(top, _)| top);
+        listed(ctx).min(max_bytes()).max(listed(ctx.min(budget)))
     } else {
-        all
+        listed(ctx)
     }
 }
 
@@ -162,6 +167,36 @@ pub(super) fn listed_blocks(g: &Group<'_>, sh: &GroupShape) -> usize {
 }
 
 impl<'a> Pass<'a> {
+    /// [`Self::cache_reads`] for dense attention on the shared paged kernels, which an architecture
+    /// with ops of its own can run too (NemoChonk's steps within its indexer's budget, its MTP head):
+    /// the cache as it is where those kernels read its types ([`paged::reads_types`]; TurboQuant rows
+    /// have an op of their own, [`paged::tq::attention`]).
+    pub(crate) fn dense_reads(
+        &self,
+        il: usize,
+        gi: usize,
+        table: Tensor<'a>,
+        quant_prefill: bool,
+    ) -> CacheRead<'a> {
+        let types = self.kv.types();
+        let as_is = !types.has_tq() && paged::reads_types(types, quant_prefill);
+        if self.kv.unpacks() && !as_is {
+            return self.cache_reads(il, gi, table, None)[0];
+        }
+        let (_, sh) = self.groups().nth(gi).expect("group index");
+        let (k, v) = self.kv.pools(il);
+        CacheRead {
+            first: 0,
+            n: sh.tokens() as i64,
+            n_tok: sh.n_tok as i64,
+            k,
+            v,
+            table,
+            sel: None,
+            copied: false,
+        }
+    }
+
     /// The caches layer `il` reads for group `gi`'s attention as its kernels take them, through
     /// the block table `table` (the group's, or its ring's) at the positions `sel` picks (`None`:
     /// dense attention, always one piece). One whole piece with the arguments as they are where the

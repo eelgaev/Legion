@@ -236,7 +236,7 @@ impl Model {
             else {
                 unreachable!("a sparse attention of a paged group")
             };
-            let r = pass.cache_reads(il, gi, table, None)[0];
+            let r = pass.dense_reads(il, gi, table, self.quant_prefill());
             let tier = pass.kv.paged_tier(il).filter(|_| !r.copied);
             return Ok(paged::attention_tiered(
                 ctx, q, r.k, r.v, r.table, n_past, scratch, scale, 0, 0, tier,
