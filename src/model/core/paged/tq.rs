@@ -17,6 +17,10 @@
 //!   `src/cuda/paged_attn/` read through their tiered-pool pieces (#352), unchanged: on every
 //!   GPU from sm_70 (the WMMA, m8n8k4 and mma.sync kernels all read F16).
 //!
+//! Long chats on a V100 (#1538, sm_70; other GPUs keep the above): the pieces go to the one-pass
+//! m8n8k4 kernel instead of the two-pass WMMA kernel, which walks a chat with one CTA per SM,
+//! K twice (2.8x the time of a global layer's chunk at 27K and 113K tokens).
+//!
 //! On the CPU, a reference implementation in F32 (tests).
 
 #[cfg(feature = "cuda")]
@@ -617,14 +621,32 @@ unsafe fn cuda_tq_attn(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<()
         };
         // An upper bound on the pieces: every table entry walked (idle pieces return early).
         let pieces = tw.div_ceil(pl.cap).max(1);
+        // On a V100 the pieces' launches from this thread take the m8n8k4 one-pass kernel (what
+        // `--paged-prefill-m884` picks for F16 caches; their default stays the WMMA kernel).
+        let volta = crate::model::dense_mv::compute_capability() == Some(70);
+        if volta {
+            // SAFETY: sets a thread-local flag the launches below read.
+            unsafe { super::legion_paged_attn_set_prefill(1, 2) };
+        }
         for j in 0..pieces {
             a.piece = j as i32;
             p.piece = j as i32;
-            check(unsafe { legion_tq_stage(&a, tables, stream) }, "tq stage")?;
-            check(
-                unsafe { super::legion_paged_attn_launch(&p, stream) },
-                "tq prefill",
-            )?;
+            let rc =
+                check(unsafe { legion_tq_stage(&a, tables, stream) }, "tq stage").and_then(|()| {
+                    check(
+                        unsafe { super::legion_paged_attn_launch(&p, stream) },
+                        "tq prefill",
+                    )
+                });
+            if rc.is_err() {
+                // SAFETY: as above; the thread's choice ends with the op.
+                unsafe { super::legion_paged_attn_set_prefill(-1, 2) };
+                return rc;
+            }
+        }
+        if volta {
+            // SAFETY: as above.
+            unsafe { super::legion_paged_attn_set_prefill(-1, 2) };
         }
     }
     if v_tq {
@@ -658,3 +680,6 @@ mod tests;
 
 #[cfg(test)]
 mod tp_tests;
+
+#[cfg(test)]
+mod long_tests;
