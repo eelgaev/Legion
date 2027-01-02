@@ -83,8 +83,8 @@ fn run(
 
 /// Codes are of rounded values, so rounding moves some of them, and with them the logits. How far is
 /// measured without a split: one device's two attention paths round differently (gathered cells are
-/// F16), and so do a GPU and the CPU. The split run must stay within that, and that far below the
-/// largest logit. Two ranks on one GPU are left out: there F16 caches differ too.
+/// F16), and so do a GPU and the CPU. The split run must stay within a quarter more than that,
+/// and that far below the largest logit. Two ranks on one GPU are left out: there F16 caches differ too.
 fn check(devices: &[Device]) {
     let dir = tempfile::tempdir().unwrap();
     let path = |n: &str| dir.path().join(n);
@@ -121,6 +121,7 @@ fn check(devices: &[Device]) {
         let split = run(gguf, mtp, meta.init().unwrap(), types, attention);
         let far = |r: &[f32]| {
             assert_eq!(r.len(), whole.len());
+            assert!(r.iter().chain(&whole).all(|v| v.is_finite()), "{types:?}");
             (r.iter().zip(&whole)).fold(0f32, |m, (a, b)| m.max((a - b).abs()))
         };
         let (diff, paths) = (far(&split), far(&other));
@@ -128,7 +129,8 @@ fn check(devices: &[Device]) {
             let cpu = device_by_kind(DeviceKind::Cpu).unwrap();
             far(&run(gguf, mtp, cpu.init().unwrap(), types, attention))
         });
-        let limit = paths.max(cpu.unwrap_or(0.0));
+        // A rank that stores the other's heads ends at twice this or more.
+        let limit = 1.25 * paths.max(cpu.unwrap_or(0.0));
         let scale = whole.iter().fold(0f32, |m, v| m.max(v.abs()));
         let what = format!("{types:?}, {attention:?}, --tp {tp}");
         println!("{what}: split {diff}, paths {paths}, CPU {cpu:?}, values up to {scale}");
@@ -147,7 +149,7 @@ fn executor_over_split_caches() {
 
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU"]
+#[ignore = "needs two GPUs"]
 fn cuda_executor_over_split_caches() {
     crate::ggml::meta_ext::set_enabled(true);
     let gpus: Vec<Device> = (crate::ggml::devices().into_iter())

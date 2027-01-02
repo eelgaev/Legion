@@ -160,6 +160,7 @@ fn check(devices: &[Device], heads: Heads, types: KvTypes, tp: usize, tol: f32) 
     );
     for (a, b) in one.attended.iter().zip(&split.attended) {
         assert!(a.len() == b.len() && a.iter().any(|x| x.abs() > 1e-3));
+        assert!(a.iter().chain(b).all(|x| x.is_finite()), "{what}");
         let diff = (a.iter().zip(b)).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
         assert!(diff <= tol, "{what}: max |split - one| {diff}");
     }
